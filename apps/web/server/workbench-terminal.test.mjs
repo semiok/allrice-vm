@@ -433,6 +433,7 @@ it.each([
   { streamMode: 'pull', protocol: workbenchTerminalStreamProtocol },
 ])(
   'keeps legacy pull when browser/Bridge push support does not match: $streamMode/$protocol',
+  { tags: ['paused:rice-bridge'] },
   async (options) => {
     const f = await fixture({ streamMode: options.streamMode }),
       b = f.browser({ protocol: options.protocol });

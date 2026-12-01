@@ -1,3 +1,36 @@
+# MET-303: Rice Bridge is pending rewrite. Pause its tests on every CI event.
+# Keep the resources below for local and physical verification.
+paused:
+  reason: Bridge 待重写，暂停全部 CI
+  tag: paused:rice-bridge
+  paths:
+    - apps/rice-bridge/
+    - apps/web/app/api/v1/bridge/
+    - apps/web/lib/bridge/
+    - apps/web/app/chatflow/bridge-refresh.test.ts
+    - apps/web/app/chatflow/bridge-releases.test.tsx
+    - apps/web/app/chatflow/bridge-view.test.tsx
+    - apps/worker/src/tool-broker/handlers/local-bridge-result.test.ts
+    - packages/contracts/src/bridge-human-terminal.test.ts
+    - packages/contracts/src/bridge.test.ts
+    - packages/contracts/src/runtime-v2/bridge-journal.test.ts
+    - packages/contracts/src/runtime-v2/bridge-socket.test.ts
+    - packages/database/src/bridge-owner-isolation.integration.test.ts
+    - packages/database/src/bridge-presence.integration.test.ts
+    - packages/database/src/bridge-receipts.test.ts
+    - packages/database/src/desktop-bridge.integration.test.ts
+    - packages/database/src/local-python-execution.integration.test.ts
+    - packages/database/src/runtime-ledger/bridge-http.integration.test.ts
+    - scripts/rice-bridge-app-target.test.mjs
+    - scripts/rice-bridge-pdf-guardian.test.mjs
+    - scripts/rice-bridge-pdf-runtime.test.mjs
+    - scripts/rice-bridge-playwright-runtime.test.mjs
+    - scripts/rice-bridge-signing.test.mjs
+    - scripts/rice-bridge-terminal-runtime.test.mjs
+    - packages/database/src/local-mcp.integration.test.ts
+    - packages/database/src/local-preview.integration.test.ts
+    - packages/database/src/folder-triggers.integration.test.ts
+    - packages/database/src/local-command-candidate.integration.test.ts
 # Files declare complete CI resource responsibility; tags declare only external leaves.
 # {file} commands require the stated isolated prerequisite, never shared Dev.
 resources:

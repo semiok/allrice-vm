@@ -630,10 +630,16 @@ async function commandFixture(
   return { ...f, execution, args, create, claim, approve, imageDigest };
 }
 
+// Mark the Rice Bridge cases while preserving shared runtime tests.
+function test(name: string, run: () => Promise<void>) {
+  return it(name, { tags: ['paused:rice-bridge'] }, run);
+}
+
 suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   afterEach(() => vi.unstubAllEnvs());
   it.each(['pnpm', 'uv'] as const)(
     'PR8 prepares %s through persisted ordinary employee authority and requires the actual project runtime profile',
+    { tags: ['paused:rice-bridge'] },
     async (manager) => {
       const f = await commandFixture();
       await database`delete from allrice_member_work_automation where organization_id=${f.context.organizationId}`;
@@ -724,7 +730,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       ).toBe('member');
     },
   );
-  it('PR6 survey uses the persisted ordinary employee scope, requires a compatible client and stops after capability withdrawal', async () => {
+  test('PR6 survey uses the persisted ordinary employee scope, requires a compatible client and stops after capability withdrawal', async () => {
     const f = await commandFixture(['local.fs.list']);
     await database`delete from allrice_member_work_automation where organization_id=${f.context.organizationId}`;
     await setRuntimePolicyControls(
@@ -1018,6 +1024,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   }, 20000);
   it.each(['profile', 'platform', 'revoked', 'stale'] as const)(
     'ARM native approval/dispatch/lease rejects changed %s',
+    { tags: ['paused:rice-bridge'] },
     async (change) => {
       const f = await commandFixture(
         undefined,
@@ -1754,6 +1761,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
     'cancel',
   ] as const)(
     'P08 real message → Worker → approval → HTTP Bridge / files / recovery: %s',
+    { tags: ['paused:rice-bridge'], timeout: 45_000 },
     async (scenario) => {
       vi.stubEnv('ALLRICE_CHANGESET_ENABLED', '1');
       const manifest = riceManifest();
@@ -2313,7 +2321,6 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
         await new Promise<void>((r) => server.close(() => r()));
       }
     },
-    45000,
   );
   async function queuedFixture() {
     const f = await artifactFixture(riceManifest());
@@ -3838,7 +3845,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
     },
     120_000,
   );
-  it('P05 requires exact approval even for tenant Allow; old clients cannot claim commands', async () => {
+  test('P05 requires exact approval even for tenant Allow; old clients cannot claim commands', async () => {
     const f = await commandFixture();
     const created = await f.create();
     expect(created.snapshot.status).toBe('waiting_user');
@@ -3853,6 +3860,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   });
   it.each([600000, 1800000, 3600000] as const)(
     'Bridge sandbox budget freezes %s without changing legacy claim/start or resetting the clock',
+    { tags: ['paused:rice-bridge'] },
     async (maxExecutionMs) => {
       vi.stubEnv('ALLRICE_SANDBOX_EXECUTION_V1_ENABLED', '1');
       const policy = resolveSandboxExecutionPolicy(
@@ -3960,7 +3968,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       ).rejects.toThrow('unavailable');
     },
   );
-  it('Bridge sandbox budget refuses a legacy Run even when a client reports the new feature', async () => {
+  test('Bridge sandbox budget refuses a legacy Run even when a client reports the new feature', async () => {
     vi.stubEnv('ALLRICE_SANDBOX_EXECUTION_V1_ENABLED', '1');
     const f = await commandFixture();
     await database`update allrice_bridge_runtime_profiles set profile=jsonb_set(profile,'{features}','["sandbox_execution_v1"]'::jsonb) where device_id=${f.device.id}`;
@@ -3975,7 +3983,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       await database`select bridge_payload from allrice_runtime_operations where id=${old.snapshot.binding.attempt.operationId}`;
     expect(stored!.bridge_payload).not.toHaveProperty('executionBudget');
   });
-  it('P09-a requires a current diagnostic feature report, exact approval and compatible claim; revocation closes admission', async () => {
+  test('P09-a requires a current diagnostic feature report, exact approval and compatible claim; revocation closes admission', async () => {
     const f = await commandFixture();
     const args = {
       ...f.args,
@@ -4080,7 +4088,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
     await exchange([starting]);
     return { ...f, op, args, base, event, starting, exchange, initialized };
   }
-  it('P09-c preserves exact finite service identity, deduplicates readiness and returns nonterminal readiness to Worker', async () => {
+  test('P09-c preserves exact finite service identity, deduplicates readiness and returns nonterminal readiness to Worker', async () => {
     const f = await serviceFixture();
     const ready = {
       ...f.event,
@@ -4124,7 +4132,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       (await f.ledger().readOperation(f.task.scope, f.base.operationId)).status,
     ).toBe('cancel_requested');
   });
-  it('P09-c retains late readiness before an input delivery fact without resurrecting a stopped service', async () => {
+  test('P09-c retains late readiness before an input delivery fact without resurrecting a stopped service', async () => {
     const f = await serviceFixture();
     const request = {
       requestId: randomUUID(),
@@ -4201,7 +4209,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
     expect(view?.ready).toBe(false);
     expect(view?.requests[0]?.delivered).toBe(true);
   });
-  it('P09-c delivery-only records late pipe facts without renewing, returning input or inventing cancellation', async () => {
+  test('P09-c delivery-only records late pipe facts without renewing, returning input or inventing cancellation', async () => {
     const f = await serviceFixture();
     const request = {
       requestId: randomUUID(),
@@ -4279,6 +4287,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   });
   it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     'P09-c real Chrome narrow service card keeps one input intent, recovers lost ACK and distinguishes stop intent from evidence',
+    { tags: ['paused:rice-bridge'], timeout: 60_000 },
     async () => {
       const f = await serviceFixture(60000);
       const request = {
@@ -4474,7 +4483,6 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     },
-    60000,
   );
   it.skipIf(!process.env.ALLRICE_LOCAL_DOCKER_TEST_SOCKET)(
     'P09-c actual HTTP Bridge VM service preserves output across lost ACK before targeted stop evidence',
@@ -4767,7 +4775,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       }
     },
   );
-  it('P09-c scopes bounded human input, handles input before readiness and never calls pipe delivery application consumption', async () => {
+  test('P09-c scopes bounded human input, handles input before readiness and never calls pipe delivery application consumption', async () => {
     const f = await serviceFixture();
     const request = {
       requestId: randomUUID(),
@@ -4928,7 +4936,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       );
     },
   );
-  it('P09-b keeps install source and script policy under exact approval, old-client exclusion and frozen outbound capability', async () => {
+  test('P09-b keeps install source and script policy under exact approval, old-client exclusion and frozen outbound capability', async () => {
     for (const network of [false, true]) {
       const f = await commandFixture(undefined, undefined, network);
       const p = dependencyFixture().pkg;
@@ -4979,7 +4987,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       });
     }
   });
-  it('P09-b rejecting install leaves no claimable operation, even for a capable Bridge', async () => {
+  test('P09-b rejecting install leaves no claimable operation, even for a capable Bridge', async () => {
     const f = await commandFixture();
     await database`update allrice_bridge_runtime_profiles set profile=jsonb_set(profile,'{features}','["npm_dependencies"]'::jsonb) where device_id=${f.device.id}`;
     const p = dependencyFixture().pkg;
@@ -5968,7 +5976,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       expect(await f.claim()).toBeNull();
     },
   );
-  it('checks device heartbeat after a real blocking resource lock, not the initiating timestamp', async () => {
+  test('checks device heartbeat after a real blocking resource lock, not the initiating timestamp', async () => {
     const f = await fixture('allow'),
       op = f.operation();
     await op.factory().createOperation(op.input);

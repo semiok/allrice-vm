@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import JSZip from 'jszip';
 import { describe, it, expect, vi } from 'vitest';
+import { parse } from 'yaml';
 import { repositoryDigest } from '@allrice/database';
 import {
   RepositoryPublicationSourceSchema,
   repositoryRequiredChecks,
   platformRepository,
 } from '@allrice/database/technical-contracts';
-import { inspectRepositoryCi } from './ci.js';
+import { ciShardJobs, inspectRepositoryCi } from './ci.js';
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { FixedRepositoryGithub } from './github.js';
 import type { repositoryPublicationStore } from './publisher.js';
@@ -85,7 +87,10 @@ async function fixture() {
   };
   const jobs = repositoryRequiredChecks.map((name, i) => ({
     id: 200 + i,
-    name,
+    name: String(name),
+    run_id: run.id,
+    run_attempt: run.run_attempt,
+    head_sha: head,
     status: 'completed',
     conclusion: 'success',
     steps: [
@@ -189,6 +194,53 @@ async function fixture() {
   };
 }
 describe('original CI identity and complete build receipts', () => {
+  it('binds the full shard set to the workflow matrix', () => {
+    const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+    const declared = ['pr-scope'];
+    for (const [job, gate] of [
+      ['tenant-workbench-shards', 'tenant-workbench-browser'],
+      ['developer-bootstrap-shards', 'developer-bootstrap'],
+    ] as const) {
+      expect(jobs[job].name).toBe(gate + ' / ${{ matrix.shard }}');
+      for (const shard of jobs[job].strategy.matrix.shard)
+        declared.push(gate + ' / ' + shard);
+    }
+    expect(declared).toEqual(ciShardJobs);
+  });
+  it.each([
+    ['success', 'passed'],
+    ['failure', 'failed'],
+    ['skipped', 'failed'],
+    ['missing', 'unknown'],
+  ])(
+    'handles a %s shard with four valid original gate receipts',
+    async (status, expected) => {
+      const f = await fixture();
+      const shards = ciShardJobs.map((name, index) => ({
+        ...f.jobs[0]!,
+        id: 300 + index,
+        name,
+        status: 'completed',
+        conclusion: index === 1 ? status : 'success',
+        steps: [],
+      }));
+      f.methods.workflowJobs.mockResolvedValueOnce([
+        ...f.jobs,
+        ...shards.filter(({ conclusion }) => conclusion !== 'missing'),
+      ]);
+      const outcome = await f.inspect();
+      expect(outcome.observation).toMatchObject({ state: expected });
+      expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
+    },
+  );
+  it('rejects a four-job-only response for a sharded gate', async () => {
+    const f = await fixture();
+    f.jobs[2]!.steps.push({
+      name: 'Require successful integration shards',
+      conclusion: 'success',
+    });
+    expect((await f.inspect()).observation).toMatchObject({ state: 'unknown' });
+  });
   it('binds all four original gates and the actual merge checkout independently of an empty API PR list', async () => {
     const f = await fixture();
     expect(await readRepositoryCiArtifact(f.archives[0]!)).toMatchObject({

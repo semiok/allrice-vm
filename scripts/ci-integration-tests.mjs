@@ -31,17 +31,22 @@ const git = (root, args) =>
 const identity = (root) => git(root, ['rev-parse', 'HEAD']);
 const commandFiles = (run) =>
   run.match(/(?:apps|packages|tests|scripts|infra)\/[\w./-]+/g) ?? [];
-export const testTags = (root = process.cwd()) =>
-  Object.entries(manifest(root).tags).map(([name, value]) => ({
+export function testTags(root = process.cwd()) {
+  const data = manifest(root);
+  const tags = Object.entries(data.tags).map(([name, value]) => ({
     name,
     description: value.reason,
   }));
+  if (data.paused?.tag)
+    tags.push({ name: data.paused.tag, description: data.paused.reason });
+  return tags;
+}
 
 // Literal workflow commands describe plans, never execution evidence. Neither
 // arbitrary shell nor potential, unregistered TS branches are interpreted.
 export function inventory(root = process.cwd()) {
   const data = manifest(root);
-  const files = git(root, ['ls-files', '-z'])
+  const tracked = git(root, ['ls-files', '-z'])
     .split('\0')
     // The public Node self-test runs serially before Vitest acquires its lock.
     .filter(
@@ -49,17 +54,31 @@ export function inventory(root = process.cwd()) {
         /\.(test|spec)\.[cm]?[jt]sx?$/.test(file) &&
         file !== 'scripts/ci-integration-tests.node.test.mjs',
     );
+  const {
+    paths: pausedPaths = [],
+    reason: pausedReason,
+    tag: pausedTag,
+  } = data.paused ?? {};
+  if (pausedPaths.length && !pausedReason)
+    throw Error('CI pause requires a reason');
+  if (pausedTag && (!/^paused:[\w-]+$/.test(pausedTag) || !pausedReason))
+    throw Error('Invalid CI pause tag');
+  for (const path of pausedPaths)
+    if (!tracked.some((file) => matches(file, [path])))
+      throw Error(`Stale CI pause: ${path}`);
+  const paused = tracked.filter((file) => matches(file, pausedPaths));
+  const files = tracked.filter((file) => !paused.includes(file));
   const declared = new Map();
   for (const [group, paths] of Object.entries(data.files)) {
     if (!data.resources[group]) throw Error(`Unknown resource: ${group}`);
     for (const file of paths) {
-      if (!files.includes(file) || declared.has(file))
+      if (!tracked.includes(file) || declared.has(file))
         throw Error(`Missing or conflicting resource file: ${file}`);
       declared.set(file, group);
     }
   }
   for (const paths of Object.values(data.extra))
-    if (paths.some((file) => !files.includes(file)))
+    if (paths.some((file) => !tracked.includes(file)))
       throw Error('Missing resource prerequisite file');
   for (const [tag, value] of Object.entries(data.tags))
     if (
@@ -131,7 +150,19 @@ export function inventory(root = process.cwd()) {
     )
       throw Error(`Missing or disabled supplement: ${group}`);
   }
-  return { head: identity(root), files, entries, additions, tags: data.tags };
+  return {
+    head: identity(root),
+    files,
+    entries,
+    additions,
+    tags: data.tags,
+    paused,
+    pausedReason,
+    pausedTag,
+    pausedGlobs: pausedPaths.map((path) =>
+      path.endsWith('/') ? path + '**' : path,
+    ),
+  };
 }
 
 export function auditInstances(
@@ -174,11 +205,14 @@ export function auditInstances(
         fail(`Missing/changed instance: ${file}: ${test.id}`);
         continue;
       }
-      const tags = test.tags.map((tag) => {
-        const value = batch.tags[tag];
-        if (!value) fail(`Unknown test tag: ${tag}: ${file}`);
-        return [tag, value];
-      });
+      const paused = !!batch.pausedTag && test.tags.includes(batch.pausedTag);
+      const tags = test.tags
+        .filter((tag) => tag !== batch.pausedTag)
+        .map((tag) => {
+          const value = batch.tags[tag];
+          if (!value) fail(`Unknown test tag: ${tag}: ${file}`);
+          return [tag, value];
+        });
       const manual = tags.some(([tag]) => tag.startsWith('manual:'));
       const unavailable = tags.filter(
         ([tag, value]) =>
@@ -195,16 +229,20 @@ export function auditInstances(
       if (manualFile(entry) && !manual)
         fail(`Manual file contains an automatic leaf: ${file}: ${test.name}`);
       if (result.state === 'skipped') {
-        disposition = filtered
-          ? 'filtered'
-          : unavailable.length
-            ? 'manual'
-            : !responsible && !manualFile(entry)
-              ? 'resource'
-              : 'unexpected-skip';
+        disposition = paused
+          ? 'paused'
+          : filtered
+            ? 'filtered'
+            : unavailable.length
+              ? 'manual'
+              : !responsible && !manualFile(entry)
+                ? 'resource'
+                : 'unexpected-skip';
         if (disposition === 'unexpected-skip')
           fail(`Unknown/enabled skip: ${file}: ${test.name}`);
-      } else if (result.state !== 'passed')
+      } else if (paused)
+        fail(`Paused instance executed: ${file}: ${test.name}`);
+      else if (result.state !== 'passed')
         fail(
           `Failed/unfinished instance: ${file}: ${test.name}: ${result.state}`,
         );
@@ -226,7 +264,7 @@ export function auditInstances(
         resultEvents: events,
         retries: result.retries,
         disposition,
-        responsible: responsible && !batch.partial,
+        responsible: responsible && !paused && !batch.partial,
         manual: manual || disposition === 'manual',
         command: tags.length
           ? unique(assignments).filter(Boolean).join(' ') +
@@ -339,13 +377,14 @@ function run(plan, args, group) {
     expected,
     entries: plan.entries,
     tags: plan.tags,
+    pausedTag: plan.pausedTag,
     env: Object.fromEntries(
       gates.map((gate) => [gate, process.env[gate] ?? '']),
     ),
     platform: process.platform,
     arch: process.arch,
     partial: args.some((arg) =>
-      /^(?:-t|--testNamePattern|--testTagsFilter)(?:=|$)/.test(arg),
+      /^(?:-t|--testNamePattern|--tagsFilter)(?:=|$)/.test(arg),
     ),
   };
   save(path, batch);
@@ -369,6 +408,8 @@ function run(plan, args, group) {
         'run',
         '--includeTaskLocation',
         ...args,
+        ...plan.pausedGlobs.map((pattern) => `--exclude=${pattern}`),
+        ...(plan.pausedTag ? [`--tagsFilter=!${plan.pausedTag}`] : []),
         '--reporter=default',
         '--reporter=json',
         `--reporter=${fileURLToPath(import.meta.url)}`,

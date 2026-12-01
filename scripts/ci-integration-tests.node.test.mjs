@@ -69,6 +69,7 @@ function fixture(files, options = {}) {
       rules: { db: ['packages/database/'], browser: ['apps/web/'] },
       files: options.files ?? {},
       extra: options.extra ?? {},
+      paused: options.paused,
       tags: { ...tags, ...options.tags },
     }),
   );
@@ -111,6 +112,20 @@ function fixture(files, options = {}) {
   ]);
   return root;
 }
+
+it('lists paused files separately from every CI resource plan', () => {
+  const root = fixture(
+    { [db]: '', 'packages/database/src/other.integration.test.ts': '' },
+    { paused: { paths: [db], reason: 'A capability is temporarily paused' } },
+  );
+  const plan = inventory(root);
+  assert.deepEqual(plan.paused, [db]);
+  assert.ok(!plan.files.includes(db));
+  assert.ok(!plan.entries.some(({ file }) => file === db));
+  assert.deepEqual(plan.additions.db, [
+    'packages/database/src/other.integration.test.ts',
+  ]);
+});
 async function execute(root, group, args = [], env = {}, timeout = 20000) {
   const child = spawn(
     process.execPath,
@@ -179,6 +194,37 @@ async function execute(root, group, args = [], env = {}, timeout = 20000) {
     stop();
   }
 }
+
+it('pauses Bridge-tagged leaves and preserves shared coverage in the same file', async () => {
+  const root = fixture(
+    {
+      [db]: [
+        "import { it } from 'vitest';",
+        "it('Bridge transfer', { tags: ['paused:rice-bridge'] }, () => { throw Error('paused test executed'); });",
+        "it('shared runtime', () => {});",
+      ].join('\n'),
+    },
+    { paused: { tag: 'paused:rice-bridge', reason: 'Scoped Bridge pause' } },
+  );
+  const result = await execute(root, 'db', [], {
+    ALLRICE_RUN_DB_INTEGRATION: '1',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const [receipt] = receipts(root);
+  assert.deepEqual(receipt.counts, {
+    passed: 1,
+    failed: 0,
+    skipped: 1,
+    pending: 0,
+  });
+  const { instances } = JSON.parse(
+    readFileSync(join(receipt.directory, 'batch.json.instances.json'), 'utf8'),
+  );
+  assert.deepEqual(instances.map(({ disposition }) => disposition).sort(), [
+    'executed',
+    'paused',
+  ]);
+});
 
 function receipts(root) {
   const base = join(root, '.local/integration-collection');
