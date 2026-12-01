@@ -1948,14 +1948,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await rejected.json()).toMatchObject({
             result: { ok: false },
           });
-          const foreign = await requestModel('session/selectModel', {
+          const foreignModel = await requestModel('session/selectModel', {
             request: {
               sessionId: randomUUID(),
               provider: 'openai-codex',
               model: 'gpt-6.1-sol',
             },
           });
-          expect(await foreign.json()).toMatchObject({ result: { ok: false } });
+          expect(await foreignModel.json()).toMatchObject({ result: { ok: false } });
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
