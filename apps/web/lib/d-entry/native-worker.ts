@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import {
   ApiErrorSchema,
   accountAttachmentBinary,
@@ -120,30 +121,60 @@ export function requestAccountWorkbench(
   fields: Record<string, unknown>,
 ) {
   input.signal.throwIfAborted();
-  return requestWorker(
-    input.signal,
-    new URL('/internal/d-entry/account/' + operation, workerBase()),
-    {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer ' + input.token,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        ...fields,
-        organizationId: input.context.organizationId,
-      }),
-    },
-    {
-      timeoutMs:
-        operation === 'bootstrap' ||
-        operation === 'prepare' ||
-        operation === 'first-entry'
-          ? 4_000
-          : undefined,
-      allowExpired: operation === 'rpc',
-    },
+  const preparation =
+    operation === 'prepare' ||
+    (operation === 'first-entry' && fields.phase === 'prepare');
+  const target = new URL(
+    '/internal/d-entry/account/' + operation,
+    workerBase(),
   );
+  const init = {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + input.token,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      ...fields,
+      organizationId: input.context.organizationId,
+    }),
+  };
+  if (preparation) {
+    // Once the Web entry has sent the admitted request, a tab disconnect or a
+    // short status deadline ends only the observer. The Worker can still
+    // verify its authority and take ownership of the physical startup.
+    const upstream = requestWorker(
+      AbortSignal.timeout(prewarmHttpTimeoutMs),
+      target,
+      init,
+    );
+    const observing = AbortSignal.any([
+      input.signal,
+      AbortSignal.timeout(4_000),
+    ]);
+    return new Promise<Response>((resolve, reject) => {
+      const listener = addAbortListener(observing, () => {
+        reject(
+          new DEntryDependencyUnavailable('native-route', {
+            cause: observing.reason,
+          }),
+        );
+      });
+      void upstream
+        .then((response) => {
+          if (observing.aborted) void response.body?.cancel().catch(() => {});
+          else resolve(response);
+        }, reject)
+        .finally(() => listener[Symbol.dispose]());
+    });
+  }
+  return requestWorker(input.signal, target, init, {
+    timeoutMs:
+      operation === 'bootstrap' || operation === 'first-entry'
+        ? 4_000
+        : undefined,
+    allowExpired: operation === 'rpc',
+  });
 }
 
 export function requestAccountAttachment(

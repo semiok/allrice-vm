@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
 import { DataAccessError } from '@allrice/database';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import { requestAccountWorkbench } from './native-worker';
 import { POST as owner } from '../../app/api/v1/d-entry/native-owner/route';
 import { POST as resource } from '../../app/api/v1/d-entry/native-resource/route';
 import { POST as rpc } from '../../app/api/v1/d-entry/native-rpc/route';
@@ -80,6 +81,40 @@ afterEach(() => {
 });
 
 describe('Web original-cookie to fixed Worker adapters', () => {
+  it.each([
+    {
+      operation: 'first-entry',
+      fields: { phase: 'prepare', workspaceId: selection.workspaceId },
+    },
+    { operation: 'prepare', fields: { selection } },
+  ] as const)(
+    'does not close the admitted Worker request when the $operation observer disconnects',
+    async ({ operation, fields }) => {
+      const reply = Promise.withResolvers<Response>();
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockReturnValue(reply.promise);
+      vi.stubGlobal('fetch', fetch);
+      const observer = new AbortController();
+      const seeing = requestAccountWorkbench(
+        { token: ports.token, context, signal: observer.signal },
+        operation,
+        fields,
+      );
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const transport = fetch.mock.calls[0]?.[1]?.signal;
+      expect(transport).toBeInstanceOf(AbortSignal);
+      observer.abort();
+      await expect(seeing).rejects.toThrow();
+      expect(transport?.aborted).toBe(false);
+      const cancel = vi.fn();
+      reply.resolve(
+        new Response(new ReadableStream({ cancel }), { status: 200 }),
+      );
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    },
+  );
+
   it('validates same-origin and current authority when cancelling a capacity wait', async () => {
     const operationId = randomUUID();
     const query = new URLSearchParams({ ...selection, operationId });
