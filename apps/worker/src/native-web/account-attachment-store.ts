@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import {
@@ -9,7 +10,7 @@ import {
   rename,
   rm,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { LocalAttachmentStore as AttachmentStore } from '@deepseek-ai/dsh-attachment-local';
@@ -26,10 +27,21 @@ const { LocalAttachmentStore } = (await import(
 
 export default class AccountAttachmentStore extends LocalAttachmentStore {
   override fileHostPath(ref: FileAttachmentRef) {
-    const path = relative(this.root, super.fileHostPath(ref));
-    if (!path || isAbsolute(path) || path.startsWith('../') || path === '..')
+    // Only the public immutable reference defines the product's own export
+    // name. The DSH provider remains responsible for reading its storage.
+    const { attachmentId, name } = ref;
+    if (
+      !name ||
+      Buffer.byteLength(name) > 255 ||
+      name === '.' ||
+      name === '..' ||
+      name.includes('/') ||
+      name.includes('\\') ||
+      name.includes('\0')
+    )
       throw Error('D_ENTRY_ATTACHMENT_PATH_DENIED');
-    return join(publication, path);
+    const key = createHash('sha256').update(attachmentId).digest('hex');
+    return join(publication, 'files', key.slice(0, 2), key, name);
   }
 
   async publish(
