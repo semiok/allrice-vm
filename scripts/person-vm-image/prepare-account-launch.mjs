@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 const hash = /^[0-9a-f]{64}$/;
 const MiB = 1024 ** 2;
 export const accountVolumeManifestName = 'account-volumes.json';
+export const minimumAccountWorkVolumeMiB = 512;
+export const maximumAccountWorkVolumeMiB = 10 * 1024;
 
 export function accountVolumeManifest(workMiB, probeSha256, workSha256) {
   return {
@@ -109,8 +111,8 @@ export async function prepareAccountLaunch(artifactRoot, expectedSha256) {
     manifest.platform !== 'linux/arm64' ||
     Object.keys(manifest).length !== 5 ||
     !Number.isSafeInteger(manifest.workMiB) ||
-    manifest.workMiB < 512 ||
-    manifest.workMiB > 4096 ||
+    manifest.workMiB < minimumAccountWorkVolumeMiB ||
+    manifest.workMiB > maximumAccountWorkVolumeMiB ||
     typeof manifest.probeSha256 !== 'string' ||
     !hash.test(manifest.probeSha256) ||
     typeof manifest.workSha256 !== 'string' ||
