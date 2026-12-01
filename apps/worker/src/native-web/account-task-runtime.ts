@@ -31,6 +31,23 @@ const prompt = z.object({
   sessionId: z.string().min(1),
 });
 
+export function accountTaskDatabaseUnavailable(error: unknown) {
+  const code = databaseErrorCode(error);
+  return (
+    code?.startsWith('08') ||
+    code?.startsWith('CONNECTION_') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      'CONNECT_TIMEOUT',
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+    ].includes(code ?? '')
+  );
+}
+
 type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
   'host' | 'queue' | 'lifetime' | 'scheduleAuthority' | 'onUncertainDispatch'
@@ -112,17 +129,10 @@ export function createAccountTaskRuntime(input: {
             await delay(200, undefined, { signal: lifetime, ref: false });
             continue;
           }
-          const code = databaseErrorCode(error);
-          if (
-            code?.startsWith('08') ||
-            code?.startsWith('CONNECTION_') ||
-            ['57P01', '57P02', '57P03', 'ECONNRESET', 'EPIPE'].includes(
-              code ?? '',
-            )
-          ) {
+          if (accountTaskDatabaseUnavailable(error)) {
             if (!databaseUnavailable)
               console.warn('[person-vm] account task database unavailable', {
-                code,
+                code: databaseErrorCode(error),
               });
             databaseUnavailable = true;
             // Renew neither quota nor native effects while PG is unavailable.

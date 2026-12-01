@@ -66,7 +66,10 @@ import type {
   StageAAccountGuestControl,
 } from './account-runtime.js';
 import type { DEntryAccountHostProcessPort } from './account-host-supervisor.js';
-import { createAccountTaskRuntime } from './account-task-runtime.js';
+import {
+  accountTaskDatabaseUnavailable,
+  createAccountTaskRuntime,
+} from './account-task-runtime.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
@@ -1373,11 +1376,14 @@ export function createProductionStageAAccountControl(input: {
             return receipt;
           }
           if (offered && !rejected) throw error;
-          const timedOut =
-            error instanceof DOMException && error.name === 'TimeoutError';
+          const timedOut = [error, signal.reason].some(
+            (reason) =>
+              reason instanceof DOMException && reason.name === 'TimeoutError',
+          );
           const retryable =
             !offered &&
             (timedOut ||
+              accountTaskDatabaseUnavailable(error) ||
               (error instanceof PersonVmError &&
                 [
                   'PROVIDER_FAILED',
