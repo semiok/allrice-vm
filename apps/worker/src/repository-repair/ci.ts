@@ -50,8 +50,8 @@ export const ciShardJobs = [
   'tenant-workbench-browser / postgres-b',
   'tenant-workbench-browser / layout-a',
   'tenant-workbench-browser / layout-b',
-  'tenant-workbench-browser / mixed',
   'tenant-workbench-browser / tenant-admin',
+  'tenant-workbench-browser / mixed',
   'developer-bootstrap / dispatch',
   'developer-bootstrap / dispatch-b',
   'developer-bootstrap / schedules',
@@ -232,19 +232,38 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
         return result();
     }
     const validate = jobs.find((job) => job.name === 'validate')!;
-    const splitBuild =
-      auxiliary === ciShardJobs || auxiliary === previousCiShardJobs;
-    const build = splitBuild
-      ? jobs.find((job) => job.name === 'ci-build-inputs')!
-      : validate;
-    if (
-      !successfulStep(build, 'Build all workspace production packages') ||
-      (splitBuild &&
-        !successfulStep(build, 'Inventory actual production build outputs')) ||
-      (auxiliary === previousCiShardJobs &&
-        !successfulStep(validate, 'Require successful validate shards'))
-    )
+    const workspace = jobs.find((job) => job.name === 'ci-build-inputs');
+    if (auxiliary === ciShardJobs) {
+      const web = jobs.find(
+        (job) => job.name === 'tenant-workbench-browser / mixed',
+      )!;
+      if (
+        !successfulStep(
+          workspace!,
+          'Build workspace production dependencies',
+        ) ||
+        !successfulStep(web, 'Build production Web package') ||
+        !successfulStep(web, 'Inventory actual production build outputs')
+      )
+        return result();
+    } else if (auxiliary === previousCiShardJobs) {
+      if (
+        !successfulStep(
+          workspace!,
+          'Build all workspace production packages',
+        ) ||
+        !successfulStep(
+          workspace!,
+          'Inventory actual production build outputs',
+        ) ||
+        !successfulStep(validate, 'Require successful validate shards')
+      )
+        return result();
+    } else if (
+      !successfulStep(validate, 'Build all workspace production packages')
+    ) {
       return result();
+    }
     if (
       auxiliary === ciShardJobs &&
       (!successfulStep(

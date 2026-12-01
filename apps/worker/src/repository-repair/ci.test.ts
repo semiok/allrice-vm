@@ -241,26 +241,22 @@ function shardJobs(
     ...validate,
     id: 400 + index,
     name,
-    steps:
-      name === 'ci-build-inputs'
+    steps: (name === 'ci-build-inputs'
+      ? topology === 'current'
+        ? ['Build workspace production dependencies']
+        : [
+            'Build all workspace production packages',
+            'Inventory actual production build outputs',
+          ]
+      : name === 'tenant-workbench-browser / mixed' && topology === 'current'
         ? [
-            {
-              name: 'Build all workspace production packages',
-              conclusion: 'success',
-            },
-            {
-              name: 'Inventory actual production build outputs',
-              conclusion: 'success',
-            },
+            'Build production Web package',
+            'Inventory actual production build outputs',
           ]
         : name === 'ci-test-plan'
-          ? [
-              {
-                name: 'Check environment-aware integration collection',
-                conclusion: 'success',
-              },
-            ]
-          : [],
+          ? ['Check environment-aware integration collection']
+          : []
+    ).map((step) => ({ name: step, conclusion: 'success' })),
   }));
 }
 
@@ -270,8 +266,9 @@ describe('original CI identity and complete build receipts', () => {
     expect(
       jobs['ci-build-inputs'].steps.some(
         (step: { name?: string; run?: string }) =>
-          step.name === 'Build all workspace production packages' &&
-          step.run === 'pnpm build',
+          step.name === 'Build workspace production dependencies' &&
+          step.run ===
+            "pnpm -r --filter '!@allrice/web' --if-present run build",
       ),
     ).toBe(true);
     const declared = [
@@ -284,6 +281,7 @@ describe('original CI identity and complete build receipts', () => {
       ['validate-tests', 'validate'],
       ['tenant-workbench-priority', 'tenant-workbench-browser'],
       ['tenant-workbench-shards', 'tenant-workbench-browser'],
+      ['tenant-workbench-mixed', 'tenant-workbench-browser'],
       ['developer-bootstrap-priority', 'developer-bootstrap'],
       ['developer-bootstrap-shards', 'developer-bootstrap'],
     ] as const) {
@@ -327,8 +325,12 @@ describe('original CI identity and complete build receipts', () => {
     },
   );
   it.each([
-    ['ci-build-inputs', 'Build all workspace production packages'],
-    ['ci-build-inputs', 'Inventory actual production build outputs'],
+    ['ci-build-inputs', 'Build workspace production dependencies'],
+    ['tenant-workbench-browser / mixed', 'Build production Web package'],
+    [
+      'tenant-workbench-browser / mixed',
+      'Inventory actual production build outputs',
+    ],
     ['ci-test-plan', 'Check environment-aware integration collection'],
     ['validate', 'Verify complete validate partitions'],
     [

@@ -82,7 +82,6 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
-          web: ${{ matrix.shard == 'mixed' }}
           store: ${{ matrix.shard == 'standalone' || matrix.shard == 'mixed' }}
       - name: Capture actual shard source
         id: shard-source
@@ -103,6 +102,20 @@ jobs:
         run: |
           trap 'git status --short' EXIT
           node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/worker/src/d-entry/entry-retirement.integration.test.ts
+      - name: Build production Web package
+        if: matrix.shard == 'mixed'
+        run: pnpm --filter @allrice/web build
+      - name: Inventory actual production build outputs
+        if: matrix.shard == 'mixed'
+        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/integration-collection/shard-before.json --output=.local/repository-ci/build.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.shard == 'mixed'
+        with:
+          name: ci-build-receipt-${{ github.run_attempt }}
+          path: .local/repository-ci/build.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Read locked browser and runner cache identities
         id: browser-cache-identity
         run: |
@@ -313,7 +326,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [layout-a, layout-b, mixed, tenant-admin]
+        shard: [layout-a, layout-b, tenant-admin]
+    services: *browser-services
+    steps: *browser-steps
+
+  tenant-workbench-mixed:
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: tenant-workbench-browser / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [mixed]
     services: *browser-services
     steps: *browser-steps
 
@@ -324,6 +350,7 @@ jobs:
         pr-scope,
         tenant-workbench-shards,
         tenant-workbench-priority,
+        tenant-workbench-mixed,
         ci-test-plan,
       ]
     if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' }}
@@ -357,9 +384,10 @@ jobs:
         env:
           RESULT: ${{ needs.tenant-workbench-shards.result }}
           PRIORITY: ${{ needs.tenant-workbench-priority.result }}
+          MIXED: ${{ needs.tenant-workbench-mixed.result }}
           PLAN: ${{ needs.ci-test-plan.result }}
         run: |
-          test "$RESULT" = success && test "$PRIORITY" = success && test "$PLAN" = success
+          test "$RESULT" = success && test "$PRIORITY" = success && test "$MIXED" = success && test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
@@ -390,13 +418,9 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - name: Capture actual checked-out repository identity
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - run: pnpm install --frozen-lockfile
-      - name: Build all workspace production packages
-        run: pnpm build
-      - name: Inventory actual production build outputs
-        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/build.json
+      - name: Build workspace production dependencies
+        run: pnpm -r --filter '!@allrice/web' --if-present run build
       - name: Archive installed workspace and build outputs
         run: bash scripts/ci-build-inputs.sh pack
         env:
@@ -413,15 +437,6 @@ jobs:
           retention-days: 2
       - uses: actions/upload-artifact@v4
         with:
-          name: ci-build-web-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/allrice-ci-inputs/web.tar.zst
-            ${{ runner.temp }}/allrice-ci-inputs/web.sha256
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 2
-      - uses: actions/upload-artifact@v4
-        with:
           name: ci-build-store-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/allrice-ci-inputs/store.tar.zst
@@ -429,13 +444,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ci-build-receipt-${{ github.run_attempt }}
-          path: .local/repository-ci/build.json
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
 
   ci-test-plan:
     needs: [pr-scope, ci-build-inputs]
@@ -511,6 +519,9 @@ jobs:
       - run: pnpm dsh-ui:verify
       - run: pnpm format:check
       - run: pnpm lint
+      - name: Generate production Next route types for typecheck
+        if: needs.pr-scope.outputs.mode == 'full'
+        run: pnpm --filter @allrice/web exec next typegen
       - run: pnpm typecheck:prepared
         if: needs.pr-scope.outputs.mode == 'full'
       # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
@@ -621,7 +632,14 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     needs:
-      [pr-scope, ci-build-inputs, validate-static, validate-tests, ci-test-plan]
+      [
+        pr-scope,
+        ci-build-inputs,
+        validate-static,
+        validate-tests,
+        ci-test-plan,
+        tenant-workbench-mixed,
+      ]
     if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
@@ -673,7 +691,7 @@ jobs:
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         if: needs.pr-scope.outputs.mode == 'full'
-        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --build-receipt=.local/repository-ci/build.json --output=.local/repository-ci/receipt.json
+        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --build-receipt=.local/repository-ci/build.json --build-job=tenant-workbench-mixed --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
         if: needs.pr-scope.outputs.mode == 'full'
         with:

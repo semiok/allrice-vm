@@ -23,6 +23,7 @@ const checks = [
   'tenant-workbench-browser',
   'compose-smoke',
   'ci-build-inputs',
+  'tenant-workbench-mixed',
 ];
 const libOutputPackages = new Set([
   'packages/d-entry-principal',
@@ -205,6 +206,7 @@ if (mode === 'finish') {
     runnerArch: process.env.RUNNER_ARCH,
     build:
       job === 'ci-build-inputs' ||
+      job === 'tenant-workbench-mixed' ||
       (job === 'validate' && !option('build-receipt'))
         ? {
             rootScript: JSON.parse(
@@ -218,11 +220,13 @@ if (mode === 'finish') {
         : null,
   };
   if (job === 'validate' && option('build-receipt')) {
+    const buildJob = option('build-job') ?? 'ci-build-inputs';
     const proof = JSON.parse(readFileSync(option('build-receipt'), 'utf8'));
     if (
+      !['ci-build-inputs', 'tenant-workbench-mixed'].includes(buildJob) ||
       !isDeepStrictEqual(
         { ...proof, build: null },
-        { ...result, job: 'ci-build-inputs' },
+        { ...result, job: buildJob },
       ) ||
       proof.build?.rootScript !==
         JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts

@@ -227,6 +227,25 @@ export function verifyDatabasePartitions(gate, attempt, files, inventory) {
   }
 }
 
+export function verifyMixedPartitions(attempt, files, planned) {
+  const batches = batchesForShard(
+    'tenant-workbench-browser',
+    'mixed',
+    attempt,
+    files,
+  ).map((prefix) => files[prefix + 'batch.json']);
+  if (
+    !Array.isArray(planned) ||
+    planned.length < 3 ||
+    planned.some((batch) => !batch.length) ||
+    batches.some((batch) => batch?.partial !== false) ||
+    JSON.stringify(
+      batches.map((batch) => JSON.stringify(batch.expected)).sort(),
+    ) !== JSON.stringify(planned.map((batch) => JSON.stringify(batch)).sort())
+  )
+    throw Error('Incomplete mixed browser batches');
+}
+
 if (
   process.argv[1] &&
   pathToFileURL(process.argv[1]).href === import.meta.url
@@ -309,8 +328,10 @@ if (
     if (gate === 'validate') {
       verifyValidationPartitions(Number(attempt), files, inventory.files);
     } else {
-      if (gate === 'tenant-workbench-browser')
+      if (gate === 'tenant-workbench-browser') {
         verifyLayoutPartitions(Number(attempt), files);
+        verifyMixedPartitions(Number(attempt), files, inventory.mixed);
+      }
       verifyDatabasePartitions(gate, Number(attempt), files, inventory);
     }
   }

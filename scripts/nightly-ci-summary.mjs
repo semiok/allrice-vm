@@ -131,15 +131,29 @@ export function summarize({
       ),
   );
   if (shardedRun) {
-    const scope = jobs.filter((job) => job.name === 'pr-scope');
+    const required = ['pr-scope'];
     if (
-      scope.length !== 1 ||
-      scope[0].run_id !== trigger.id ||
-      scope[0].run_attempt !== 1 ||
-      scope[0].head_sha !== trigger.head_sha ||
-      scope[0].conclusion !== 'success'
+      jobs.some(
+        (job) =>
+          job.name === 'validate' &&
+          job.steps?.some(
+            (step) => step.name === 'Verify complete validate partitions',
+          ),
+      )
     )
-      problems.push('pr-scope: missing or unsuccessful original job');
+      required.push('ci-build-inputs', 'ci-test-plan', 'validate / static');
+    for (const name of required) {
+      const originals = jobs.filter(
+        (job) => job.name === name && job.run_attempt === 1,
+      );
+      if (
+        originals.length !== 1 ||
+        originals[0].run_id !== trigger.id ||
+        originals[0].head_sha !== trigger.head_sha ||
+        originals[0].conclusion !== 'success'
+      )
+        problems.push(`${name}: missing or unsuccessful original job`);
+    }
   }
   const results = gates.map((gate) => {
     const matches = jobs.filter(

@@ -40,6 +40,26 @@ const git = (root, args) =>
 const identity = (root) => git(root, ['rev-parse', 'HEAD']);
 const commandFiles = (run) =>
   run.match(/(?:apps|packages|tests|scripts|infra)\/[\w./-]+/g) ?? [];
+
+function testStepShards(step, shards) {
+  if (!step.if?.includes('matrix.shard')) return shards;
+  const expression = step.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
+  // The brand test also requires that the preceding batch actually ran.
+  const afterBatch = expression.match(
+    /^!cancelled\(\) && (matrix\.shard == '[\w-]+') && \(steps\.companion-browser\.outcome == 'success' \|\| steps\.companion-browser\.outcome == 'failure'\)$/,
+  );
+  const conditions = (afterBatch?.[1] ?? expression).split(/\s*\|\|\s*/);
+  const matchesShard = conditions.map((condition) => {
+    const exact = condition.match(/^matrix\.shard (==|!=) '([\w-]+)'$/);
+    if (exact) return (shard) => (shard === exact[2]) === (exact[1] === '==');
+    const prefix = condition.match(/^startsWith\(matrix\.shard, '([\w-]+)'\)$/);
+    if (prefix) return (shard) => shard.startsWith(prefix[1]);
+    throw Error(`Unsupported CI test shard condition: ${step.if}`);
+  });
+  return shards.filter((shard) =>
+    matchesShard.some((matches) => matches(shard)),
+  );
+}
 export function testTags(root = process.cwd()) {
   const data = manifest(root);
   const tags = Object.entries(data.tags).map(([name, value]) => ({
@@ -118,16 +138,20 @@ export function inventory(root = process.cwd()) {
       return { file, group, needs, plannedBy: [] };
     });
   const workflow = parse(read(resolve(root, '.github/workflows/ci.yml')));
-  const steps = Object.entries(workflow.jobs)
-    .flatMap(([job, value]) =>
-      value.steps.map((step) => ({
-        ...step,
-        job,
-        run: step.run ?? '',
-        env: { ...workflow.env, ...value.env, ...step.env },
-      })),
-    )
-    .filter((step) => step.run.includes('ci-integration-tests.mjs run'));
+  const steps = Object.entries(workflow.jobs).flatMap(([job, value]) =>
+    value.steps
+      .filter((step) => step.run?.includes('ci-integration-tests.mjs run'))
+      .flatMap((step) =>
+        testStepShards(step, value.strategy?.matrix?.shard ?? [null]).map(
+          (shard) => ({
+            ...step,
+            job,
+            shard,
+            env: { ...workflow.env, ...value.env, ...step.env },
+          }),
+        ),
+      ),
+  );
   for (const entry of entries)
     entry.plannedBy = steps
       .filter((step) => {
@@ -135,9 +159,13 @@ export function inventory(root = process.cwd()) {
         if (step.run.includes('ci-integration-tests.mjs run layout --'))
           return entry.file === layoutFile && ready(entry, step.env);
         if (step.run.includes('ci-integration-tests.mjs run dispatch --'))
-          return !!dispatchShard(entry.file) && ready(entry, step.env);
+          return (
+            dispatchShard(entry.file) === step.shard && ready(entry, step.env)
+          );
         if (step.run.includes('ci-integration-tests.mjs run validate --'))
-          return ready(entry, step.env);
+          return (
+            validationShard(entry.file) === step.shard && ready(entry, step.env)
+          );
         const filters = step.run.includes(
           'ci-integration-tests.mjs run native --',
         )
@@ -145,7 +173,10 @@ export function inventory(root = process.cwd()) {
           : commandFiles(step.run);
         return ready(entry, step.env) && matches(entry.file, filters);
       })
-      .map((step) => `${step.job}: ${step.name}`);
+      .map(
+        (step) =>
+          `${step.job}${step.shard ? ` / ${step.shard}` : ''}: ${step.name}`,
+      );
   const additions = { db: [], browser: [], 'browser+db': [] };
   for (const entry of entries) {
     if (manualFile(entry) || entry.plannedBy.length) continue;
@@ -165,11 +196,26 @@ export function inventory(root = process.cwd()) {
     )
       throw Error(`Missing or disabled supplement: ${group}`);
   }
+  const mixed = steps
+    .filter(
+      (step) =>
+        step.job === 'tenant-workbench-mixed' &&
+        [
+          'Verify tenant workspace and composer ownership in Chromium (companion files)',
+          'Verify brand input, refresh and exact-version review in Chromium',
+          'Verify production Next HTTP-only startup',
+        ].includes(step.name),
+    )
+    .map((step) =>
+      files.filter((file) => matches(file, commandFiles(step.run))),
+    );
+  if (additions['browser+db'].length) mixed.push(additions['browser+db']);
   return {
     head: identity(root),
     files,
     entries,
     additions,
+    mixed,
     tags: data.tags,
     paused,
     pausedReason,

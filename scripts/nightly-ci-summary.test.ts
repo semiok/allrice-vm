@@ -135,6 +135,9 @@ it('reports success only for the original four successful jobs and complete exac
 it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
   data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
+  for (const name of ['ci-build-inputs', 'ci-test-plan', 'validate / static']) {
+    data.jobs.push({ ...data.jobs[0]!, name, id: 100 + data.jobs.length });
+  }
   for (const [gate, shards] of Object.entries(integrationShards)) {
     {
       data.jobs
@@ -228,6 +231,14 @@ it('requires separately archived evidence from every exact-head shard', () => {
     status: 'success',
     evidenceComplete: true,
   });
+  const completeJobs = data.jobs;
+  for (const name of ['ci-build-inputs', 'ci-test-plan', 'validate / static']) {
+    data.jobs = completeJobs.filter((job) => job.name !== name);
+    expect(summarize(data).evidenceProblems).toContain(
+      `${name}: missing or unsuccessful original job`,
+    );
+  }
+  data.jobs = completeJobs;
 
   const gate = 'developer-bootstrap';
   const collection = data.originals.find(
@@ -708,12 +719,13 @@ it.each([
 it('schedules the four gates with all test shards and preserves push/PR baselines', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   for (const gate of gates) expect(workflow.jobs[gate]).toBeDefined();
-  for (const [gate, ordinary, priority] of [
+  for (const [gate, ordinary, priority, extra] of [
     ['validate', 'validate-tests', null],
     [
       'tenant-workbench-browser',
       'tenant-workbench-shards',
       'tenant-workbench-priority',
+      'tenant-workbench-mixed',
     ],
     [
       'developer-bootstrap',
@@ -721,14 +733,14 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
       'developer-bootstrap-priority',
     ],
   ]) {
-    const jobs = [priority, ordinary].filter(
-      (name): name is string => name !== null,
+    const jobs = [priority, ordinary, extra].filter(
+      (name): name is string => !!name,
     );
     for (const name of jobs) {
       const job = workflow.jobs[name];
       expect(job['runs-on']).toBe('ubuntu-latest');
       expect(job.strategy['fail-fast']).toBe(false);
-      expect(job.needs.includes('ci-test-plan')).toBe(name === ordinary);
+      expect(job.needs.includes('ci-test-plan')).toBe(name !== priority);
       expect(workflow.jobs[gate].needs).toContain(name);
     }
     expect(

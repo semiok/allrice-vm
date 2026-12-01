@@ -488,6 +488,17 @@ describe('immutable CI material capture and final production inventory', () => {
         expect(existsSync(receiptPath)).toBe(false);
       }
       file('apps/web/.next/BUILD_ID', 'build');
+      run('finish', 'pull_request', 'tenant-workbench-mixed');
+      const webProof = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      rmSync(receiptPath);
+      file('build.json', JSON.stringify(webProof));
+      const webBuild = '--build-job=tenant-workbench-mixed';
+      expect(() =>
+        run('finish', 'pull_request', 'validate', [buildReceipt]),
+      ).toThrow('CI_BUILD_PROVENANCE_MISMATCH');
+      run('finish', 'pull_request', 'validate', [buildReceipt, webBuild]);
+      expect(readReceipt().build).toEqual(proof.build);
+      rmSync(receiptPath);
       for (const eventName of ['push', 'schedule']) {
         file('event.json', '{}');
         run('finish', eventName);

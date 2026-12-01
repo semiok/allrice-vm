@@ -21,6 +21,7 @@ import {
   shardArtifact,
   verifyDatabasePartitions,
   verifyLayoutPartitions,
+  verifyMixedPartitions,
   verifyValidationPartitions,
 } from './ci-shard-evidence.mjs';
 import {
@@ -125,6 +126,53 @@ it('checks both database splits against the complete test inventory', () => {
       /Incomplete database partition/,
     );
   }
+});
+
+it('attributes matrix test plans only to shards that can run the command', () => {
+  const plan = inventory();
+  const theme = plan.entries.find((entry) =>
+    entry.file.endsWith('/theme.browser.test.ts'),
+  );
+  assert.deepEqual(theme?.plannedBy, [
+    'tenant-workbench-mixed / mixed: Verify tenant workspace and composer ownership in Chromium (companion files)',
+  ]);
+  const heavy = plan.entries.find((entry) =>
+    entry.file.endsWith('/run-delivery-worker.integration.test.ts'),
+  );
+  assert(
+    heavy?.plannedBy.some((step) =>
+      step.startsWith('developer-bootstrap-priority / dispatch-b:'),
+    ),
+  );
+  assert(
+    !heavy.plannedBy.some((step) =>
+      step.startsWith('developer-bootstrap-priority / dispatch:'),
+    ),
+  );
+});
+
+it('requires the mixed runner to retain both browser and database batches', () => {
+  const artifact = shardArtifact('tenant-workbench-browser', 'mixed', 1);
+  const planned = [
+    ['companions.ts'],
+    ['brand.ts'],
+    ['db-browser.ts'],
+    ['http-only.ts'],
+  ];
+  const names = planned.map((_, index) => 'explicit-' + index);
+  const evidence = Object.fromEntries(
+    names.map((name, index) => [
+      artifact + '/' + name + '/batch.json',
+      { expected: planned[index], partial: false },
+    ]),
+  );
+  evidence[artifact + '/shard-manifest.json'] = { batches: names };
+  verifyMixedPartitions(1, evidence, planned);
+  names.shift();
+  assert.throws(
+    () => verifyMixedPartitions(1, evidence, planned),
+    /Incomplete mixed browser batches/,
+  );
 });
 
 it('requires complementary layout cases and an identical collected inventory', () => {

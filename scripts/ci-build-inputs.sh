@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode=${1:?pack, restore, restore-web or restore-store}
+mode=${1:?pack, restore or restore-store}
 staging=${CI_BUILD_INPUTS_DIR:?}
 identity() {
   git rev-parse HEAD
@@ -40,24 +40,20 @@ case "$mode" in
       ) |
       tar --null -T - -cf - |
       zstd -q -T2 -1 -o "$staging/workspace.tar.zst"
-    tar --exclude=apps/web/.next/cache -cf - apps/web/.next |
-      zstd -q -T2 -1 -o "$staging/web.tar.zst"
     tar -C "$(store_path)" -cf - files index |
       zstd -q -T2 -1 -o "$staging/store.tar.zst"
     (
       cd "$staging"
-      for archive in workspace web store; do
+      for archive in workspace store; do
         sha256sum "$archive.tar.zst" > "$archive.sha256"
       done
     )
     ;;
-  restore|restore-web|restore-store)
+  restore|restore-store)
     identity | cmp - "$staging/identity"
     archive=workspace
     directory=.
-    if [[ "$mode" == restore-web ]]; then
-      archive=web
-    elif [[ "$mode" == restore-store ]]; then
+    if [[ "$mode" == restore-store ]]; then
       archive=store
       directory=$(store_path)
       mkdir -p "$directory"

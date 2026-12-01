@@ -4,9 +4,6 @@ inputs:
   node-version:
     description: Exact Node version used for the original build
     required: true
-  web:
-    description: Restore the production Next output too
-    default: 'false'
   store:
     description: Restore the exact pnpm CAS for independently installed offline fixtures
     default: 'false'
@@ -34,16 +31,6 @@ runs:
         path: ${{ runner.temp }}/allrice-ci-inputs
     - run: bash scripts/ci-build-inputs.sh restore-store
       if: inputs.store == 'true'
-      shell: bash
-      env:
-        CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
-    - uses: actions/download-artifact@v4
-      if: inputs.web == 'true'
-      with:
-        name: ci-build-web-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/allrice-ci-inputs
-    - run: bash scripts/ci-build-inputs.sh restore-web
-      if: inputs.web == 'true'
       shell: bash
       env:
         CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
