@@ -44,6 +44,7 @@ export type {
 } from './platform-deletion.ts';
 export {
   PostgresPersonVmStore,
+  PERSON_VM_CAPACITY_OVERHEAD_MIB,
   type PersonVmStore,
   type PersonVmSqlFactory,
   type VmHold,
@@ -95,6 +96,7 @@ export {
   checkedReadonlyCommandMemoryDirectory,
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
+  industryVolumeGuestMount,
   ACCOUNT_WORK_DISK_NAME,
   createReadonlyVolumeResolver,
   issuePersonVmWorkDisk,

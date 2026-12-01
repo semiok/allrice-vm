@@ -1,8 +1,13 @@
 import {
   checkedPersonVmLaunchProfile,
+  industryVolumeGuestMount,
   type PersonVmLaunchProfile,
   type PublicImageCache,
 } from '@allrice/person-vm';
+import {
+  ProductionHostConfigurationUnavailable,
+  type SealedIndustryVmPolicy,
+} from './production-config.js';
 
 type LaunchProfilePolicy = Readonly<{
   platform: PersonVmLaunchProfile;
@@ -32,6 +37,63 @@ export function createLaunchProfileResolver(policy: LaunchProfilePolicy) {
       (industryId === undefined ? undefined : industries.get(industryId)) ??
       platform
     );
+  };
+}
+
+/** A VM's organization is the only selection input at the account entry. */
+export function sealedIndustryLaunchPolicy(
+  platform: PersonVmLaunchProfile,
+  policy: SealedIndustryVmPolicy,
+) {
+  const industries = new Map(
+    Object.entries(policy.industries).map(
+      ([id, industry]) =>
+        [
+          id,
+          checkedPersonVmLaunchProfile({
+            ...platform,
+            memoryMiB: industry.memoryMiB,
+            readOnlyVolumes: industry.artifacts.map((artifactId) => {
+              const artifact =
+                Object.hasOwn(policy.artifacts, artifactId) &&
+                policy.artifacts[artifactId];
+              if (!artifact) throw new ProductionHostConfigurationUnavailable();
+              return {
+                ...artifact,
+                artifactId,
+                guestMount: industryVolumeGuestMount(artifact.role, artifactId),
+                kind: 'disk',
+                format: 'raw',
+                fsType: 'ext4',
+                mode: 'ro',
+              };
+            }),
+          }),
+        ] as const,
+    ),
+  );
+  const organizations = new Map(
+    Object.entries(policy.organizations).map(([id, organization]) => {
+      const selected = industries.get(organization.industryId);
+      if (!selected) throw new ProductionHostConfigurationUnavailable();
+      return [
+        id.toLowerCase(),
+        {
+          ...selected,
+          memoryMiB: organization.memoryMiB ?? selected.memoryMiB,
+        },
+      ] as const;
+    }),
+  );
+  if (organizations.size !== Object.keys(policy.organizations).length)
+    throw new ProductionHostConfigurationUnavailable();
+  const resolve = createLaunchProfileResolver({ platform, organizations });
+  return {
+    resolve: (organizationId: string) => resolve(organizationId.toLowerCase()),
+    maximumMemoryMiB: Math.max(
+      platform.memoryMiB,
+      ...Array.from(organizations.values(), ({ memoryMiB }) => memoryMiB),
+    ),
   };
 }
 

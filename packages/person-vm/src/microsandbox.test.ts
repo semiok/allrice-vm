@@ -1646,6 +1646,14 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     ]);
     expect(reserve).not.toHaveBeenCalled();
 
+    const expanded = saved.replace('"memory_mib":2048', '"memory_mib":16384');
+    expect(expanded).not.toBe(saved);
+    await writeFile(configuration, expanded);
+    await expect(
+      restarted.assertRetainedStartup(prior, f.mount, signal()),
+    ).resolves.toBeUndefined();
+    expect(await readFile(configuration, 'utf8')).toBe(expanded);
+
     const invalid = f.reloadNative(undefined, undefined, {
       memoryMiB: 3072,
       restartMemory: { memoryMiB: 4097, reserve },

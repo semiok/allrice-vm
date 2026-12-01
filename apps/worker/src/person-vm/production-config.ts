@@ -13,6 +13,7 @@ import {
   readSealedPersonVmHostConfiguration,
 } from '@allrice/database';
 import {
+  PersonVmLaunchMemoryMiBSchema,
   PlatformPersonVmPolicySchema,
   readPlatformPersonVmConfiguration,
 } from '@allrice/contracts';
@@ -34,6 +35,32 @@ function platformSetting(field: 'memoryMiB' | 'idleMs', value: unknown) {
 
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const bareHash = z.string().regex(/^[a-f0-9]{64}$/);
+const industryArtifactId = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+const industryVm = z.strictObject({
+  artifacts: z.record(
+    industryArtifactId,
+    z.strictObject({
+      digest: bareHash,
+      role: z.enum(['env', 'data']),
+    }),
+  ),
+  industries: z.record(
+    industryArtifactId,
+    z.strictObject({
+      memoryMiB: PersonVmLaunchMemoryMiBSchema,
+      artifacts: z.array(industryArtifactId),
+    }),
+  ),
+  organizations: z.record(
+    z.uuid(),
+    z.strictObject({
+      industryId: industryArtifactId,
+      memoryMiB: PersonVmLaunchMemoryMiBSchema.optional(),
+    }),
+  ),
+});
 const absolute = z
   .string()
   .refine(
@@ -131,6 +158,7 @@ const configuration = z
               path: absolute,
               sha256: bareHash,
             }),
+            industryVm: industryVm.optional(),
             imageProof: z
               .strictObject({
                 manifestJson: z
@@ -322,6 +350,7 @@ const configuration = z
   });
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
+export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
     super('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');

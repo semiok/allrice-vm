@@ -1,13 +1,18 @@
 import { z } from 'zod';
 
 const minuteMs = 60 * 1000;
+export const PLATFORM_PERSON_VM_MEMORY_MAX_MIB = 4096;
+export const PERSON_VM_LAUNCH_MEMORY_MAX_MIB = 16 * 1024;
+export const PersonVmLaunchMemoryMiBSchema = z
+  .number()
+  .int()
+  .min(1024)
+  .max(PERSON_VM_LAUNCH_MEMORY_MAX_MIB);
 
 export const PlatformPersonVmPolicySchema = z.strictObject({
-  memoryMiB: z
-    .number()
-    .int()
-    .min(1024)
-    .max(4 * 1024),
+  memoryMiB: PersonVmLaunchMemoryMiBSchema.max(
+    PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+  ),
   idleMs: z
     .number()
     .int()
