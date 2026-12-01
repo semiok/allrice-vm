@@ -271,13 +271,27 @@ export async function setupNativeWebFixture(
       },
     }),
   };
+  const accountModel: NativeWebModelAdapter | undefined = isolated?.accountHost
+    ? {
+        origin: 'http://127.0.0.1:1',
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+          inputModalities: ['text'],
+        },
+      }
+    : undefined;
   const launch = launchOnTestHost(
     await prepareNativeWebLaunch(
       configuration,
       binding,
       profile,
       undefined,
-      managedModel,
+      managedModel ?? accountModel,
     ),
   );
   const bootGate = join(root, 'native-startup-gate.mjs');

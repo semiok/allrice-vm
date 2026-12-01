@@ -211,7 +211,7 @@ it.skipIf(!cli)(
   { tags: [tag], timeout: 30000 },
   async () => {
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
-      accountRestrictions: true,
+      accountHost: true,
     });
     const signal = AbortSignal.timeout(15000);
     expect(f.owner.controlReady()).toBe(true);
