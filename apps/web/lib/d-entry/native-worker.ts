@@ -120,10 +120,10 @@ export function requestAccountWorkbench(
     | 'session-change',
   fields: Record<string, unknown>,
 ) {
-  input.signal.throwIfAborted();
   const preparation =
     operation === 'prepare' ||
     (operation === 'first-entry' && fields.phase === 'prepare');
+  if (!preparation) input.signal.throwIfAborted();
   const target = new URL(
     '/internal/d-entry/account/' + operation,
     workerBase(),

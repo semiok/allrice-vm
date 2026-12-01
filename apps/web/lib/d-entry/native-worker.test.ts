@@ -115,6 +115,30 @@ describe('Web original-cookie to fixed Worker adapters', () => {
     },
   );
 
+  it('submits an authenticated wake even when the document has already disconnected', async () => {
+    const cancel = vi.fn();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(
+        new Response(new ReadableStream({ cancel }), { status: 200 }),
+      );
+    vi.stubGlobal('fetch', fetch);
+    await expect(
+      requestAccountWorkbench(
+        {
+          token: ports.token,
+          context,
+          signal: AbortSignal.abort(),
+        },
+        'prepare',
+        { selection },
+      ),
+    ).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+  });
+
   it('validates same-origin and current authority when cancelling a capacity wait', async () => {
     const operationId = randomUUID();
     const query = new URLSearchParams({ ...selection, operationId });
