@@ -52,15 +52,23 @@ export type NativeWebConfiguration = Readonly<{
   terminalEnabled?: boolean;
   employeeInstructions?: string;
   nativeMemoryEnabled?: boolean;
-  principalProfile: NativePrincipalProfile;
-  account?: Readonly<{
-    host: DEntryAccountHostKey;
-    profiles: readonly NativePrincipalProfile[];
-    presets: readonly DEntryEmployeePresetSnapshot[];
-    seal: { runtimeDigest: string; bwrapSha256: string };
-    secret: string;
-  }>;
-}>;
+  deferWorkspace?: true;
+}> &
+  (
+    | Readonly<{
+        principalProfile: NativePrincipalProfile;
+        account?: never;
+      }>
+    | Readonly<{
+        account: Readonly<{
+          host: DEntryAccountHostKey;
+          profiles: readonly NativePrincipalProfile[];
+          presets: readonly DEntryEmployeePresetSnapshot[];
+          seal: { runtimeDigest: string; bwrapSha256: string };
+          secret: string;
+        }>;
+      }>
+  );
 
 type NativePrincipalProfile = Pick<
   DEntryIdentity,
@@ -442,7 +450,9 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 id: 'allrice-current-principal',
                 name: `file://${principalPlugin}`,
                 config: {
-                  profile: config.account?.profiles ?? config.principalProfile,
+                  profile: config.account
+                    ? config.account.profiles
+                    : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
                 },
@@ -455,6 +465,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                   nonce: auth.nonce,
                   baseUrl: auth.origin,
                   workdir: config.workdir,
+                  ...(config.deferWorkspace && { deferWorkspace: true }),
                   ...(modelAdapter
                     ? {
                         modelAdapter: {

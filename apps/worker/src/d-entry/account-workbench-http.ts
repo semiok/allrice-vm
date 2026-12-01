@@ -12,6 +12,8 @@ import {
   accountBootstrapSchema,
   accountBundleSchema,
   accountDirectorySchema,
+  accountFirstEntryRequest,
+  accountFirstEntryResult,
   accountFramePrefix,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
@@ -58,6 +60,7 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
   rpc: accountRpcSchema.safeExtend({ organizationId }),
@@ -128,6 +131,11 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  firstEntry?(
+    context: RequestContext,
+    fields: z.infer<typeof accountFirstEntryRequest>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountFirstEntryResult>>;
   bootstrap(
     context: RequestContext,
     selection: z.infer<typeof DEntrySelectionInputSchema>,
@@ -400,6 +408,28 @@ export function createDEntryAccountWorkbenchHandlers(
       );
       const owner = dependencies.owner();
       if (!owner) throw unavailable();
+      if (operation === 'first-entry') {
+        const { organizationId, ...fields } = inputs[operation].parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          fields.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        if (!owner.firstEntry) throw unavailable();
+        const value = accountFirstEntryResult.parse(
+          await owner.firstEntry(login, fields, signal),
+        );
+        await context(token, organizationId, fields.workspaceId, signal);
+        if (
+          value.state === 'created' &&
+          value.selection.workspaceId !== fields.workspaceId
+        )
+          throw denied();
+        json(response, value);
+        return true;
+      }
       if (operation === 'bootstrap') {
         const { organizationId, selection } = inputs.bootstrap.parse(body);
         const login = await context(

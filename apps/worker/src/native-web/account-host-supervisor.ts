@@ -7,6 +7,7 @@ import {
   type DEntryAccountHostStop,
   type DEntryAccountRecoveryDecision,
   type DEntryAccountVm,
+  type RequestContext,
 } from '@allrice/contracts';
 import type {
   DEntryAccountHostRecord,
@@ -80,7 +81,9 @@ export interface DEntryAccountHostProcessPort {
   launch(
     host: DEntryAccountHostKey,
     lifetime: AbortSignal,
+    firstAccount?: RequestContext,
   ): Promise<DEntryAccountProcessObservation>;
+  canRelaunch?(vm: DEntryAccountVm, signal: AbortSignal): Promise<boolean>;
   /** Return idle-undispatched only with an exact live or joined Host and
    * released native/scheduler freeze. Restart observations use the original
    * token and orphanedFreeze even when the physical row has cleared it. SQL
@@ -257,6 +260,7 @@ export function createAccountHostSupervisor(input: {
     vm: DEntryAccountVm,
     signal: AbortSignal,
     retryAfterStop = true,
+    firstAccount?: RequestContext,
   ): Promise<Admission> {
     const checking = AbortSignal.any([lifetime, signal]);
     checking.throwIfAborted();
@@ -273,7 +277,9 @@ export function createAccountHostSupervisor(input: {
         });
         lifetime.throwIfAborted();
       }
-      const native = await port.launch(record.key, lifetime);
+      const native = firstAccount
+        ? await port.launch(record.key, lifetime, firstAccount)
+        : await port.launch(record.key, lifetime);
       return (
         (await observe(record, vm, native, lifetime)) ?? {
           kind: 'waiting',
@@ -287,7 +293,7 @@ export function createAccountHostSupervisor(input: {
     // This foreground/schedule demand is still outstanding. Consume the
     // confirmed predecessor and retry once under the current physical VM.
     return retryAfterStop
-      ? acquire(vm, checking, false)
+      ? acquire(vm, checking, false, firstAccount)
       : { kind: 'waiting', host: record.key };
   }
 
@@ -342,9 +348,14 @@ export function createAccountHostSupervisor(input: {
   ): Promise<Admission> {
     const checking = AbortSignal.any([lifetime, signal]);
     checking.throwIfAborted();
+    async function afterCrash() {
+      if (port.canRelaunch && !(await port.canRelaunch(vm, checking)))
+        return { kind: 'wake-required' } as const;
+      return acquire(vm, checking);
+    }
     const row = await store.read(vm.personId);
     if (!row || row.phase === 'stopped') {
-      if (row?.stopReason === 'crash') return acquire(vm, checking);
+      if (row?.stopReason === 'crash') return afterCrash();
       return { kind: 'wake-required' };
     }
     const native = await port.observe(row, checking);
@@ -354,7 +365,7 @@ export function createAccountHostSupervisor(input: {
       // An idle Host stays asleep until explicit foreground/scheduler demand.
       if (after && after.phase !== 'stopped')
         return { kind: 'waiting', host: after.key };
-      if (after?.stopReason === 'crash') return acquire(vm, checking);
+      if (after?.stopReason === 'crash') return afterCrash();
       return { kind: 'wake-required' };
     }
     if (row.phase === 'running' && status.kind === 'ready')
@@ -363,8 +374,12 @@ export function createAccountHostSupervisor(input: {
   }
 
   return {
-    acquire(vm: DEntryAccountVm, signal: AbortSignal) {
-      return acquire(vm, signal);
+    acquire(
+      vm: DEntryAccountVm,
+      signal: AbortSignal,
+      firstAccount?: RequestContext,
+    ) {
+      return acquire(vm, signal, true, firstAccount);
     },
     reconcile,
     /** A8 supplies the currently attested physical VM and owns closing this

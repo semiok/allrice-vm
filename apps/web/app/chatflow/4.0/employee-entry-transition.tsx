@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -10,8 +11,11 @@ import {
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   DEntrySelectionInputSchema,
+  accountFirstEntryResult,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
+import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
+import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
 import { EntryStatus } from './employee-entry-status';
 import styles from './employee-native-page.module.css';
 
@@ -43,17 +47,49 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   );
 }
 
-export function EmployeeAccountOpening({ href }: { href: string }) {
-  const opened = useRef<string | null>(null);
+function useAccountAssetWarmup(urls: readonly string[] | undefined) {
+  const current = useRef<AbortController | null>(null);
+  const stop = useCallback(() => {
+    current.current?.abort();
+    current.current = null;
+  }, []);
   useEffect(() => {
+    window.addEventListener('pagehide', stop);
+    return () => {
+      window.removeEventListener('pagehide', stop);
+      stop();
+    };
+  }, [stop]);
+  const warm = useCallback(() => {
+    if (!urls?.length || current.current) return;
+    const controller = new AbortController();
+    current.current = controller;
+    // The pending navigation leaves this document active until it commits.
+    // Fill the normal HTTP cache while the account request starts the VM.
+    void warmPublicProfileAssets(urls, controller.signal);
+  }, [urls]);
+  return { warm, stop };
+}
+
+export function EmployeeAccountOpening({
+  href,
+  startupAssets,
+}: {
+  href: string;
+  startupAssets?: readonly string[];
+}) {
+  const opened = useRef<string | null>(null);
+  const { warm } = useAccountAssetWarmup(startupAssets);
+  useEffect(() => {
+    warm();
     if (opened.current === href) return;
     opened.current = href;
     window.location.replace(href);
-  }, [href]);
+  }, [href, warm]);
   return (
     <EmployeeEntryTransition>
       <EntryStatus
-        status="warming"
+        status="account-preparing"
         settled={false}
         retry={() => location.reload()}
       />
@@ -64,23 +100,126 @@ export function EmployeeAccountOpening({ href }: { href: string }) {
   );
 }
 
+export function EmployeeAccountInitialSetup({
+  organizationId,
+  workspaceId,
+  sessionId,
+  startupAssets,
+}: {
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  startupAssets: readonly string[];
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<
+    'account-preparing' | 'first-employee-creating' | 'first-employee-failed'
+  >('account-preparing');
+  const { warm, stop } = useAccountAssetWarmup(startupAssets);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function request(
+      phase: 'prepare' | 'create',
+      fields: { retry?: true; proofId?: string } = {},
+    ) {
+      const response = await fetch('/api/v1/d-entry/account/first-entry', {
+        method: 'POST',
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        signal,
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-organization-id': organizationId,
+          'x-allrice-workspace-id': workspaceId,
+          'x-allrice-expected-session-id': sessionId,
+        },
+        body: JSON.stringify({
+          workspaceId,
+          phase,
+          ...fields,
+        }),
+      });
+      if (response.status === 401 || response.status === 403) {
+        signal.throwIfAborted();
+        window.location.replace(
+          response.status === 401
+            ? '/login?' + new URLSearchParams({ next: '/chatflow/4.0' })
+            : '/chatflow/4.0?openError=denied',
+        );
+        controller.abort();
+      }
+      if (!response.ok) throw Error('Account setup unavailable');
+      return accountFirstEntryResult.parse(await response.json());
+    }
+    async function setup() {
+      warm();
+      let next = await request('prepare', attempt > 0 ? { retry: true } : {});
+      for (let delay = 1000; next.state === 'preparing'; delay = 3000) {
+        await waitForPrewarmPoll(delay, signal);
+        next = await request('prepare');
+      }
+      signal.throwIfAborted();
+      if (next.state === 'ready') {
+        setStatus('first-employee-creating');
+        next = await request('create', { proofId: next.proofId });
+      }
+      signal.throwIfAborted();
+      if (next.state === 'existing')
+        window.location.replace(
+          '/chatflow/4.0?' + new URLSearchParams({ workspaceId }),
+        );
+      else if (next.state === 'created')
+        window.location.replace(
+          '/chatflow/4.0/account?' + new URLSearchParams(next.selection),
+        );
+      else throw Error('Account setup incomplete');
+    }
+    void setup().catch(() => {
+      if (signal.aborted) return;
+      stop();
+      setStatus('first-employee-failed');
+    });
+    return () => controller.abort();
+  }, [attempt, organizationId, workspaceId, sessionId, warm, stop]);
+
+  return (
+    <EmployeeEntryTransition>
+      <EntryStatus
+        status={status}
+        settled={status === 'first-employee-failed'}
+        retry={() => {
+          setStatus('account-preparing');
+          setAttempt((value) => value + 1);
+        }}
+      />
+    </EmployeeEntryTransition>
+  );
+}
+
 export function EmployeeAccountFirstConversation({
   selection,
   organizationId,
   sessionId,
+  startupAssets,
 }: {
   selection: DEntrySelectionInput;
   organizationId: string;
   sessionId: string;
+  startupAssets: readonly string[];
 }) {
   const operation = useRef<string | null>(null);
   const pending = useRef(false);
   const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
+  const { warm, stop } = useAccountAssetWarmup(startupAssets);
 
   async function create() {
     if (pending.current) return;
     pending.current = true;
     setState('creating');
+    warm();
     const operationId = (operation.current ??= crypto.randomUUID());
     try {
       const response = await fetch('/api/v1/sessions?entry=4.1', {
@@ -111,6 +250,7 @@ export function EmployeeAccountFirstConversation({
       });
       window.location.replace('/chatflow/4.0/account?' + query);
     } catch {
+      stop();
       pending.current = false;
       setState('failed');
     }

@@ -19,7 +19,10 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
-  it('requires twenty uninterrupted minutes, a quiet frozen queue and a final native census before physical dispatch', async () => {
+  it.each([undefined, 300_000])('fences idle stop (%s ms)', checkIdle, 30_000);
+
+  async function checkIdle(configured: number | undefined) {
+    const idleMs = configured ?? PERSON_VM_IDLE_MS;
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
     const mockedDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
@@ -63,6 +66,7 @@ suite('production account idle ownership', () => {
       );
       const account = createDEntryAccountHostStore(db, now, {
         requireCutover: true,
+        idleMs: configured,
       });
       const native = {
         readIdleSample: vi.fn(
@@ -147,8 +151,8 @@ suite('production account idle ownership', () => {
         account,
         service: () => vm,
         enabled: () => true,
-        idleMs: PERSON_VM_IDLE_MS,
-        sampleIntervalMs: 600_000,
+        idleMs,
+        sampleIntervalMs: idleMs / 2,
         leaseTtlMs: 30_000,
         now,
         monotonic: () => ms,
@@ -170,7 +174,7 @@ suite('production account idle ownership', () => {
         },
       });
       const observe = (elapsed: number) => {
-        ms = elapsed;
+        ms = (elapsed * idleMs) / PERSON_VM_IDLE_MS;
         return supervisor.reconcile(host, signal);
       };
       await observe(0);
@@ -241,5 +245,5 @@ suite('production account idle ownership', () => {
       mockedDb.mockRestore();
       await fixture.close();
     }
-  }, 30_000);
+  }
 });

@@ -13,6 +13,7 @@ import {
   readPersonVmWakeRoster,
   withOwnedPersonVmAuthorityTransaction,
   getDatabase,
+  isDEntryFirstEmployee,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import {
@@ -40,7 +41,7 @@ export async function authorizeProductionPersonVmDeletion(
 
 type Operation = {
   context: RequestContext;
-  expected: DEntryIdentity;
+  expected?: DEntryIdentity;
   signal: AbortSignal;
   active: boolean;
   pending: Set<Promise<unknown>>;
@@ -94,6 +95,18 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
   async function current(operation: Operation, signal: AbortSignal) {
     guard(operation, signal);
     const { expected, context } = operation;
+    if (!expected) {
+      if (
+        !context.workspaceId ||
+        !(await isDEntryFirstEmployee(context, context.workspaceId, signal))
+      )
+        denied();
+      guard(operation, signal);
+      return {
+        personId: context.actor.id,
+        organizationId: context.organizationId,
+      };
+    }
     const identity = await requireDEntryNativeIdentity(context, {
       workspaceId: expected.workspaceId,
       employeeInstanceId: expected.employeeInstanceId,
@@ -119,6 +132,22 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       personId: principal.userId,
       organizationId: principal.organizationId,
     };
+  }
+  async function run<T>(operation: Operation, work: () => Promise<T>) {
+    return operations.run(operation, async () => {
+      let result: T;
+      try {
+        await current(operation, operation.signal);
+        result = await work();
+        await current(operation, operation.signal);
+      } finally {
+        operation.active = false;
+        // Detached descendants cannot authorize. Already started reads join.
+        await Promise.allSettled([...operation.pending]);
+      }
+      operation.signal.throwIfAborted();
+      return result;
+    });
   }
   const authority: PersonVmAuthority = Object.freeze({
     authorize(
@@ -212,29 +241,34 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
             scope.workspaceId !== identity.workspaceId)
         )
           denied();
-        const operation: Operation = {
-          context: scope,
-          expected: Object.freeze(identity),
-          signal: active(signal),
-          active: true,
-          pending: new Set(),
-        };
-        return operations.run(operation, async () => {
-          let result: T;
-          try {
-            await current(operation, operation.signal);
-            result = await work();
-            await current(operation, operation.signal);
-          } finally {
-            operation.active = false;
-            // Detached descendants keep the closed scope and cannot authorize.
-            // Already started SQL still joins before the operation leaves.
-            await Promise.allSettled([...operation.pending]);
-          }
-          operation.signal.throwIfAborted();
-          return result;
-        });
+        return run(
+          {
+            context: scope,
+            expected: Object.freeze(identity),
+            signal: active(signal),
+            active: true,
+            pending: new Set(),
+          },
+          work,
+        );
       });
+    },
+    withFirstAccount<T>(
+      context: RequestContext,
+      signal: AbortSignal,
+      work: () => Promise<T>,
+    ) {
+      return own(() =>
+        run(
+          {
+            context: user(context),
+            signal: active(signal),
+            active: true,
+            pending: new Set(),
+          },
+          work,
+        ),
+      );
     },
     dispatchUpgradeStop(
       context: RequestContext,
@@ -254,6 +288,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
         const checking = active(signal, operation);
         if (
           !operation ||
+          !operation.expected ||
           !sameDEntryIdentity(operation.expected, expected) ||
           operation.context.sessionId !== context.sessionId ||
           context.actor.type !== 'user' ||

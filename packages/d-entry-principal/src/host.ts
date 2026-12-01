@@ -98,7 +98,7 @@ const principalProfile = z.strictObject({
 });
 const configSchema = z
   .object({
-    profile: z.union([principalProfile, z.array(principalProfile).min(1)]),
+    profile: z.union([principalProfile, z.array(principalProfile)]),
     binding: z
       .object({
         organizationId: UuidSchema,
