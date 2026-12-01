@@ -55,6 +55,7 @@ export type AccountNativeModelGuest = Pick<
   | 'readManagedModelImageFor'
 > & {
   readonly revoked: AbortSignal;
+  accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
 };
 
 export type ProductionAccountModelOwner = NativeRunJournalOwners & {
@@ -429,6 +430,14 @@ export function createProductionAccountModel(
       assertHostCurrent,
       assertAdmission,
       readAttempt,
+      memoryPrompt:
+        kind === 'assistant' &&
+        source.kind === 'human' &&
+        !messages &&
+        prompted &&
+        attempt.observation?.proofState === 'adopted'
+          ? await guest.accountMemoryPrompt?.(prompted, active)
+          : undefined,
       execution: {
         runId,
         executionId: scheduledRunId([runId, kind, attempt.id]),

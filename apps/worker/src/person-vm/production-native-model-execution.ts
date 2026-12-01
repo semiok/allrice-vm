@@ -2457,10 +2457,11 @@ export function createProductionNativeModelExecution(
                   context,
                   identity,
                   binding,
-                  revoked: guest.revoked,
+                  revoked:
+                    accountAdmission.memoryPrompt?.revoked ?? guest.revoked,
                   runId: execution.runId,
                   requestId,
-                  scopeId: context.requestId,
+                  scopeId: attempt.prompts[0]?.scopeId ?? context.requestId,
                   adapterId: wanted.adapterId,
                   root: rootNativeSessionId,
                   sessionId: session.nativeSessionId,
@@ -2901,11 +2902,12 @@ export function createProductionNativeModelExecution(
                             build: host.nativeExecutionBuild ?? null,
                             observation,
                             prompts,
-                            moduleConfigRevisionRef: matchesMemoryTools(
-                              observation,
-                            )
-                              ? memory?.moduleConfigRevisionRef
-                              : undefined,
+                            moduleConfigRevisionRef:
+                              (!accountAdmission ||
+                                accountAdmission.memoryPrompt) &&
+                              matchesMemoryTools(observation)
+                                ? memory?.moduleConfigRevisionRef
+                                : undefined,
                             recoveredOriginalRequestId,
                             accountSchedule: accountAdmission?.scheduleTurn,
                             ...((accountChild ||
@@ -2930,9 +2932,10 @@ export function createProductionNativeModelExecution(
                         )
                           return reject();
                         const human = evidence?.request.human?.occurrence;
+                        const accountPrompt = accountAdmission?.memoryPrompt;
                         const author =
                           human &&
-                          coalesced.find(
+                          (accountPrompt ? [scope] : coalesced).find(
                             (member) =>
                               member.sessionId === human.sessionId &&
                               member.scopeId === human.scopeId &&
@@ -2967,6 +2970,14 @@ export function createProductionNativeModelExecution(
                           // Model references and tool facts use separate
                           // transports. A later request cannot evict an older
                           // receipt before the prompt carrier has drained.
+                          if (accountPrompt && entry.memoryAuthor === author) {
+                            toolRequests.set(author, new Map());
+                            accountPrompt.register(
+                              evidence.request.nativeAttemptId,
+                              (fact, signal, args) =>
+                                publishMemoryCall(author, fact, signal, args),
+                            );
+                          }
                           toolRequests
                             .get(author)
                             ?.set(evidence.request.nativeAttemptId, {
@@ -3087,7 +3098,13 @@ export function createProductionNativeModelExecution(
             phase,
             {
               authority,
-              start(issued, transaction) {
+              async start(issued, transaction) {
+                if (entry.account) {
+                  await entry.account.assertAdmission(
+                    active,
+                    transaction as unknown as BusinessTransaction,
+                  );
+                }
                 assertOriginal(issued.executionRef);
                 return start(issued.memoryIndexDocument, transaction);
               },

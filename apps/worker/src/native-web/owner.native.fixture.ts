@@ -376,10 +376,29 @@ export async function setupNativeWebFixture(
     await writeFile(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
-       import {createAccountShellExecutor,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       export async function apply(ctx) {
-         const { shell } = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
-         await ctx.plugin(createAccountShellExecutor(shell, new AsyncLocalStorage(), {
+       import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
+       export const inject = ['tools', 'shellEnv', 'userQuestions'];
+       export async function apply(ctx, config) {
+         const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
+         ctx.provide('allriceAccountWorkspaceScope', {
+           permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
+             employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
+         });
+         if (${isolated.nativeMemoryEnabled === true}) {
+           const lifetime = new AbortController();
+           ctx.on('dispose', () => lifetime.abort());
+           const admitMemoryTools = await installAccountEmployeeTools(ctx, {
+             modules, plugins: config.plugins, lifetime: lifetime.signal,
+             linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
+             writes: {},
+             async readCurrent(agent) {
+               return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
+             },
+           });
+           ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+           return;
+         }
+         await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
          }));
          ctx.provide('allriceAccountGuestReady', true);

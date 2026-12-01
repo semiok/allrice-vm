@@ -12,7 +12,9 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { DataAccessError } from './data.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readLockedDEntryNativeRootPin } from './d-entry-native-root.ts';
+import { readLockedDEntryTaskModelAdmission } from './d-entry-task-queue.ts';
 
 const source = 'dsh-native-execution-evidence-v1';
 const proofVersion = 'dsh-adopted-text-v1';
@@ -115,6 +117,7 @@ const toolSchema = z
 export type NativeMemoryEvidenceSelection =
   | { mode: 'issue'; runId: string; nativeRequestRef: string }
   | { mode: 'restore'; runId: string }
+  | { mode: 'dispatch'; runId: string }
   | { mode: 'call'; nativeRequestRef: string }
   | { mode: 'stored-call'; runId: string; nativeRequestRef: string };
 
@@ -152,7 +155,7 @@ export async function readLockedNativeMemoryExecutionEvidence(
   )
     return deny();
   const nativeRef =
-    selection.mode === 'restore'
+    selection.mode === 'restore' || selection.mode === 'dispatch'
       ? null
       : UuidSchema.parse(selection.nativeRequestRef);
   const callRow =
@@ -171,22 +174,100 @@ export async function readLockedNativeMemoryExecutionEvidence(
       ? callRow!.run_id
       : UuidSchema.parse(selection.runId);
   if (callRow && callRow.run_id !== runId) return deny();
-  const pin =
-    (await readDEntryBusinessMemoryRoot(tx, identity, runId)) ??
-    (await readLockedDEntryNativeRootPin(tx, identity));
+  const accountPin = await readDEntryBusinessMemoryRoot(tx, identity, runId);
+  const pin = accountPin ?? (await readLockedDEntryNativeRootPin(tx, identity));
   if (!pin) return deny();
-  const live = selection.mode === 'issue' || selection.mode === 'call';
+  const live =
+    selection.mode === 'issue' ||
+    selection.mode === 'call' ||
+    (selection.mode === 'dispatch' && accountPin !== null);
+  if (live && accountPin) {
+    await tx`set local lock_timeout = '500ms'`;
+    await assertDEntryCutoverAdmission(tx, 'account');
+  }
   const currentVm = live
     ? requireOne(
         await tx<{ instance_id: string; lease_epoch: string }[]>`
         select instance_id, lease_epoch::text from person_virtual_machines
         where vm_id=${pin.vmId} and organization_id=${organizationId}
           and person_id=${personId} and phase='running'
+          and (${accountPin === null} or (disk_retained and lease_owner is null))
         for share
       `,
       )
     : null;
   signal.throwIfAborted();
+
+  const original = originSchema.parse(
+    requireOne(
+      await tx<{ payload: unknown }[]>`
+    select payload from allrice_run_events where run_id=${runId}
+      and organization_id=${organizationId} and workspace_id=${workspaceId}
+      and event_type='harness.native' and payload @> ${tx.json({ source, kind: 'origin' })}
+    limit 2
+  `,
+    ).payload,
+  );
+  const human = original.human;
+  const originOccurrence = human.occurrence;
+  if (
+    original.b !== runId ||
+    original.threadId !== threadId ||
+    original.employeeInstanceId !== employeeInstanceId ||
+    original.vm.vmId !== pin.vmId ||
+    original.vm.personId !== personId ||
+    original.vm.organizationId !== organizationId ||
+    original.rootOriginRef !== pin.rootOriginDigest ||
+    original.rootSessionRef !== pin.rootNativeSessionId ||
+    human.kind !== 'ordinary-human-message' ||
+    originOccurrence.sessionId !== original.rootSessionRef ||
+    originOccurrence.parentSessionId !== undefined ||
+    originOccurrence.requestId !== original.originalRequestId ||
+    (selection.mode === 'issue' && nativeRef !== original.originalExecutionId)
+  )
+    return deny();
+  // Root and caller authority are locked through outer commit. Live issuance
+  // additionally requires the same VM generation. Stored index recovery is
+  // inert and may read the original B after its VM has stopped.
+  if (
+    currentVm &&
+    (identity.employeeVersionId !== original.employeeRelease ||
+      identity.employeeRevision !== original.employeeRevision ||
+      currentVm.instance_id !== original.vm.instanceId ||
+      currentVm.lease_epoch !== String(original.vm.leaseEpoch))
+  )
+    return deny();
+
+  // The same running VM can have a replacement account DSH job. Live memory
+  // operations must join the job that adopted the prompt. Stored candidates
+  // remain reviewable after that job has stopped.
+  if (currentVm && accountPin) {
+    // Take Host and task locks before the Run, in the same order as A5
+    // attempt attribution. A short A4 reservation may already own the Host.
+    const [host] = await tx<
+      { generation: string }[]
+    >`select generation from allrice_d_entry_account_hosts
+      where person_id=${personId} and organization_id=${organizationId}
+        and vm_id=${pin.vmId} and instance_id=${original.vm.instanceId}
+        and lease_epoch=${original.vm.leaseEpoch} and phase='running'
+        and job_id=${original.nativeOwnerRef} for share`;
+    if (!host) return deny();
+    const accepted = await readLockedDEntryTaskModelAdmission(
+      tx,
+      { ...original.vm, generation: host.generation },
+      accountPin.session,
+      'prompt',
+      originOccurrence.messageId,
+      human.sequence,
+    );
+    if (
+      accepted?.id !== runId ||
+      accepted.request_id !== original.originalRequestId ||
+      accepted.login_session_id !== context.sessionId ||
+      accepted.native_operation !== 'dispatch'
+    )
+      return deny();
+  }
 
   const run = requireOne(
     await tx<{ id: string }[]>`
@@ -210,34 +291,6 @@ export async function readLockedNativeMemoryExecutionEvidence(
     for share
   `,
   );
-  const original = originSchema.parse(
-    requireOne(
-      await tx<{ payload: unknown }[]>`
-    select payload from allrice_run_events where run_id=${run.id}
-      and organization_id=${organizationId} and workspace_id=${workspaceId}
-      and event_type='harness.native' and payload @> ${tx.json({ source, kind: 'origin' })}
-    limit 2
-  `,
-    ).payload,
-  );
-  const human = original.human;
-  const originOccurrence = human.occurrence;
-  if (
-    original.b !== run.id ||
-    original.threadId !== threadId ||
-    original.employeeInstanceId !== employeeInstanceId ||
-    original.vm.vmId !== pin.vmId ||
-    original.vm.personId !== personId ||
-    original.vm.organizationId !== organizationId ||
-    original.rootOriginRef !== pin.rootOriginDigest ||
-    original.rootSessionRef !== pin.rootNativeSessionId ||
-    human.kind !== 'ordinary-human-message' ||
-    originOccurrence.sessionId !== original.rootSessionRef ||
-    originOccurrence.parentSessionId !== undefined ||
-    originOccurrence.requestId !== original.originalRequestId ||
-    (selection.mode === 'issue' && nativeRef !== original.originalExecutionId)
-  )
-    return deny();
   const [originScope] = await tx`
     select id from allrice_runs where id=${run.id}
       and execution_spec @> ${tx.json({
@@ -247,18 +300,6 @@ export async function readLockedNativeMemoryExecutionEvidence(
       })}
   `;
   if (!originScope) return deny();
-
-  // Root and caller authority are locked through outer commit. Live issuance
-  // additionally requires the same VM generation. Stored index recovery is
-  // inert and may read the original B after its VM has stopped.
-  if (
-    currentVm &&
-    (identity.employeeVersionId !== original.employeeRelease ||
-      identity.employeeRevision !== original.employeeRevision ||
-      currentVm.instance_id !== original.vm.instanceId ||
-      currentVm.lease_epoch !== String(original.vm.leaseEpoch))
-  )
-    return deny();
 
   async function readAttempt(
     executionId: string,
