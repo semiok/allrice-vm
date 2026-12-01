@@ -1226,36 +1226,48 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
+          const guestStatuses: { method: string; status: number }[] = [];
+          async function guestRpc(method: string, args: object) {
+            const rpcId = randomUUID();
+            const result = await page.request.post(
+              host.origin + '/api/' + method,
+              {
+                data: {
+                  type: 'client-request',
+                  rpcId,
+                  method,
+                  payload: { args },
+                },
+                headers: { origin: host.origin },
+              },
+            );
+            guestStatuses.push({ method, status: result.status() });
+            expect(result.status()).toBe(200);
+            const response = await result.json();
+            expect(response).toMatchObject({
+              type: 'server-response',
+              rpcId,
+              result: { ok: true },
+            });
+            return response.result.value;
+          }
+          const guestSessions = async () =>
+            z
+              .object({ items: z.array(z.object({ sessionId: z.string() })) })
+              .parse(await guestRpc('session/list', { request: {} }))
+              .items.map(({ sessionId }) => sessionId)
+              .sort();
+          const originalGuestSessions = await guestSessions();
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
               signal: AbortSignal,
             ): Promise<DEntryPageNativeResult> => {
               signal.throwIfAborted();
-              const rpcId = randomUUID();
-              const result = await page.request.post(
-                host.origin + '/api/' + call.endpoint,
-                {
-                  data: {
-                    type: 'client-request',
-                    rpcId,
-                    method: call.endpoint,
-                    payload: { args: call.args },
-                  },
-                  headers: { origin: host.origin },
-                },
-              );
-              expect(result.status()).toBe(200);
-              const response = await result.json();
-              expect(response).toMatchObject({
-                type: 'server-response',
-                rpcId,
-                result: { ok: true },
-              });
               return {
                 kind: 'page',
                 endpoint: call.endpoint,
-                value: response.result.value,
+                value: await guestRpc(call.endpoint, call.args),
                 attachments: [],
               };
             },
@@ -1355,7 +1367,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             published.mockRestore();
             seal.mockRestore();
           }
-          const explicitCreates: string[] = [];
+          const explicitCreates: Array<(typeof directory.roots)[number]> = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1375,8 +1387,58 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
-              if (operationId) explicitCreates.push(target.employeeInstanceId);
-              return { threadId: target.threadId, directory };
+              if (!operationId) return { threadId: target.threadId, directory };
+              const source = await readDEntryEmployeeSessionOrigin(target);
+              if (!source) throw Error('Missing fixture root binding');
+              const created = z.object({ sessionId: z.string() }).parse(
+                await guestRpc('session/create', {
+                  request: {
+                    workspaceId: target.nativeWorkspaceId,
+                    agentPreset: 'standard',
+                  },
+                }),
+              );
+              const { id: threadId } = await createChatSession(
+                context,
+                {
+                  workspaceId,
+                  employeeInstanceId: target.employeeInstanceId,
+                  title: '新会话',
+                },
+                { executionGeneration: '4.0' },
+              );
+              const root = {
+                ...target,
+                threadId,
+                nativeSessionId: created.sessionId,
+              };
+              const { cwd, preset } = source.binding;
+              await db.begin(async (tx) => {
+                const claimed = await claimDEntryEmployeeSessionRoot(
+                  tx,
+                  { ...root, cwd },
+                  { ...preset, instructions: 'Synthetic browser employee' },
+                );
+                expect(claimed).toBeTruthy();
+                await pinDEntryEmployeeSession(tx, {
+                  ...root,
+                  cwd,
+                  preset,
+                  parentNativeSessionId: null,
+                });
+              });
+              const previous = directory.workspace.sessions.find(
+                ({ id }) => id === target.threadId,
+              )!;
+              directory.workspace.sessions.push({
+                ...previous,
+                id: threadId,
+                title: '新会话',
+              });
+              directory.roots.push(root);
+              directory.revision++;
+              explicitCreates.push(root);
+              return { threadId, directory };
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
@@ -1465,7 +1527,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           };
           const owner = {
-            bootstrap: async () => state.bootstrap,
+            bootstrap: async (
+              _context: unknown,
+              selection: typeof state.bootstrap.initial,
+            ) => ({
+              ...state.bootstrap,
+              initial: selection,
+            }),
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
                 ? accountDocument
@@ -1552,7 +1620,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const opened = await workerPost(
                   'bootstrap',
                   {
-                    selection: state.bootstrap.initial,
+                    selection: {
+                      workspaceId:
+                        url.searchParams.get('workspaceId') ?? workspaceId,
+                      employeeInstanceId:
+                        url.searchParams.get('employeeInstanceId') ??
+                        employeeInstanceId,
+                      threadId: url.searchParams.get('threadId') ?? threadId,
+                    },
                   },
                   session,
                 );
@@ -1679,7 +1754,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             method: string;
             status: number;
             details?: unknown;
+            wireOk?: boolean;
           }> = [];
+          const readReplies: Promise<void>[] = [];
+          const recordReply = z.object({
+            type: z.literal('server-response'),
+            rpcId: z.string(),
+            result: z.object({ ok: z.boolean() }),
+          });
           page.on('response', (response) => {
             if (!new URL(response.url()).pathname.endsWith('/account/rpc'))
               return;
@@ -1697,13 +1779,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 details = Object.keys(
                   JSON.parse(envelope).payload.args.request,
                 );
-              if (typeof endpoint === 'string')
-                calls.push({
-                  phase,
-                  method: endpoint,
-                  status: response.status(),
-                  details,
-                });
+              if (typeof endpoint !== 'string') return;
+              const call: (typeof calls)[number] = {
+                phase,
+                method: endpoint,
+                status: response.status(),
+                details,
+              };
+              calls.push(call);
+              if (response.ok())
+                readReplies.push(
+                  response.json().then(
+                    (value) => {
+                      const reply = recordReply.safeParse(value);
+                      call.wireOk =
+                        reply.success &&
+                        reply.data.rpcId === JSON.parse(envelope).rpcId &&
+                        reply.data.result.ok;
+                    },
+                    () => {
+                      call.wireOk = false;
+                    },
+                  ),
+                );
             } catch {
               errors.push('Malformed account RPC in browser acceptance');
             }
@@ -1812,6 +1910,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
+            requestModel('session/create', {
+              request: { workspaceId: roots[1]!.nativeWorkspaceId },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
             requestModel('settings/mutate', {
               ns: 'agent-default-model',
               ops: [{ op: 'set', path: ['model'], value: 'fixture' }],
@@ -1821,9 +1924,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect(
             requestModel('commands/list', { agentId: randomUUID() }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestModel('schedule/list', {
+              request: { sessionId: randomUUID() },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
           phase = 'settings';
           await page.getByRole('button', { name: '设置', exact: true }).click();
+          const settings = page.getByRole('dialog', {
+            name: '设置',
+            exact: true,
+          });
+          await settings.getByText('外观', { exact: true }).waitFor();
           await page.keyboard.press('Escape');
+          await settings.waitFor({ state: 'hidden' });
           phase = 'plugin';
           if (
             !(await page
@@ -1851,16 +1965,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             throw error;
           }
-          phase = 'explicit-new';
-          await page
-            .getByRole('button', { name: /和 产品策划 开新会话/ })
-            .click();
-          await vi.waitFor(() =>
-            expect(explicitCreates).toEqual([
-              directory.roots[0]!.employeeInstanceId,
-            ]),
-          );
-          await editor(roots[0]!).waitFor();
           phase = 'switch';
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
@@ -1999,34 +2103,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           phase = 'refresh';
           await page.reload();
-          await editor(roots[0]!).waitFor();
+          await editor(roots[1]!).waitFor();
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);
-          expect(
-            calls.filter(({ status }) => status === 404),
-            JSON.stringify(calls),
-          ).toEqual([]);
-          expect(
-            calls.some(({ method }) =>
-              method.startsWith('dynamicCordisRunner/'),
-            ),
-          ).toBe(false);
-          expect(calls).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({
-                method: 'session/create',
-                status: 200,
-              }),
-              expect.objectContaining({ method: 'commands/list', status: 200 }),
-              expect.objectContaining({
-                method: 'settings/mutate',
-                status: 200,
-              }),
-            ]),
-          );
-          // An extension error on a user browser is not attributable to this
-          // top-level document. Exercise actual origin-storage denial too.
+          expect(await guestSessions()).toEqual(originalGuestSessions);
+          // Exercise actual origin-storage denial in the top-level account
+          // document. This does not model a particular browser extension.
           await page.addInitScript(() => {
             for (const key of ['localStorage', 'sessionStorage'])
               Object.defineProperty(window, key, {
@@ -2040,16 +2123,72 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           phase = 'storage-denied';
           await page.reload();
-          await editor(roots[0]!).waitFor();
+          await editor(roots[1]!).waitFor();
+          const beforeNew = await guestSessions();
+          expect(beforeNew).toEqual(originalGuestSessions);
+          phase = 'explicit-new';
+          await page
+            .getByRole('button', { name: /和 产品策划 开新会话/ })
+            .click();
+          await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
+          const created = explicitCreates[0]!;
+          expect(created.employeeInstanceId).toBe(employeeInstanceId);
+          expect(created.threadId).not.toBe(threadId);
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === created.threadId,
+          );
+          await page
+            .locator(
+              `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+            )
+            .waitFor();
+          expect(await guestSessions()).toEqual(
+            [...originalGuestSessions, created.nativeSessionId].sort(),
+          );
+          await Promise.all(readReplies);
+          expect(guestStatuses.filter(({ status }) => status !== 200)).toEqual(
+            [],
+          );
           expect(
-            calls.filter(({ status }) => status === 404),
-            JSON.stringify(calls),
+            calls.filter(
+              ({ status, wireOk }) => status !== 200 || wireOk !== true,
+            ),
+            JSON.stringify({ calls, consoleErrors }),
           ).toEqual([]);
+          expect(
+            calls.some(({ method }) =>
+              method.startsWith('dynamicCordisRunner/'),
+            ),
+          ).toBe(false);
+          expect(calls).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                method: 'session/create',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'commands/list',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'schedule/list',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'settings/mutate',
+                wireOk: true,
+              }),
+            ]),
+          );
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );
-          await editor(roots[0]!).waitFor({ state: 'hidden' });
+          await page
+            .locator(
+              `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+            )
+            .waitFor({ state: 'hidden' });
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();

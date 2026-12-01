@@ -240,6 +240,16 @@ export function projectAccountCatalog(
       !Array.isArray(frame.args)
     )
       throw denied();
+    if (frame.event === 'settings/document-updated') {
+      const [namespace, revision] = frame.args;
+      return frame.args.length === 2 &&
+        namespace === 'locale' &&
+        typeof revision === 'number' &&
+        Number.isSafeInteger(revision) &&
+        revision >= 0
+        ? { type: 'emit', event: frame.event, args: [namespace, revision] }
+        : undefined;
+    }
     if (frame.event === 'api-session/added')
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame
@@ -568,13 +578,12 @@ export function createProductionAccountCarrier(
                 .input({ strict: true })
                 .create()
                 .parse(args);
-              if (saved.cwd !== undefined) throw denied();
-              const current = selection;
-              const target =
-                saved.sessionId === undefined
-                  ? current.nativeSessionId
-                  : saved.sessionId;
-              const { target: root } = await authorize(context, target, signal);
+              if (!saved.sessionId || saved.cwd !== undefined) throw denied();
+              const { target: root } = await authorize(
+                context,
+                saved.sessionId,
+                signal,
+              );
               if (
                 root.parentNativeSessionId !== null ||
                 (saved.workspaceId !== undefined &&
