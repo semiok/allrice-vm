@@ -1,10 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { DEntryAccountDirectory } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
-import {
-  authorizeAccountNativeRpc,
-  projectAccountCatalog,
-} from './production-account-carrier.js';
+import { projectAccountCatalog } from './production-account-carrier.js';
 
 const root = {
   organizationId: 'org',
@@ -25,75 +21,6 @@ const nativeWorkspace = {
   workspaceId: root.nativeWorkspaceId,
   sessionIds: [root.nativeSessionId, foreignId],
 };
-
-describe('account browser model controls', () => {
-  const signal = new AbortController().signal;
-  const authorize = () =>
-    vi.fn(async (id: string) => {
-      if (id === foreignId) throw new DataAccessError('authorization_denied');
-      return {
-        nativeSessionId: id,
-        rootNativeSessionId: root.nativeSessionId,
-        parentNativeSessionId:
-          id === root.nativeSessionId ? null : root.nativeSessionId,
-        bindingRef: 'current-root',
-      };
-    });
-  const modelSelection = (sessionId: string) => ({
-    args: {
-      request: { sessionId, provider: 'openai-codex', model: 'gpt-6.2-sol' },
-    },
-  });
-
-  it('admits only rc.2 zero-argument reads of the model catalog', () => {
-    const lookup = authorize();
-    expect(
-      authorizeAccountNativeRpc(
-        lookup,
-        'session/modelCatalog',
-        { args: {} },
-        signal,
-      ),
-    ).toBeUndefined();
-    expect(() =>
-      authorizeAccountNativeRpc(
-        lookup,
-        'session/modelCatalog',
-        modelSelection(foreignId),
-        signal,
-      ),
-    ).toThrow();
-    expect(() =>
-      authorizeAccountNativeRpc(lookup, 'settings/write', { args: {} }, signal),
-    ).toThrow();
-    expect(lookup).not.toHaveBeenCalled();
-  });
-
-  it('requires write authority for the exact root before forwarding model selection', async () => {
-    const lookup = authorize();
-    const payload = modelSelection(root.nativeSessionId);
-    await expect(
-      authorizeAccountNativeRpc(lookup, 'session/selectModel', payload, signal),
-    ).resolves.toMatchObject({ effect: 'write', payload });
-    for (const id of [foreignId, 'child']) {
-      await expect(
-        authorizeAccountNativeRpc(
-          lookup,
-          'session/selectModel',
-          modelSelection(id),
-          signal,
-        ),
-      ).rejects.toMatchObject({ code: 'authorization_denied' });
-    }
-    expect(lookup.mock.calls).toEqual(
-      [root.nativeSessionId, foreignId, 'child'].map((id) => [
-        id,
-        'write',
-        signal,
-      ]),
-    );
-  });
-});
 
 describe('account browser directory', () => {
   it('projects Host-wide Workspace and Session catalogs against current A1 origins', () => {

@@ -25,10 +25,7 @@ export function apply(ctx) {
 
   class FixtureModel extends LlmAdapter {
     async listModels(provider) {
-      return [
-        { provider, id: 'workbench-model', name: 'Workbench fixture' },
-        { provider, id: 'alternate-model', name: 'Alternate fixture model' },
-      ];
+      return [{ provider, id: 'workbench-model', name: 'Workbench fixture' }];
     }
 
     async *stream(request) {
