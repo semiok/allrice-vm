@@ -1704,7 +1704,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   status: response.status(),
                   details,
                 });
-            } catch {}
+            } catch {
+              errors.push('Malformed account RPC in browser acceptance');
+            }
           });
           page.on('pageerror', (error) => errors.push(error.message));
           page.on('console', (message) => {
@@ -2023,6 +2025,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             ]),
           );
+          // An extension error on a user browser is not attributable to this
+          // top-level document. Exercise actual origin-storage denial too.
+          await page.addInitScript(() => {
+            for (const key of ['localStorage', 'sessionStorage'])
+              Object.defineProperty(window, key, {
+                get() {
+                  throw new DOMException(
+                    'Storage is unavailable',
+                    'SecurityError',
+                  );
+                },
+              });
+          });
+          phase = 'storage-denied';
+          await page.reload();
+          await editor(roots[0]!).waitFor();
+          expect(
+            calls.filter(({ status }) => status === 404),
+            JSON.stringify(calls),
+          ).toEqual([]);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
