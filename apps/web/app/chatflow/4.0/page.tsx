@@ -139,31 +139,30 @@ export default async function EmployeeNativeEntryPage({
                 entry.workspaceId === context.workspaceId,
             )
           ) {
-            if (
-              !entries.length &&
-              context.sessionId &&
-              (await isDEntryFirstEmployee(context, workspaceId))
-            )
+            if (!entries.length && context.sessionId) {
+              if (await isDEntryFirstEmployee(context, workspaceId))
+                return (
+                  <EmployeeAccountInitialSetup
+                    organizationId={context.organizationId}
+                    workspaceId={workspaceId}
+                    sessionId={context.sessionId}
+                    startupAssets={await readStartupProfileAssetUrls(
+                      undefined,
+                      'account',
+                    )}
+                  />
+                );
+              selection = await findDEntryEmployee(context);
+            }
+            if (!selection)
               return (
-                <EmployeeAccountInitialSetup
+                <EmployeeFirstStart
                   organizationId={context.organizationId}
                   workspaceId={workspaceId}
-                  sessionId={context.sessionId}
-                  startupAssets={await readStartupProfileAssetUrls(
-                    undefined,
-                    'account',
-                  )}
+                  viewerId={context.actor.id}
                 />
               );
-            return (
-              <EmployeeFirstStart
-                organizationId={context.organizationId}
-                workspaceId={workspaceId}
-                viewerId={context.actor.id}
-              />
-            );
-          }
-          selection = await findDEntryEmployee(context);
+          } else selection = await findDEntryEmployee(context);
         }
       }
       if (!selection)

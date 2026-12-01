@@ -545,7 +545,8 @@ export function createStageAAccountRuntime(input: {
     const report = input.onSupervisorError;
     if (!report || lifetime.aborted) return;
     firstCleanupPending.set(binding.personId, binding);
-    void watchAccount(binding.personId, report).catch(report);
+    if (!watches.has(binding.personId))
+      void watchAccount(binding.personId, report).catch(report);
   }
 
   function watchAccount(personId: string, onError: (error: unknown) => void) {
