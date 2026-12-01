@@ -11,6 +11,13 @@ import {
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import {
+  layoutFile,
+  layoutPattern,
+  layoutShards,
+  validationShard,
+  validationShards,
+} from './ci-test-partitions.mjs';
 
 const read = (path) => readFileSync(path, 'utf8');
 const save = (path, value) =>
@@ -123,6 +130,10 @@ export function inventory(root = process.cwd()) {
     entry.plannedBy = steps
       .filter((step) => {
         if (/\s(?:-t|--testNamePattern)(?:\s|=)/.test(step.run)) return false;
+        if (step.run.includes('ci-integration-tests.mjs run layout --'))
+          return entry.file === layoutFile && ready(entry, step.env);
+        if (step.run.includes('ci-integration-tests.mjs run validate --'))
+          return ready(entry, step.env);
         const filters = step.run.includes(
           'ci-integration-tests.mjs run native --',
         )
@@ -264,7 +275,11 @@ export function auditInstances(
         resultEvents: events,
         retries: result.retries,
         disposition,
-        responsible: responsible && !paused && !batch.partial,
+        responsible:
+          responsible &&
+          !paused &&
+          (!batch.partial ||
+            (layoutShards.includes(batch.layout) && !filtered)),
         manual: manual || disposition === 'manual',
         command: tags.length
           ? unique(assignments).filter(Boolean).join(' ') +
@@ -344,20 +359,23 @@ export default class CollectionReporter {
   }
 }
 
-function run(plan, args, group) {
+function run(plan, args, group, partition) {
   const root = process.cwd();
   const filters = args.filter(
     (arg) =>
       !arg.startsWith('-') && plan.files.some((file) => matches(file, [arg])),
   );
-  const expected =
-    group === 'native'
+  const expected = partition
+    ? plan.files.filter((file) => validationShard(file) === partition)
+    : group === 'native'
       ? plan.files
       : plan.files.filter((file) => matches(file, filters));
   if (!expected.length) throw Error('Explicit test files/directories required');
   const base = resolve('.local/integration-collection');
   mkdirSync(base, { recursive: true });
-  const directory = mkdtempSync(resolve(base, `${group ?? 'explicit'}-`));
+  const directory = mkdtempSync(
+    resolve(base, `${partition ?? group ?? 'explicit'}-`),
+  );
   const path = resolve(directory, 'batch.json');
   const supplied = args.find((arg) => arg.startsWith('--outputFile='));
   const report =
@@ -383,6 +401,7 @@ function run(plan, args, group) {
     ),
     platform: process.platform,
     arch: process.arch,
+    ...(group === 'layout' ? { layout: process.env.ALLRICE_CI_SHARD } : {}),
     partial: args.some((arg) =>
       /^(?:-t|--testNamePattern|--tagsFilter)(?:=|$)/.test(arg),
     ),
@@ -408,6 +427,7 @@ function run(plan, args, group) {
         'run',
         '--includeTaskLocation',
         ...args,
+        ...(partition ? expected : []),
         ...plan.pausedGlobs.map((pattern) => `--exclude=${pattern}`),
         ...(plan.pausedTag ? [`--tagsFilter=!${plan.pausedTag}`] : []),
         '--reporter=default',
@@ -471,10 +491,24 @@ function main() {
   if (action === 'inventory') return console.log(JSON.stringify(plan, null, 2));
   if (action !== 'run')
     throw Error(
-      'Use check, inventory, or run [native|db|browser|browser+db] -- [Vitest arguments]',
+      'Use check, inventory, or run [native|db|browser|browser+db|layout|validate] -- [Vitest arguments]',
     );
   const group = args[0] === '--' ? null : args.shift();
   if (args.shift() !== '--') throw Error('Vitest arguments must follow --');
+  if (group === 'validate') {
+    const shard = process.env.ALLRICE_CI_SHARD;
+    if (!validationShards.includes(shard))
+      throw Error('Unknown validate shard');
+    console.log(JSON.stringify(run(plan, args, null, shard)));
+    return;
+  }
+  if (group === 'layout') {
+    const shard = process.env.ALLRICE_CI_SHARD;
+    if (!layoutShards.includes(shard)) throw Error('Unknown layout shard');
+    args.push(layoutFile, '--testNamePattern=' + layoutPattern(shard));
+    console.log(JSON.stringify(run(plan, args, group)));
+    return;
+  }
   if (group && group !== 'native') {
     const files = plan.additions[group];
     if (!files) throw Error(`Unknown group: ${group}`);

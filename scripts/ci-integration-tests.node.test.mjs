@@ -17,6 +17,79 @@ import { afterEach, beforeEach, test as it } from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { stringify } from 'yaml';
 import { auditInstances, inventory } from './ci-integration-tests.mjs';
+import {
+  shardArtifact,
+  verifyLayoutPartitions,
+  verifyValidationPartitions,
+} from './ci-shard-evidence.mjs';
+import {
+  layoutFile,
+  layoutShards,
+  validationShard,
+  validationShards,
+} from './ci-test-partitions.mjs';
+
+it('requires the whole validate file inventory exactly once', () => {
+  const files = [
+    'apps/worker/dsh/owner-native.test.mjs',
+    'apps/web/app/chatflow/session-run-stream.test.ts',
+    ...Array.from(
+      { length: 32 },
+      (_, i) => `packages/ui/src/widget-${i}.test.ts`,
+    ),
+  ].sort();
+  assert.equal(validationShard(files[0]), 'native');
+  assert.equal(validationShard(files[1]), 'native');
+  const receipts = {};
+  for (const shard of validationShards) {
+    const artifact = shardArtifact('validate', shard, 1);
+    receipts[artifact + '/shard-manifest.json'] = {
+      batches: [shard + '-batch'],
+    };
+    const expected = files.filter((file) => validationShard(file) === shard);
+    assert(expected.length > 0);
+    receipts[`${artifact}/${shard}-batch/batch.json`] = {
+      expected,
+      partial: false,
+    };
+  }
+  verifyValidationPartitions(1, receipts, files);
+  receipts['ci-shard-validate-unit-1-1/unit-1-batch/batch.json'].expected.pop();
+  assert.throws(() => verifyValidationPartitions(1, receipts, files), /unit-1/);
+});
+
+it('requires complementary layout cases and an identical collected inventory', () => {
+  const files = {};
+  const suite =
+    'MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)';
+  const batches = layoutShards.map((shard, index) => {
+    const artifact = shardArtifact('tenant-workbench-browser', shard, 1);
+    files[artifact + '/shard-manifest.json'] = { batches: ['layout-123'] };
+    files[artifact + '/layout-123/batch.json'] = {
+      expected: [layoutFile],
+      layout: shard,
+      partial: true,
+    };
+    const instances = ['MET247 keeps the draft', 'restores the transcript'].map(
+      (title, i) => ({
+        id: String(i),
+        name: suite + ' ' + title,
+        state: index === i ? 'passed' : 'skipped',
+        disposition: index === i ? 'executed' : 'filtered',
+      }),
+    );
+    files[artifact + '/layout-123/batch.json.instances.json'] = { instances };
+    return instances;
+  });
+  verifyLayoutPartitions(1, files);
+  batches[1][0].state = 'passed';
+  assert.throws(
+    () => verifyLayoutPartitions(1, files),
+    /Incorrect layout case/,
+  );
+  batches[1].shift();
+  assert.throws(() => verifyLayoutPartitions(1, files), /disagree on/);
+});
 
 const roots = [];
 let activeSignal;
@@ -91,6 +164,11 @@ function fixture(files, options = {}) {
   save('.github/workflows/ci.yml', stringify({ jobs: { tests: { steps } } }));
   save('package.json', '{"private":true,"type":"module"}');
   save('scripts/ci-integration-tests.mjs', readFileSync(script));
+  for (const dependency of [
+    'scripts/ci-test-partitions.mjs',
+    'packages/database/src/platform-quality-scenarios.ts',
+  ])
+    save(dependency, readFileSync(resolve(dependency)));
   save(
     'vitest.config.mjs',
     `import {testTags} from './scripts/ci-integration-tests.mjs'; export default {test:{tags:testTags(),${options.config ?? ''}}};`,

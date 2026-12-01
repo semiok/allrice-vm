@@ -133,6 +133,19 @@ it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
   data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
   for (const [gate, shards] of Object.entries(integrationShards)) {
+    if (gate !== 'developer-bootstrap') {
+      data.jobs
+        .find((job) => job.name === gate)!
+        .steps.push({
+          name:
+            gate === 'validate'
+              ? 'Require successful validate shards'
+              : 'Verify complete browser partitions',
+          number: 1,
+          conclusion: 'success',
+          completed_at: '2026-11-30T10:01:00Z',
+        });
+    }
     const collection = data.originals.find(
       (original) => original.name === `integration-collection-${gate}-1`,
     )!;
@@ -144,7 +157,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
         id: 100 + data.jobs.length,
         name: gate + ' / ' + shard,
       });
-      if (shard === 'layout') continue;
+      if (shard === 'layout-a') continue;
       const artifact = shardArtifact(gate, shard, 1);
       Object.assign(
         collection.files,
@@ -169,24 +182,24 @@ it('requires separately archived evidence from every exact-head shard', () => {
         status: 'failure',
         evidenceComplete: false,
         evidenceProblems: expect.arrayContaining([
-          'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json: original test batches missing',
+          'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json: original test batches missing',
         ]),
       });
       Object.assign(
         collection.files,
         {
-          'ci-shard-tenant-workbench-browser-layout-1/shard-before.json':
+          'ci-shard-tenant-workbench-browser-layout-a-1/shard-before.json':
             source,
-          'ci-shard-tenant-workbench-browser-layout-1/shard-source.json':
+          'ci-shard-tenant-workbench-browser-layout-a-1/shard-source.json':
             source,
-          'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json': {
+          'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json': {
             head: sha,
             batches: ['explicit-123', 'explicit-456'],
           },
         },
         Object.fromEntries(
           files.map(([path, value]) => [
-            shardArtifact(gate, 'layout', 1) + '/' + path,
+            shardArtifact(gate, 'layout-a', 1) + '/' + path,
             value,
           ]),
         ),
@@ -195,11 +208,11 @@ it('requires separately archived evidence from every exact-head shard', () => {
         status: 'failure',
         evidenceComplete: false,
         evidenceProblems: expect.arrayContaining([
-          'ci-shard-tenant-workbench-browser-layout-1/explicit-456/vitest.json: original test batches missing',
+          'ci-shard-tenant-workbench-browser-layout-a-1/explicit-456/vitest.json: original test batches missing',
         ]),
       });
       Object.assign(collection.files, {
-        'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json': {
+        'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json': {
           head: sha,
           batches: ['explicit-123'],
         },
@@ -678,24 +691,30 @@ it.each([
   },
 );
 
-it('schedules the four gates with all integration shards and preserves push/PR baselines', () => {
+it('schedules the four gates with all test shards and preserves push/PR baselines', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   for (const gate of gates) expect(workflow.jobs[gate]).toBeDefined();
   for (const [gate, shardJob] of [
+    ['validate', 'validate-tests'],
     ['tenant-workbench-browser', 'tenant-workbench-shards'],
     ['developer-bootstrap', 'developer-bootstrap-shards'],
   ]) {
     const shards = workflow.jobs[shardJob];
     expect(shards['runs-on']).toBe('ubuntu-latest');
     expect(shards.strategy['fail-fast']).toBe(false);
-    expect(shards.strategy.matrix.shard).toHaveLength(4);
     expect(shards.strategy.matrix.shard).toEqual(
       integrationShards[gate as keyof typeof integrationShards],
     );
     expect(workflow.jobs[gate].needs).toContain(shardJob);
     expect(
       workflow.jobs[gate].steps.map((step: { name?: string }) => step.name),
-    ).toContain('Require successful integration shards');
+    ).toContain(
+      {
+        validate: 'Require successful validate shards',
+        'tenant-workbench-browser': 'Verify complete browser partitions',
+        'developer-bootstrap': 'Require successful integration shards',
+      }[gate],
+    );
   }
   expect(workflow.on.schedule).toEqual([{ cron: '23 18 * * *' }]);
   expect(workflow.concurrency.group).toContain('github.event_name');
@@ -703,8 +722,8 @@ it('schedules the four gates with all integration shards and preserves push/PR b
   expect(workflow.concurrency['cancel-in-progress']).toBe(
     "${{ github.event_name == 'pull_request' }}",
   );
-  expect(workflow.jobs.validate.steps[0].with['fetch-depth']).toBe(2);
-  for (const gate of ['validate', 'developer-bootstrap-shards']) {
+  expect(workflow.jobs['validate-static'].steps[0].with['fetch-depth']).toBe(2);
+  for (const gate of ['validate-static', 'developer-bootstrap-shards']) {
     const step = workflow.jobs[gate].steps.find((item: { run?: string }) =>
       item.run?.includes('git fetch --no-tags'),
     );

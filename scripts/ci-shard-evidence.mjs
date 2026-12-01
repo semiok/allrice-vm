@@ -2,11 +2,41 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  layoutFile,
+  layoutPattern,
+  layoutShards,
+  validationShard,
+  validationShards,
+} from './ci-test-partitions.mjs';
 
 export const integrationShards = {
-  'tenant-workbench-browser': ['layout', 'standalone', 'mixed', 'postgres'],
+  validate: validationShards,
+  'tenant-workbench-browser': [
+    ...layoutShards,
+    'standalone',
+    'companions',
+    'mixed',
+    'tenant-admin',
+    'postgres',
+  ],
   'developer-bootstrap': ['setup', 'dispatch', 'schedules', 'business'],
 };
+const originalBrowserShards = ['layout', 'standalone', 'mixed', 'postgres'];
+export function shardsForGate(gate, job) {
+  const steps = job?.steps ?? [];
+  if (
+    gate === 'validate' &&
+    !steps.some((step) => step.name === 'Require successful validate shards')
+  )
+    return undefined;
+  if (
+    gate === 'tenant-workbench-browser' &&
+    !steps.some((step) => step.name === 'Verify complete browser partitions')
+  )
+    return originalBrowserShards;
+  return integrationShards[gate];
+}
 
 export function shardArtifact(gate, shard, attempt) {
   return `ci-shard-${gate}-${shard}-${attempt}`;
@@ -18,18 +48,25 @@ const batchRecords = [
   'batch.json.instances.json',
   'vitest.json',
 ];
-const batchDirectory = /^(?:explicit|browser(?:\+db)?|db)-[\w-]+$/;
+const batchDirectory =
+  /^(?:explicit|browser(?:\+db)?|db|native|unit-[123]|layout)-[\w-]+$/;
 const shardRecords = [
   'shard-before.json',
   'shard-source.json',
   'shard-manifest.json',
 ];
 
-export function inspectShardCollections(gate, attempt, files, head) {
+export function inspectShardCollections(
+  gate,
+  attempt,
+  files,
+  head,
+  shards = integrationShards[gate],
+) {
   const problems = [];
   const declared = new Set();
   const batchPaths = [];
-  for (const shard of integrationShards[gate]) {
+  for (const shard of shards) {
     const artifact = shardArtifact(gate, shard, attempt);
     for (const record of shardRecords) declared.add(artifact + '/' + record);
     const manifest = files[artifact + '/shard-manifest.json'];
@@ -59,6 +96,83 @@ export function inspectShardCollections(gate, attempt, files, head) {
     if (recognized.has(path.split('/').at(-1)) && !declared.has(path))
       problems.push(path + ' (unlisted)');
   return { problems, batchPaths };
+}
+
+function batchesForShard(gate, shard, attempt, files) {
+  const artifact = shardArtifact(gate, shard, attempt);
+  return (files[artifact + '/shard-manifest.json']?.batches ?? []).map(
+    (directory) => artifact + '/' + directory + '/',
+  );
+}
+
+export function verifyValidationPartitions(attempt, files, inventory) {
+  if (!Array.isArray(inventory) || !inventory.length)
+    throw Error('Missing validate test inventory');
+  for (const shard of validationShards) {
+    const [prefix, ...extra] = batchesForShard(
+      'validate',
+      shard,
+      attempt,
+      files,
+    );
+    const expected = inventory.filter(
+      (file) => validationShard(file) === shard,
+    );
+    const batch = files[prefix + 'batch.json'];
+    if (
+      extra.length ||
+      batch?.partial !== false ||
+      JSON.stringify(batch.expected) !== JSON.stringify(expected)
+    )
+      throw Error('Incomplete validate partition: ' + shard);
+  }
+}
+
+export function verifyLayoutPartitions(attempt, files) {
+  let original;
+  for (const shard of layoutShards) {
+    const [prefix, ...extra] = batchesForShard(
+      'tenant-workbench-browser',
+      shard,
+      attempt,
+      files,
+    );
+    const batch = files[prefix + 'batch.json'];
+    const instances = files[prefix + 'batch.json.instances.json']?.instances;
+    if (
+      extra.length ||
+      !batch?.partial ||
+      batch.layout !== shard ||
+      batch.expected?.length !== 1 ||
+      batch.expected[0] !== layoutFile ||
+      !Array.isArray(instances)
+    )
+      throw Error('Missing layout partition: ' + shard);
+    const pattern = new RegExp(layoutPattern(shard));
+    let executed = 0;
+    const collected = instances
+      .map(({ id, name, state, disposition }) => {
+        const selected = pattern.test(name);
+        if (
+          (selected && disposition === 'filtered') ||
+          (!selected && state === 'passed')
+        )
+          throw Error('Incorrect layout case selection: ' + name);
+        if (state === 'passed') {
+          executed++;
+        }
+        // A platform/manual skip in its own shard must remain a skip when filtered.
+        return JSON.stringify([id, name]);
+      })
+      .sort();
+    if (
+      !executed ||
+      new Set(collected).size !== collected.length ||
+      (original && JSON.stringify(original) !== JSON.stringify(collected))
+    )
+      throw Error('Layout shards disagree on the collected cases');
+    original = collected;
+  }
 }
 
 if (
@@ -134,6 +248,16 @@ if (
         )
           throw Error('Incomplete or mismatched CI shard batch: ' + prefix);
       }
+    }
+    if (gate === 'tenant-workbench-browser')
+      verifyLayoutPartitions(Number(attempt), files);
+    if (gate === 'validate') {
+      const inventory = JSON.parse(
+        readFileSync(join(root, 'inventory.json'), 'utf8'),
+      );
+      if (inventory.head !== head)
+        throw Error('Mismatched validate inventory source');
+      verifyValidationPartitions(Number(attempt), files, inventory.files);
     }
   }
 }

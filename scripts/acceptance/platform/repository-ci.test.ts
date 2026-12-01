@@ -342,6 +342,7 @@ describe('immutable CI material capture and final production inventory', () => {
         mode: 'capture' | 'finish',
         eventName = 'pull_request',
         job = 'validate',
+        options: string[] = [],
       ) =>
         execFileSync(
           process.execPath,
@@ -351,6 +352,7 @@ describe('immutable CI material capture and final production inventory', () => {
             '--capture=' + join(root, 'capture.json'),
             '--output=' +
               join(root, mode === 'capture' ? 'capture.json' : 'receipt.json'),
+            ...options,
           ],
           {
             cwd: root,
@@ -462,6 +464,30 @@ describe('immutable CI material capture and final production inventory', () => {
           .map((pkg) => pkg.path),
       ).toEqual([history]);
       rmSync(receiptPath);
+      run('finish', 'pull_request', 'ci-build-inputs');
+      const proof = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      rmSync(receiptPath);
+      file('build.json', JSON.stringify(proof));
+      rmSync(join(root, 'apps/web/.next'), { recursive: true });
+      const buildReceipt = '--build-receipt=' + join(root, 'build.json');
+      run('finish', 'pull_request', 'validate', [buildReceipt]);
+      expect(readReceipt()).toMatchObject({
+        job: 'validate',
+        build: proof.build,
+      });
+      rmSync(receiptPath);
+      for (const invalid of [
+        { ...proof, runAttempt: 1 },
+        { ...proof, checkoutTree: 'f'.repeat(40) },
+        { ...proof, build: { ...proof.build, packages: [] } },
+      ]) {
+        file('build.json', JSON.stringify(invalid));
+        expect(() =>
+          run('finish', 'pull_request', 'validate', [buildReceipt]),
+        ).toThrow('CI_BUILD_PROVENANCE_MISMATCH');
+        expect(existsSync(receiptPath)).toBe(false);
+      }
+      file('apps/web/.next/BUILD_ID', 'build');
       for (const eventName of ['push', 'schedule']) {
         file('event.json', '{}');
         run('finish', eventName);

@@ -13,6 +13,7 @@ import {
   integrationShards,
   inspectShardCollections,
   shardArtifact,
+  shardsForGate,
 } from './ci-shard-evidence.mjs';
 
 export const gates = [
@@ -42,6 +43,7 @@ const sourceFields = {
 };
 const logFormats = new Map([
   ['Run existing tests and retain their original evidence', 'node-tap'],
+  ['Run integration collector self-tests', 'node-tap'],
   [
     'Unit-test the M1 monitor (standard-library Python, no services)',
     'python-unittest',
@@ -146,7 +148,8 @@ export function summarize({
       (item) =>
         (item === job ||
           gateForShard(item.name) === gate ||
-          (gate === 'validate' && item.name === 'pr-scope')) &&
+          (gate === 'validate' &&
+            ['pr-scope', 'ci-build-inputs'].includes(item.name))) &&
         item.run_attempt === 1 &&
         item.run_id === trigger.id &&
         item.head_sha === trigger.head_sha,
@@ -203,9 +206,10 @@ export function summarize({
         (item) => item.name === `integration-collection-${gate}-1`,
       );
       let batches;
-      if (shardedRun && integrationShards[gate]) {
+      const expectedShards = shardedRun && shardsForGate(gate, job);
+      if (expectedShards) {
         const snapshots = [];
-        for (const shard of integrationShards[gate]) {
+        for (const shard of expectedShards) {
           const name = gate + ' / ' + shard;
           const matches = gateJobs.filter((item) => item.name === name);
           if (matches.length !== 1 || matches[0].conclusion !== 'success')
@@ -238,6 +242,7 @@ export function summarize({
           1,
           collection?.files ?? {},
           trigger.head_sha,
+          expectedShards,
         );
         for (const name of inspection.problems)
           problems.push(`${name}: original test batches missing`);

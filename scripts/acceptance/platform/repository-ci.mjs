@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   readRepositoryGitMaterial,
   ciDigest,
@@ -21,6 +22,7 @@ const checks = [
   'developer-bootstrap',
   'tenant-workbench-browser',
   'compose-smoke',
+  'ci-build-inputs',
 ];
 const libOutputPackages = new Set([
   'packages/d-entry-principal',
@@ -202,7 +204,8 @@ if (mode === 'finish') {
     runnerOs: process.env.RUNNER_OS,
     runnerArch: process.env.RUNNER_ARCH,
     build:
-      job === 'validate'
+      job === 'ci-build-inputs' ||
+      (job === 'validate' && !option('build-receipt'))
         ? {
             rootScript: JSON.parse(
               readFileSync(join(root, 'package.json'), 'utf8'),
@@ -214,6 +217,31 @@ if (mode === 'finish') {
           }
         : null,
   };
+  if (job === 'validate' && option('build-receipt')) {
+    const proof = JSON.parse(readFileSync(option('build-receipt'), 'utf8'));
+    if (
+      !isDeepStrictEqual(
+        { ...proof, build: null },
+        { ...result, job: 'ci-build-inputs' },
+      ) ||
+      proof.build?.rootScript !==
+        JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts
+          .build ||
+      !Array.isArray(proof.build.packages) ||
+      proof.build.packages.length !== buildPlan.length ||
+      !proof.build.packages.every(
+        ({ outputDigest, fileCount, sizeBytes, ...identity }, index) =>
+          isDeepStrictEqual(identity, buildPlan[index].identity) &&
+          /^sha256:[a-f0-9]{64}$/.test(outputDigest) &&
+          Number.isSafeInteger(fileCount) &&
+          fileCount > 0 &&
+          Number.isSafeInteger(sizeBytes) &&
+          sizeBytes > 0,
+      )
+    )
+      throw Error('CI_BUILD_PROVENANCE_MISMATCH');
+    result.build = proof.build;
+  }
 }
 mkdirSync(dirname(resolve(output)), { recursive: true });
 writeFileSync(output, JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
