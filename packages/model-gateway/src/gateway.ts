@@ -446,10 +446,15 @@ export function createModelGateway(options: {
       type RequestStage =
         | 'request-input'
         | 'gateway-admission'
+        | 'admission-finish'
         | 'memory-context'
         | 'file-references'
+        | 'compose-input'
+        | 'provider-selection'
         | 'claim-call'
         | 'provider-stream'
+        | 'provider-after-attempt'
+        | 'provider-join'
         | 'terminal-delivery';
       let requestStage: RequestStage = 'request-input';
       const reportFailure = (
@@ -597,6 +602,7 @@ export function createModelGateway(options: {
                   );
               if (references) await assertDelivery(signal, false);
               signal.throwIfAborted();
+              requestStage = 'compose-input';
               const withSystem = trustedContext
                 ? {
                     ...received,
@@ -617,11 +623,12 @@ export function createModelGateway(options: {
               const digest =
                 'sha256:' +
                 createHash('sha256').update(serialized).digest('hex');
-              requestStage = 'claim-call';
+              requestStage = 'provider-selection';
               const provider =
                 typeof options.provider === 'function'
                   ? options.provider(binding)
                   : options.provider;
+              requestStage = 'claim-call';
               callId = await options.store.claimCall(binding, digest);
               requestStage = 'provider-stream';
               const accountDispatch =
@@ -722,13 +729,7 @@ export function createModelGateway(options: {
               let deliveredPayload = false;
               for (;;) {
                 await assertDelivery(signal, observingFrames);
-                const result = await transport
-                  .run(() => iterator!.next())
-                  .catch((error: unknown) => {
-                    if (!transport!.hasStartedAttempt)
-                      reportFailure('provider-stream', error);
-                    throw error;
-                  });
+                const result = await transport.run(() => iterator!.next());
                 if (result.done) {
                   exhausted = true;
                   break;
@@ -841,6 +842,11 @@ export function createModelGateway(options: {
                 terminalReply = terminal;
               }
             } catch (error) {
+              if (
+                requestStage === 'provider-stream' &&
+                transport?.hasStartedAttempt
+              )
+                requestStage = 'provider-after-attempt';
               reportFailure(requestStage, error);
               // Business failure is a value until actual shutdown has joined. A
               // normal upstream refusal must not leave an unknown admission item.
@@ -848,6 +854,7 @@ export function createModelGateway(options: {
               operationFailed = true;
               controller.abort(error);
             } finally {
+              requestStage = 'provider-join';
               if (!exhausted && iterator) {
                 controller.abort(new Error('model_gateway_iterator_closed'));
                 try {
@@ -903,6 +910,8 @@ export function createModelGateway(options: {
                 });
               throw error;
             }
+            if (operationFailed) reportFailure(requestStage, operationFailure);
+            requestStage = 'admission-finish';
             return operationFailed
               ? { ok: false, error: operationFailure }
               : { ok: true, value: terminalReply! };
