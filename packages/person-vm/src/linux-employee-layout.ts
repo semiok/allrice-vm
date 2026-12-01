@@ -14,7 +14,7 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, opendir } from 'node:fs/promises';
 import { posix as path } from 'node:path';
 import process from 'node:process';
 
@@ -22,6 +22,7 @@ export const LINUX_EMPLOYEE_GUEST = Object.freeze({
   employees: '/work/employees',
   shared: '/work/shared',
   capabilities: '/work/capabilities',
+  accountAttachments: '/work/.allrice-account-attachments',
   private: '/var/lib/allrice/host-private',
   privateBacking: '/work/.allrice-host-private',
   run: '/run/allrice',
@@ -533,6 +534,84 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
     denyLinuxEmployee('untrusted Guest Node interpreter');
   args.push('--ro-bind', node, node);
   return args;
+}
+
+let attachmentAudit:
+  { device: number; inode: number; done: Promise<void> } | undefined;
+
+/** Audit a restored publication before exposing it to an employee. The
+ * publisher can subsequently add only verified immutable files atomically.
+ * The work volume and entire Host state are outside this shared view. */
+export async function linuxAccountAttachmentView() {
+  const root = LINUX_EMPLOYEE_GUEST.accountAttachments;
+  const stat = lstatSync(root, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  const { mounts } = requireGuest();
+  noLinuxEmployeeMountsBelow(mounts, root);
+  const work = lstatSync('/work');
+
+  async function audit() {
+    // Keep one advancing scan per volume even if an individual tool request
+    // cancels. Async directory iteration bounds open handles and memory.
+    async function checkEntry(entry: string, directory: boolean) {
+      const value = await lstat(entry);
+      if (
+        value.uid !== 0 ||
+        value.dev !== work.dev ||
+        (directory
+          ? !value.isDirectory() || (value.mode & 0o7777) !== 0o755
+          : !value.isFile() ||
+            value.nlink !== 1 ||
+            (value.mode & 0o7777) !== 0o444)
+      )
+        denyLinuxEmployee('untrusted attachment publication');
+    }
+    await checkEntry(root, true);
+    for await (const collection of await opendir(root)) {
+      if (collection.name !== 'files')
+        denyLinuxEmployee('invalid attachment collection');
+      const files = path.join(root, collection.name);
+      await checkEntry(files, true);
+      for await (const prefix of await opendir(files)) {
+        if (!/^[a-f0-9]{2}$/.test(prefix.name))
+          denyLinuxEmployee('invalid attachment prefix');
+        const shard = path.join(files, prefix.name);
+        await checkEntry(shard, true);
+        for await (const hash of await opendir(shard)) {
+          if (
+            !/^[a-f0-9]{64}$/.test(hash.name) ||
+            !hash.name.startsWith(prefix.name)
+          )
+            denyLinuxEmployee('invalid attachment identity');
+          const object = path.join(shard, hash.name);
+          await checkEntry(object, true);
+          for await (const name of await opendir(object))
+            await checkEntry(path.join(object, name.name), false);
+        }
+      }
+    }
+  }
+
+  if (
+    attachmentAudit?.device !== stat.dev ||
+    attachmentAudit.inode !== stat.ino
+  ) {
+    const current = { device: stat.dev, inode: stat.ino, done: audit() };
+    attachmentAudit = current;
+    void current.done.catch(() => {
+      if (attachmentAudit === current) attachmentAudit = undefined;
+    });
+  }
+  await attachmentAudit.done;
+  const checked = lstatSync(root);
+  if (
+    checked.dev !== stat.dev ||
+    checked.ino !== stat.ino ||
+    checked.uid !== 0 ||
+    (checked.mode & 0o7777) !== 0o755
+  )
+    denyLinuxEmployee('attachment publication changed');
+  return root;
 }
 
 export function checkLinuxEmployeeSources(

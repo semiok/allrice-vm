@@ -4,10 +4,14 @@ import type { Duplex } from 'node:stream';
 import {
   DEntrySelectionInputSchema,
   DEntrySessionChangeResultSchema,
+  accountAttachmentBinary,
+  accountAttachmentMaxBytes,
+  accountAttachmentQuerySchema,
   accountBootstrapSchema,
   accountBundleSchema,
   accountDirectorySchema,
   accountFramePrefix,
+  accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
@@ -46,7 +50,7 @@ const inputs = {
   status: accountStatusSchema.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
-  rpc: accountRpcSchema.extend({ organizationId }),
+  rpc: accountRpcSchema.safeExtend({ organizationId }),
   'session-change': accountSessionChangeSchema,
   bundle: accountBundleSchema.extend({ organizationId }),
 };
@@ -89,6 +93,12 @@ export interface DEntryAccountDocument {
     input: z.infer<typeof accountRpcSchema>,
     signal: AbortSignal,
   ): Promise<Response>;
+  uploadAttachment?(
+    context: RequestContext,
+    request: z.infer<typeof accountAttachmentQuerySchema>,
+    body: AsyncIterable<Uint8Array>,
+    signal: AbortSignal,
+  ): Promise<unknown>;
   bundle(
     input: z.infer<typeof accountBundleSchema>,
     signal: AbortSignal,
@@ -176,6 +186,26 @@ async function readBody(
     chunks.push(part);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+}
+
+async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
+  const cancel = () => {
+    if (!request.complete) request.destroy();
+  };
+  signal.throwIfAborted();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    let size = 0;
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      signal.throwIfAborted();
+      const bytes = Buffer.from(chunk as Uint8Array);
+      size += bytes.length;
+      if (size > accountAttachmentMaxBytes) throw denied();
+      yield bytes;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
 export function createDEntryAccountWorkbenchHandlers(
@@ -283,7 +313,11 @@ export function createDEntryAccountWorkbenchHandlers(
   ) {
     const pathname = request.url ?? '';
     const operation = pathname.slice(prefix.length) as keyof typeof inputs;
-    if (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
+    const upload = pathname.startsWith(prefix + 'attachment?');
+    if (
+      !upload &&
+      (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
+    )
       return false;
     const stop = new AbortController();
     const close = () => stop.abort();
@@ -300,9 +334,47 @@ export function createDEntryAccountWorkbenchHandlers(
       const token = dEntryBearer(request);
       if (!(await dependencies.authenticate(token)))
         throw new DataAccessError('authentication_required');
+      if (upload) {
+        if (request.headers['content-type'] !== accountAttachmentBinary)
+          throw denied();
+        const url = new URL(pathname, 'http://worker.invalid');
+        if (url.pathname !== prefix + 'attachment') throw denied();
+        const params = Object.fromEntries(url.searchParams);
+        if (url.searchParams.size !== Object.keys(params).length)
+          throw denied();
+        const {
+          organizationId: organization,
+          accountId,
+          ...fields
+        } = accountAttachmentQuerySchema
+          .extend({ organizationId: UuidSchema, accountId: UuidSchema })
+          .parse(params);
+        const owner = dependencies.owner();
+        if (!owner) throw unavailable();
+        const { document, active, current } = await enter(
+          owner,
+          token,
+          organization,
+          accountId,
+          AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+        );
+        const login = await current(active);
+        if (!document.uploadAttachment) throw denied();
+        const receipt = await document.uploadAttachment(
+          login,
+          fields,
+          attachmentBody(request, active),
+          active,
+        );
+        await current(active);
+        json(response, receipt);
+        return true;
+      }
       const body = await readBody(
         request,
-        operation === 'rpc' ? 2 * 1024 * 1024 : 16384 + 4096,
+        operation === 'rpc'
+          ? 2 * accountPromptMaxEnvelopeBytes + 4096
+          : 16384 + 4096,
         signal,
       );
       const owner = dependencies.owner();
