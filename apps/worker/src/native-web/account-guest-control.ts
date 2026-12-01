@@ -23,11 +23,22 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
+import type AccountAttachmentStore from './account-attachment-store.js';
+
+type WriteCommand =
+  | 'begin-a2-write'
+  | 'finish-a2-write'
+  | 'begin-attachment'
+  | 'publish-attachment'
+  | 'finish-attachment';
+
 export const name = 'allrice-account-guest-control';
 export const inject = [
   'agentPresets',
   'agents',
+  'attachments',
   'connection',
+  'fileUploads',
   'sandboxPolicy',
   'sessionController',
   'sessionProjections',
@@ -49,6 +60,7 @@ type Configuration = {
   plugins: PresetDefinition['plugins'];
   cliPath: string;
   reverseOrigin: string;
+  attachmentUploadMaxBytes: number;
   egressCapability: string;
   secret: string;
 };
@@ -181,14 +193,13 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command:
-      'read-session' | 'register-child' | 'begin-a2-write' | 'finish-a2-write',
+    command: 'read-session' | 'register-child' | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
-      command === 'finish-a2-write'
+      command === 'finish-a2-write' || command === 'finish-attachment'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -232,7 +243,7 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   async function observeWrite(
-    command: 'begin-a2-write' | 'finish-a2-write',
+    command: WriteCommand,
     id: string,
     operationId: string,
     signal: AbortSignal,
@@ -426,6 +437,7 @@ export async function apply(ctx: Context, config: Configuration) {
       );
       return { messageId, cursor: args.cursor };
     },
+
     'list-workspace-files': async (
       { id, path }: { id: string; path: string },
       signal: AbortSignal,
@@ -468,6 +480,36 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
       return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    },
+    'has-attachment-receipts': async (
+      { id, receipts }: { id: string; receipts: string[] },
+      signal: AbortSignal,
+    ) => {
+      const sessionId = id as SessionId;
+      if (
+        typeof id !== 'string' ||
+        !id ||
+        id.length > 256 ||
+        !Array.isArray(receipts) ||
+        receipts.length > 32 ||
+        !receipts.every(
+          (receipt) => typeof receipt === 'string' && receipt.length <= 256,
+        )
+      )
+        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+      const origin = await readSession(id, signal);
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+      const live = ctx.agents.get(sessionId);
+      return Boolean(
+        live &&
+        receipts.every((receipt) =>
+          ctx.fileUploads.resolve(
+            live,
+            receipt as Parameters<Context['fileUploads']['resolve']>[1],
+          ),
+        ),
+      );
     },
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
@@ -537,6 +579,96 @@ export async function apply(ctx: Context, config: Configuration) {
             { status: 409 },
           );
         return new Response(null, { status: 503 });
+      }
+    },
+  });
+  const uploading = new Set<string>();
+  ctx.connection.fetch.register({
+    path: '/api/allrice-account/attachment',
+    methods: ['POST'],
+    requestBody: 'streaming',
+    async fetch(request) {
+      if (
+        !matches(secret, request.headers.get('x-allrice-account-control')) ||
+        request.headers.get('content-type') !== 'application/octet-stream' ||
+        !request.body ||
+        closing.signal.aborted
+      )
+        return new Response(null, { status: 404 });
+      const query = new URL(request.url).searchParams;
+      const id = query.get('sessionId');
+      const name = query.get('name');
+      const operationId = query.get('operationId');
+      if (
+        !id ||
+        id.length > 256 ||
+        (name !== null && name.length > 255) ||
+        !operationId ||
+        !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(operationId)
+      )
+        return new Response(null, { status: 400 });
+      const signal = AbortSignal.any([request.signal, closing.signal]);
+      const origin = await readSession(id, signal);
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        return new Response(null, { status: 404 });
+      async function* chunks(body: ReadableStream<Uint8Array>) {
+        const reader = body.getReader();
+        let bytes = 0;
+        const cancel = () => {
+          void reader.cancel(signal.reason).catch(() => {});
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        try {
+          for (;;) {
+            signal.throwIfAborted();
+            const piece = await reader.read();
+            signal.throwIfAborted();
+            if (piece.done) return;
+            bytes += piece.value.length;
+            if (bytes > config.attachmentUploadMaxBytes)
+              throw Error('D_ENTRY_ATTACHMENT_SIZE_EXCEEDED');
+            yield piece.value;
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel);
+          reader.releaseLock();
+        }
+      }
+      if (uploading.has(operationId))
+        return new Response(null, { status: 409 });
+      uploading.add(operationId);
+      try {
+        await observeWrite('begin-attachment', id, operationId, signal);
+        const value = await ctx.fileUploads.uploadStream({
+          sessionId: id as SessionId,
+          data: chunks(request.body),
+          signal,
+          ...(name === null ? {} : { name }),
+        });
+        const current = await readSession(id, signal);
+        if (
+          !current ||
+          current.binding.employeeInstanceId !==
+            origin.binding.employeeInstanceId
+        )
+          return new Response(null, { status: 404 });
+        const attachments = ctx.attachments as AccountAttachmentStore;
+        await attachments.publish(
+          value.file,
+          () => observeWrite('publish-attachment', id, operationId, signal),
+          signal,
+        );
+        return Response.json({ ok: true, value });
+      } finally {
+        try {
+          await submitAccountWriteReceipt(
+            (active) =>
+              observeWrite('finish-attachment', id, operationId, active),
+            closing.signal,
+          );
+        } finally {
+          uploading.delete(operationId);
+        }
       }
     },
   });

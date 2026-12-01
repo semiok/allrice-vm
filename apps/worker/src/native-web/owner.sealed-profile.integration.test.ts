@@ -98,10 +98,11 @@ it(
     );
     const ids = profile.graph.entries.map(({ id }) => id);
     expect(ids).toContain('@allrice/dsh-web-composition');
+    expect(ids).toContain('@deepseek-ai/dsh-client-ui-attachment');
+    expect(ids).toContain('@deepseek-ai/dsh-client-file-upload');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-files');
     for (const suffix of [
       'client-ui-sidebar-terminal',
-      'client-ui-attachment',
       'client-ui-sidebar-documentpreview',
       'api-terminal-controller',
       'client-ui-settings-session-log',

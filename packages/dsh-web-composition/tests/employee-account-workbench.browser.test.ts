@@ -1289,6 +1289,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     _context: typeof context,
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
+                  task: runtime,
                   async listWorkspaceDirectory(
                     _login: typeof context,
                     id: string,
@@ -1311,7 +1312,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
-                  task: runtime,
+                  async assertAttachmentAccess(
+                    _login: typeof context,
+                    id: string,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    if (id !== roots[0]!.nativeSessionId)
+                      throw Error('Unexpected fixture upload root');
+                  },
+                  async uploadAttachment(
+                    _login: typeof context,
+                    { sessionId, name }: { sessionId: string; name?: string },
+                    data: AsyncIterable<Uint8Array>,
+                    signal: AbortSignal,
+                  ) {
+                    const chunks: Uint8Array[] = [];
+                    for await (const chunk of data) chunks.push(chunk);
+                    signal.throwIfAborted();
+                    const url = new URL(
+                      '/api/session/uploadFileBinary',
+                      host.origin,
+                    );
+                    url.searchParams.set('sessionId', sessionId);
+                    if (name !== undefined) url.searchParams.set('name', name);
+                    const reply = await page.request.post(url.toString(), {
+                      headers: {
+                        'content-type': 'application/octet-stream',
+                        origin: host.origin,
+                      },
+                      data: Buffer.concat(chunks),
+                    });
+                    expect(reply.status()).toBe(200);
+                    return reply.json();
+                  },
+
                   owner: {
                     acquirePrincipal() {
                       return {
@@ -1384,6 +1419,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               },
             }),
+            uploadAttachment: modelCarrier!.uploadAttachment,
             async bundle({ reference }) {
               const result = await page.request.get(
                 host.origin + '/' + reference,
@@ -1655,6 +1691,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   'application/json',
                 );
               }
+              if (url.pathname === '/api/v1/d-entry/account/attachment') {
+                const target = new URL(
+                  '/internal/d-entry/account/attachment',
+                  'http://' + workerAddress,
+                );
+                target.search = url.search;
+                target.searchParams.append('organizationId', organizationId);
+                const upload = await fetch(target, {
+                  method: 'POST',
+                  headers: {
+                    authorization: 'Bearer ' + session,
+                    'content-type': 'application/octet-stream',
+                  },
+                  body: request,
+                  duplex: 'half',
+                } as RequestInit);
+                return send(
+                  Buffer.from(await upload.arrayBuffer()),
+                  'application/json',
+                  upload.status,
+                );
+              }
               if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
                 const operation = url.pathname.slice(
                   '/api/v1/d-entry/account/'.length,
@@ -1711,11 +1769,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
-          const generation = await page.waitForFunction(
-            () => window.__a6Observed?.generation() ?? null,
-          );
-          const initialGeneration = await generation.jsonValue();
-          expect(eventReadyFrames).toHaveLength(1);
           await editor(roots[0]!).focus();
           await page.evaluate(() => window.__a6Observed!.openFiles());
           await visibleText(page, 'a-workspace-note.txt');
@@ -1731,6 +1784,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByRole('button', { name: /重新读取|Reload/ }).click();
           await visibleText(page, 'second-note.txt');
+          const attachment = page.waitForResponse(
+            (reply) =>
+              new URL(reply.url()).pathname ===
+              '/api/v1/d-entry/account/attachment',
+          );
+          await page.locator('input[type="file"]').setInputFiles({
+            name: 'account-transport.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('Native Composer through the account Worker'),
+          });
+          expect((await attachment).status()).toBe(200);
+          await visibleText(page, 'account-transport.txt');
+          const foreign = new URL(
+            origin + '/api/v1/d-entry/account/attachment',
+          );
+          foreign.searchParams.set('sessionId', randomUUID());
+          foreign.searchParams.set('accountId', state.bootstrap.accountId);
+          const refusal = await page.request.post(foreign.toString(), {
+            headers: { 'content-type': 'application/octet-stream' },
+            data: Buffer.from('Must never reach the native store'),
+          });
+          expect(refusal.status()).toBe(404);
+          const generation = await page.waitForFunction(
+            () => window.__a6Observed?.generation() ?? null,
+          );
+          const initialGeneration = await generation.jsonValue();
+          expect(eventReadyFrames).toHaveLength(1);
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
