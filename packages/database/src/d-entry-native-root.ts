@@ -17,6 +17,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
@@ -433,8 +434,8 @@ export async function writeDEntryAccountSessionMetadata(
       return deny();
     const policy = await readDEntryReleasePolicy(tx, true);
     if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
-    const [session] = await tx<{ archived_at: Date | null }[]>`
-    select archived_at from allrice_chat_sessions
+    const [session] = await tx<{ archived_at: Date | null; title: string }[]>`
+    select archived_at, title from allrice_chat_sessions
     where id=${selection.threadId} and organization_id=${identity.organizationId}
       and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
       and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
@@ -463,6 +464,15 @@ export async function writeDEntryAccountSessionMetadata(
            pinned_at=case when ${result.archived} then null else pinned_at end`
           : deny();
     await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+    if ('title' in result && result.title !== session.title) {
+      // The directory re-reads on commit. Authority observers only receive
+      // the original identity/archive trigger, because a title grants no access.
+      await tx`select pg_notify(${dEntrySessionTitleChannel}, jsonb_build_object(
+        'schema', current_schema(), 'table', 'allrice_chat_sessions',
+        'id', ${selection.threadId}::uuid, 'organizationId', ${identity.organizationId}::uuid,
+        'workspaceId', ${identity.workspaceId}::uuid, 'personId', ${identity.personId}::uuid
+      )::text)`;
+    }
     return null;
   }
   let joined: ReturnType<typeof mutate> | undefined;

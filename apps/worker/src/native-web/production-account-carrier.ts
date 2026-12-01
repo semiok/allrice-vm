@@ -45,6 +45,12 @@ import {
 import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
+import {
+  accountThemeInvalidationArgs,
+  accountThemeMutationArgs,
+  renameAccountSession,
+  writeAccountTheme,
+} from './account-presentation-rpc.js';
 
 import {
   accountPreviewRequest,
@@ -148,6 +154,15 @@ export function projectAccountCatalog(
   const hasSession = (id: unknown) =>
     typeof id === 'string' && allowedSessions.has(id);
   const frame = jsonObject.parse(value);
+  if (
+    endpoint === '$events' &&
+    frame.type === 'emit' &&
+    frame.event === 'settings/document-updated'
+  ) {
+    const args = accountThemeInvalidationArgs.safeParse(frame.args);
+    if (args.success)
+      return { type: 'emit', event: frame.event, args: args.data };
+  }
   if (endpoint === 'session/list') {
     return {
       items: jsonRows
@@ -509,6 +524,57 @@ export function createProductionAccountCarrier(
       }
     }
 
+    async function invokePresentation(
+      context: RequestContext,
+      { method, payload, rpcId }: ReturnType<typeof clientRequestSchema.parse>,
+      signal: AbortSignal,
+    ) {
+      const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+      const renaming = method === 'session/rename';
+      if (!renaming && args.ns !== 'ui-theme') return;
+      const theme = renaming ? undefined : accountThemeMutationArgs.parse(args);
+      const checked = renaming
+        ? await invocation(context, method, payload, 'http', signal)
+        : undefined;
+      const facts =
+        checked?.resource.proof ?? (await pin(context, selection, signal));
+      return use(context, facts, signal, async (scope, scopeId, active) => {
+        try {
+          const reply = theme
+            ? await writeAccountTheme(
+                context,
+                facts.identity,
+                theme,
+                scope,
+                scopeId,
+                active,
+              )
+            : {
+                value: await renameAccountSession(
+                  context,
+                  native.host,
+                  facts,
+                  args,
+                  scope,
+                  scopeId,
+                  active,
+                ),
+                attachments: [],
+              };
+          await native.assertCurrent(context, active);
+          active.throwIfAborted();
+          return encodeResult(rpcId, reply.value, reply.attachments);
+        } catch (error) {
+          active.throwIfAborted();
+          return Response.json({
+            type: 'server-response',
+            rpcId,
+            result: { ok: false, error: pageRemoteFailure(error) },
+          });
+        }
+      });
+    }
+
     return {
       host: native.host,
       jobId: native.jobId,
@@ -576,6 +642,17 @@ export function createProductionAccountCarrier(
               JSON.parse(request.envelope),
             );
             const { method, payload, rpcId } = message;
+            if (
+              method === request.endpoint &&
+              (method === 'session/rename' || method === 'settings/mutate')
+            ) {
+              const presentation = await invokePresentation(
+                context,
+                message,
+                signal,
+              );
+              if (presentation) return presentation;
+            }
             if (method !== request.endpoint) throw denied();
             if (method === 'session/create') {
               // rc.2 restores an existing blank by calling createNamed. The
@@ -963,7 +1040,9 @@ export function createProductionAccountCarrier(
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
-                          const context = await socket.current(active);
+                          const context = await socket.current(active, {
+                            observe: true,
+                          });
                           const current = await directory(context, active);
                           const publish = async (value: JsonValue) => {
                             if (selection !== expected || active.aborted)
@@ -1065,7 +1144,7 @@ export function createProductionAccountCarrier(
                             throw denied();
                           const current = authority
                             ? context
-                            : await socket.current(active);
+                            : await socket.current(active, { observe: true });
                           let value: JsonValue | undefined;
                           const confirm =
                             'confirmDelivery' in stream
@@ -1147,7 +1226,7 @@ export function createProductionAccountCarrier(
                         selectionObservers.delete(notify);
                         await refresh;
                       }
-                      await socket.current(active);
+                      await socket.current(active, { observe: true });
                       active.throwIfAborted();
                       await send({ type: 'end', streamId });
                     },
