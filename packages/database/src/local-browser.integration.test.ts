@@ -503,7 +503,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
   });
   it.each(['upload', 'download'] as const)(
     'orders %s I/O foreign-key locks before browser authority under a concurrent operation heartbeat',
-    { tags: ['paused:rice-bridge'] },
+    { tags: ['paused:rice-bridge'], timeout: 15_000 },
     async (kind) => {
       const f = await fixture(),
         b = f.browser!;
@@ -677,7 +677,6 @@ suite('P22 real PostgreSQL device browser authority', () => {
             .objectId,
         ).toBeTruthy();
     },
-    15000,
   );
   it.each([
     'succeeded',
@@ -692,7 +691,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     'expired-running',
   ] as const)(
     'handles only proven same-attempt completion between renewal transactions: %s',
-    { tags: ['paused:rice-bridge'] },
+    { tags: ['paused:rice-bridge'], timeout: 15_000 },
     async (outcome) => {
       const f = await fixture(),
         b = f.browser!;
@@ -823,7 +822,6 @@ suite('P22 real PostgreSQL device browser authority', () => {
         await renewal.catch(() => undefined);
       }
     },
-    15000,
   );
   test('rejects overlong real-renderer observations without weakening the 60 second freshness boundary', async () => {
     const f = await fixture(),

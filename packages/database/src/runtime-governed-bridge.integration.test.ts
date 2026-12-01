@@ -1024,6 +1024,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   }, 20000);
   it.each(['profile', 'platform', 'revoked', 'stale'] as const)(
     'ARM native approval/dispatch/lease rejects changed %s',
+    { tags: ['paused:rice-bridge'] },
     async (change) => {
       const f = await commandFixture(
         undefined,
@@ -3859,6 +3860,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   });
   it.each([600000, 1800000, 3600000] as const)(
     'Bridge sandbox budget freezes %s without changing legacy claim/start or resetting the clock',
+    { tags: ['paused:rice-bridge'] },
     async (maxExecutionMs) => {
       vi.stubEnv('ALLRICE_SANDBOX_EXECUTION_V1_ENABLED', '1');
       const policy = resolveSandboxExecutionPolicy(

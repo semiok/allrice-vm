@@ -125,6 +125,7 @@ it('reports success only for the original four successful jobs and complete exac
 it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
   data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
+  const source = { checkoutSha: sha, checkoutTree: 'b'.repeat(40) };
   for (const [gate, shards] of Object.entries(integrationShards)) {
     const collection = data.originals.find(
       (original) => original.name === `integration-collection-${gate}-1`,
@@ -141,6 +142,8 @@ it('requires separately archived evidence from every exact-head shard', () => {
       Object.assign(
         collection.files,
         {
+          [artifact + '/shard-before.json']: source,
+          [artifact + '/shard-source.json']: source,
           [artifact + '/shard-manifest.json']: {
             head: sha,
             batches: ['explicit-123'],
@@ -165,6 +168,10 @@ it('requires separately archived evidence from every exact-head shard', () => {
       Object.assign(
         collection.files,
         {
+          'ci-shard-tenant-workbench-browser-layout-1/shard-before.json':
+            source,
+          'ci-shard-tenant-workbench-browser-layout-1/shard-source.json':
+            source,
           'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json': {
             head: sha,
             batches: ['explicit-123', 'explicit-456'],

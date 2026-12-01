@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   integrationShards,
   missingShardCollections,
+  shardArtifact,
 } from './ci-shard-evidence.mjs';
 
 export const gates = [
@@ -193,6 +194,19 @@ export function summarize({
             problems.push(
               `${name}: missing or unsuccessful original shard job`,
             );
+          const artifact = shardArtifact(gate, shard, 1);
+          const before = collection?.files[artifact + '/shard-before.json'];
+          const after = collection?.files[artifact + '/shard-source.json'];
+          if (
+            before?.checkoutSha !== trigger.head_sha ||
+            before.checkoutTree !== receipt?.checkoutTree ||
+            before.materialDigest !== receipt?.materialDigest ||
+            before.workflowBlob !== receipt?.workflowBlob ||
+            JSON.stringify(before) !== JSON.stringify(after)
+          )
+            problems.push(
+              `${name}: missing or mismatched original shard source`,
+            );
         }
         for (const name of missingShardCollections(
           gate,
@@ -362,7 +376,7 @@ export function readOriginal(artifact, directory, trigger, repositoryId) {
     .split('\n');
   const files = {};
   for (const member of members.filter((name) =>
-    /(?:^|\/)(?:(?:receipt|batch|vitest|shard-manifest)\.json|batch\.json\.instances\.json)$/.test(
+    /(?:^|\/)(?:(?:receipt|batch|vitest|shard-(?:manifest|before|source))\.json|batch\.json\.instances\.json)$/.test(
       name,
     ),
   )) {

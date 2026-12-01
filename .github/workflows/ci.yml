@@ -85,7 +85,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Capture actual shard source
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/shard-source.json
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
         id: test-build-cache
@@ -282,7 +282,7 @@ jobs:
       - name: Verify actual shard source after tests
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
-          cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
+          cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
           node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
@@ -491,7 +491,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Capture actual shard source
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/shard-source.json
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
         id: test-build-cache
@@ -749,7 +749,7 @@ jobs:
       - name: Verify actual shard source after tests
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
-          cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
+          cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
           node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()

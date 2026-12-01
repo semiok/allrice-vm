@@ -89,7 +89,11 @@ if (
         join(root, artifact, 'shard-source.json'),
         'utf8',
       );
-      if (proof !== source)
+      const before = readFileSync(
+        join(root, artifact, 'shard-before.json'),
+        'utf8',
+      );
+      if (proof !== source || before !== source)
         throw Error('Mismatched CI shard source: ' + artifact);
       for (const path of files[artifact + '/shard-manifest.json'].batches) {
         const prefix = artifact + '/' + path + '/';
