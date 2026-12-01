@@ -43,6 +43,8 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       const scope = { organizationId: f.org, workspaceId: f.workspace };
       const context = await authenticateSession(login.token, scope);
       if (!context?.sessionId) throw Error('missing fixture login');
+      await db`update allrice_sessions set last_seen_at='2000-01-01T00:00:00Z'
+        where id=${context.sessionId}`;
       const employee = await createEmployeeInstance(context, {
         assignmentId: f.assignment,
         workspaceId: f.workspace,
@@ -107,6 +109,11 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         const atWithdrawal = writes;
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
         expect(writes).toBe(atWithdrawal);
+        const [activity] = await db<{ unchanged: boolean }[]>`
+          select last_seen_at='2000-01-01T00:00:00Z' as unchanged
+          from allrice_sessions where id=${context.sessionId}
+        `;
+        expect(activity?.unchanged).toBe(true);
       } finally {
         clearInterval(writer);
         caller.abort();
