@@ -158,6 +158,11 @@ export const reviewedUnresolvedCalls: readonly {
       'MET-260 11528559 exact review: module-private Subscription has one current production registration in watchDEntryAuthority. changed applies in-memory affects then enqueue -> recheck; current authority snapshot checks have no row-lock clauses and watch setup also calls enqueue directly. Implementations remain traversed and lock clauses remain audited; callback/producer changes require review and the existing stale-entry check still applies.',
   },
   {
+    target: 'packages/database/src/d-entry-authority.ts sessionTitleChanged',
+    reason:
+      'The module-private title notification has one production receiver in subscribeDEntryEmployeeArchive. It filters by organization and person, then the account mux checks current authority and publishes a directory snapshot through its unlocked read. The handler never performs the title write. SQL on this path remains audited.',
+  },
+  {
     target: 'packages/database/src/d-entry-authority.ts lost',
     reason:
       'MET-260 11528559 exact review: module-private Subscription has one current production registration in watchDEntryAuthority; lost is invalidate -> abort.abort(error), with no SQL. This unresolved-target review does not stop implementation traversal; callback/producer changes require review and the existing stale-entry check still applies.',

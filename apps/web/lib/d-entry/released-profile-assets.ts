@@ -47,15 +47,38 @@ export async function readReleasedProfileAssets(
   if (!sha.safeParse(manifestSha256).success) return undefined;
   const release = await readLocalProfileAssets(entrypoint, profile);
   if (release?.stamp !== manifestSha256) return undefined;
-  return { root: release.root, paths: release.paths, bundles: release.bundles };
+  return {
+    root: release.root,
+    paths: release.paths,
+    bundles: release.bundles,
+    startup: startupUrls(release, profile),
+  };
 }
 
 /** Warming only gets a list of code already staged in the public release. */
-export async function readStartupProfileAssetUrls(entrypoint?: string) {
-  const release = await readLocalProfileAssets(entrypoint);
-  if (!release) return [];
-  return release.startup
-    .filter((path) => release.paths.has(path))
+export async function readStartupProfileAssetUrls(
+  entrypoint?: string,
+  profile: 'employee' | 'account' = 'employee',
+) {
+  const release = await readLocalProfileAssets(entrypoint, profile);
+  return release ? startupUrls(release, profile) : [];
+}
+
+function startupUrls(
+  release: NonNullable<Awaited<ReturnType<typeof readLocalProfileAssets>>>,
+  profile: 'employee' | 'account',
+) {
+  const staged = release.startup.filter((path) => release.paths.has(path));
+  // Older account indexes named the employee entry. Such an index can still
+  // serve the authorized document, but cannot describe its startup graph.
+  if (
+    profile === 'account' &&
+    (!staged.includes('managed/employee-account-entry.js') ||
+      !staged.includes('managed/employee-account-entry.css') ||
+      staged.includes('managed/employee-web-entry.js'))
+  )
+    return [];
+  return staged
     .map((path) => release.root + path)
     .filter((url) => publicProfileStartupPath.test(url));
 }

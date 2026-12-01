@@ -341,6 +341,33 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     ).resolves.toBe(true);
   }, 20_000);
 
+  it('leaves a joined empty Host available for the next foreground attempt', async () => {
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vm = await makeVm();
+    const { port, jobs } = stubProcess();
+    const canRelaunch = vi.fn(async () => false);
+    const supervisor = createAccountHostSupervisor({
+      store,
+      process: { ...port, canRelaunch },
+      lifetime: signal(),
+    });
+    const first = await supervisor.acquire(vm, signal());
+    if (first.kind !== 'ready') throw Error('missing Host');
+    jobs.set(first.host.generation, {
+      kind: 'stopped',
+      proof: exited(first.host),
+    });
+    await expect(supervisor.reconcile(vm, signal())).resolves.toEqual({
+      kind: 'wake-required',
+    });
+    expect(port.launch).toHaveBeenCalledTimes(1);
+    expect(await store.read(vm.personId)).toMatchObject({ phase: 'stopped' });
+    await expect(supervisor.acquire(vm, signal())).resolves.toMatchObject({
+      kind: 'ready',
+    });
+    expect(port.launch).toHaveBeenCalledTimes(2);
+  }, 20_000);
+
   it('reports the replacement when a demand wins between retirement and the reconciliation read', async () => {
     const store = createDEntryAccountHostStore(fixture.db);
     const vm = await makeVm();

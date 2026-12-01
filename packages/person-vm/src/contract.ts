@@ -135,6 +135,7 @@ export interface PersonVmRuntimePort {
     signal: AbortSignal,
     context?: RequestContext,
   ): Promise<void>;
+  retireAfterAccountStartFailure?(binding: PersonVmBinding): Promise<void>;
   /** Trusted MET267 guest plan injection, never a guest-selected policy. */
   memoryGuestPlan(
     binding: PersonVmBinding,

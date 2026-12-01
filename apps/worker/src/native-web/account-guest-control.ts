@@ -874,6 +874,22 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    async deliveryRoot(id: string, signal: AbortSignal) {
+      const current = await readSession(id, signal);
+      const binding = current?.binding;
+      if (
+        !binding ||
+        binding.personId !== host.personId ||
+        binding.organizationId !== host.organizationId ||
+        binding.vmId !== host.vmId ||
+        binding.cwd !== '/work/employees/' + binding.employeeInstanceId ||
+        (await guest.employeeWorkspace(binding.employeeInstanceId, signal)) !==
+          binding.nativeWorkspaceId
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      signal.throwIfAborted();
+      return binding.cwd;
+    },
     ...(config.modelSelection && { readModel }),
   });
   ctx.effect(() => () => closing.abort());

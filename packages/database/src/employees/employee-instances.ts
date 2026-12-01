@@ -942,6 +942,7 @@ export async function listHistoricalEmployeeInstances(
 export async function createEmployeeInstance(
   context: RequestContext,
   input: unknown,
+  transaction?: Tx,
 ) {
   const value = CreateEmployeeInstanceInputSchema.or(
     CreatePersonalEmployeeInstanceInputSchema,
@@ -955,7 +956,7 @@ export async function createEmployeeInstance(
   )
     throw new DataAccessError('authorization_denied');
 
-  return getDatabase().begin(async (tx) => {
+  const create = async (tx: Tx) => {
     // A personal instance starts from the authenticated member, without a
     // pre-existing assignment. Keep the legacy path's assignment lock.
     await authority(scope, tx, assigned ? true : 'update_user');
@@ -1032,7 +1033,8 @@ export async function createEmployeeInstance(
     if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
       throw new DataAccessError('authorization_denied');
     return result;
-  });
+  };
+  return transaction ? create(transaction) : getDatabase().begin(create);
 }
 
 /** Persist the ownership and version expected by existing readers. Using the

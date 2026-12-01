@@ -806,11 +806,20 @@ export function createProductionStageAAccountControl(input: {
         guest.attachedMount,
       );
       const roster = await getDatabase().begin((tx) =>
-        readCurrentPersonVmWakeRoster(tx, host, signal),
+        readCurrentPersonVmWakeRoster(
+          tx,
+          host,
+          signal,
+          web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+        ),
       );
       const current = roster?.entries[0];
       const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
-      if (!roster || !current || !port) throw unavailable();
+      if (!roster || !port) throw unavailable();
+      if (!current) {
+        if (!guest.authorizeEmptyAccount) throw denied();
+        await guest.authorizeEmptyAccount(signal);
+      }
       const presets = await getDatabase()<
         {
           agentPreset: string;
@@ -842,12 +851,14 @@ export function createProductionStageAAccountControl(input: {
             guestPort: port.guestPort,
             dshHome: home,
             agentsHome: '/var/lib/allrice/host-private/agents',
-            workdir: '/work/employees/' + current.employeeInstanceId,
+            workdir: current
+              ? '/work/employees/' + current.employeeInstanceId
+              : home,
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
             terminalEnabled: configuration.terminalEnabled,
             nativeMemoryEnabled: configuration.nativeMemoryEnabled,
-            principalProfile: current,
+            ...(current ? {} : { deferWorkspace: true }),
             account: {
               host,
               profiles: roster.entries,
@@ -954,7 +965,12 @@ export function createProductionStageAAccountControl(input: {
         )
           throw unavailable();
         const roster = await getDatabase().begin((tx) =>
-          readCurrentPersonVmWakeRoster(tx, host, active),
+          readCurrentPersonVmWakeRoster(
+            tx,
+            host,
+            active,
+            web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+          ),
         );
         // A previous Guest can still be adopted without a refreshed model
         // catalog. Only a Guest launched with model sync needs this adapter.

@@ -5,6 +5,7 @@ import {
   DefaultPartnerProfile,
   EmployeeInstanceProfileSchema,
   EmployeeManifestSchema,
+  hasDEntryPersonRelease,
   selectDEntryGeneration,
 } from '@allrice/contracts';
 import {
@@ -121,9 +122,10 @@ async function readWakeRosterEntries(
   binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   ids: readonly string[],
   lock: boolean | 'dispatch',
+  allowEmpty = false,
 ): Promise<PersonVmWebRoster | null> {
   const { personId, organizationId } = binding;
-  if (!ids.length) return null;
+  if (!ids.length && !allowEmpty) return null;
   const rows = await tx<
     {
       workspace_id: string;
@@ -174,6 +176,7 @@ async function readWakeRosterEntries(
     if (deployments.some(({ active }) => !active)) return null;
   }
   const policy = await readDEntryReleasePolicy(tx, Boolean(lock));
+  if (!ids.length && !hasDEntryPersonRelease(policy, binding)) return null;
   const entries = rows
     .map((row) => ({
       workspaceId: row.workspace_id,
@@ -242,10 +245,17 @@ export async function readCurrentPersonVmWakeRoster(
   tx: TransactionSql,
   binding: PersonVmBinding,
   signal?: AbortSignal,
+  options?: { allowEmpty: true },
 ) {
   const census = await readNativeWebEmployeeIds(tx, binding, false, signal);
   signal?.throwIfAborted();
-  return readWakeRosterEntries(tx, binding, [...census.keys()], false);
+  return readWakeRosterEntries(
+    tx,
+    binding,
+    [...census.keys()],
+    false,
+    options?.allowEmpty,
+  );
 }
 
 /** Existing employees retain their own current authority while another

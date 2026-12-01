@@ -1779,6 +1779,7 @@ export function applyNativeWebOwner(
     nonce,
     baseUrl,
     workdir,
+    deferWorkspace,
     commandMemoryPlugin,
     modelAdapter,
   } = config;
@@ -1812,6 +1813,7 @@ export function applyNativeWebOwner(
     value?.nonce === nonce &&
     value?.baseUrl === baseUrl &&
     value?.workdir === workdir &&
+    value?.deferWorkspace === deferWorkspace &&
     value?.commandMemoryPlugin === commandMemoryPlugin &&
     JSON.stringify(value?.modelAdapter) === JSON.stringify(modelAdapter);
   const entry = fiber.entry;
@@ -1987,8 +1989,9 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          const account = ctx.get('allriceAccountGuestReady');
           const delivery = observeNativeDeliveries(scope, {
-            root: workdir,
+            root: account?.deliveryRoot ?? workdir,
             lifetime: signal,
             current,
             unwrap: original,
@@ -2002,7 +2005,7 @@ export function applyNativeWebOwner(
               scope,
               modelAdapter.memoryTools,
             );
-            ctx.get('allriceAccountGuestReady')?.admitMemoryTools(definitions);
+            account?.admitMemoryTools(definitions);
           }
           const delegations = observeDelegatedInputs(
             scope,
@@ -2423,18 +2426,19 @@ export function applyNativeWebOwner(
         throw Error('Native managed model was not installed');
     }
     if (!current()) return;
-    publicationStage = 'workspace';
-    workspace = await ctx.workspaceRegistry.create(workdir);
-    // The native registry's first-run import predates sessions created by the
-    // old Worker. Repair membership using this employee Host's own headers.
-    const accounted = new Set(workspace.sessionIds);
-    for (const { header } of await ctx.sessionPersistence.list({ signal })) {
-      if (!current()) return;
-      if (
-        (header.cwd === workdir || header.cwd === workspace.path) &&
-        !accounted.has(header.id)
-      )
-        await workspace.attachSession(header.id);
+    if (!deferWorkspace) {
+      publicationStage = 'workspace';
+      workspace = await ctx.workspaceRegistry.create(workdir);
+      // Repair native workspace membership for retained session headers.
+      const accounted = new Set(workspace.sessionIds);
+      for (const { header } of await ctx.sessionPersistence.list({ signal })) {
+        if (!current()) return;
+        if (
+          (header.cwd === workdir || header.cwd === workspace.path) &&
+          !accounted.has(header.id)
+        )
+          await workspace.attachSession(header.id);
+      }
     }
     if (!current()) return;
     if (modelAdapter !== undefined) {

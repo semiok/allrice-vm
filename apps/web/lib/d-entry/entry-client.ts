@@ -144,7 +144,7 @@ export async function cancelEmployeeCapacityWait(
   return status.state === 'expired';
 }
 
-function waitForPrewarmPoll(delay: number, signal: AbortSignal) {
+export function waitForPrewarmPoll(delay: number, signal: AbortSignal) {
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
     const cancel = () => {
