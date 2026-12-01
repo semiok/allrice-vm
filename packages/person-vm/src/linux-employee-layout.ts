@@ -416,15 +416,58 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
   return args;
 }
 
-/** The Guest's upload publisher owns this immutable exposure. Do not bind
- * the DSH_HOME, a writable staging area, or any caller-provided path. */
+let verifiedAttachmentView: { device: number; inode: number } | undefined;
+
+/** Audit a restored publication before exposing it to an employee. The
+ * publisher can subsequently add only verified immutable files atomically.
+ * The work volume and entire Host state are outside this shared view. */
 export function linuxAccountAttachmentView() {
   const root = LINUX_EMPLOYEE_GUEST.accountAttachments;
   const stat = lstatSync(root, { throwIfNoEntry: false });
   if (!stat) return undefined;
-  requireDirectory(root, 0, 0o7022);
   const { mounts } = requireGuest();
   noLinuxEmployeeMountsBelow(mounts, root);
+  const work = lstatSync('/work');
+  function checkEntry(entry: string, directory: boolean) {
+    const value = lstatSync(entry);
+    if (
+      value.uid !== 0 ||
+      value.dev !== work.dev ||
+      (directory
+        ? !value.isDirectory() || (value.mode & 0o7777) !== 0o755
+        : !value.isFile() ||
+          value.nlink !== 1 ||
+          (value.mode & 0o7777) !== 0o444)
+    )
+      denyLinuxEmployee('untrusted attachment publication');
+  }
+  checkEntry(root, true);
+  if (
+    verifiedAttachmentView?.device !== stat.dev ||
+    verifiedAttachmentView.inode !== stat.ino
+  ) {
+    for (const collection of readdirSync(root)) {
+      if (collection !== 'files')
+        denyLinuxEmployee('invalid attachment collection');
+      const files = path.join(root, collection);
+      checkEntry(files, true);
+      for (const prefix of readdirSync(files)) {
+        if (!/^[a-f0-9]{2}$/.test(prefix))
+          denyLinuxEmployee('invalid attachment prefix');
+        const shard = path.join(files, prefix);
+        checkEntry(shard, true);
+        for (const hash of readdirSync(shard)) {
+          if (!/^[a-f0-9]{64}$/.test(hash) || !hash.startsWith(prefix))
+            denyLinuxEmployee('invalid attachment identity');
+          const object = path.join(shard, hash);
+          checkEntry(object, true);
+          for (const name of readdirSync(object))
+            checkEntry(path.join(object, name), false);
+        }
+      }
+    }
+    verifiedAttachmentView = { device: stat.dev, inode: stat.ino };
+  }
   return root;
 }
 

@@ -1,6 +1,14 @@
 import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
-import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  rename,
+  rm,
+} from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment';
@@ -41,6 +49,7 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
       const destination = join(directories.at(-1)!, segment);
       try {
         await mkdir(destination, { mode: 0o755 });
+        await chmod(destination, 0o755);
       } catch (error) {
         if (
           !(error instanceof Error) ||
@@ -54,12 +63,24 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
         !directory.isDirectory() ||
         directory.uid !== 0 ||
         directory.dev !== work.dev ||
-        directory.mode & 0o7022
+        (directory.mode & 0o7777) !== 0o755
       )
         throw Error('D_ENTRY_ATTACHMENT_PUBLICATION_DENIED');
       directories.push(destination);
     }
-    const scratch = await mkdtemp(join(parent, '.upload-'));
+    // Keep partial data off the employee-visible mount, including while
+    // another namespace is being opened on the same account.
+    const staging = '/work/.allrice-account-attachment-staging';
+    await mkdir(staging, { mode: 0o700, recursive: true });
+    const stage = await lstat(staging);
+    if (
+      !stage.isDirectory() ||
+      stage.uid !== 0 ||
+      stage.dev !== work.dev ||
+      (stage.mode & 0o7777) !== 0o700
+    )
+      throw Error('D_ENTRY_ATTACHMENT_PUBLICATION_DENIED');
+    const scratch = await mkdtemp(join(staging, 'upload-'));
     try {
       const staged = join(scratch, 'data');
       const handle = await open(staged, 'wx', 0o444);
@@ -68,6 +89,7 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
           signal?.throwIfAborted();
           await handle.writeFile(bytes);
         }
+        await handle.chmod(0o444);
         await handle.sync();
       } finally {
         await handle.close();
