@@ -42,6 +42,16 @@ export function missingShardCollections(gate, attempt, files, head) {
         const key = artifact + '/' + path + '/' + record;
         if (!files[key]) missing.push(key);
       }
+    const declared = new Set(
+      manifest.batches.map((path) => artifact + '/' + path + '/batch.json'),
+    );
+    for (const path of Object.keys(files))
+      if (
+        path.startsWith(artifact + '/') &&
+        path.endsWith('/batch.json') &&
+        !declared.has(path)
+      )
+        missing.push(path + ' (unlisted)');
   }
   return missing;
 }

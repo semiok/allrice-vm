@@ -106,7 +106,12 @@ export function summarize({
   const failedTests = [];
   const failedSteps = [];
   const shardedRun = jobs.some(
-    (job) => job.name === 'pr-scope' || gateForShard(job.name),
+    (job) =>
+      job.name === 'pr-scope' ||
+      gateForShard(job.name) ||
+      job.steps?.some(
+        (step) => step.name === 'Require successful integration shards',
+      ),
   );
   if (shardedRun) {
     const scope = jobs.filter((job) => job.name === 'pr-scope');
