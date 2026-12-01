@@ -834,34 +834,41 @@ suite(
       ).toEqual([]);
     });
 
-    it('classifies a disk-pool SQL close failure as unconfirmed cleanup', async () => {
-      const failure = Error('disk-pool connection close acknowledgement lost');
-      const io = new PostgresPersonVmStore(() => {
-        const sql = openWorker();
-        const close = sql.end.bind(sql);
-        sql.end = async (options) => {
-          await close(options);
-          throw failure;
-        };
-        return sql;
-      });
-      const namespace = randomUUID();
-      await expect(
-        io
-          .diskPoolLocks(namespace)
-          .withLock('fill', signal(), async (lease) => {
-            await lease.assertOwned();
-          }),
-      ).rejects.toMatchObject({
-        code: 'CLEANUP_INCOMPLETE',
-        cause: { errors: [failure] },
-      });
-      await expect(
-        store
-          .diskPoolLocks(namespace)
-          .withLock('fill', signal(), async () => 'acquired'),
-      ).resolves.toBe('acquired');
-    });
+    it.each([false, true])(
+      'classifies SQL close failure and keeps the original pool error, work failed=%s',
+      async (workFailed) => {
+        const primary = Error('disk-pool operation interrupted');
+        const failure = Error(
+          'disk-pool connection close acknowledgement lost',
+        );
+        const io = new PostgresPersonVmStore(() => {
+          const sql = openWorker();
+          const close = sql.end.bind(sql);
+          sql.end = async (options) => {
+            await close(options);
+            throw failure;
+          };
+          return sql;
+        });
+        const namespace = randomUUID();
+        await expect(
+          io
+            .diskPoolLocks(namespace)
+            .withLock('fill', signal(), async (lease) => {
+              await lease.assertOwned();
+              if (workFailed) throw primary;
+            }),
+        ).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+          cause: { errors: workFailed ? [primary, failure] : [failure] },
+        });
+        await expect(
+          store
+            .diskPoolLocks(namespace)
+            .withLock('fill', signal(), async () => 'acquired'),
+        ).resolves.toBe('acquired');
+      },
+    );
 
     it.each(['join', 'cancel'] as const)(
       'a first workbench can %s the exact offline preparation across dedicated PG sessions',
