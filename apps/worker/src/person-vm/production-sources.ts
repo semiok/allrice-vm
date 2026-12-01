@@ -8,7 +8,7 @@ import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
-  readContentPrincipal,
+  withDEntryAccountBrowserModelDispatch,
   withDEntryAccountModelPoolDispatch,
 } from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
@@ -127,7 +127,7 @@ export function createProductionPersonVmSources(
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
       const accountModels = routing.accountModelSelection;
       const authority: ProductionNativeModelExecution['authority'] =
-        accountModels
+        host.account
           ? {
               ...execution.authority,
               async withAccountModelDispatch(
@@ -138,6 +138,17 @@ export function createProductionPersonVmSources(
                 send,
                 transaction,
               ) {
+                const write = (tx = transaction) =>
+                  call.native.scheduledOnly
+                    ? send(transaction)
+                    : withDEntryAccountBrowserModelDispatch(
+                        call.context,
+                        signal,
+                        () => send(transaction),
+                        tx,
+                      );
+                if (call.provider !== 'openai-codex' || !accountModels)
+                  return write();
                 if (
                   transport?.codex?.connectionId !==
                     accountModels.connectionId ||
@@ -161,25 +172,7 @@ export function createProductionPersonVmSources(
                       accountModels.reasoningEffort,
                   },
                   signal,
-                  async (tx) => {
-                    // Browser logout and membership withdrawal serialize with
-                    // the owned first write. Refuse a contended gate so the
-                    // waiting provider socket cannot retain admission on a lock.
-                    if (
-                      !call.native.scheduledOnly &&
-                      (!call.context.sessionId ||
-                        !(
-                          await readContentPrincipal(
-                            call.context,
-                            tx,
-                            'try_share',
-                          )
-                        )?.writable)
-                    )
-                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                    signal.throwIfAborted();
-                    return send(transaction);
-                  },
+                  write,
                   transaction,
                 );
               },

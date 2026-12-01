@@ -319,75 +319,100 @@ it('does not send the sealed index if the selected route is revoked while waitin
   ]);
   expect(store.slots.get(f.binding.vm.personId)?.size).toBe(0);
 });
-it('defers memory authorization until a queued real connection can write HTTP', async () => {
-  const upstream = await upstreamFixture();
-  cleanup.push(() => upstream.close());
-  let wireBytes = 0;
-  upstream.server.on('connection', (socket) => {
-    socket.on('data', (chunk) => {
-      wireBytes += chunk.byteLength;
-    });
-  });
-  const native = await nativeProviderFixture(upstream.url);
-  cleanup.push(() => native.close());
-  const connected = deferred();
-  const admitted = deferred();
-  const connect = buildConnector({ allowH2: false });
-  const dispatcher = new Agent({
-    allowH2: false,
-    connect(options, done) {
-      connect(options, (error, socket) => {
-        if (error) {
-          done(error, null);
-          return;
-        }
-        connected.resolve();
-        void admitted.promise.then(() => done(null, socket!));
+it.each(['memory', 'browser login'] as const)(
+  'defers %s authorization until a queued real connection can write HTTP',
+  async (gate) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(() => upstream.close());
+    let wireBytes = 0;
+    upstream.server.on('connection', (socket) => {
+      socket.on('data', (chunk) => {
+        wireBytes += chunk.byteLength;
       });
-    },
-  });
-  cleanup.push(() => dispatcher.destroy());
-  let revoked = false;
-  const store = new FixtureStore();
-  const withTrustedContext = vi.fn(async () => {
-    expect(revoked).toBe(true);
-    throw new ModelGatewayError('AUTHORIZATION_DENIED');
-  });
-  const f = await gatewayFixture({
-    store,
-    provider: {
-      ...native.provider,
-      fetchOwned(fetch, request, init) {
-        const owned = { ...init, dispatcher };
-        return fetch(request, owned);
+    });
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(() => native.close());
+    const connected = deferred();
+    const admitted = deferred();
+    const connect = buildConnector({ allowH2: false });
+    const dispatcher = new Agent({
+      allowH2: false,
+      connect(options, done) {
+        connect(options, (error, socket) => {
+          if (error) {
+            done(error, null);
+            return;
+          }
+          connected.resolve();
+          void admitted.promise.then(() => done(null, socket!));
+        });
       },
-    },
-    readTrustedContext: async () => 'confirmed memory only',
-    withTrustedContext,
-  });
-  cleanup.push(() => f.close());
-  const result = f.collect();
-  try {
-    await Promise.race([
-      connected.promise,
-      result.then(() => {
-        throw Error('Attempt finished before wire readiness');
-      }),
-    ]);
-    expect(withTrustedContext).not.toHaveBeenCalled();
+    });
+    cleanup.push(() => dispatcher.destroy());
+    let revoked = false;
+    const store = new FixtureStore();
+    const assertRevoked = vi.fn(async () => {
+      expect(revoked).toBe(true);
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    });
+    const f = await gatewayFixture({
+      store,
+      provider: {
+        ...native.provider,
+        fetchOwned(fetch, request, init) {
+          const owned = { ...init, dispatcher };
+          return fetch(request, owned);
+        },
+      },
+      ...(gate === 'memory'
+        ? {
+            readTrustedContext: async () => 'confirmed memory only',
+            withTrustedContext: assertRevoked,
+          }
+        : {
+            authority: {
+              openDelivery: () => ({
+                signal: new AbortController().signal,
+                async close() {},
+              }),
+              async assertDeliveryObserved() {},
+              async assertCall(_binding, signal) {
+                signal.throwIfAborted();
+              },
+              withAccountModelDispatch: assertRevoked,
+              async authorizeUsage() {
+                throw Error('unexpected usage request');
+              },
+              async confirmOwnerStopped() {
+                throw Error('unexpected reconciliation request');
+              },
+            },
+          }),
+    });
+    cleanup.push(() => f.close());
+    const result = f.collect();
+    try {
+      await Promise.race([
+        connected.promise,
+        result.then(() => {
+          throw Error('Attempt finished before wire readiness');
+        }),
+      ]);
+      expect(assertRevoked).not.toHaveBeenCalled();
+      expect(wireBytes).toBe(0);
+      revoked = true;
+    } finally {
+      admitted.resolve();
+    }
+    await result;
+    expect(assertRevoked).toHaveBeenCalledTimes(1);
+    expect(upstream.requests).toHaveLength(0);
     expect(wireBytes).toBe(0);
-    revoked = true;
-  } finally {
-    admitted.resolve();
-  }
-  await result;
-  expect(withTrustedContext).toHaveBeenCalledTimes(1);
-  expect(upstream.requests).toHaveLength(0);
-  expect(wireBytes).toBe(0);
-  expect([...store.rows.values()]).toMatchObject([
-    { dispatchObserved: false, outcome: 'failed', httpStatus: null },
-  ]);
-});
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'failed', httpStatus: null },
+    ]);
+  },
+);
 
 it('releases the memory guard after a confirmed body write while upstream response is held', async () => {
   const upstream = await upstreamFixture({ hold: true });

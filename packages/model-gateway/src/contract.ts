@@ -79,6 +79,8 @@ export interface ModelGatewayAuthority {
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  /** Holds live browser authority and applicable model-pool grants through the
+   * first write, joining the trusted-context transaction if present. */
   withAccountModelDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,

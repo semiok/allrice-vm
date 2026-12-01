@@ -577,7 +577,7 @@ export function createModelGateway(options: {
                   : options.provider;
               callId = await options.store.claimCall(binding, digest);
               const accountDispatch =
-                binding.provider === 'openai-codex'
+                ownedDelivery || binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
                   : undefined;
               transport = createMeteredTransport({

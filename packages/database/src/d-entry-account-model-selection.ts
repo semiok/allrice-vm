@@ -10,6 +10,7 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
@@ -238,6 +239,27 @@ export async function withDEntryAccountModelPoolDispatch(
     signal.throwIfAborted();
     if (!allowed) throw new DataAccessError('authorization_denied');
     await send(tx);
+  }
+  if (transaction) return locked(transaction);
+  return withDedicatedCallerTransaction(getDatabase(), locked, signal);
+}
+
+/** Lock browser execution authority through the first provider write. */
+export async function withDEntryAccountBrowserModelDispatch(
+  context: RequestContext,
+  signal: AbortSignal,
+  send: () => Promise<void>,
+  transaction?: Sql,
+) {
+  async function locked(tx: Sql) {
+    if (
+      !context.sessionId ||
+      !context.workspaceId ||
+      !(await readContentPrincipal(context, tx, 'try_share'))?.writable
+    )
+      throw deny();
+    signal.throwIfAborted();
+    await send();
   }
   if (transaction) return locked(transaction);
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);

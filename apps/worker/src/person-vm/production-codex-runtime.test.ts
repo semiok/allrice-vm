@@ -624,10 +624,16 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
   ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
 });
 
-it.each(['stream', 'memory'] as const)(
+it.each(['stream', 'memory', 'memory-logout'] as const)(
   'does not expire account delivery while preparing the first real Codex %s request',
   async (kind) => {
     const marker = 'synthetic account memory index';
+    const held = deferred();
+    const releaseResponse = deferred();
+    const accountWrite = deferred();
+    const releaseAccountWrite = deferred();
+    let change: (() => void) | undefined;
+    let revoked = false;
     const access = [
       'fixture',
       Buffer.from(
@@ -647,10 +653,16 @@ it.each(['stream', 'memory'] as const)(
           encoding === 'zstd' ? zstdDecompressSync(body) : body
         ).toString();
         expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
-        expect(text.includes(marker)).toBe(kind === 'memory');
+        expect(text.includes(marker)).toBe(kind !== 'stream');
         // Both direct and context-gated dispatch observe authority before SSE.
         expect(verify).toHaveBeenCalled();
       },
+      ...(kind === 'memory-logout' && {
+        async beforeSse() {
+          held.resolve();
+          await releaseResponse.promise;
+        },
+      }),
     });
     const original = globalThis.fetch;
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
@@ -687,6 +699,7 @@ it.each(['stream', 'memory'] as const)(
       // held. The real 950 ms delivery deadline used to abort before intent.
       if (inPreparation) await completePreparation.promise;
       signal.throwIfAborted();
+      if (revoked) throw Error('D_ENTRY_AUTHORITY_DISCONNECTED');
     });
     const call = modelBinding();
     const gateway = await gatewayFixture({
@@ -716,7 +729,12 @@ it.each(['stream', 'memory'] as const)(
         async assertDeliveryObserved(_binding, signal) {
           observed ??= openFollowAuthority(
             {
-              subscribe: () => () => {},
+              subscribe(listener) {
+                change = listener;
+                return () => {
+                  change = undefined;
+                };
+              },
               async observeThroughCommit(active) {
                 active.throwIfAborted();
               },
@@ -736,6 +754,19 @@ it.each(['stream', 'memory'] as const)(
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
         },
+        ...(kind === 'memory-logout' && {
+          async withAccountModelDispatch(
+            _binding,
+            _signal,
+            _authority,
+            _effort,
+            dispatch,
+          ) {
+            await dispatch();
+            accountWrite.resolve();
+            await releaseAccountWrite.promise;
+          },
+        }),
         async authorizeUsage() {
           throw Error('unexpected usage request');
         },
@@ -743,7 +774,7 @@ it.each(['stream', 'memory'] as const)(
           throw Error('unexpected reconciliation request');
         },
       },
-      ...(kind === 'memory' && {
+      ...(kind !== 'stream' && {
         readTrustedContext: async () => marker,
         async withTrustedContext(_binding, _signal, _authority, dispatch) {
           await dispatch(marker);
@@ -765,6 +796,26 @@ it.each(['stream', 'memory'] as const)(
       expect(gateway.store.rows.size).toBe(0);
       await delay(1_050);
       completePreparation.resolve();
+      if (kind === 'memory-logout') {
+        await Promise.race([
+          Promise.all([held.promise, accountWrite.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before the first write');
+          }),
+        ]);
+        revoked = true;
+        expect(change).toBeTypeOf('function');
+        change!();
+        await sse.whenClosed(1);
+        releaseAccountWrite.resolve();
+        expect(await stream).not.toContainEqual(
+          expect.objectContaining({ type: 'text-delta' }),
+        );
+        expect([...gateway.store.rows.values()]).toMatchObject([
+          { kind: 'model', dispatchObserved: true, httpStatus: null },
+        ]);
+        return;
+      }
       const chunks = await stream;
       expect(chunks).toContainEqual(
         expect.objectContaining({ type: 'text-delta' }),
@@ -785,6 +836,8 @@ it.each(['stream', 'memory'] as const)(
       expect(verify).toHaveBeenCalled();
     } finally {
       completePreparation.resolve();
+      releaseAccountWrite.resolve();
+      releaseResponse.resolve();
       await Promise.allSettled([stream, gateway.close()]);
       await Promise.all([sse.close(), host.close()]);
       vi.unstubAllGlobals();

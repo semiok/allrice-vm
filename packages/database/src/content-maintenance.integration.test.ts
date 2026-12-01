@@ -28,6 +28,7 @@ import {
   readContentPrincipal,
   requireContentMaintenance,
 } from './content-maintenance.ts';
+import { withDEntryAccountBrowserModelDispatch } from './d-entry-account-model-selection.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -128,20 +129,30 @@ suite('current cumulative content maintenance authority', () => {
     organizationId: a.company.organizationId,
   });
 
-  it('fails immediately when the login is being revoked and denies it after commit', async () => {
-    const { context } = await setup();
+  it('pins browser login through the model write and refuses concurrent or completed logout', async () => {
+    const { context, company } = await setup();
+    const browser = { ...context, workspaceId: company.defaultWorkspaceId };
+    const active = new AbortController().signal;
+    const write = vi.fn(async () => {});
+    await withDEntryAccountBrowserModelDispatch(browser, active, async () => {
+      await expect(
+        f.db`select id from allrice_sessions where id=${context.sessionId} for update nowait`,
+      ).rejects.toMatchObject({ code: '55P03' });
+      await write();
+    });
     await f.db.begin(async (logout) => {
       const [session] =
         await logout`update allrice_sessions set revoked_at = now()
         where id = ${context.sessionId} returning id`;
       expect(session?.id).toBe(context.sessionId);
       await expect(
-        f.db.begin((tx) => readContentPrincipal(context, tx, 'try_share')),
+        withDEntryAccountBrowserModelDispatch(browser, active, write),
       ).rejects.toMatchObject({ code: '55P03' });
     });
     await expect(
-      f.db.begin((tx) => readContentPrincipal(context, tx, 'try_share')),
-    ).resolves.toBeNull();
+      withDEntryAccountBrowserModelDispatch(browser, active, write),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(write).toHaveBeenCalledOnce();
   });
 
   it.each(['personal', 'department', 'company'] as const)(
