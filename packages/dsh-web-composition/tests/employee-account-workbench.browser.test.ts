@@ -16,7 +16,10 @@ import {
   createProductionAccountCarrier,
   projectAccountCatalog,
 } from '../../../apps/worker/src/native-web/production-account-carrier';
-import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import {
+  accountNativeProfileRestrictions,
+  dEntryEmployeeAgentPresetId,
+} from '@allrice/contracts';
 import type {
   DEntryPageNativeCall,
   DEntryPageNativeResult,
@@ -832,6 +835,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 import.meta.url,
               ),
               patch: [
+                ...accountNativeProfileRestrictions.filter(
+                  ({ id }) =>
+                    id === 'cordis-client-runner' || id === 'ui-cordis',
+                ),
                 {
                   id: 'agent-default-model',
                   config: {
@@ -1348,6 +1355,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             published.mockRestore();
             seal.mockRestore();
           }
+          const explicitCreates: string[] = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1360,37 +1368,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revoked: revoked.signal,
             assertCurrent: async (_login, signal) => signal.throwIfAborted(),
             directory: async () => directory,
-            async select(_login, { selection }) {
+            async select(_login, { selection, operationId }) {
               const target = directory.roots.find(
                 (root) =>
                   root.employeeInstanceId === selection.employeeInstanceId &&
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
+              if (operationId) explicitCreates.push(target.employeeInstanceId);
               return { threadId: target.threadId, directory };
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
               async rpc(login, input, signal) {
-                const { endpoint, envelope } = input;
-                if (endpoint === 'session/modelCatalog')
-                  return modelCarrier!.rpc(login, input, signal);
-                const result = await page.request.post(
-                  host.origin + '/api/' + endpoint,
-                  {
-                    data: envelope,
-                    headers: {
-                      'content-type': 'application/json',
-                      origin: host.origin,
-                    },
-                  },
-                );
-                return new Response(new Uint8Array(await result.body()), {
-                  status: result.status(),
-                  headers: {
-                    'content-type': result.headers()['content-type']!,
-                  },
-                });
+                return modelCarrier!.rpc(login, input, signal);
               },
             }),
             uploadAttachment: modelCarrier!.uploadAttachment,
@@ -1682,6 +1673,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const errors: string[] = [];
           const consoleErrors: string[] = [];
+          let phase = 'first';
+          const calls: Array<{
+            phase: string;
+            method: string;
+            status: number;
+            details?: unknown;
+          }> = [];
+          page.on('response', (response) => {
+            if (!new URL(response.url()).pathname.endsWith('/account/rpc'))
+              return;
+            try {
+              const { endpoint, envelope } = response.request().postDataJSON();
+              let details: unknown;
+              if (endpoint === 'settings/mutate') {
+                const { ns, ops } = JSON.parse(envelope).payload.args;
+                details = {
+                  ns,
+                  paths: ops.map(({ path }: { path: string[] }) => path),
+                };
+              }
+              if (endpoint === 'session/create')
+                details = Object.keys(
+                  JSON.parse(envelope).payload.args.request,
+                );
+              if (typeof endpoint === 'string')
+                calls.push({
+                  phase,
+                  method: endpoint,
+                  status: response.status(),
+                  details,
+                });
+            } catch {}
+          });
           page.on('pageerror', (error) => errors.push(error.message));
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
@@ -1777,6 +1801,65 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
+          await expect(
+            requestModel('session/create', {
+              request: {
+                sessionId: randomUUID(),
+                workspaceId: roots[0]!.nativeWorkspaceId,
+              },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestModel('settings/mutate', {
+              ns: 'agent-default-model',
+              ops: [{ op: 'set', path: ['model'], value: 'fixture' }],
+              expectedRevision: 0,
+            }),
+          ).rejects.toThrow();
+          await expect(
+            requestModel('commands/list', { agentId: randomUUID() }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          phase = 'settings';
+          await page.getByRole('button', { name: '设置', exact: true }).click();
+          await page.keyboard.press('Escape');
+          phase = 'plugin';
+          if (
+            !(await page
+              .getByRole('button', { name: /能力/ })
+              .first()
+              .isVisible())
+          ) {
+            const sidebar = page.getByRole('button', {
+              name: '打开右侧边栏',
+              exact: true,
+            });
+            if (await sidebar.isVisible()) await sidebar.click();
+          }
+          try {
+            await page.getByRole('button', { name: /能力/ }).first().click();
+          } catch (error) {
+            console.log(
+              'ACCOUNT-RPC-INVENTORY-PARTIAL',
+              JSON.stringify({
+                calls,
+                errors,
+                consoleErrors,
+                ui: await page.locator('body').ariaSnapshot(),
+              }),
+            );
+            throw error;
+          }
+          phase = 'explicit-new';
+          await page
+            .getByRole('button', { name: /和 产品策划 开新会话/ })
+            .click();
+          await vi.waitFor(() =>
+            expect(explicitCreates).toEqual([
+              directory.roots[0]!.employeeInstanceId,
+            ]),
+          );
+          await editor(roots[0]!).waitFor();
+          phase = 'switch';
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
@@ -1912,11 +1995,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(eventReadyFrames[1]?.native).not.toEqual(
             eventReadyFrames[0]?.native,
           );
+          phase = 'refresh';
+          await page.reload();
+          await editor(roots[0]!).waitFor();
+          expect(
+            await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
+          ).toEqual([{ roots: 2 }]);
+          expect(
+            calls.filter(({ status }) => status === 404),
+            JSON.stringify(calls),
+          ).toEqual([]);
+          expect(
+            calls.some(({ method }) =>
+              method.startsWith('dynamicCordisRunner/'),
+            ),
+          ).toBe(false);
+          expect(calls).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                method: 'session/create',
+                status: 200,
+              }),
+              expect.objectContaining({ method: 'commands/list', status: 200 }),
+              expect.objectContaining({
+                method: 'settings/mutate',
+                status: 200,
+              }),
+            ]),
+          );
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );
-          await editor(roots[1]!).waitFor({ state: 'hidden' });
+          await editor(roots[0]!).waitFor({ state: 'hidden' });
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();
