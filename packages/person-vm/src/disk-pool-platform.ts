@@ -1,3 +1,5 @@
+import type { AccountWorkDiskSeed } from './account-work-disk.ts';
+
 /** Host-only storage references and receipts; business policy never interprets them. */
 export type DiskPoolOwner = Readonly<{
   personId: string;
@@ -65,11 +67,15 @@ export interface DiskPoolPlatform {
     budget: Readonly<{ reserveBytes: bigint; minimumFreeBytes: bigint }>,
     signal: AbortSignal,
     checkpoint?: () => Promise<void>,
-  ): Promise<void>;
+  ): Promise<AccountWorkDiskSeed | void>;
   /** Join the native operation and prove that the image and mount are offline. */
   unmountDisk(ref: string, signal: AbortSignal): Promise<void>;
   /** Identify the exact new disk and key once offline, including before seeding. */
-  inspectStock(stock: DiskPoolStock, signal: AbortSignal): Promise<string>;
+  inspectStock(
+    stock: DiskPoolStock,
+    signal: AbortSignal,
+    seed?: AccountWorkDiskSeed,
+  ): Promise<string>;
   /** The durable catalog already retired this unassigned reference from use. */
   destroyStock(
     stock: PreparedDiskPoolStock,

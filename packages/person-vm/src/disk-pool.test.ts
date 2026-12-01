@@ -334,7 +334,11 @@ async function fixture() {
     h.diskTiers.set(vmId, 'warm');
   });
   const events = vi.fn();
-  const newPool = (enabled = true, source = 'public@digest/manifest') =>
+  const newPool = (
+    enabled = true,
+    source = 'public@digest/manifest',
+    targetReadyDisks?: number,
+  ) =>
     new PersonVmDiskPool(
       root,
       locks,
@@ -343,6 +347,7 @@ async function fixture() {
         ? {
             platform,
             source,
+            targetReadyDisks,
             minimumFreeBytes: 200n,
             reserveBytes: 300n,
             cleanupTimeoutMs: 5000,
@@ -1236,6 +1241,27 @@ it('isolates a conflicting physical binding and prevents later fallback or reiss
   expect(second.phase).toBe('stopped');
   expect(f.h.log.filter((entry) => entry === 'disk:create')).toHaveLength(1);
   expect((await f.ledger.read(signal())).slots[0]?.entry).toEqual(retained);
+});
+
+it('converges an existing three-slot pool to one anonymous disk and fills after claim', async () => {
+  const f = await fixture();
+  for (let i = 0; i < 3; i++) await f.pool.refill(signal());
+  const small = f.newPool(true, 'public@digest/manifest', 1);
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('settled');
+  expect(f.platform.disks.size).toBe(1);
+  expect(f.platform.destroyed).toHaveLength(2);
+  await expect(
+    f.serviceFor(small).create(context(), signal()),
+  ).resolves.toMatchObject({
+    phase: 'stopped',
+  });
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('settled');
+  const { slots, bound } = await f.ledger.read(signal());
+  expect(slots.filter(({ entry }) => entry?.state === 'ready')).toHaveLength(1);
+  expect(bound.size).toBe(1);
 });
 
 it('retires a full obsolete generation and refills all three slots with exact independent stock', async () => {

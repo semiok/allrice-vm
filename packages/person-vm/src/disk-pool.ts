@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PersonVmError } from './contract.ts';
 import {
   DiskPoolLedger,
+  diskPoolSize,
   type DiskPoolRecord,
   type DiskPoolSlot,
 } from './disk-pool-ledger.ts';
@@ -21,10 +22,12 @@ import {
 export type PersonVmDiskPoolOptions = Readonly<{
   platform: DiskPoolPlatform;
   source: string;
+  targetReadyDisks?: number;
   minimumFreeBytes: bigint;
   reserveBytes: bigint;
   cleanupTimeoutMs: number;
 }>;
+export type DiskPoolRefill = 'settled' | 'retry' | 'continue';
 type Claiming = DiskPoolClaim & { state: 'claiming' };
 type Bind = { slot: DiskPoolSlot; entry: Claiming };
 type ClaimGuard = Readonly<{
@@ -426,7 +429,7 @@ export class PersonVmDiskPool {
   private async retireStock(
     slot: DiskPoolSlot,
     proof: string,
-    reason: 'source-changed' | 'preparation-deferred',
+    reason: 'source-changed' | 'preparation-deferred' | 'capacity-changed',
     fill: DiskPoolLock,
     options: PersonVmDiskPoolOptions,
     signal: AbortSignal,
@@ -476,6 +479,8 @@ export class PersonVmDiskPool {
     let detached = false;
     let unconfirmed = false;
     let proof: string | undefined;
+    let seed: Awaited<ReturnType<DiskPoolPlatform['seedPublicCache']>> =
+      undefined;
     let inspecting = false;
     let nextForegroundProbe = 0;
     const checkpoint = async (force = false) => {
@@ -523,7 +528,7 @@ export class PersonVmDiskPool {
           throw new DiskPoolBudgetExceeded(beforeSeed);
         await fill.assertOwned();
         await checkpoint();
-        await platform.seedPublicCache(
+        seed = await platform.seedPublicCache(
           entry.ref,
           mount,
           entry.source,
@@ -568,7 +573,7 @@ export class PersonVmDiskPool {
         fill.ownerSignal,
         AbortSignal.timeout(options.cleanupTimeoutMs),
       ]);
-      proof = await platform.inspectStock(entry, settlement);
+      proof = await platform.inspectStock(entry, settlement, seed || undefined);
       const after = await this.capacity(settlement, options);
       const allocated = after.allocatedBytesByRef.get(entry.ref);
       if (allocated === undefined) incomplete();
@@ -649,7 +654,7 @@ export class PersonVmDiskPool {
       this.observe({
         event: yielding ? 'foreground-deferred' : 'fill-deferred',
       });
-      return;
+      return false;
     }
     // Once publication is attempted, a lost acknowledgement can already
     // have admitted the disk. No failure path here may delete it.
@@ -661,118 +666,155 @@ export class PersonVmDiskPool {
       fill.ownerSignal,
     );
     this.observe({ event: 'stock-ready' });
+    return true;
   }
 
-  async refill(signal: AbortSignal) {
+  async refill(signal: AbortSignal): Promise<DiskPoolRefill> {
     const options = this.options;
-    if (!options) return;
-    if (this.foreground) {
+    if (!options) return 'settled';
+    const delayed = () => {
       this.observe({ event: 'foreground-deferred' });
-      return;
-    }
-    await this.locks.withLock('fill', signal, async (fill) => {
-      const active = fill.signal;
-      const foregroundStarting = async () =>
-        this.foreground > 0 || (await fill.foregroundStarting());
-      const snapshot = await this.ledger.read(active);
-      if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
-        this.observe({ event: 'interrupted-fill' });
-        return;
-      }
-      const obsolete = snapshot.slots.find(
-        ({ entry }) =>
-          entry?.state === 'ready' && entry.source !== options.source,
-      );
-      if (!obsolete && !snapshot.slots.some(({ entry }) => vacant(entry)))
-        return;
-      if (await foregroundStarting()) {
-        this.observe({ event: 'foreground-deferred' });
-        return;
-      }
-      try {
-        await options.platform.assertSourceFitsReserve?.(
-          options.reserveBytes,
-          active,
-        );
-        if (await foregroundStarting()) {
-          this.observe({ event: 'foreground-deferred' });
-          return;
+      return 'retry' as const;
+    };
+    if (this.foreground) return delayed();
+    const target = options.targetReadyDisks ?? diskPoolSize;
+    const result = await this.locks.withLock<DiskPoolRefill>(
+      'fill',
+      signal,
+      async (fill) => {
+        const active = fill.signal;
+        const foregroundStarting = async () =>
+          this.foreground > 0 || (await fill.foregroundStarting());
+        const snapshot = await this.ledger.read(active);
+        if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
+          this.observe({ event: 'interrupted-fill' });
+          return 'retry';
         }
-        if (obsolete?.entry?.state === 'ready')
-          await this.retireStock(
-            obsolete,
-            obsolete.entry.proof,
-            'source-changed',
+        const ready = snapshot.slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        );
+        const obsolete = ready.find(
+          ({ entry }) => entry!.source !== options.source,
+        );
+        const capacity =
+          options.targetReadyDisks !== undefined && ready.length
+            ? await this.capacity(active, options)
+            : undefined;
+        if (
+          capacity &&
+          ready.some(
+            ({ entry }) => !capacity.allocatedBytesByRef.has(entry!.ref),
+          )
+        )
+          return 'retry';
+        const overBudget = ready.find(
+          ({ entry }) =>
+            (capacity?.allocatedBytesByRef.get(entry!.ref) ?? 0n) >
+            options.reserveBytes,
+        );
+        const excess =
+          overBudget ?? (ready.length > target ? ready.at(-1) : undefined);
+        const retire = obsolete ?? excess;
+        if (!retire && ready.length >= target) return 'settled';
+        if (!retire && !snapshot.slots.some(({ entry }) => vacant(entry)))
+          return 'retry';
+        if (await foregroundStarting()) return delayed();
+        try {
+          if (!excess) {
+            await options.platform.assertSourceFitsReserve?.(
+              options.reserveBytes,
+              active,
+            );
+            if (await foregroundStarting()) return delayed();
+          }
+          if (retire?.entry?.state === 'ready') {
+            await this.retireStock(
+              retire,
+              retire.entry.proof,
+              obsolete ? 'source-changed' : 'capacity-changed',
+              fill,
+              options,
+              active,
+            );
+            active.throwIfAborted();
+            if (excess || ready.length - 1 >= target) return 'continue';
+          }
+          const initial =
+            (!retire && capacity) || (await this.capacity(active, options));
+          if (
+            initial.availableBytes <
+            options.minimumFreeBytes + options.reserveBytes
+          )
+            throw new DiskPoolBudgetExceeded(initial);
+        } catch (error) {
+          if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
+          this.capacityDeferred(error.capacity);
+          return 'retry';
+        }
+        active.throwIfAborted();
+        let acknowledged:
+          { slot: DiskPoolSlot; inventoryOwner: AbortSignal } | undefined;
+        const reservation = await this.inventory<DiskPoolSlot | null>(
+          active,
+          async (lock) => {
+            if (this.foreground) return null;
+            const { slots } = await this.ledger.read(lock.signal);
+            if (this.foreground) return null;
+            if (slots.some(({ entry }) => unsettledFill(entry))) {
+              this.observe({ event: 'interrupted-fill' });
+              return null;
+            }
+            const slot = slots.find(({ entry }) => vacant(entry));
+            if (!slot) return null;
+            const entry = {
+              ref: randomUUID(),
+              source: options.source,
+              state: 'filling',
+            } as const;
+            await fill.assertOwned();
+            await lock.assertOwned();
+            if (this.foreground) return null;
+            await this.ledger.append(slot, entry, lock.signal);
+            const elected = { ...slot, entry, revision: slot.revision + 1 };
+            // Only the durable append acknowledgement proves that this exact
+            // empty slot can be released if the wrapper reports cancellation.
+            acknowledged = { slot: elected, inventoryOwner: lock.ownerSignal };
+            return elected;
+          },
+        ).catch(async (error: unknown) => {
+          if (
+            acknowledged &&
+            signal.aborted &&
+            error === signal.reason &&
+            !fill.ownerSignal.aborted &&
+            !acknowledged.inventoryOwner.aborted
+          ) {
+            const slot = acknowledged.slot;
+            try {
+              await this.advanceStock(
+                slot,
+                { ...slot.entry!, state: 'released-before-write' },
+                fill,
+                fill.ownerSignal,
+              );
+            } catch (cleanup) {
+              incomplete(new AggregateError([error, cleanup]));
+            }
+          }
+          throw error;
+        });
+        if (reservation)
+          return (await this.prepareStock(
+            reservation,
             fill,
             options,
-            active,
-          );
-        const initial = await this.capacity(active, options);
-        if (
-          initial.availableBytes <
-          options.minimumFreeBytes + options.reserveBytes
-        )
-          throw new DiskPoolBudgetExceeded(initial);
-      } catch (error) {
-        if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
-        this.capacityDeferred(error.capacity);
-        return;
-      }
-      active.throwIfAborted();
-      let acknowledged:
-        { slot: DiskPoolSlot; inventoryOwner: AbortSignal } | undefined;
-      const reservation = await this.inventory<DiskPoolSlot | null>(
-        active,
-        async (lock) => {
-          if (this.foreground) return null;
-          const { slots } = await this.ledger.read(lock.signal);
-          if (this.foreground) return null;
-          if (slots.some(({ entry }) => unsettledFill(entry))) {
-            this.observe({ event: 'interrupted-fill' });
-            return null;
-          }
-          const slot = slots.find(({ entry }) => vacant(entry));
-          if (!slot) return null;
-          const entry = {
-            ref: randomUUID(),
-            source: options.source,
-            state: 'filling',
-          } as const;
-          await fill.assertOwned();
-          await lock.assertOwned();
-          if (this.foreground) return null;
-          await this.ledger.append(slot, entry, lock.signal);
-          const elected = { ...slot, entry, revision: slot.revision + 1 };
-          // Only the durable append acknowledgement proves that this exact
-          // empty slot can be released if the wrapper reports cancellation.
-          acknowledged = { slot: elected, inventoryOwner: lock.ownerSignal };
-          return elected;
-        },
-      ).catch(async (error: unknown) => {
-        if (
-          acknowledged &&
-          signal.aborted &&
-          error === signal.reason &&
-          !fill.ownerSignal.aborted &&
-          !acknowledged.inventoryOwner.aborted
-        ) {
-          const slot = acknowledged.slot;
-          try {
-            await this.advanceStock(
-              slot,
-              { ...slot.entry!, state: 'released-before-write' },
-              fill,
-              fill.ownerSignal,
-            );
-          } catch (cleanup) {
-            incomplete(new AggregateError([error, cleanup]));
-          }
-        }
-        throw error;
-      });
-      if (reservation)
-        await this.prepareStock(reservation, fill, options, foregroundStarting);
-      else if (this.foreground) this.observe({ event: 'foreground-deferred' });
-    });
+            foregroundStarting,
+          ))
+            ? 'continue'
+            : 'retry';
+        return this.foreground ? delayed() : 'retry';
+      },
+    );
+    return result ?? 'retry';
   }
 }

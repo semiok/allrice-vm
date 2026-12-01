@@ -8,6 +8,7 @@ import type {
 } from '@allrice/database';
 import {
   PersonVmError,
+  type DiskPoolRefill,
   type PersonVmDiskPreparationPort,
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
@@ -71,17 +72,19 @@ function vmError<Code extends PersonVmError['code']>(
  * roster, personal lease, or authority LISTEN connection. */
 export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
-  refill(signal: AbortSignal): Promise<void>;
+  refill(signal: AbortSignal): Promise<DiskPoolRefill>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
   const stop = new AbortController();
   const signal = AbortSignal.any([input.lifetime, stop.signal]);
   let paused = false;
-  let current: Promise<void> | undefined;
+  let requested = true;
+  let wake: (() => void) | undefined;
+  let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
   async function refill() {
     try {
-      await input.refill(signal);
+      return await input.refill(signal);
     } catch (error) {
       if (
         signal.aborted &&
@@ -90,30 +93,51 @@ export function startProductionAccountDiskPoolRefill(input: {
             error.name === 'AbortError' &&
             error.cause === signal.reason))
       )
-        return;
+        return 'settled' as const;
       if (signal.aborted || vmError(error, 'CLEANUP_INCOMPLETE')) {
         failedClose = { error };
         throw error;
       }
       input.observe('prepare-failed');
+      return 'retry' as const;
     }
+  }
+  async function park(timeout?: number) {
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        wake = undefined;
+        if (timer) clearTimeout(timer);
+        abort[Symbol.dispose]();
+        resolve();
+      };
+      const abort = addAbortListener(signal, finish);
+      const timer =
+        timeout === undefined ? undefined : setTimeout(finish, timeout).unref();
+      wake = finish;
+    });
+  }
+  function requestRefill() {
+    requested = true;
+    wake?.();
   }
   const work = (async () => {
     while (!signal.aborted) {
-      if (!paused) {
-        current = refill();
-        try {
-          await current;
-        } finally {
-          current = undefined;
-        }
+      if (paused || !requested) {
+        await park();
+        continue;
       }
-      if (!signal.aborted)
-        await sleep(scanMs, undefined, { signal, ref: false }).catch(
-          (error: unknown) => {
-            if (!signal.aborted) throw error;
-          },
-        );
+      requested = false;
+      current = refill();
+      let result: DiskPoolRefill;
+      try {
+        result = await current;
+      } finally {
+        current = undefined;
+      }
+      if (result === 'settled') continue;
+      if (result === 'retry' && !requested && !paused) await park(scanMs);
+      requested = true;
     }
   })();
   void work.catch(() => input.observe('cleanup-incomplete'));
@@ -121,6 +145,7 @@ export function startProductionAccountDiskPoolRefill(input: {
     async pause(wait: AbortSignal) {
       wait.throwIfAborted();
       paused = true;
+      wake?.();
       if (failedClose) throw failedClose.error;
       if (!current) return;
       const refill = current;
@@ -140,8 +165,10 @@ export function startProductionAccountDiskPoolRefill(input: {
       });
       wait.throwIfAborted();
     },
+    requestRefill,
     resume() {
       paused = false;
+      requestRefill();
     },
     close() {
       stop.abort();

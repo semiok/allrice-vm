@@ -95,6 +95,34 @@ it('copies the sealed template into the exact account mount and reuses an unchan
   expect(f.contents.equals(await readFile(f.path))).toBe(true);
 });
 
+it('reuses only a current anonymous Work volume stamp after it is assigned', async () => {
+  const f = await fixture();
+  const beforeWrite = vi.fn(async (_bytes: bigint) => {});
+  const seed = await f.provisioner.seedAnonymous(
+    f.binding.vmId,
+    f.mount,
+    signal,
+    {
+      checkpoint: f.assertCurrent,
+      beforeWrite,
+    },
+  );
+  expect(beforeWrite.mock.calls.some(([bytes]) => bytes > 0n)).toBe(true);
+  const initial = await lstat(f.target);
+  expect((await readFile(f.target)).equals(f.contents)).toBe(true);
+  await rm(f.path);
+  const provision = () =>
+    f.provisioner.provision(f.binding, f.mount, signal, f.assertCurrent, seed);
+  await provision();
+  expect((await lstat(f.target)).ino).toBe(initial.ino);
+
+  const changed = Buffer.from(f.contents);
+  changed[changed.length - 1] = 43;
+  await writeFile(f.target, changed);
+  await expect(provision()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expect((await readFile(f.target)).equals(changed)).toBe(true);
+});
+
 it('settles the exact staging hardlink after a crash between link and unlink', async () => {
   const f = await fixture();
   await f.provision();

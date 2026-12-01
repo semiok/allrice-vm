@@ -32,7 +32,11 @@ export {
   isUnfinishedPersonVmCreate,
   sameVmBinding,
 } from './person-vm.ts';
-export { PersonVmDiskPool, type PersonVmDiskPoolOptions } from './disk-pool.ts';
+export {
+  PersonVmDiskPool,
+  type PersonVmDiskPoolOptions,
+  type DiskPoolRefill,
+} from './disk-pool.ts';
 export { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 export type {
   PlatformVmDeletionRequest,

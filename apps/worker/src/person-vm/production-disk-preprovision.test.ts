@@ -33,6 +33,7 @@ it('joins the active anonymous refill before confirming pause or close', async (
   const refill = vi.fn(async (signal: AbortSignal) => {
     active = signal;
     await hold.promise;
+    return 'settled' as const;
   });
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
@@ -92,6 +93,33 @@ it('preserves an independent pool-lock error after host close cancels the refill
   await expect(closing).rejects.toBe(failure);
   await expect(owner.pause(new AbortController().signal)).rejects.toBe(failure);
   expect(observe).toHaveBeenCalledExactlyOnceWith('cleanup-incomplete');
+});
+
+it('parks a full anonymous pool until a claim requests refill', async () => {
+  vi.useFakeTimers();
+  const refill = vi.fn(async () => 'settled' as const);
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    observe: vi.fn(),
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(refill).toHaveBeenCalledOnce();
+    owner.requestRefill();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refill).toHaveBeenCalledTimes(2);
+    await owner.pause(new AbortController().signal);
+    owner.requestRefill();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(refill).toHaveBeenCalledTimes(2);
+    owner.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refill).toHaveBeenCalledTimes(3);
+  } finally {
+    await owner.close();
+    vi.useRealTimers();
+  }
 });
 
 function target(personId: string): PersonVmDiskPreparationTarget {

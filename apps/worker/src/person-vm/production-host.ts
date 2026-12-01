@@ -872,7 +872,10 @@ export function createProductionPersonVmHost(input: {
       const diskPool = new PersonVmDiskPool(
         diskRoot,
         store.diskPoolLocks(diskRoot),
-        (event) => console.warn('[person-vm.disk-pool]', event),
+        (event) => {
+          console.warn('[person-vm.disk-pool]', event);
+          if (event.event === 'claim-bound') accountDiskPool?.requestRefill();
+        },
         providers.diskPool,
       );
       const runtime: PersonVmRuntimePort = {
@@ -1785,7 +1788,9 @@ export function createProductionPersonVmHost(input: {
           readRoster: readPersonVmDiskPreparationRoster,
           readTarget: readPersonVmDiskPreparationTarget,
           foregroundBusy: readPersonVmDiskPreparationForegroundBusy,
-          refill: (signal) => diskPool.refill(signal),
+          refill: async (signal) => {
+            await diskPool.refill(signal);
+          },
           availableBytes: (signal) => diskPool.availableBytes(signal),
           minimumFreeBytes: disk.preprovision.minimumFreeBytes,
           reserveBytes: disk.preprovision.reserveBytes,
