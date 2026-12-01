@@ -813,6 +813,101 @@ suite('installed native employee panels with synthetic business owner', () => {
     },
   );
 
+  it.each(['light', 'dark'] as const)(
+    'shows the materials skeleton and settles deliverable category reads in %s mode',
+    async (theme) => {
+      await command('setTheme', theme);
+      await page.waitForFunction(
+        (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+        theme === 'dark',
+      );
+      const shape = async (target: ReturnType<typeof body>, name: string) => {
+        const status = target.getByRole('status', { name, exact: true });
+        await status.waitFor();
+        const cards = await status
+          .locator(':scope > div')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => {
+              const style = getComputedStyle(node);
+              return [style.height, style.borderRadius, style.backgroundColor];
+            }),
+          );
+        expect(cards).toHaveLength(3);
+        expect(await status.textContent()).toBe('');
+        return cards;
+      };
+
+      await open('materials');
+      const materials = body(page, 'materials');
+      state = 'loading';
+      await materials
+        .getByRole('button', { name: '全公司', exact: true })
+        .click();
+      const materialCards = await shape(materials, '正在读取企业资料');
+      await expect
+        .poll(() =>
+          pending.some(
+            ({ route }) =>
+              new URL(route.request().url()).pathname ===
+              '/api/v1/references/publications',
+          ),
+        )
+        .toBe(true);
+      await changeState('list');
+
+      await open('files');
+      const files = body(page, 'files');
+      const data = createSyntheticPanelsData();
+      for (const [label, category] of [
+        ['员工交付', 'artifact'],
+        ['我的上传', 'upload'],
+        ['我的收藏', 'favorite'],
+        ['全部', 'all'],
+      ] as const) {
+        state = 'loading';
+        await files.getByRole('button', { name: label, exact: true }).click();
+        expect(await shape(files, '正在读取交付成果')).toEqual(materialCards);
+        expect(
+          await files.getByText('正在读取文件…', { exact: true }).count(),
+        ).toBe(0);
+        const matchesCategory = ({ route }: (typeof pending)[number]) =>
+          new URL(route.request().url()).searchParams.get('category') ===
+          category;
+        await expect
+          .poll(() => pending.findIndex(matchesCategory))
+          .toBeGreaterThanOrEqual(0);
+        const [{ route, fixture }] = pending.splice(
+          pending.findIndex(matchesCategory),
+          1,
+        ) as [(typeof pending)[number]];
+        if (category === 'favorite') {
+          await route.fulfill({
+            status: 403,
+            headers: network.deny(fixture),
+            json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+          });
+          fixture.completed = true;
+          await contentReady(page, 'files', 'denied');
+          state = 'list';
+          await Promise.all([
+            catalogResponse(page, 'files', state),
+            files
+              .getByRole('button', { name: '重新加载', exact: true })
+              .click(),
+          ]);
+        } else {
+          await route.fulfill({ json: data.files });
+          fixture.completed = true;
+        }
+        await contentReady(page, 'files', 'list');
+        await files
+          .getByRole('status', { name: '正在读取交付成果', exact: true })
+          .waitFor({ state: 'detached' });
+      }
+    },
+    60_000,
+  );
+
   it.each([1440, 390])(
     'uses the installed production reference bridge at %ipx',
     async (width) => {
@@ -1374,6 +1469,33 @@ suite('installed native employee panels with synthetic business owner', () => {
                 | { x: number; y: number; width: number; height: number }
                 | undefined;
               const expected = await (async () => {
+                if (kind === 'files' && value === 'loading') {
+                  // Replay the approved materials skeleton in the pinned
+                  // deliverables panel, keeping its old toolbar and scope.
+                  await referencePane.getByRole('status').evaluate((status) => {
+                    const list = status.parentElement!;
+                    const skeleton = document.createElement('div');
+                    skeleton.setAttribute('role', 'status');
+                    skeleton.setAttribute('aria-label', '正在读取交付成果');
+                    skeleton.style.margin = '0 16px';
+                    for (let i = 0; i < 3; i++) {
+                      const card = document.createElement('div');
+                      card.style.cssText =
+                        'height:52px;margin:12px 0;border-radius:8px;background:var(--ar-surface-subtle)';
+                      skeleton.append(card);
+                    }
+                    list.before(skeleton);
+                    list.hidden = true;
+                  });
+                  expectedPng = await referencePane.screenshot({
+                    path: join(
+                      artifacts,
+                      `${prefix}-rev2-with-material-skeleton.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                  return inspectContent(baseline, kind, true);
+                }
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
                 // Keep the pinned panel as the reference outside the alert.

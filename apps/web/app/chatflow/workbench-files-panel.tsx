@@ -26,6 +26,7 @@ import { ReferencePrepareStatus } from './reference-prepare-status';
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
+import { WorkbenchListLoading } from './workbench-list-loading';
 import css from './workbench-files-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
@@ -104,6 +105,7 @@ export function WorkbenchFilesPanel(props: {
     snapshot?.key === key && snapshot.client === data ? snapshot.value : null;
   const loading = status.key === key && status.loading;
   const error = status.key === key ? status.error : '';
+  const waitingForCatalog = props.active && !catalog && !error;
   const referenceActions = useWorkbenchFileReference(props);
   const favorite = useWorkbenchFileFavorite(props);
   const reload = useCallback(() => setRevision((n) => n + 1), []);
@@ -331,9 +333,11 @@ export function WorkbenchFilesPanel(props: {
           {referenceActions.notice}
         </p>
       )}
+      {waitingForCatalog && <WorkbenchListLoading label="正在读取交付成果" />}
       <div
         className={nativeFiles.body}
         ref={list}
+        hidden={waitingForCatalog}
         aria-busy={loading}
         onScroll={() => {
           const node = list.current;
@@ -453,10 +457,8 @@ export function WorkbenchFilesPanel(props: {
             </p>
           </div>
         )}
-        {loading && (
-          <p className={css.empty} role="status">
-            正在读取文件…
-          </p>
+        {loading && !waitingForCatalog && (
+          <WorkbenchListLoading label="正在读取交付成果" />
         )}
       </div>
     </section>
