@@ -1826,6 +1826,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             status: number;
             details?: unknown;
             wireOk?: boolean;
+            wireFailure?: string;
           }> = [];
           const readReplies: Promise<void>[] = [];
           const recordReply = z.object({
@@ -1870,6 +1871,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   response.json().then(
                     (value) => {
                       const reply = recordReply.safeParse(value);
+                      if (!reply.success) call.wireFailure = 'bad-envelope';
+                      else if (!reply.data.result.ok)
+                        call.wireFailure = reply.data.result.error?.code;
                       call.wireOk =
                         reply.success &&
                         reply.data.rpcId === request.rpcId &&
@@ -1891,6 +1895,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     },
                     () => {
                       call.wireOk = false;
+                      call.wireFailure =
+                        response.request().failure()?.errorText ??
+                        'body-unavailable';
                     },
                   ),
                 );
@@ -2218,6 +2225,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
+          await Promise.all(readReplies);
           phase = 'explicit-new';
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
