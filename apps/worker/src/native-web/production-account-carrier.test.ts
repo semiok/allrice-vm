@@ -85,6 +85,12 @@ describe('account browser directory', () => {
       { ...frame, clientId: '' },
       { ...frame, host: { home: '/work', extra: 'wrong scope' } },
       { ...frame, extra: 'wrong scope' },
+      JSON.parse(
+        '{"type":"ready","clientId":"client","host":{"home":"/work","__proto__":null}}',
+      ),
+      JSON.parse(
+        '{"type":"ready","clientId":"client","host":{"home":"/work"},"__proto__":null}',
+      ),
     ])
       expect(() =>
         projectAccountCatalog('$events', invalid, allowed),

@@ -1543,6 +1543,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          const generation = await page.waitForFunction(
+            () => window.__a6Observed?.generation() ?? null,
+          );
+          const initialGeneration = await generation.jsonValue();
           expect(eventReadyFrames).toHaveLength(1);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
@@ -1668,6 +1672,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(wire?.readyState).toBe(1);
           });
           await editor(roots[1]!).waitFor();
+          await page.waitForFunction((prior) => {
+            const current = window.__a6Observed?.generation();
+            return current != null && current !== prior;
+          }, initialGeneration);
           expect(sockets).toHaveLength(2);
           expect(eventReadyFrames).toHaveLength(2);
           for (const { native, projected } of eventReadyFrames)

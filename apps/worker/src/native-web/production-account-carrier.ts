@@ -48,11 +48,6 @@ const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
 const noArgs = z.strictObject({ args: z.strictObject({}) });
-const eventReady = z.strictObject({
-  type: z.literal('ready'),
-  clientId: z.string().refine(isRemoteEventClientId),
-  host: z.strictObject({ home: z.string() }),
-});
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -85,6 +80,29 @@ export function projectAccountCatalog(
   value: JsonValue | undefined,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
 ): JsonValue | undefined {
+  if (
+    endpoint === '$events' &&
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    value.type === 'ready'
+  ) {
+    const { clientId, host } = value;
+    // Match the rc.2 browser's generation handshake before normalizing JSON.
+    if (
+      Reflect.ownKeys(value).length !== 3 ||
+      !['type', 'clientId', 'host'].every((key) => Object.hasOwn(value, key)) ||
+      !isRemoteEventClientId(clientId) ||
+      !host ||
+      typeof host !== 'object' ||
+      Array.isArray(host) ||
+      Reflect.ownKeys(host).length !== 1 ||
+      !Object.hasOwn(host, 'home') ||
+      typeof host.home !== 'string'
+    )
+      throw denied();
+    return value;
+  }
   const allowedSessions = new Set(
     directory.roots.map((root) => root.nativeSessionId),
   );
@@ -195,7 +213,6 @@ export function projectAccountCatalog(
     throw denied();
   }
   if (endpoint === '$events') {
-    if (frame.type === 'ready') return eventReady.parse(frame);
     if (
       frame.type !== 'emit' ||
       typeof frame.event !== 'string' ||
@@ -750,10 +767,9 @@ export function createProductionAccountCarrier(
                           )
                             throw denied();
                           const current = await socket.current(active);
-                          let value: JsonValue | undefined = z
-                            .json()
-                            .parse(item.value);
+                          let value: JsonValue | undefined;
                           if (follow) {
+                            value = z.json().parse(item.value);
                             await invocation(
                               current,
                               endpoint,
@@ -771,7 +787,7 @@ export function createProductionAccountCarrier(
                           } else
                             value = projectAccountCatalog(
                               endpoint,
-                              value,
+                              item.value,
                               await directory(current, active),
                             );
                           active.throwIfAborted();
