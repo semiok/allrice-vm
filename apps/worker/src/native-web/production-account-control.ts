@@ -15,6 +15,7 @@ import {
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryAccountHostStop,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -95,6 +96,12 @@ import {
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
+class AccountGuestProviderRetired extends PersonVmError {
+  constructor() {
+    super('RUNTIME_NOT_READY');
+  }
+}
+
 const nativeId = z.string().min(1).max(256);
 const inboxFacts = z.strictObject({
   messageId: nativeId,
@@ -225,7 +232,10 @@ export function createProductionStageAAccountControl(input: {
       finished?: true;
     }
   >();
-  const previousOwners = new Map<string, Promise<void>>();
+  const previousOwners = new Map<
+    string,
+    Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>
+  >();
 
   const terminalRegistrationMs = 120_000;
   const terminalClockSkewMs = 30_000;
@@ -665,7 +675,8 @@ export function createProductionStageAAccountControl(input: {
         // An authenticated old Host can survive a Worker restart. Replace
         // only its exact managed job and let A3 observe the positive join.
         await job.cancelAndWait(active);
-        throw unavailable();
+        active.throwIfAborted();
+        throw new AccountGuestProviderRetired();
       }
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
@@ -1039,13 +1050,17 @@ export function createProductionStageAAccountControl(input: {
         });
         try {
           await opening;
+        } catch (error) {
+          if (!(error instanceof AccountGuestProviderRetired)) throw error;
+          active.throwIfAborted();
+          return { kind: 'job-joined', host, jobId, receiptId: jobId } as const;
         } finally {
           entry.opening = undefined;
         }
       })();
       previousOwners.set(host.personId, recover);
       try {
-        await recover;
+        return await recover;
       } finally {
         if (previousOwners.get(host.personId) === recover)
           previousOwners.delete(host.personId);

@@ -120,7 +120,7 @@ export interface StageAAccountControlPort {
       mount: string;
       job: PersonVmManagedJob;
     }>,
-  ): Promise<void>;
+  ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -498,7 +498,7 @@ export function createStageAAccountRuntime(input: {
       await input.restoreEgress?.(key, signal);
       const attach = input.native.attachAccountGuestJob?.bind(input.native);
       if (attach) {
-        await input.control.recoverRetained?.(
+        const retired = await input.control.recoverRetained?.(
           key,
           jobId,
           signal,
@@ -516,6 +516,17 @@ export function createStageAAccountRuntime(input: {
             return { scope: physicalScope(key, lifetime), mount, job };
           },
         );
+        if (retired) {
+          signal.throwIfAborted();
+          if (
+            !sameDEntryAccountHost(retired.host, key) ||
+            retired.jobId !== jobId ||
+            retired.receiptId !== jobId
+          )
+            return unavailable();
+          await input.control.retireAfterJobJoin?.(key, jobId, signal);
+          return { kind: 'stopped', proof: retired };
+        }
       }
       return (await exactControl(key, jobId, signal))
         ? { kind: 'ready', host: key, jobId }
