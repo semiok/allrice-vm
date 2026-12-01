@@ -1,13 +1,16 @@
 import type { RequestContext, RunEvent } from '@allrice/contracts';
+import { DataAccessError } from '@allrice/database';
 import { describe, expect, it, vi } from 'vitest';
 
 const {
   chatFlowRealtimeEnabled,
+  authenticate,
   getRequestContext,
   getRunForRead,
   listRunEvents,
 } = vi.hoisted(() => ({
   chatFlowRealtimeEnabled: vi.fn(),
+  authenticate: vi.fn(),
   getRequestContext: vi.fn(),
   getRunForRead: vi.fn(),
   listRunEvents: vi.fn(),
@@ -20,6 +23,7 @@ vi.mock(import('@allrice/database'), async (importOriginal) => ({
 }));
 
 vi.mock('../../../../../../lib/identity/session', () => ({
+  bindRequestContext: () => authenticate,
   getRequestContext,
 }));
 
@@ -84,7 +88,7 @@ const replayedEvent: RunEvent = {
 
 describe('GET /api/v1/runs/:id/events', () => {
   it('replays a terminal event after Last-Event-ID using the v3 SSE contract', async () => {
-    getRequestContext.mockResolvedValue(context);
+    authenticate.mockResolvedValue(context);
     chatFlowRealtimeEnabled.mockReturnValue(false);
     getRunForRead.mockResolvedValue({ status: 'succeeded' });
     listRunEvents.mockResolvedValueOnce([replayedEvent]).mockResolvedValue([]);
@@ -154,6 +158,7 @@ describe('GET /api/v1/runs/:id/events', () => {
     );
   });
   it('reads a 4.0 Run without a Job and returns its events on the same cursor', async () => {
+    authenticate.mockResolvedValue(context);
     getRequestContext.mockResolvedValue(context);
     chatFlowRealtimeEnabled.mockReturnValue(false);
     const run = {
@@ -205,4 +210,55 @@ describe('GET /api/v1/runs/:id/events', () => {
       ],
     });
   });
+
+  it.each(['login', 'workspace membership'] as const)(
+    'withholds pending events when the %s is revoked',
+    async (revoked) => {
+      authenticate.mockResolvedValue(context);
+      chatFlowRealtimeEnabled.mockReturnValue(false);
+      getRunForRead.mockResolvedValue({ status: 'running' });
+      let publish!: (events: RunEvent[]) => void;
+      const next = new Promise<RunEvent[]>((resolve) => {
+        publish = resolve;
+      });
+      listRunEvents
+        .mockResolvedValueOnce([replayedEvent])
+        .mockReturnValueOnce(next)
+        .mockResolvedValue([]);
+      const abort = new AbortController();
+      const response = await GET(
+        new Request(
+          `http://localhost/api/v1/runs/${ids.run}/events?workspaceId=${ids.workspace}`,
+          { signal: abort.signal },
+        ),
+        { params: Promise.resolve({ id: ids.run }) },
+      );
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      try {
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+          `id: ${ids.run}:1`,
+        );
+        const current = { ...context, memberships: [] };
+        authenticate.mockResolvedValue(revoked === 'login' ? null : current);
+        getRunForRead.mockImplementation(async (candidate) => {
+          if (candidate === current)
+            throw new DataAccessError('authorization_denied');
+          return { status: 'running' };
+        });
+        publish([{ ...replayedEvent, sequence: 2 }]);
+        if (revoked === 'login') {
+          expect(await reader.read()).toEqual({ done: true, value: undefined });
+        } else {
+          await expect(reader.read()).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        }
+      } finally {
+        abort.abort();
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    },
+  );
 });

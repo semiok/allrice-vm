@@ -224,6 +224,7 @@ export async function subscribeDEntryScopedChanges(
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
 ) {
+  signal.throwIfAborted();
   const [row] = await getDatabase()<
     { schema: string }[]
   >`select current_schema() schema`;

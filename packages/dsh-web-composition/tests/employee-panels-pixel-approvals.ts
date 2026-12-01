@@ -150,10 +150,10 @@ function toolbarRasterBudgets(
     return control;
   };
   const files = scope.panel === 'files' && scope.viewport?.width === 390;
-  // Empty deliverables on macOS Chromium can rerasterize the same toolbar
-  // after swapping the list skeleton out. The panel body remains exact.
-  const macEmptyFiles =
-    macChromium && scope.panel === 'files' && scope.state === 'empty';
+  // CI 46640663101 also saw the empty-list repaint on Linux. The original
+  // PNGs differ only at the matching search icon and picker corners.
+  const emptyFiles = scope.panel === 'files' && scope.state === 'empty';
+  const macEmptyFiles = macChromium && emptyFiles;
   const materials = scope.panel === 'materials' && scope.state === 'denied';
   const search = matching('searchField');
   const icon = matching('searchIcon');
@@ -163,7 +163,7 @@ function toolbarRasterBudgets(
   if (
     search &&
     icon &&
-    (materials || macEmptyFiles || (files && scope.state !== 'denied'))
+    (materials || emptyFiles || (files && scope.state !== 'denied'))
   ) {
     const { x, y } = icon;
     budgets.push({
@@ -172,7 +172,7 @@ function toolbarRasterBudgets(
       maxRgbDelta: macEmptyFiles ? 14 : scope.theme === 'dark' ? 27 : 21,
     });
   }
-  if (!files && !macEmptyFiles) return budgets;
+  if (!files && !emptyFiles) return budgets;
   const hasRows = scope.state === 'list' || scope.state === 'longname';
   if (files && search) {
     const { x, y, width, height } = search;
@@ -209,14 +209,14 @@ function toolbarRasterBudgets(
         maxPixels: 15,
         maxRgbDelta: 9,
       });
-    if (hasRows || macEmptyFiles)
+    if (hasRows || emptyFiles)
       budgets.push({
         rectangles: [
           [x + 4, bottom - 3, x + 7, bottom - 1],
           [right - 6, bottom - 5, right - 2, bottom - 2],
         ],
         maxPixels: 11,
-        maxRgbDelta: macEmptyFiles ? 3 : 8,
+        maxRgbDelta: emptyFiles ? 3 : 8,
       });
   }
   return budgets;

@@ -2716,12 +2716,12 @@ suite('MET-224 main-area brand media text workflow', () => {
     },
   );
 
-  it('a completed A addition cannot close B picker or clear its in-flight request after the catalog await', async () => {
+  it('switching employees cancels A catalog without closing B picker or changing its in-flight addition', async () => {
     const f = await fixture({ installed: new Set() }),
       { page } = f;
     let releaseA = () => {},
-      releaseB = () => {},
-      heldA = false;
+      releaseB = () => {};
+    let aCatalog: Request | undefined;
     const catalog = new Promise<void>((done) => {
       releaseA = done;
     });
@@ -2739,7 +2739,7 @@ suite('MET-224 main-area brand media text workflow', () => {
           path.includes(scope.instanceId) &&
           f.state.installed.has(scope.instanceId)
         ) {
-          heldA = true;
+          aCatalog = request;
           await catalog;
         }
         if (request.method() === 'POST' && path.includes(id(5))) {
@@ -2755,8 +2755,12 @@ suite('MET-224 main-area brand media text workflow', () => {
         .getByRole('checkbox', { name: '品牌自媒体', exact: true })
         .check();
       await page.getByRole('button', { name: '添加', exact: true }).click();
-      await expect.poll(() => heldA).toBe(true);
+      await expect.poll(() => aCatalog).toBeDefined();
       expect(f.state.installed.has(scope.instanceId)).toBe(true);
+      const canceledCatalog = page.waitForEvent(
+        'requestfailed',
+        (request) => request === aCatalog,
+      );
       await page.getByRole('button', { name: '另一个员工' }).click();
       await page.getByRole('button', { name: '添加插件', exact: true }).click();
       await page
@@ -2765,15 +2769,10 @@ suite('MET-224 main-area brand media text workflow', () => {
       await page.getByRole('button', { name: '添加', exact: true }).click();
       await expect.poll(() => !!bRequest).toBe(true);
       const pending = structuredClone(bRequest);
-      const aResponse = page.waitForResponse(
-        (response) =>
-          response.request().method() === 'GET' &&
-          new URL(response.url()).pathname.includes(scope.instanceId) &&
-          new URL(response.url()).pathname.endsWith('/modules'),
-      );
       releaseA();
-      await (await aResponse).finished();
-      await page.evaluate(() => new Promise(requestAnimationFrame));
+      expect((await canceledCatalog).failure()?.errorText).toBe(
+        'net::ERR_ABORTED',
+      );
       expect(
         await page
           .getByRole('region', { name: '选择插件', exact: true })

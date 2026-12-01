@@ -11,6 +11,7 @@ export async function openFollowAuthority(
   lease?: {
     refreshMs: number;
     expiresMs: number;
+    allowPendingRenewal?: true;
     lost(reason: unknown): void;
   },
 ) {
@@ -28,8 +29,15 @@ export async function openFollowAuthority(
     if (!caller.aborted) lease?.lost(error);
   }
   const expired = () => Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
+  function armExpiry(remaining: number) {
+    if (expiry) clearTimeout(expiry);
+    expiry = setTimeout(() => lose(expired()), remaining);
+    expiry.unref();
+  }
   function assertCurrent() {
     signal.throwIfAborted();
+    if (pending && lease?.allowPendingRenewal)
+      throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
     if (performance.now() >= validUntil) {
       lose(expired());
       signal.throwIfAborted();
@@ -45,22 +53,35 @@ export async function openFollowAuthority(
     if (timer) clearTimeout(timer);
     pending = Promise.resolve()
       .then(async () => {
+        signal.throwIfAborted();
+        const startedAt = performance.now();
+        if (startedAt >= validUntil) throw expired();
+        // Terminal bytes wait until all checks and commit markers agree.
+        // Changes during a check share this budget, including repeated reads.
+        const renewalDeadline = lease?.allowPendingRenewal
+          ? startedAt + lease.expiresMs
+          : undefined;
+        if (renewalDeadline !== undefined)
+          armExpiry(renewalDeadline - startedAt);
         do {
           dirty = false;
           signal.throwIfAborted();
           const observedAt = performance.now();
+          if (lease && validUntil === Infinity) {
+            validUntil = observedAt + lease.expiresMs;
+            if (renewalDeadline === undefined) armExpiry(lease.expiresMs);
+          }
           await verify(signal);
           await observation.observeThroughCommit(signal);
           signal.throwIfAborted();
           if (lease) {
             const deadline = observedAt + lease.expiresMs;
-            const remaining = deadline - performance.now();
-            if (remaining <= 0 || performance.now() >= validUntil)
+            const now = performance.now();
+            if (now >= deadline || now >= (renewalDeadline ?? validUntil))
               throw expired();
             validUntil = deadline;
-            if (expiry) clearTimeout(expiry);
-            expiry = setTimeout(() => lose(expired()), remaining);
-            expiry.unref();
+            if (renewalDeadline === undefined || !dirty)
+              armExpiry(deadline - now);
           }
         } while (dirty);
       })

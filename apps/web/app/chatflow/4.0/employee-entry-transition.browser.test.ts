@@ -38,7 +38,9 @@ suite('4.1 single-document workbench entry', () => {
               <EntryStatus status={status} settled={path === '/failed'} retry={() => { root.dataset.retried = 'true'; }} />
             </EmployeeEntryTransition>);
           } else {
-            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />;
+            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
+              organizationId="org" sessionId="login"
+              selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} />;
             root.innerHTML = renderToString(view);
             window.hydrateEntryFixture = () => { hydrateRoot(root, view); };
           }
@@ -113,6 +115,8 @@ suite('4.1 single-document workbench entry', () => {
                 },
               });
             }
+            if (path === '/api/v1/d-entry/account/prepare')
+              return route.fulfill({ json: { state: 'ready' } });
             if (path === '/chatflow/4.0/account') {
               requests++;
               return route.fulfill({

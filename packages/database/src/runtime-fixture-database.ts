@@ -12,7 +12,9 @@ export function assertRuntimeFixtureDatabase(url: URL) {
         url.pathname === '/allrice_b2') ||
       (url.port === '54329' &&
         url.username === 'allrice' &&
-        url.pathname === '/allrice')
+        (url.pathname === '/allrice' ||
+          (url.password === 'allrice' &&
+            /^\/allrice_ci_[1-4]$/.test(url.pathname))))
     )
   )
     throw Error('Dedicated local/CI fixture database required');

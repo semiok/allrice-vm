@@ -45,7 +45,8 @@ suite('4.1 account entry cache warmup', () => {
             createRoot(document.getElementById('root')).render(first
               ? <EmployeeAccountFirstConversation selection={selection}
                   organizationId="org" sessionId="login" startupAssets={startupAssets} />
-              : <EmployeeAccountOpening href="/chatflow/4.0/account" startupAssets={startupAssets} />);
+              : <EmployeeAccountOpening href="/chatflow/4.0/account" organizationId="org" sessionId="login"
+                  selection={{...selection, threadId: "00000000-0000-4000-8000-000000000003"}} startupAssets={startupAssets} />);
           `,
           resolveDir: fileURLToPath(new URL('.', import.meta.url)),
           loader: 'tsx',
@@ -77,6 +78,8 @@ suite('4.1 account entry cache warmup', () => {
         let acceptAssets = !rejectFirst;
         const failedCreate = deferred();
         const account = deferred();
+        let prepared = false;
+        let prepareReads = 0;
         const create = deferred();
         const commit = deferred();
         const starts: string[] = [];
@@ -116,6 +119,17 @@ suite('4.1 account entry cache warmup', () => {
             res.end(`<!doctype html><div id="root"></div>
               <script type="application/json" id="fixture">${JSON.stringify({ first, startupAssets, selection })}</script>
               <script type="module" src="/entry.js"></script>`);
+          } else if (pathname === '/api/v1/d-entry/account/prepare') {
+            ++prepareReads;
+            expect(req.headers['x-allrice-expected-session-id']).toBe('login');
+            if (mode === 'existing' && prepareReads === 1) {
+              res.writeHead(503).end();
+              return;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({ state: prepared ? 'ready' : 'preparing' }),
+            );
           } else if (pathname === '/api/v1/sessions') {
             starts.push('create');
             const chunks = [];
@@ -200,9 +214,11 @@ suite('4.1 account entry cache warmup', () => {
             }
           }
           phase = 'checking navigation and warm downloads';
-          await expect
-            .poll(() => starts)
-            .toEqual([first ? 'create' : 'document']);
+          if (first) await expect.poll(() => starts).toEqual(['create']);
+          else {
+            await expect.poll(() => prepareReads).toBeGreaterThan(0);
+            expect(starts).toEqual([]);
+          }
           await expect.poll(() => downloads.length).toBe(publicAssets.size);
           expect(new Set(downloads.map(({ path }) => path))).toEqual(
             new Set(publicAssets.keys()),
@@ -218,6 +234,7 @@ suite('4.1 account entry cache warmup', () => {
             );
           phase = 'checking the admitted document and cache reuse';
           create.resolve();
+          prepared = true;
           account.resolve();
           if (mode === 'partial') {
             await page.waitForURL('**/chatflow/4.0/account', {

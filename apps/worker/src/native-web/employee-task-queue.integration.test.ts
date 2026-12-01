@@ -249,14 +249,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       acceptance(task),
     );
     const scheduled = new Map<string, string>();
-    const worker = (lease = host, dispatch = sessionAuthority.dispatch) =>
+    const worker = (
+      lease = host,
+      dispatch = sessionAuthority.dispatch,
+      onUncertainDispatch?: Parameters<
+        typeof createEmployeeTaskDispatcher
+      >[0]['onUncertainDispatch'],
+    ) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db, fence),
+        queue,
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
+        onUncertainDispatch,
         recoveryAuthority: {
           async withCurrent(
             _host,
@@ -812,6 +819,60 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(rows.map((row) => row?.id)).toEqual([original.id, other.id]);
   }, 30_000);
 
+  it('reclaims an exact dispatch arm after its PG commit reply is lost before any native call', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker();
+    const arm = f.queue.arm.bind(f.queue);
+    vi.spyOn(f.queue, 'arm').mockImplementationOnce(async (...args) => {
+      expect(await arm(...args)).not.toBeNull();
+      throw Object.assign(Error('lost arm commit reply'), {
+        code: 'CONNECTION_CLOSED',
+      });
+    });
+
+    await expect(worker.dispatchOne(signal)).rejects.toMatchObject({
+      code: 'CONNECTION_CLOSED',
+    });
+    expect(await f.state(ticket.id)).toBe('dispatching');
+    expect(f.send).not.toHaveBeenCalled();
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${ticket.id}`;
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await f.state(ticket.id)).toBe('running');
+  }, 30_000);
+
+  it('keeps watching other eligible work after recording an unconfirmed dispatch', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.b);
+    const failure = Error('lost native prompt reply');
+    f.send.mockRejectedValueOnce(failure);
+    const report = vi.fn();
+    const worker = f.worker(undefined, undefined, report);
+
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: first.id }),
+      failure,
+    );
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    await worker.observeRunning(signal);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(await f.state(second.id)).toBe('running');
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+      first.id,
+      second.id,
+    ]);
+  }, 30_000);
+
   it('requeues a fenced prior reservation without replaying an ambiguous inbox write', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -833,7 +894,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const nextHost = await f.takeover(true);
     expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
     const next = f.worker(nextHost);
+    f.observe.mockRejectedValueOnce(Error('Guest read interrupted'));
     await expect(next.recoverOne(signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       current.finish(dispatched, {
@@ -1592,6 +1655,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const freeze = randomUUID();
     const writer = vi.spyOn(store, 'withWriter');
+    writer.mockRejectedValueOnce(
+      Object.assign(Error('temporary PostgreSQL disconnect'), {
+        code: 'CONNECTION_CLOSED',
+      }),
+    );
     await isolated.db`update person_virtual_machines set lease_owner=${freeze},
       lease_expires_at=clock_timestamp()+interval '30 seconds'
       where person_id=${f.initial.personId}`;
@@ -1626,6 +1694,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const attempts = await Promise.allSettled(
           writer.mock.results.map(({ value }) => value),
         );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
+        });
         expect(attempts).toContainEqual({
           status: 'rejected',
           reason: expect.objectContaining({
@@ -1699,6 +1771,77 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
+
+  it('joins a failed account observer before retirement without releasing either native attempt', async () => {
+    const f = await setup();
+    await openModelGate();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const accepted: DEntryTaskClaim[] = [];
+    for (const binding of [f.a, f.b]) {
+      await f.prompt(binding);
+      const reserved = (await f.queue.reserve(f.initial))!;
+      const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+      await f.queue.accepted(f.initial, armed, acceptance(armed));
+      accepted.push(armed);
+    }
+    const entered = deferred();
+    const joined = deferred();
+    const forbidden = async () => {
+      throw Error('unexpected native dispatch');
+    };
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store: f.hostStore,
+      authorizePrompt: forbidden,
+      businessProof: {
+        assertSource: forbidden,
+        assertBuiltinModule: forbidden,
+        assertScheduleAdmission: forbidden,
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: forbidden },
+        nativeInbox: {
+          send: forbidden,
+          resume: forbidden,
+          async observe(task) {
+            if (task.nativeSessionId === f.a.nativeSessionId)
+              return {
+                ...witness(task),
+                attemptId: randomUUID(),
+                kind: 'failed',
+                acceptance: acceptance(task),
+              };
+            entered.resolve();
+            await joined.promise;
+            return { kind: 'unknown' };
+          },
+        },
+      },
+    });
+    try {
+      await entered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(runtime.revoked.aborted).toBe(false);
+      joined.resolve();
+      await expect(runtime.done).rejects.toThrow(
+        'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      );
+      expect(runtime.revoked.reason).toMatchObject({
+        message: 'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      });
+      await expect(runtime.close()).resolves.toBeUndefined();
+      expect(await Promise.all(accepted.map(({ id }) => f.state(id)))).toEqual([
+        'running',
+        'running',
+      ]);
+    } finally {
+      joined.resolve();
+      await Promise.allSettled([runtime.close()]);
+    }
+  });
 
   it('locks the current employee model grant through the first upstream write', async () => {
     const f = await setup();

@@ -10,6 +10,8 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
+import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
@@ -238,6 +240,63 @@ export async function withDEntryAccountModelPoolDispatch(
     signal.throwIfAborted();
     if (!allowed) throw new DataAccessError('authorization_denied');
     await send(tx);
+  }
+  if (transaction) return locked(transaction);
+  return withDedicatedCallerTransaction(getDatabase(), locked, signal);
+}
+
+/** Pin first-write grants. A scheduled call brings its own execution fence
+ * in place of browser authority, and still pins its selected Codex grant. */
+export async function withDEntryAccountFirstModelDispatch(
+  context: RequestContext | undefined,
+  target: ModelThread & {
+    codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
+  },
+  signal: AbortSignal,
+  send: () => Promise<void>,
+  transaction?: Sql,
+) {
+  async function lockBrowser(tx: Sql, context: RequestContext) {
+    if (
+      !context.sessionId ||
+      context.actor.type !== 'user' ||
+      context.actor.id !== target.personId ||
+      context.organizationId !== target.organizationId ||
+      context.workspaceId !== target.workspaceId
+    )
+      throw deny();
+    // Allow normal last-seen writes to finish without holding the provider
+    // socket through a stalled identity transaction.
+    await tx`set local lock_timeout = '250ms'`;
+    if (!(await readContentPrincipal(context, tx, true))?.writable)
+      throw deny();
+    // Read the operative rows, so archive or unassignment either wins first
+    // or waits for the owned write. Refuse a contended gate without blocking.
+    const [thread] = await tx`
+      select t.id from allrice_chat_sessions t
+      join allrice_employee_assignments a on a.id=t.employee_assignment_id
+        and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id
+        and a.user_id=t.owner_id and a.active
+      join allrice_employee_instances i on i.id=t.employee_instance_id
+        and i.assignment_id=a.id and i.organization_id=t.organization_id
+        and i.workspace_id=t.workspace_id and i.owner_id=t.owner_id
+        and i.archived_at is null
+      where t.id=${target.threadId} and t.organization_id=${target.organizationId}
+        and t.workspace_id=${target.workspaceId} and t.owner_id=${target.personId}
+        and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
+        and t.visibility='private' and t.execution_generation='4.0'
+      for share of t,a,i nowait`;
+    if (!thread) throw deny();
+  }
+  async function locked(tx: Sql) {
+    if (context) await lockBrowser(tx, context);
+    if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
+    signal.throwIfAborted();
+    await send();
+  }
+  if (!context && !target.codex) {
+    signal.throwIfAborted();
+    return send();
   }
   if (transaction) return locked(transaction);
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);

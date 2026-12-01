@@ -10,33 +10,57 @@ import {
 } from './account-guest-control.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 
-it('joins a retained attachment-only Guest before replacing it for Team control', async () => {
-  let confirmStop!: () => void;
-  const stopped = new Promise<void>((resolve) => {
-    confirmStop = resolve;
-  });
-  const stop = vi.fn(() => stopped);
+it.each([
+  'account-attachment-a2-terminal-v2',
+  'account-attachment-a2-terminal-team-v2',
+])(
+  'joins a retained Guest with provider proof %s before replacement',
+  async (providers) => {
+    const active = new AbortController();
+    let confirmStop!: () => void;
+    const stopped = new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    });
+    const stop = vi.fn(() => stopped);
+    await expect(
+      requireAccountGuestProviders(
+        { providers: 'account-attachment-a2-terminal-team-v3' },
+        stop,
+        active.signal,
+      ),
+    ).resolves.toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    const settled = vi.fn();
+    const incompatible = requireAccountGuestProviders(
+      { providers },
+      stop,
+      active.signal,
+    ).catch(settled);
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+    confirmStop();
+    await incompatible;
+    expect(settled).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+    );
+  },
+);
+
+it('preserves cancellation after joining an incompatible retained Guest', async () => {
+  const active = new AbortController();
+  const reason = new Error('Authority lost after Guest join');
+  const stop = vi.fn(async () => active.abort(reason));
+
   await expect(
     requireAccountGuestProviders(
-      { providers: 'account-attachment-a2-terminal-team-v2' },
+      { providers: 'account-attachment-a2-terminal-v2' },
       stop,
+      active.signal,
     ),
-  ).resolves.toBeUndefined();
-  expect(stop).not.toHaveBeenCalled();
-
-  const settled = vi.fn();
-  const incompatible = requireAccountGuestProviders(
-    { providers: 'account-attachment-a2-terminal-v1' },
-    stop,
-  ).catch(settled);
-  await Promise.resolve();
+  ).rejects.toBe(reason);
   expect(stop).toHaveBeenCalledOnce();
-  expect(settled).not.toHaveBeenCalled();
-  confirmStop();
-  await incompatible;
-  expect(settled).toHaveBeenCalledWith(
-    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
-  );
 });
 
 const prompt = createUserMessage({

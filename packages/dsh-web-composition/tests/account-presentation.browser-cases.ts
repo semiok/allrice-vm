@@ -68,8 +68,7 @@ export async function renameAccountSessionFromConversation(
   page: Page,
   title: string,
 ) {
-  const mac = await page.evaluate(() => navigator.platform.includes('Mac'));
-  await page.keyboard.press((mac ? 'Meta' : 'Control') + '+Alt+G');
+  await page.keyboard.press('Control+Alt+G');
   const dialog = page.getByRole('dialog', { name: '重命名会话', exact: true });
   await dialog
     .getByRole('textbox', { name: '会话名称', exact: true })

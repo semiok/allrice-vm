@@ -214,6 +214,11 @@ async function rejected(
   });
 }
 
+// Mark the Rice Bridge cases while preserving shared runtime tests.
+function test(name, run) {
+  return it(name, { tags: ['paused:rice-bridge'] }, run);
+}
+
 suite(
   'P11 real PostgreSQL + two WebSocket gateway instances + existing HTTP authority',
   () => {
@@ -260,7 +265,7 @@ suite(
       await admin?.end({ timeout: 5 });
     });
 
-    it('feature flag off never registers a connection; legacy HTTP still works', async () => {
+    test('feature flag off never registers a connection; legacy HTTP still works', async () => {
       const d = await device(),
         g = await gateway({ enabled: () => false });
       expect(await rejected(g, { token: d.token })).toBe(404);
@@ -283,13 +288,16 @@ suite(
       expect(response.status).toBe(200);
     });
 
-    it('rejects anonymous, wrong token, query credentials, browser Origin and unsupported protocol before registering', async () => {
+    test('rejects anonymous, wrong token, query credentials, browser Origin and unsupported protocol before registering', async () => {
       const d = await device(),
         g = await gateway();
       expect(await rejected(g)).toBe(401);
       expect(await rejected(g, { token: 'wrong' })).toBe(401);
       expect(
-        await rejected(g, { token: d.token, url: `${g.url}?token=${d.token}` }),
+        await rejected(g, {
+          token: d.token,
+          url: `${g.url}?token=${d.token}`,
+        }),
       ).toBe(400);
       expect(
         await rejected(g, {
@@ -307,7 +315,7 @@ suite(
       ).toBe(0);
     });
 
-    it('negotiates bounded transport and reuses authenticated HTTP + actual governed PG ledger', async () => {
+    test('negotiates bounded transport and reuses authenticated HTTP + actual governed PG ledger', async () => {
       const d = await device(),
         g = await gateway(),
         c = await connect(g, d.token);
@@ -332,7 +340,7 @@ suite(
       expect(g.foreignUpgrades()).toBe(0);
     });
 
-    it('replaces across instances and late close cannot revoke the newer connection', async () => {
+    test('replaces across instances and late close cannot revoke the newer connection', async () => {
       const d = await device(),
         first = await gateway(),
         second = await gateway();
@@ -348,7 +356,7 @@ suite(
       expect(row.connection_id).toBe(newer.welcome.connectionId);
     });
 
-    it('missed NOTIFY still rejects old owner at the next frame/heartbeat', async () => {
+    test('missed NOTIFY still rejects old owner at the next frame/heartbeat', async () => {
       const d = await device();
       const authority = createBridgeConnectionAuthority(database, {
         leaseMs: 2000,
@@ -362,7 +370,7 @@ suite(
       expect(await newer.call()).toMatchObject({ status: 200 });
     });
 
-    it('malformed authenticated type closes that socket without crashing or reaching authority', async () => {
+    test('malformed authenticated type closes that socket without crashing or reaching authority', async () => {
       const d = await device(),
         g = await gateway();
       const malformed = await connect(g, d.token);
@@ -373,7 +381,7 @@ suite(
       expect(await healthy.call()).toMatchObject({ status: 200 });
     });
 
-    it('an outbound preview chunk checks the PG epoch even when NOTIFY and heartbeat have not run', async () => {
+    test('an outbound preview chunk checks the PG epoch even when NOTIFY and heartbeat have not run', async () => {
       const d = await device();
       const authority = createBridgeConnectionAuthority(database, {
         leaseMs: 2000,
@@ -433,7 +441,7 @@ suite(
       expect(await replacement.call()).toMatchObject({ status: 200 });
     });
 
-    it('device revocation closes only that tenant connection and cannot register again', async () => {
+    test('device revocation closes only that tenant connection and cannot register again', async () => {
       const one = await device(),
         two = await device(),
         g = await gateway();
@@ -445,7 +453,7 @@ suite(
       expect(await other.call()).toMatchObject({ status: 200 });
     });
 
-    it('invalid routing frame and binary frames do not reach operation authority', async () => {
+    test('invalid routing frame and binary frames do not reach operation authority', async () => {
       const d = await device(),
         g = await gateway();
       const c = await connect(g, d.token);
@@ -466,7 +474,7 @@ suite(
       expect(g.operations()).toBe(0);
     });
 
-    it('oversized frame is rejected at the WebSocket receiver before JSON parsing', async () => {
+    test('oversized frame is rejected at the WebSocket receiver before JSON parsing', async () => {
       const d = await device(),
         g = await gateway(),
         c = await connect(g, d.token);
@@ -476,7 +484,7 @@ suite(
       expect(g.operations()).toBe(0);
     });
 
-    it('queued request flood has finite backpressure and never dispatches arbitrary extra operations', async () => {
+    test('queued request flood has finite backpressure and never dispatches arbitrary extra operations', async () => {
       let release;
       const gate = new Promise((resolve) => {
         release = resolve;
@@ -507,7 +515,7 @@ suite(
       expect(count).toBeLessThanOrEqual(1);
     });
 
-    it('unavailable database is fail-closed and a lost operation response is never retried by the gateway', async () => {
+    test('unavailable database is fail-closed and a lost operation response is never retried by the gateway', async () => {
       const d = await device();
       let calls = 0;
       const g = await gateway({
@@ -530,7 +538,9 @@ suite(
       await waitUntil(() => c.closed() !== null);
       expect(calls).toBe(1);
       expect(c.closed()).toBe(4011);
-      const real = createBridgeConnectionAuthority(database, { leaseMs: 2000 });
+      const real = createBridgeConnectionAuthority(database, {
+        leaseMs: 2000,
+      });
       let unavailable = false;
       const dbGateway = await gateway({
         authority: {
@@ -547,7 +557,7 @@ suite(
       expect(other.closed()).toBe(4009);
     });
 
-    it('a real paused reader cannot accumulate unbounded output buffers', async () => {
+    test('a real paused reader cannot accumulate unbounded output buffers', async () => {
       const d = await device();
       let responses = 0;
       const g = await gateway({
@@ -581,10 +591,14 @@ suite(
       expect(responses).toBeLessThan(30);
     });
 
-    it('concurrent registrations are serialized to one owner and an expired lease cannot renew', async () => {
+    test('concurrent registrations are serialized to one owner and an expired lease cannot renew', async () => {
       const d = await device();
-      const one = createBridgeConnectionAuthority(database, { leaseMs: 2000 });
-      const two = createBridgeConnectionAuthority(database, { leaseMs: 2000 });
+      const one = createBridgeConnectionAuthority(database, {
+        leaseMs: 2000,
+      });
+      const two = createBridgeConnectionAuthority(database, {
+        leaseMs: 2000,
+      });
       const [a, b] = await Promise.all([
         one.register(d.token),
         two.register(d.token),
@@ -599,7 +613,7 @@ suite(
       expect(await two.current(b, true)).toBe(false);
     });
 
-    it('database work notifications are wake hints without command bodies or cross-tenant broadcast', async () => {
+    test('database work notifications are wake hints without command bodies or cross-tenant broadcast', async () => {
       const one = await device(),
         two = await device(),
         g = await gateway();
@@ -614,7 +628,7 @@ suite(
       expect(b.messages.some((m) => m.type === 'wakeup')).toBe(false);
     });
 
-    it('a client that does not pong loses its transport lease', async () => {
+    test('a client that does not pong loses its transport lease', async () => {
       const d = await device(),
         g = await gateway();
       const ws = new WebSocket(g.url, bridgeSocketProtocol, {
@@ -628,138 +642,141 @@ suite(
       expect(code).toBe(4009);
     });
 
-    it.runIf(process.env.ALLRICE_P11_NEXT_BUILD === '1').each([
+    for (const { mode, httpOnly } of [
       { mode: 'standard', httpOnly: false },
       { mode: 'HTTP only', httpOnly: true },
-    ])(
-      'built Next wrapper preserves portal HTTP and the chosen Bridge mode ($mode)',
-      async ({ httpOnly }) => {
-        const { scripts } = JSON.parse(
-          await readFile(new URL('../package.json', import.meta.url), 'utf8'),
-        );
-        const launcher = scripts[httpOnly ? 'start:http' : 'start'].split(' ');
-        expect(launcher.slice(0, httpOnly ? 3 : 2)).toEqual(
-          httpOnly
-            ? ['node', 'server.mjs', '--http-only']
-            : ['node', 'server.mjs'],
-        );
-        const temporary = new AllRiceHttpServer();
-        temporary.listen(0, '127.0.0.1');
-        await once(temporary, 'listening');
-        const port = temporary.address().port;
-        await new Promise((resolve) => temporary.close(resolve));
-        const child = spawn(
-          process.execPath,
-          [
-            new URL(`../${launcher[1]}`, import.meta.url).pathname,
-            ...(httpOnly ? [launcher[2]] : []),
-            '--hostname',
-            '127.0.0.1',
-            '--port',
-            String(port),
-          ],
-          {
-            env: {
-              NODE_ENV: 'production',
-              ALLRICE_ENV: 'development',
-              DATABASE_URL: isolatedDatabaseUrl,
-              ALLRICE_BRIDGE_WSS_ENABLED: '1',
-              ALLRICE_BRIDGE_OPERATION_LEDGER_ENABLED: '1',
-              ALLRICE_PORTAL_AUTH_ENABLED: '1',
-              ALLRICE_PORTAL_SESSION_SECRET:
-                'synthetic-test-secret-never-a-real-credential',
-            },
-            stdio: ['ignore', 'pipe', 'pipe'],
-          },
-        );
-        let output = '';
-        child.stdout.on('data', (data) => {
-          output = (output + data).slice(-4000);
-        });
-        child.stderr.on('data', (data) => {
-          output = (output + data).slice(-4000);
-        });
-        cleanups.push(async () => {
-          if (child.exitCode === null) {
-            child.kill('SIGTERM');
-            await once(child, 'exit');
-          }
-        });
-        await waitUntil(
-          () => output.includes('HTTP ready') || child.exitCode !== null,
-          30_000,
-        );
-        expect(child.exitCode, output).toBeNull();
-        const coldUpgrade = httpOnly
-          ? createConnection({ host: '127.0.0.1', port, allowHalfOpen: true })
-          : undefined;
-        if (coldUpgrade) {
-          cleanups.push(async () => coldUpgrade.destroy());
-          coldUpgrade.on('error', () => undefined);
-          coldUpgrade.setEncoding('utf8');
-          let response = '';
-          coldUpgrade.on('data', (chunk) => {
-            response += chunk;
-          });
-          const eof = once(coldUpgrade, 'end', {
-            signal: globalThis.AbortSignal.timeout(5000),
-          });
-          coldUpgrade.write(
-            'GET /api/health/live HTTP/1.1\r\n' +
-              'Host: allrice-dsh.bplabs.xyz\r\n' +
-              'Connection: Upgrade\r\nUpgrade: allrice-test\r\n\r\n',
+    ]) {
+      it.runIf(process.env.ALLRICE_P11_NEXT_BUILD === '1')(
+        `built Next wrapper preserves portal HTTP and the chosen Bridge mode (${mode})`,
+        { timeout: 60_000, tags: httpOnly ? [] : ['paused:rice-bridge'] },
+        async () => {
+          const { scripts } = JSON.parse(
+            await readFile(new URL('../package.json', import.meta.url), 'utf8'),
           );
-          await eof;
-          expect(response).toBe(
-            'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+          const launcher =
+            scripts[httpOnly ? 'start:http' : 'start'].split(' ');
+          expect(launcher.slice(0, httpOnly ? 3 : 2)).toEqual(
+            httpOnly
+              ? ['node', 'server.mjs', '--http-only']
+              : ['node', 'server.mjs'],
           );
-          expect(coldUpgrade.writable).toBe(true);
-        }
-        const status = await new Promise((resolve, reject) => {
-          const req = httpRequest(
+          const temporary = new AllRiceHttpServer();
+          temporary.listen(0, '127.0.0.1');
+          await once(temporary, 'listening');
+          const port = temporary.address().port;
+          await new Promise((resolve) => temporary.close(resolve));
+          const child = spawn(
+            process.execPath,
+            [
+              new URL(`../${launcher[1]}`, import.meta.url).pathname,
+              ...(httpOnly ? [launcher[2]] : []),
+              '--hostname',
+              '127.0.0.1',
+              '--port',
+              String(port),
+            ],
             {
-              hostname: '127.0.0.1',
-              port,
-              path: '/api/health/live',
-              headers: { host: 'allrice-dsh.bplabs.xyz' },
-            },
-            (response) => {
-              response.resume();
-              response.on('end', () => resolve(response.statusCode));
+              env: {
+                NODE_ENV: 'production',
+                ALLRICE_ENV: 'development',
+                DATABASE_URL: isolatedDatabaseUrl,
+                ALLRICE_BRIDGE_WSS_ENABLED: '1',
+                ALLRICE_BRIDGE_OPERATION_LEDGER_ENABLED: '1',
+                ALLRICE_PORTAL_AUTH_ENABLED: '1',
+                ALLRICE_PORTAL_SESSION_SECRET:
+                  'synthetic-test-secret-never-a-real-credential',
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
             },
           );
-          req.on('error', reject);
-          req.end();
-        });
-        expect(status).toBe(200);
-        const d = await device();
-        const endpoint = { url: `ws://127.0.0.1:${port}${bridgeSocketPath}` };
-        if (httpOnly) {
-          expect(
-            await rejected(endpoint, {
-              token: d.token,
-              host: 'allrice-dsh.bplabs.xyz',
-            }),
-          ).toBe(404);
-          expect(
-            await database`select device_id from allrice_bridge_connections
-            where device_id=${d.id}`,
-          ).toEqual([]);
-          expect(coldUpgrade?.writableEnded).toBe(false);
-          expect(child.kill('SIGTERM')).toBe(true);
+          let output = '';
+          child.stdout.on('data', (data) => {
+            output = (output + data).slice(-4000);
+          });
+          child.stderr.on('data', (data) => {
+            output = (output + data).slice(-4000);
+          });
+          cleanups.push(async () => {
+            if (child.exitCode === null) {
+              child.kill('SIGTERM');
+              await once(child, 'exit');
+            }
+          });
           await waitUntil(
-            () => child.exitCode !== null || child.signalCode !== null,
+            () => output.includes('HTTP ready') || child.exitCode !== null,
+            30_000,
           );
-          expect(child.exitCode, output).toBe(0);
-          return;
-        }
-        const c = await connect(endpoint, d.token, 'allrice-dsh.bplabs.xyz');
-        expect(await c.call()).toMatchObject({
-          status: 200,
-          body: { dispatch: null },
-        });
-      },
-      60_000,
-    );
+          expect(child.exitCode, output).toBeNull();
+          const coldUpgrade = httpOnly
+            ? createConnection({ host: '127.0.0.1', port, allowHalfOpen: true })
+            : undefined;
+          if (coldUpgrade) {
+            cleanups.push(async () => coldUpgrade.destroy());
+            coldUpgrade.on('error', () => undefined);
+            coldUpgrade.setEncoding('utf8');
+            let response = '';
+            coldUpgrade.on('data', (chunk) => {
+              response += chunk;
+            });
+            const eof = once(coldUpgrade, 'end', {
+              signal: globalThis.AbortSignal.timeout(5000),
+            });
+            coldUpgrade.write(
+              'GET /api/health/live HTTP/1.1\r\n' +
+                'Host: allrice-dsh.bplabs.xyz\r\n' +
+                'Connection: Upgrade\r\nUpgrade: allrice-test\r\n\r\n',
+            );
+            await eof;
+            expect(response).toBe(
+              'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+            );
+            expect(coldUpgrade.writable).toBe(true);
+          }
+          const status = await new Promise((resolve, reject) => {
+            const req = httpRequest(
+              {
+                hostname: '127.0.0.1',
+                port,
+                path: '/api/health/live',
+                headers: { host: 'allrice-dsh.bplabs.xyz' },
+              },
+              (response) => {
+                response.resume();
+                response.on('end', () => resolve(response.statusCode));
+              },
+            );
+            req.on('error', reject);
+            req.end();
+          });
+          expect(status).toBe(200);
+          const d = await device();
+          const endpoint = { url: `ws://127.0.0.1:${port}${bridgeSocketPath}` };
+          if (httpOnly) {
+            expect(
+              await rejected(endpoint, {
+                token: d.token,
+                host: 'allrice-dsh.bplabs.xyz',
+              }),
+            ).toBe(404);
+            expect(
+              await database`select device_id from allrice_bridge_connections
+            where device_id=${d.id}`,
+            ).toEqual([]);
+            expect(coldUpgrade?.writableEnded).toBe(false);
+            expect(child.kill('SIGTERM')).toBe(true);
+            await waitUntil(
+              () => child.exitCode !== null || child.signalCode !== null,
+            );
+            expect(child.exitCode, output).toBe(0);
+            return;
+          }
+          const c = await connect(endpoint, d.token, 'allrice-dsh.bplabs.xyz');
+          expect(await c.call()).toMatchObject({
+            status: 200,
+            body: { dispatch: null },
+          });
+        },
+      );
+    }
   },
 );

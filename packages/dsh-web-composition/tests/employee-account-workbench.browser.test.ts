@@ -945,6 +945,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             acceptDownloads: true,
             timezoneId: 'UTC',
           });
+          // rc.2 has a rename shortcut for Windows Web, but no Linux Web
+          // binding. Use the same supported platform on every test runner.
+          await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'platform', { value: 'Win32' });
+          });
           page.setDefaultTimeout(7000);
           await page.goto(host.authUrl);
           const proceed = page.getByRole('button', {
@@ -1359,11 +1364,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .items.map(({ sessionId }) => sessionId)
               .sort();
           const originalGuestSessions = await guestSessions();
+          const nativeRpcProbe = new AsyncLocalStorage<
+            DEntryPageNativeCall[]
+          >();
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
               signal: AbortSignal,
             ): Promise<DEntryPageNativeResult> => {
+              nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
               return {
                 kind: 'page',
@@ -2483,6 +2492,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          // The textarea is mounted before the native attach stream starts.
+          // Wait for the shell to send output before sending the first input.
+          await vi.waitFor(() => expect(terminalOutput).not.toBe(''), {
+            timeout: 5000,
+          });
           await terminal.focus();
           await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
           await page.keyboard.press('Enter');
@@ -2599,11 +2613,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               active,
             );
-          const catalogCalls = sendNativeRpc.mock.calls.length;
+          // Browser traffic shares the same owner. Only count guest calls
+          // originating from the direct negative probes below.
+          const rejectedNativeCalls: DEntryPageNativeCall[] = [];
+          const requestRejectedRpc = (endpoint: string, args: object) =>
+            nativeRpcProbe.run(rejectedNativeCalls, () =>
+              requestModel(endpoint, args),
+            );
           await expect(
-            requestModel('session/modelCatalog', { unexpected: true }),
+            requestRejectedRpc('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
-          const rejected = await requestModel('session/selectModel', {
+          const rejected = await requestRejectedRpc('session/selectModel', {
             request: {
               sessionId: roots[0]!.nativeSessionId,
               provider: 'openai-codex',
@@ -2613,27 +2633,42 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await rejected.json()).toMatchObject({
             result: { ok: false },
           });
-          const foreignModel = await requestModel('session/selectModel', {
-            request: {
-              sessionId: randomUUID(),
-              provider: 'openai-codex',
-              model: 'gpt-6.1-sol',
-            },
-          });
+          const liveCatalogCalls: DEntryPageNativeCall[] = [];
+          const [foreignModel, liveCatalog] = await Promise.all([
+            requestRejectedRpc('session/selectModel', {
+              request: {
+                sessionId: randomUUID(),
+                provider: 'openai-codex',
+                model: 'gpt-6.1-sol',
+              },
+            }),
+            nativeRpcProbe.run(liveCatalogCalls, () =>
+              requestModel('session/modelCatalog', {}),
+            ),
+          ]);
           expect(await foreignModel.json()).toMatchObject({
             result: { ok: false },
           });
+          expect(await liveCatalog.json()).toMatchObject({
+            result: { ok: true },
+          });
+          expect(
+            liveCatalogCalls.map(({ endpoint, args }) => ({ endpoint, args })),
+          ).toEqual([{ endpoint: 'session/modelCatalog', args: {} }]);
           const fallbackChoice = {
             model: 'gpt-6.1-sol',
             reasoningEffort: 'high',
           };
-          const fallbackSelection = await requestModel('session/selectModel', {
-            request: {
-              sessionId: roots[1]!.nativeSessionId,
-              provider: 'openai-codex',
-              ...fallbackChoice,
+          const fallbackSelection = await requestRejectedRpc(
+            'session/selectModel',
+            {
+              request: {
+                sessionId: roots[1]!.nativeSessionId,
+                provider: 'openai-codex',
+                ...fallbackChoice,
+              },
             },
-          });
+          );
           expect(await fallbackSelection.json()).toMatchObject({
             result: { ok: false },
           });
@@ -2647,9 +2682,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           expect(sendFallback).not.toHaveBeenCalled();
-          expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await expect(
-            requestModel('session/create', {
+            requestRejectedRpc('session/create', {
               request: {
                 sessionId: randomUUID(),
                 workspaceId: roots[0]!.nativeWorkspaceId,
@@ -2657,28 +2691,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
-            requestModel('session/create', {
+            requestRejectedRpc('session/create', {
               request: { workspaceId: roots[1]!.nativeWorkspaceId },
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
-            requestModel('settings/mutate', {
+            requestRejectedRpc('settings/mutate', {
               ns: 'agent-default-model',
               ops: [{ op: 'set', path: ['model'], value: 'fixture' }],
               expectedRevision: 0,
             }),
           ).rejects.toThrow();
           await expect(
-            requestModel('commands/list', { agentId: randomUUID() }),
+            requestRejectedRpc('commands/list', { agentId: randomUUID() }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
-            requestModel('schedule/list', {
+            requestRejectedRpc('schedule/list', {
               request: { sessionId: randomUUID() },
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
-            requestModel('schedule/list', { request: { sessionId: '' } }),
+            requestRejectedRpc('schedule/list', { request: { sessionId: '' } }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(rejectedNativeCalls).toEqual([]);
           phase = 'settings';
           await page.getByRole('button', { name: '设置', exact: true }).click();
           const settings = page.getByRole('dialog', {
@@ -3149,25 +3184,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             acquired: acquired.resolve,
             release: release.promise,
           };
-          const callsBeforeHeldTheme = sendNativeRpc.mock.calls.length;
-          const blocked = modelCarrier!.rpc(
-            { ...context, sessionId: appearanceLogin.id },
-            {
-              accountId: state.bootstrap.accountId,
-              endpoint: 'settings/mutate',
-              envelope: JSON.stringify({
-                type: 'client-request',
-                rpcId: randomUUID(),
-                method: 'settings/mutate',
-                payload: {
-                  args: {
-                    ns: 'ui-theme',
-                    ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+          const revokedThemeCalls: DEntryPageNativeCall[] = [];
+          const blocked = nativeRpcProbe.run(revokedThemeCalls, () =>
+            modelCarrier!.rpc(
+              { ...context, sessionId: appearanceLogin.id },
+              {
+                accountId: state.bootstrap.accountId,
+                endpoint: 'settings/mutate',
+                envelope: JSON.stringify({
+                  type: 'client-request',
+                  rpcId: randomUUID(),
+                  method: 'settings/mutate',
+                  payload: {
+                    args: {
+                      ns: 'ui-theme',
+                      ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+                    },
                   },
-                },
-              }),
-            },
-            active,
+                }),
+              },
+              active,
+            ),
           );
           try {
             await Promise.race([
@@ -3183,15 +3220,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await (await blocked).json()).toMatchObject({
             result: { ok: false },
           });
-          expect(
-            sendNativeRpc.mock.calls
-              .slice(callsBeforeHeldTheme)
-              .some(
-                ([call]) =>
-                  call.endpoint === 'settings/mutate' &&
-                  JSON.stringify(call.args).includes('"dark"'),
-              ),
-          ).toBe(false);
+          expect(revokedThemeCalls).toEqual([]);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
