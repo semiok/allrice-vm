@@ -471,3 +471,69 @@ it('holds the Goal close receipt until its aborted A2 namespace joins', async ()
     await f.ctx.fiber.dispose();
   }
 });
+
+it('escalates a natural family join and retains failed descendant teardown after detachment', async () => {
+  const joining = gate();
+  const joined = gate();
+  const f = await fixture();
+  const session = f.ctx.sessions.create(SessionId(randomUUID()), {
+    meta: {
+      cwd: f.session.header.cwd,
+      origin: 'subagent',
+      parentSession: f.agent.id,
+      delegationDepth: 1,
+    },
+  });
+  const child = {
+    id: session.id,
+    session,
+    status: 'running',
+    ctx: f.ctx,
+  } as Agent;
+  const detach = f.ctx.agents.enter(child, f.agent);
+  const drainDescendants = vi.fn(async (roots: Agent[]) => {
+    expect(roots).toEqual([f.agent]);
+    await detach();
+    throw Error('native child handle teardown unconfirmed');
+  });
+  f.ctx.provide('subagents', {
+    drainDescendants,
+    async waitForChildren() {
+      joining.open();
+      await joined.ready;
+      return true;
+    },
+  } as unknown as Context['subagents']);
+  try {
+    await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Keep an unjoined child fenced',
+        },
+      },
+      f.signal,
+    );
+    f.ctx.goals.disarm(f.agent);
+    const natural = f.guest.close({ scope: f.scope, disposition: 'natural' });
+    const unconfirmed = expect(natural).rejects.toThrow(
+      'native child handle teardown unconfirmed',
+    );
+    await joining.ready;
+    expect(f.guest.close({ scope: f.scope, disposition: 'revoke' })).toBe(
+      natural,
+    );
+    expect(drainDescendants).toHaveBeenCalledOnce();
+    joined.open();
+    await unconfirmed;
+    expect(f.ctx.agents.get(child.id)).toBeUndefined();
+    await expect(
+      f.guest.close({ scope: f.scope, disposition: 'revoke' }),
+    ).rejects.toThrow('native child handle teardown unconfirmed');
+    expect(drainDescendants).toHaveBeenCalledOnce();
+  } finally {
+    joined.open();
+    await f.ctx.fiber.dispose();
+  }
+});

@@ -253,7 +253,11 @@ type Activation = {
   ready: ReturnType<typeof deferred<boolean>>;
   candidates: Map<number, ClaimedRound>;
   effects: Set<Promise<void>>;
-  effectFailure?: unknown;
+  joinUnconfirmed?: true;
+  familyFenced?: true;
+  forceClose?: true;
+  forceApplied?: true;
+  childDrain?: Promise<void>;
   agent?: Agent;
   mutation?: DEntryGoalMutation;
   line?: string;
@@ -652,8 +656,8 @@ export function installAccountGoalGuest(
     state.effects.add(settlement.promise);
     void settlement.promise.then(
       () => state.effects.delete(settlement.promise),
-      (error: unknown) => {
-        state.effectFailure = error;
+      () => {
+        state.joinUnconfirmed = true;
         state.effects.delete(settlement.promise);
       },
     );
@@ -1009,6 +1013,36 @@ export function installAccountGoalGuest(
     return { agent, ref };
   }
 
+  function fenceFamily(state: Activation, force: boolean) {
+    if (force) state.forceClose = true;
+    if (!state.agent || state.mutationCursor === undefined) return;
+    const agent = ownAgent(state);
+    if (!state.familyFenced) {
+      driverGoals.delete(agent);
+      ctx.goals.disarm(agent);
+      for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn])
+        if (message.source.kind === 'goal') agent.inbox.remove(message.id);
+      state.familyFenced = true;
+    }
+    if (!state.forceClose || state.forceApplied) return;
+    state.forceApplied = true;
+    agent.cancel({ kind: 'user' }, { keepInbox: true });
+    const subagents = ctx.get('subagents');
+    if (
+      subagents &&
+      ctx.agents
+        .list()
+        .some((child) => child !== agent && family(child) === state)
+    ) {
+      state.childDrain = subagents.drainDescendants([agent]);
+      // rc.2 removes a resident child after failed handle disposal too.
+      // Keep the first unknown join even after the registry entry disappears.
+      void state.childDrain.catch(() => {
+        state.joinUnconfirmed = true;
+      });
+    }
+  }
+
   function close(args: CloseRequest) {
     const { scope, disposition, expected, line } = args;
     requireScope(scope);
@@ -1029,7 +1063,10 @@ export function installAccountGoalGuest(
       state = newActivation(scope);
     }
     if (state.joined) return state.joined;
-    if (state.closing) return state.closing;
+    if (state.closing) {
+      if (disposition === 'revoke') fenceFamily(state, true);
+      return state.closing;
+    }
     if (disposition === 'natural' && !state.stop.signal.aborted) {
       if (!state.agent || state.mutationCursor === undefined) return null;
       const agent = ownAgent(state);
@@ -1050,26 +1087,7 @@ export function installAccountGoalGuest(
     state.stop.abort(denied());
     state.ready.resolve(false);
     const retiring = state;
-    let children: Promise<void> | undefined;
-    if (retiring.agent && retiring.mutationCursor !== undefined) {
-      const agent = ownAgent(retiring);
-      driverGoals.delete(agent);
-      ctx.goals.disarm(agent);
-      for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn])
-        if (message.source.kind === 'goal') agent.inbox.remove(message.id);
-      if (disposition !== 'natural') {
-        agent.cancel({ kind: 'user' }, { keepInbox: true });
-        const subagents = ctx.get('subagents');
-        if (
-          subagents &&
-          ctx.agents
-            .list()
-            .some((child) => child !== agent && family(child) === retiring)
-        )
-          children = subagents.drainDescendants([agent]);
-        void children?.catch(() => {});
-      }
-    }
+    fenceFamily(retiring, disposition !== 'natural');
     retiring.closing = (async () => {
       if (pause) {
         const { agent, ref } = pause;
@@ -1089,15 +1107,18 @@ export function installAccountGoalGuest(
         else withPermit(permit, () => ctx.goals.pause(agent, ref));
       }
       await retiring.start?.catch(() => {});
+      fenceFamily(retiring, false);
       let receipts: DEntryGoalRoundReceipt[] = [];
       if (retiring.mutationCursor !== undefined) {
         const agent = ownAgent(retiring);
-        await Promise.all([agent.whenIdle(), children]);
+        await Promise.all([agent.whenIdle(), retiring.childDrain]);
         const subagents = ctx.get('subagents');
         await subagents?.waitForChildren(agent);
+        const childDrain = retiring.childDrain;
+        await childDrain;
         await Promise.all([...retiring.effects]);
         if (
-          retiring.effectFailure ||
+          retiring.joinUnconfirmed ||
           ownAgent(retiring) !== agent ||
           agent.status !== 'idle' ||
           ctx.goals.get(agent)?.activation !== 'disarmed' ||
@@ -1117,7 +1138,12 @@ export function installAccountGoalGuest(
           retiring.mutationCursor,
           input.lifetime,
         );
-        if (ownAgent(retiring) !== agent || agent.status !== 'idle')
+        if (
+          ownAgent(retiring) !== agent ||
+          agent.status !== 'idle' ||
+          retiring.childDrain !== childDrain ||
+          retiring.joinUnconfirmed
+        )
           throw denied();
         const rounds = roundsInJournal(retiring, events);
         if (rounds.some((round) => !round.ended)) throw denied();

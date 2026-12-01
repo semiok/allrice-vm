@@ -95,13 +95,17 @@ export function createAccountGoalRuntime({
     const prior = closes.get(scope.executionId);
     if (prior) {
       if (disposition === 'natural') return prior.result;
-      const result = await prior.result.catch(() => undefined);
-      if (
-        result !== undefined &&
-        prior.disposition === disposition &&
-        prior.line === line
-      )
-        return result;
+      // Revocation must fence the execution and reach the same Guest even
+      // when a natural join has already started and is waiting on children.
+      if (disposition !== 'revoke' || prior.disposition !== 'natural') {
+        const result = await prior.result.catch(() => undefined);
+        if (
+          result !== undefined &&
+          prior.disposition === disposition &&
+          prior.line === line
+        )
+          return result;
+      }
     }
     signal.throwIfAborted();
     const closing = (async () => {
