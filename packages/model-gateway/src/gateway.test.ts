@@ -1371,6 +1371,7 @@ it.each([
                 method: 'POST',
                 signal,
               });
+              yield nativeFailure('fixture');
             },
           };
         },
