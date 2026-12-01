@@ -43,7 +43,7 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
-  accountThemeUpdateArgs,
+  accountThemeMutationArgs,
   renameAccountSession,
 } from './account-presentation-rpc.js';
 
@@ -540,7 +540,7 @@ export function createProductionAccountCarrier(
               });
             }
             const renaming = method === 'session/rename';
-            const changingTheme = method === 'settings/update';
+            const changingTheme = method === 'settings/mutate';
             if (
               !renaming &&
               !changingTheme &&
@@ -556,7 +556,7 @@ export function createProductionAccountCarrier(
             const parsed =
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args;
             const args = changingTheme
-              ? accountThemeUpdateArgs.parse(parsed)
+              ? accountThemeMutationArgs.parse(parsed)
               : jsonObject.parse(parsed);
             const facts = checked
               ? (await authorize(context, checked.nativeSessionId, signal))

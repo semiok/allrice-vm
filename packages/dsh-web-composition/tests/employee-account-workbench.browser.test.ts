@@ -1324,7 +1324,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const presentationEndpoints = new Set([
-            'settings/update',
+            'settings/mutate',
             'session/rename',
           ]);
           const accountDocument: DEntryAccountDocument = {

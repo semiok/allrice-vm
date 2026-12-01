@@ -13,9 +13,15 @@ import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/typ
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 
-export const accountThemeUpdateArgs = z.strictObject({
+export const accountThemeMutationArgs = z.strictObject({
   ns: z.literal('ui-theme'),
-  patch: z.strictObject({ preference: AppearanceSchema }),
+  ops: z.tuple([
+    z.strictObject({
+      op: z.literal('set'),
+      path: z.tuple([z.literal('preference')]),
+      value: AppearanceSchema,
+    }),
+  ]),
   expectedRevision: z.number().int().nonnegative().optional(),
 });
 

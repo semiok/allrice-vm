@@ -9,7 +9,7 @@ import * as database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
-  accountThemeUpdateArgs,
+  accountThemeMutationArgs,
   renameAccountSession,
 } from './account-presentation-rpc.js';
 
@@ -18,18 +18,22 @@ vi.mock('@allrice/database', async (original) => ({
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
-it('permits only a native appearance preference patch', () => {
-  for (const preference of ['light', 'dark', 'system']) {
-    const args = { ns: 'ui-theme', patch: { preference }, expectedRevision: 2 };
-    expect(accountThemeUpdateArgs.parse(args)).toEqual(args);
+it('permits only one native appearance preference change', () => {
+  const set = { op: 'set', path: ['preference'], value: 'light' };
+  const args = { ns: 'ui-theme', ops: [set], expectedRevision: 2 };
+  for (const value of ['light', 'dark', 'system']) {
+    const change = { ...args, ops: [{ ...set, value }] };
+    expect(accountThemeMutationArgs.parse(change)).toEqual(change);
   }
-  for (const args of [
-    { ns: 'provider', patch: { preference: 'light' } },
-    { ns: 'ui-theme', patch: { preference: 'light', fontSize: 24 } },
-    { ns: 'ui-theme', patch: { preference: 'custom' } },
-    { ns: 'ui-theme', patch: { preference: 'light' }, owner: 'another' },
+  for (const change of [
+    { ...args, ns: 'provider' },
+    { ...args, ops: [set, { ...set, path: ['fontSize'], value: 24 }] },
+    { ...args, ops: [{ ...set, path: ['preference', 'child'] }] },
+    { ...args, ops: [{ ...set, value: 'custom' }] },
+    { ...args, ops: [{ op: 'unset', path: ['preference'] }] },
+    { ...args, owner: 'another' },
   ]) {
-    expect(accountThemeUpdateArgs.safeParse(args).success).toBe(false);
+    expect(accountThemeMutationArgs.safeParse(change).success).toBe(false);
   }
 });
 

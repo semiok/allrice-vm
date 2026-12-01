@@ -40,7 +40,7 @@ export async function chooseAccountLightAppearance(page: Page) {
   });
   await expect.poll(() => system.getAttribute('aria-pressed')).toBe('true');
   const light = settings.getByRole('button', { name: '浅色', exact: true });
-  await accountReply(page, 'settings/update', () => light.click());
+  await accountReply(page, 'settings/mutate', () => light.click());
   await expect.poll(() => light.getAttribute('aria-pressed')).toBe('true');
   await expectAccountSurfaceLight(page);
   await page.keyboard.press('Escape');
