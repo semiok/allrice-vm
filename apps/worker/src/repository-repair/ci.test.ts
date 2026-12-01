@@ -197,7 +197,7 @@ describe('original CI identity and complete build receipts', () => {
     for (const [job, gate] of [
       ['tenant-workbench-shards', 'tenant-workbench-browser'],
       ['developer-bootstrap-shards', 'developer-bootstrap'],
-    ]) {
+    ] as const) {
       expect(jobs[job].name).toBe(gate + ' / ${{ matrix.shard }}');
       for (const shard of jobs[job].strategy.matrix.shard)
         declared.push(gate + ' / ' + shard);
@@ -225,7 +225,7 @@ describe('original CI identity and complete build receipts', () => {
         ...shards.filter(({ conclusion }) => conclusion !== 'missing'),
       ]);
       const outcome = await f.inspect();
-      expect(outcome.observation.state).toBe(expected);
+      expect(outcome.observation).toMatchObject({ state: expected });
       expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
     },
   );

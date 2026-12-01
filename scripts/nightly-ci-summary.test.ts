@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { integrationShards, shardArtifact } from './ci-shard-evidence.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
 const sha = 'a'.repeat(40);
@@ -36,7 +37,7 @@ function fixture() {
     conclusion: 'success',
   };
   const jobs = gates.map((gate, i) => ({
-    name: gate,
+    name: String(gate),
     id: i,
     run_id: 42,
     run_attempt: 1,
@@ -118,6 +119,55 @@ it('reports success only for the original four successful jobs and complete exac
     headSha: sha,
     failedTests: [],
     firstFailureUrl: null,
+  });
+});
+
+it('requires separately archived evidence from every exact-head shard', () => {
+  const data = fixture();
+  for (const [gate, shards] of Object.entries(integrationShards)) {
+    const collection = data.originals.find(
+      (original) => original.name === `integration-collection-${gate}-1`,
+    )!;
+    const files = Object.entries(collection.files);
+    for (const shard of shards) {
+      data.jobs.push({
+        ...data.jobs[0]!,
+        id: 100 + data.jobs.length,
+        name: gate + ' / ' + shard,
+      });
+      if (shard === 'layout') continue;
+      Object.assign(
+        collection.files,
+        Object.fromEntries(
+          files.map(([path, value]) => [
+            shardArtifact(gate, shard, 1) + '/' + path,
+            value,
+          ]),
+        ),
+      );
+    }
+    if (gate === 'tenant-workbench-browser') {
+      expect(summarize(data)).toMatchObject({
+        status: 'failure',
+        evidenceComplete: false,
+        evidenceProblems: expect.arrayContaining([
+          'ci-shard-tenant-workbench-browser-layout-1: original test batches missing',
+        ]),
+      });
+      Object.assign(
+        collection.files,
+        Object.fromEntries(
+          files.map(([path, value]) => [
+            shardArtifact(gate, 'layout', 1) + '/' + path,
+            value,
+          ]),
+        ),
+      );
+    }
+  }
+  expect(summarize(data)).toMatchObject({
+    status: 'success',
+    evidenceComplete: true,
   });
 });
 
@@ -518,6 +568,9 @@ it('schedules the four gates with all integration shards and preserves push/PR b
     expect(shards['runs-on']).toBe('ubuntu-latest');
     expect(shards.strategy['fail-fast']).toBe(false);
     expect(shards.strategy.matrix.shard).toHaveLength(4);
+    expect(shards.strategy.matrix.shard).toEqual(
+      integrationShards[gate as keyof typeof integrationShards],
+    );
     expect(workflow.jobs[gate].needs).toContain(shardJob);
     expect(
       workflow.jobs[gate].steps.map((step: { name?: string }) => step.name),

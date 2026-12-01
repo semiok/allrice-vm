@@ -5,12 +5,10 @@ const rootDocs = new Set(['README.md', 'CONTRIBUTING.md']);
 const maintenanceScripts = new Set(
   [
     'm1-dog',
-    'monitor',
     'wake-when',
     'wake-when.threads',
     'wake_runtime.py',
     'test_m1_dog.py',
-    'test_monitor.py',
     'test_wake_when.py',
   ].map((path) => 'scripts/m1/' + path),
 );

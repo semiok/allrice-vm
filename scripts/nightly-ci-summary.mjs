@@ -8,6 +8,10 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  integrationShards,
+  missingShardCollections,
+} from './ci-shard-evidence.mjs';
 
 export const gates = [
   'validate',
@@ -19,7 +23,7 @@ const nightlyRepository = 'semiok/allrice-vm';
 const nightlyRepositoryId = 1469490636;
 const collectionGates = gates.filter((gate) => gate !== 'compose-smoke');
 const gateForShard = (name) =>
-  collectionGates.find((gate) => name.startsWith(gate + ' / '));
+  Object.keys(integrationShards).find((gate) => name.startsWith(gate + ' / '));
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
 const checksum = (bytes) =>
@@ -100,6 +104,9 @@ export function summarize({
     );
   const failedTests = [];
   const failedSteps = [];
+  const shardedRun = jobs.some(
+    (job) => job.name === 'pr-scope' || gateForShard(job.name),
+  );
   const results = gates.map((gate) => {
     const matches = jobs.filter(
       (job) => job.name === gate && job.run_attempt === 1,
@@ -165,6 +172,22 @@ export function summarize({
       const collection = originals.find(
         (item) => item.name === `integration-collection-${gate}-1`,
       );
+      if (shardedRun && integrationShards[gate]) {
+        for (const shard of integrationShards[gate]) {
+          const name = gate + ' / ' + shard;
+          const matches = gateJobs.filter((item) => item.name === name);
+          if (matches.length !== 1 || matches[0].conclusion !== 'success')
+            problems.push(
+              `${name}: missing or unsuccessful original shard job`,
+            );
+        }
+        for (const name of missingShardCollections(
+          gate,
+          1,
+          Object.keys(collection?.files ?? {}),
+        ))
+          problems.push(`${name}: original test batches missing`);
+      }
       const batches = Object.keys(collection?.files ?? {}).filter((path) =>
         path.endsWith('/batch.json'),
       );

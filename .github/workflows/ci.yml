@@ -304,7 +304,9 @@ jobs:
       - name: Require successful integration shards
         env:
           RESULT: ${{ needs.tenant-workbench-shards.result }}
-        run: test "$RESULT" = success
+        run: |
+          test "$RESULT" = success
+          node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
@@ -528,10 +530,6 @@ jobs:
       - run: pnpm doctor:ci
         if: matrix.shard == 'setup'
       - run: pnpm db:setup
-        if: matrix.shard == 'setup'
-      - name: Start disposable PostgreSQL
-        if: matrix.shard != 'setup'
-        run: pnpm db:dev:up
       - name: Check DSH convergence after all migrations (MET-210 #4)
         if: matrix.shard == 'setup'
         env:
@@ -777,7 +775,9 @@ jobs:
       - name: Require successful integration shards
         env:
           RESULT: ${{ needs.developer-bootstrap-shards.result }}
-        run: test "$RESULT" = success
+        run: |
+          test "$RESULT" = success
+          node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4

@@ -10,6 +10,8 @@ it('identifies Markdown and standalone monitor changes without treating CI or ru
     'AGENTS.md',
     '.github/workflows/ci.yml',
     'scripts/m1/deploy-dev',
+    'scripts/m1/monitor',
+    'scripts/m1/test_monitor.py',
     'scripts/ci-integration-tests.mjs',
     'examples/workflow-skills/brand-content/SKILL.md',
     'docs/application.ts',
