@@ -8,6 +8,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
+  listChatSessions,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
@@ -1834,8 +1835,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ({ id }) => id === b.threadId,
       ),
     ).toBe(false);
+    const ordinaryDirectory = () => listChatSessions(f.context, b.workspaceId);
+    expect(
+      (await ordinaryDirectory()).sessions.some(({ id }) => id === b.threadId),
+    ).toBe(false);
     const target = await queue.enqueueDelegation(f.initial, b, submit, signal);
     expect(target.state).toBe('queued');
+    expect(
+      (await ordinaryDirectory()).sessions.some(({ id }) => id === b.threadId),
+    ).toBe(true);
     expect(
       (await directory()).workspace.sessions.some(
         ({ id }) => id === b.threadId,

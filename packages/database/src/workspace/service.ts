@@ -856,8 +856,7 @@ async function readChatSessionPage(
               where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id
                 and origin.organization_id=s.organization_id and origin.workspace_id=s.workspace_id
                 and origin.person_id=s.owner_id and origin.employee_instance_id=s.employee_instance_id
-                and origin.parent_native_session_id is null)
-              and ${accountDelegationPublished(sql)}`
+                and origin.parent_native_session_id is null)`
           : sql`and s.d_entry_native_root->>'nativeSessionId' is not null`
       }
       ${dEntry.threadId ? sql`and s.id=${dEntry.threadId}` : sql``}
@@ -886,6 +885,7 @@ async function readChatSessionPage(
         (select v.name from allrice_employee_versions v where v.id=s.employee_version_id)) as employee_name from allrice_chat_sessions s
     where organization_id = ${context.organizationId}
       and workspace_id = ${workspaceId}
+      and (s.execution_generation <> '4.0' or ${accountDelegationPublished(sql)})
       and (${employeeAssignmentId}::uuid is null or employee_assignment_id = ${employeeAssignmentId}::uuid)
       and (${employeeInstanceId}::uuid is null or coalesce(employee_instance_id,employee_assignment_id)=${employeeInstanceId}::uuid)
       and (${options.includeArchived ?? false} or ${options.archivedOnly ?? false} or archived_at is null)
