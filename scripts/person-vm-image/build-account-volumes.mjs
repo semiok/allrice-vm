@@ -19,6 +19,8 @@ import {
   accountVolumeManifest,
   accountVolumeManifestName,
   checkAccountArtifactRoot,
+  maximumAccountWorkVolumeMiB,
+  minimumAccountWorkVolumeMiB,
 } from './prepare-account-launch.mjs';
 
 const MiB = 1024 ** 2;
@@ -40,11 +42,11 @@ export async function buildAccountVolumes(output, workMiB) {
     process.platform !== 'linux' ||
     process.arch !== 'arm64' ||
     !Number.isSafeInteger(workMiB) ||
-    workMiB < 512 ||
-    workMiB > 4096
+    workMiB < minimumAccountWorkVolumeMiB ||
+    workMiB > maximumAccountWorkVolumeMiB
   )
     throw Error(
-      'Account volume artifacts require Linux/arm64 and 512–4096 MiB',
+      `Account volume artifacts require Linux/arm64 and ${minimumAccountWorkVolumeMiB}–${maximumAccountWorkVolumeMiB} MiB`,
     );
   const root = resolve(output);
   checkAccountArtifactRoot(root);
