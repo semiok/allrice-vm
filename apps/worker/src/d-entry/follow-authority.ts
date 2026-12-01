@@ -74,7 +74,15 @@ export async function openFollowAuthority(
         else {
           timer = setTimeout(
             scheduleCheck,
-            lease?.refreshMs ?? continuityIntervalMs,
+            lease
+              ? Math.max(
+                  0,
+                  validUntil -
+                    lease.expiresMs +
+                    lease.refreshMs -
+                    performance.now(),
+                )
+              : continuityIntervalMs,
           );
           timer.unref();
         }

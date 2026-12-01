@@ -136,3 +136,27 @@ it('retires immediately with the original document', async () => {
   expect(next.close).toHaveBeenCalledOnce();
   expect(next.lost).not.toHaveBeenCalled();
 });
+
+it('schedules a successful but slow renewal relative to the last check start', async () => {
+  const f = fixture();
+  f.verify.mockImplementation(
+    (signal) =>
+      new Promise<void>((resolve, reject) => {
+        setTimeout(
+          () => (signal.aborted ? reject(signal.reason) : resolve()),
+          175,
+        );
+      }),
+  );
+  const opening = f.open();
+  await vi.advanceTimersByTimeAsync(175);
+  const watch = await opening;
+  try {
+    await vi.advanceTimersByTimeAsync(650);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    watch.assertCurrent();
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    await watch.close();
+  }
+});

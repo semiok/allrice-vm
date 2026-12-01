@@ -650,7 +650,9 @@ export function createProductionAccountCarrier(
                       context.sessionId,
                       child,
                       async (signal) => {
-                        const current = await socket.current(signal);
+                        const current = await socket.current(signal, {
+                          observe: true,
+                        });
                         const currentResource = (
                           await invocation(
                             current,

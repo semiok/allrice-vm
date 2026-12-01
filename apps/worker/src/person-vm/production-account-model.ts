@@ -416,6 +416,7 @@ export function createProductionAccountModel(
     return {
       identity,
       context,
+      loginSessionId: task.loginSessionId ?? undefined,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? scheduled!.messageId,

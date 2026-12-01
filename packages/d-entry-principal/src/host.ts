@@ -224,6 +224,7 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
+const accountFollowCatalogIntervalMs = 650;
 
 function followAddress(args: unknown) {
   try {
@@ -585,29 +586,34 @@ class Scope implements Projection {
       this.abort.signal.aborted
     )
       return;
-    this.followTimer = setTimeout(() => {
-      this.followTimer = undefined;
-      const signal = this.abort.signal;
-      const generation = this.refreshGeneration;
-      this.followRead = this.track(
-        this.readInOrder(signal, async () => {
-          const { items } = await this.ctx.sessionController.list({}, signal);
-          signal.throwIfAborted();
-          if (generation === this.refreshGeneration)
-            this.verifyFollows(
-              new Map(items.map((row) => [row.sessionId, row])),
-            );
-        })
-          .catch(() => {
+    this.followTimer = setTimeout(
+      () => {
+        this.followTimer = undefined;
+        const signal = this.abort.signal;
+        const generation = this.refreshGeneration;
+        this.followRead = this.track(
+          this.readInOrder(signal, async () => {
+            const { items } = await this.ctx.sessionController.list({}, signal);
+            signal.throwIfAborted();
             if (generation === this.refreshGeneration)
-              this.verifyFollows(new Map());
+              this.verifyFollows(
+                new Map(items.map((row) => [row.sessionId, row])),
+              );
           })
-          .finally(() => {
-            this.followRead = undefined;
-            this.scheduleFollowRead();
-          }),
-      );
-    }, followCatalogIntervalMs);
+            .catch(() => {
+              if (generation === this.refreshGeneration)
+                this.verifyFollows(new Map());
+            })
+            .finally(() => {
+              this.followRead = undefined;
+              this.scheduleFollowRead();
+            }),
+        );
+      },
+      this.ctx.get('allriceAccountWorkspaceScope')
+        ? accountFollowCatalogIntervalMs
+        : followCatalogIntervalMs,
+    );
     this.followTimer.unref();
   }
   pendingFollowRead() {

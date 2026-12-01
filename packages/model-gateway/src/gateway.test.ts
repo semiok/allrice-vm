@@ -1211,3 +1211,55 @@ describe.sequential(
     });
   },
 );
+
+it('joins account observation before releasing gateway admission and reporting the VM drain', async () => {
+  const entered = deferred();
+  const released = deferred();
+  const close = vi.fn(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const f = await gatewayFixture({
+    provider: {
+      classify: () => ({ kind: 'model', protocol: 'openai-responses' }),
+      async *stream() {
+        yield nativeFailure('fixture');
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const response = f.collect();
+  try {
+    await entered.promise;
+    expect(f.admission.records.size).toBe(1);
+    expect(f.admission.finished).toHaveLength(0);
+    const drained = vi.fn();
+    const revocation = f.gateway.revoke(f.binding.vm).then(drained);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(drained).not.toHaveBeenCalled();
+    released.resolve();
+    await revocation;
+    await response;
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.admission.records.size).toBe(0);
+    expect(f.admission.finished).toHaveLength(1);
+  } finally {
+    released.resolve();
+    await response;
+  }
+});

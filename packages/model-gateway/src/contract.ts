@@ -77,6 +77,14 @@ export interface ModelGatewayAuthority {
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */
   deliverySignal?(binding: ModelCallBinding): AbortSignal;
+  /** A request-owned observation must join before the gateway releases its
+   * admission. The scope's close stops observation without revoking success. */
+  openDelivery?(binding: ModelCallBinding):
+    | {
+        readonly signal: AbortSignal;
+        close(): Promise<void>;
+      }
+    | undefined;
   assertDeliveryObserved?(
     binding: ModelCallBinding,
     signal: AbortSignal,

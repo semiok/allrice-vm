@@ -97,7 +97,10 @@ export interface DEntryAccountDocument {
    * dial to a Guest listener does not implement this contract. */
   mux(input: {
     signal: AbortSignal;
-    current(signal: AbortSignal): Promise<RequestContext>;
+    current(
+      signal: AbortSignal,
+      options?: { observe: true },
+    ): Promise<RequestContext>;
     incoming: AsyncIterable<Frame>;
     send(frame: string, assertObserved?: () => void): Promise<void>;
     publish(directory: DEntryAccountDirectory): Promise<void>;
@@ -204,12 +207,18 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     workspace: string | undefined,
     signal: AbortSignal,
+    options?: { observe: true },
   ) {
     signal.throwIfAborted();
-    const authenticated = await dependencies.authenticate(token, {
-      organizationId: org,
-      ...(workspace && { workspaceId: workspace }),
-    });
+    const authenticated = await dependencies.authenticate(
+      token,
+      {
+        organizationId: org,
+        ...(workspace && { workspaceId: workspace }),
+      },
+      undefined,
+      options && { recordActivity: false },
+    );
     signal.throwIfAborted();
     if (
       !authenticated ||
@@ -243,7 +252,7 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       throw denied();
     const active = AbortSignal.any([signal, document.revoked]);
-    async function current(caller: AbortSignal) {
+    async function current(caller: AbortSignal, options?: { observe: true }) {
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
@@ -253,6 +262,7 @@ export function createDEntryAccountWorkbenchHandlers(
         org,
         document!.scope.workspaceId,
         check,
+        options,
       );
       if (
         current.sessionId !== document!.loginSessionId ||
@@ -457,6 +467,15 @@ export function createDEntryAccountWorkbenchHandlers(
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === prefix + 'mux';
 
+  function closePeer(peer: WebSocket, status: number, revoked: boolean) {
+    if (peer.readyState !== WebSocket.OPEN) return;
+    if (status === 401) peer.close(4401);
+    else if (status === 404 || revoked) {
+      peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
+      peer.close(4403);
+    } else peer.terminate();
+  }
+
   async function upgrade(
     request: IncomingMessage,
     socket: Duplex,
@@ -540,6 +559,24 @@ export function createDEntryAccountWorkbenchHandlers(
         close: ['close'],
         highWaterMark: 1,
       });
+      async function currentOrClose(
+        caller: AbortSignal,
+        options?: { observe: true },
+      ) {
+        try {
+          return await current(caller, options);
+        } catch (error) {
+          if (!caller.aborted && !active.aborted) {
+            closePeer(
+              ws,
+              dEntryHttpProblem(error).status,
+              admitted.revoked.aborted,
+            );
+            stop.abort(error);
+          }
+          throw error;
+        }
+      }
       function send(value: string) {
         return new Promise<void>((resolve, reject) =>
           ws.send(value, (error) => (error ? reject(error) : resolve())),
@@ -567,11 +604,11 @@ export function createDEntryAccountWorkbenchHandlers(
         await publish(await admitted.directory(initial, active));
         await admitted.mux({
           signal: active,
-          current,
+          current: currentOrClose,
           incoming,
           publish,
           async send(frame, assertObserved) {
-            if (!assertObserved) await current(active);
+            if (!assertObserved) await currentOrClose(active);
             if (frame.startsWith(accountFramePrefix)) throw denied();
             active.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();
@@ -593,13 +630,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else if (peer.readyState === WebSocket.OPEN) {
-        if (status === 401) peer.close(4401);
-        else if (status === 404 || document?.revoked.aborted) {
-          peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
-          peer.close(4403);
-        } else peer.terminate();
-      }
+      } else closePeer(peer, status, document?.revoked.aborted ?? false);
     } finally {
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();

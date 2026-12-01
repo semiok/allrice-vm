@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { expect, it, vi } from 'vitest';
 import {
@@ -35,7 +35,7 @@ async function fixture(t: {
   let mux: DEntryAccountDocument['mux'] = async ({ incoming }) => {
     for await (const message of incoming) expect(message).toBeDefined();
   };
-  const authenticate = vi.fn(async (token: string) =>
+  const authenticate = vi.fn<typeof authenticateSession>(async (token) =>
     token === bearer.slice(7)
       ? original
       : { ...original, sessionId: randomUUID() },
@@ -246,4 +246,27 @@ it('writes observed follow frames on the real socket with no new login reads', a
   peer.close();
   await closed;
   expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('closes an idle carrier as signed out after its observed login is withdrawn', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  f.authenticate.mockResolvedValue(null);
+  const closed = once(peer, 'close');
+  await expect(
+    socket.current(socket.signal, { observe: true }),
+  ).rejects.toMatchObject({
+    code: 'authentication_required',
+  });
+  expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+    recordActivity: false,
+  });
+  expect((await closed)[0]).toBe(4401);
 });

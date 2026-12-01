@@ -493,6 +493,7 @@ type Installed = Awaited<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
   deliverySignal(call: ModelCallBinding): AbortSignal;
+  openDelivery: NonNullable<ModelGatewayAuthority['openDelivery']>;
   assertDeliveryObserved(
     call: ModelCallBinding,
     signal: AbortSignal,
@@ -604,6 +605,10 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         return installed.deliverySignal(call);
       },
+      openDelivery(call) {
+        if (!installed) return reject();
+        return installed.openDelivery(call);
+      },
       async assertDeliveryObserved(call, signal) {
         if (!installed) return reject();
         await installed.assertDeliveryObserved(call, signal);
@@ -662,6 +667,7 @@ export function createProductionNativeModelExecution(
           route: AbortSignal;
           delivery?: AbortSignal;
           deliveryStop?: AbortController;
+          observationStop?: AbortController;
           deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
@@ -3120,6 +3126,27 @@ export function createProductionNativeModelExecution(
             return reject();
           return entry.delivery;
         },
+        openDelivery(call) {
+          const entry = calls.get(call.native.callId);
+          if (!entry?.account) return;
+          if (
+            !entry.delivery ||
+            !entry.observationStop ||
+            JSON.stringify(call) !== JSON.stringify(entry.call)
+          )
+            return reject();
+          const stop = entry.observationStop;
+          return {
+            signal: entry.delivery,
+            async close() {
+              stop.abort();
+              const authority = await entry.deliveryAuthority?.catch(
+                () => undefined,
+              );
+              await authority?.close();
+            },
+          };
+        },
         async assertDeliveryObserved(call, signal) {
           const entry = calls.get(call.native.callId);
           if (
@@ -3129,33 +3156,37 @@ export function createProductionNativeModelExecution(
             return reject();
           entry.delivery.throwIfAborted();
           if (entry.account) {
-            const delivery = entry.delivery;
+            const account = entry.account;
             const stop = entry.deliveryStop!;
+            const delivery = AbortSignal.any([
+              entry.delivery,
+              entry.observationStop!.signal,
+            ]);
             entry.deliveryAuthority ??= run(delivery, async (active) => {
               const authority = await openAccountStreamAuthority(
                 entry.scope.identity,
-                entry.scope.context.sessionId,
+                account.loginSessionId,
                 active,
                 async (current) => {
+                  if (account.loginSessionId) {
+                    await requireCurrentWorkspaceWriteAuthority(
+                      account.context,
+                      account.identity.workspaceId,
+                    );
+                    current.throwIfAborted();
+                  }
                   await entry.scope.assertObserved(current);
                   await readAuthorizedCall(call, current);
                 },
                 (reason) => stop.abort(reason),
               );
-              const close = () => {
-                // Join the last check as part of the model owner shutdown.
-                const closing = authority.close();
-                operations.add(closing);
-                void closing
-                  .finally(() => operations.delete(closing))
-                  .catch(() => {});
-              };
-              if (active.aborted) close();
-              else active.addEventListener('abort', close, { once: true });
-              active.throwIfAborted();
+              if (active.aborted) {
+                await authority.close();
+                active.throwIfAborted();
+              }
               return authority;
             }).catch((error: unknown) => {
-              stop.abort(error);
+              if (!delivery.aborted) stop.abort(error);
               throw error;
             });
             const authority = await entry.deliveryAuthority;
@@ -3246,7 +3277,10 @@ export function createProductionNativeModelExecution(
           signal.throwIfAborted();
           entry.redeemed = true;
           entry.revokedAt.removeEventListener('abort', entry.revoke);
-          if (entry.account) entry.deliveryStop = new AbortController();
+          if (entry.account) {
+            entry.deliveryStop = new AbortController();
+            entry.observationStop = new AbortController();
+          }
           const active = AbortSignal.any([
             live,
             entry.scope.revoked,

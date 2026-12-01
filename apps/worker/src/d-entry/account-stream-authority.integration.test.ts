@@ -44,7 +44,7 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       const context = await authenticateSession(login.token, scope);
       if (!context?.sessionId) throw Error('missing fixture login');
       const employee = await createEmployeeInstance(context, {
-        expectedOwnerId: f.user,
+        assignmentId: f.assignment,
         workspaceId: f.workspace,
         requestId: randomUUID(),
         profile: { name: 'Stream authority fixture' },
@@ -64,7 +64,9 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         caller.signal,
         async (signal) => {
           const [person, [row]] = await Promise.all([
-            authenticateSession(login.token, scope),
+            authenticateSession(login.token, scope, undefined, {
+              recordActivity: false,
+            }),
             db<{ allowed: boolean }[]>`select exists (
               select 1 from allrice_employee_instances i
               join allrice_chat_sessions c on c.owner_id=i.owner_id
