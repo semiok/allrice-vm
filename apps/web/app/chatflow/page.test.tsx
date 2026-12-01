@@ -4,7 +4,10 @@ import type * as Database from '@allrice/database';
 import ChatFlowPage from './page';
 import EmployeeNativeEntryPage from './4.0/page';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
-import { EmployeeAccountOpening } from './4.0/employee-entry-transition';
+import {
+  EmployeeAccountFirstConversation,
+  EmployeeAccountOpening,
+} from './4.0/employee-entry-transition';
 
 const entry = vi.hoisted(() => ({
   host: 'localhost',
@@ -13,10 +16,12 @@ const entry = vi.hoisted(() => ({
   released: vi.fn(),
   createWorkspace: vi.fn(),
   prepareRoster: vi.fn(),
+  findThread: vi.fn(),
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
   preparePersonNativeWebRoster: entry.prepareRoster,
+  findExistingDEntryAccountThread: entry.findThread,
 }));
 vi.mock('./chatflow-client', () => ({ ChatFlowClient: () => null }));
 vi.mock('next/headers', () => ({
@@ -157,14 +162,42 @@ describe('ChatFlow server local command capability', () => {
     entry.find.mockResolvedValueOnce(null).mockResolvedValueOnce(selected);
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
     entry.prepareRoster.mockResolvedValue({ entries: [selected] });
+    const threadId = '33333333-3333-4333-8333-333333333333';
+    entry.findThread.mockResolvedValue(threadId);
     const page = await EmployeeNativeEntryPage({
       searchParams: Promise.resolve({}),
     });
     expect(entry.prepareRoster).toHaveBeenCalledWith(owner);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
-      href: '/chatflow/4.0/account?' + new URLSearchParams(selected),
+      href:
+        '/chatflow/4.0/account?' +
+        new URLSearchParams({ ...selected, threadId }),
     });
+  });
+  it('offers explicit session creation for a cold employee with no conversation', async () => {
+    const selection = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+    };
+    const organizationId = '33333333-3333-4333-8333-333333333333';
+    const sessionId = '44444444-4444-4444-8444-444444444444';
+    const context = {
+      actor: { type: 'user', id: 'owner' },
+      organizationId,
+      sessionId,
+    };
+    entry.context.mockResolvedValue(context);
+    entry.findThread.mockResolvedValue(null);
+    const page = await EmployeeNativeEntryPage({
+      searchParams: Promise.resolve(selection),
+    });
+    expect(entry.findThread).toHaveBeenCalledExactlyOnceWith(
+      context,
+      selection,
+    );
+    expect(page.type).toBe(EmployeeAccountFirstConversation);
+    expect(page.props).toEqual({ selection, organizationId, sessionId });
   });
   it('renders the denied trial entry when the original login has lost its tenant', async () => {
     entry.host = 'allricevm.bplabs.xyz';

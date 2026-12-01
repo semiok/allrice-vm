@@ -7,6 +7,7 @@ import {
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  findExistingDEntryAccountThread,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   readDEntrySessionArchivePage,
@@ -1252,6 +1253,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const receipt = 'b'.repeat(64);
     await gate.freeze(plan);
     await gate.openOnce(plan, receipt, async () => receipt);
+    await expect(
+      findExistingDEntryAccountThread(f.context, selection),
+    ).resolves.toBe(f.a.threadId);
+    await isolated.db`update person_virtual_machines set verified_web_slot_capacity=20
+      where vm_id=${f.initial.vmId}`;
+    const blankEmployee = await createEmployeeInstance(f.context, {
+      workspaceId: f.a.workspaceId,
+      expectedOwnerId: f.initial.personId,
+      requestId: randomUUID(),
+      profile: { name: 'First conversation is explicit' },
+    });
+    const blank = { ...selection, employeeInstanceId: blankEmployee.id };
+    await expect(
+      findExistingDEntryAccountThread(f.context, blank),
+    ).resolves.toBeNull();
+    await expect(
+      openDEntryAccountThread(f.context, blank, undefined, signal),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    expect(
+      await isolated.db`select id from allrice_chat_sessions
+      where employee_instance_id=${blankEmployee.id}`,
+    ).toEqual([]);
+    const explicit = randomUUID();
+    await expect(
+      openDEntryAccountThread(f.context, blank, explicit, signal),
+    ).resolves.toEqual({ ...blank, threadId: explicit });
+    await expect(
+      findExistingDEntryAccountThread(f.context, blank),
+    ).resolves.toBe(explicit);
     const [first, retry] = await Promise.all([
       openDEntryAccountThread(f.context, selection, operationId, signal),
       openDEntryAccountThread(f.context, selection, operationId, signal),

@@ -208,7 +208,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
     signal: AbortSignal,
-    options?: { runningOnly?: true; retained?: true },
+    options?: { runningOnly?: true; runningAccount?: true; retained?: true },
   ): Promise<PersonVmWebEndpointReceipt>;
   assertWebEndpoints?(
     receipt: PersonVmWebEndpointReceipt,
@@ -1349,12 +1349,15 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
     signal: AbortSignal,
-    options?: { runningOnly?: true; retained?: true },
+    options?: { runningOnly?: true; runningAccount?: true; retained?: true },
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const state = await this.status(binding, signal);
-    if (options?.runningOnly && state !== 'running')
+    if (
+      (options?.runningOnly || options?.runningAccount) &&
+      state !== 'running'
+    )
       throw new PersonVmError('RUNTIME_NOT_READY');
     if (
       options?.retained ||
@@ -1362,15 +1365,26 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (paths.upgrade === 'complete' && state === 'absent')
     )
       await this.assertRetainedState(binding, paths, state, signal);
-    const receipt = await prepareWebEndpoints({
-      directory: paths.home,
-      binding,
-      roster,
-      employeePortSlots: this.options.employeePortSlots,
-      state:
-        state === 'absent' && paths.upgrade === 'pending' ? 'stopped' : state,
-      signal,
-    });
+    // Account employee enrollment lives in the running Host. Verify the
+    // VM's unchanged physical ports using its original private receipt.
+    const receipt = options?.runningAccount
+      ? await readPreparedWebEndpoints(paths.home, binding)
+      : await prepareWebEndpoints({
+          directory: paths.home,
+          binding,
+          roster,
+          employeePortSlots: this.options.employeePortSlots,
+          state:
+            state === 'absent' && paths.upgrade === 'pending'
+              ? 'stopped'
+              : state,
+          signal,
+        });
+    if (
+      options?.runningAccount &&
+      (!receipt.slots || receipt.upgrade === 'pending')
+    )
+      throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     if (receipt.upgrade === 'pending') {
       paths.upgrade = receipt.upgrade;
       return receipt;

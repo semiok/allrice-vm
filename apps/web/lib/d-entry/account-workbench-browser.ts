@@ -198,13 +198,7 @@ export function createAccountWorkbenchBrowser(
             instance.ownerId !== viewerId
           )
             return;
-          // Re-entering the accepted employee is a business selection.
-          // The document's Cordis owner resolves it using the existing socket.
-          window.dispatchEvent(
-            new CustomEvent('allrice-account-navigate', {
-              detail: { workspaceId, employeeInstanceId: instance.id },
-            }),
-          );
+          refreshDirectory();
         },
       },
       management: {
