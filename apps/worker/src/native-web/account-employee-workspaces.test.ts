@@ -118,12 +118,18 @@ it('does not grant after disposal begins, including a late native registration',
 it('cancels and joins an audit when its last authorized caller leaves', async () => {
   const f = fixture();
   const employee = f.add();
-  const entered = Promise.withResolvers<AbortSignal>();
-  const joined = Promise.withResolvers<void>();
+  let enter!: (signal: AbortSignal) => void;
+  const entered = new Promise<AbortSignal>((resolve) => {
+    enter = resolve;
+  });
+  let join!: () => void;
+  const joined = new Promise<void>((resolve) => {
+    join = resolve;
+  });
   f.provision.mockImplementationOnce(
     async (_employees, signal: AbortSignal) => {
-      entered.resolve(signal);
-      await joined.promise;
+      enter(signal);
+      await joined;
     },
   );
   const abort = new AbortController();
