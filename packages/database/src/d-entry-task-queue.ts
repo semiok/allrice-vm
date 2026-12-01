@@ -2,8 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
-  DEntryGoalMessageSchema,
-  DEntryGoalRefSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
@@ -11,7 +9,6 @@ import {
   UuidSchema,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
-  type DEntryGoalMessage,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
   type DEntryTaskSource,
@@ -354,7 +351,7 @@ export async function readLockedDEntryTaskModelAdmission(
   tx: Sql | TransactionSql,
   host: DEntryTaskHost,
   binding: DEntryEmployeeSessionBinding,
-  source: Source,
+  source: Exclude<Source, 'goal'>,
   messageId: string,
   cursor: number,
 ) {
@@ -416,7 +413,7 @@ export function createDEntryTaskQueue(
   async function enqueue(
     address: DEntryEmployeeSessionAddress,
     submitted: DEntryTaskEnqueue,
-    source: Source,
+    source: Exclude<Source, 'goal'>,
     authorize: (
       tx: TransactionSql,
       binding: DEntryEmployeeSessionBinding,
@@ -499,10 +496,7 @@ export function createDEntryTaskQueue(
       matchAttemptOnly?: true;
       confirmExternalEffects?: true;
       postpone?: true;
-      goalOnly?: true;
       skipGoal?: true;
-      goalMessage?: DEntryGoalMessage;
-      noGoalMessage?: true;
     } = {},
   ) {
     return hostTransaction(host, async (writer) => {
@@ -514,14 +508,7 @@ export function createDEntryTaskQueue(
         where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
-          ${options.goalOnly ? tx`and source='goal'` : tx``}
           ${options.skipGoal ? tx`and source<>'goal'` : tx``}
-          ${options.noGoalMessage ? tx`and native_message_id is null` : tx``}
-          ${
-            options.goalMessage
-              ? tx`and input->'goalRef'=${tx.json({ goalId: options.goalMessage.goalId, revision: options.goalMessage.revision })}`
-              : tx``
-          }
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
@@ -573,11 +560,6 @@ export function createDEntryTaskQueue(
           }
           ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
           ${
-            options.goalMessage
-              ? tx`input=input || ${tx.json({ goalMessages: { [options.goalMessage.round]: options.goalMessage } })},`
-              : tx``
-          }
-          ${
             options.checkpoint
               ? tx`checkpoint=${tx.json(options.checkpoint)},`
               : options.clearCheckpoint || options.resetAttempt
@@ -601,225 +583,13 @@ export function createDEntryTaskQueue(
   }
 
   return {
-    /** Persist the root slot and its A3 dispatch fence before allowing a
-     * native Goal mutation. A full account never enqueues a Goal. */
-    async reserveGoal(
-      host: DEntryTaskHost,
-      context: RequestContext,
-      address: DEntryEmployeeSessionAddress,
-      submitted: DEntryTaskEnqueue,
-      signal: AbortSignal,
-    ) {
-      const input = DEntryTaskEnqueueSchema.parse(submitted);
-      if (
-        !authority ||
-        !context.sessionId ||
-        context.actor.type !== 'user' ||
-        context.actor.id !== host.personId ||
-        context.organizationId !== host.organizationId ||
-        address.personId !== host.personId ||
-        address.organizationId !== host.organizationId ||
-        address.vmId !== host.vmId
-      )
-        return deny();
-      signal.throwIfAborted();
-      return authority.withWriter(host, async (writer) => {
-        const { tx } = writer;
-        if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
-        const origin = await readDEntryEmployeeSessionOrigin(address, tx);
-        if (!origin || origin.binding.parentNativeSessionId !== null)
-          return deny();
-        const binding = origin.binding;
-        const scoped = { ...context, workspaceId: binding.workspaceId };
-        if (
-          (context.workspaceId &&
-            context.workspaceId !== binding.workspaceId) ||
-          !(await readContentPrincipal(scoped, tx, true))?.writable
-        )
-          return deny();
-        await getEmployeeInstance(scoped, binding.employeeInstanceId, tx);
-        const [thread] = await tx`select s.id from allrice_chat_sessions s
-          join allrice_employee_instances e on e.id=s.employee_instance_id
-          where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
-            and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
-            and e.id=${binding.employeeInstanceId} and e.owner_id=${binding.personId}
-            and e.archived_at is null and s.archived_at is null
-            and s.visibility='private' and s.execution_generation='4.0'
-          for share of s,e`;
-        if (!thread) return deny();
-        await tx`insert into allrice_d_entry_task_quotas(person_id)
-          values (${host.personId}) on conflict (person_id) do nothing`;
-        const limit = await lockQuota(tx, host.personId);
-        const [capacity] = await tx<{ used: number; busy: boolean }[]>`
-          select count(*) filter (where state in ${tx(active)})::int as used,
-            coalesce(bool_or(vm_id=${host.vmId}
-              and native_session_id=${binding.nativeSessionId}), false) as busy
-          from allrice_d_entry_task_queue where person_id=${host.personId}
-            and state in ${tx(['queued', ...active])}`;
-        if (
-          limit === null ||
-          !capacity ||
-          capacity.used >= limit ||
-          capacity.busy
-        )
-          return null;
-        const [quota] = await tx<{ next_position: string }[]>`
-          update allrice_d_entry_task_quotas set next_position=next_position+1
-          where person_id=${host.personId} returning next_position`;
-        if (!quota) return deny();
-        const claimId = randomUUID();
-        signal.throwIfAborted();
-        const [row] = await tx<Row[]>`insert into allrice_d_entry_task_queue
-          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,
-            vm_id,native_session_id,source,request_id,login_session_id,input,state,
-            claim_id,claim_instance_id,claim_epoch,claim_generation,native_attempt_id,
-            native_operation,native_instance_id,native_epoch,native_generation)
-          values (${host.personId},${quota.next_position},${quota.next_position},
-            ${host.organizationId},${binding.workspaceId},${binding.employeeInstanceId},
-            ${binding.threadId},${host.vmId},${binding.nativeSessionId},'goal',
-            ${input.requestId},${context.sessionId},${tx.json(input.input)},'dispatching',
-            ${claimId},${host.instanceId},${host.leaseEpoch},${host.generation},
-            ${claimId},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})
-          on conflict (person_id,organization_id,source,request_id) do nothing
-          returning *`;
-        if (!row) return null;
-        await advance(writer, { ...row, state: 'reserved' }, row);
-        signal.throwIfAborted();
-        writer.touch();
-        return claim(row);
-      });
-    },
-
-    /** Invalidate Goal model admission while retaining the root slot until
-     * the original scoped native activity positively joins. */
-    async fenceGoalClose(host: DEntryTaskHost, ticket: DEntryTaskClaim) {
-      return Boolean(
-        await change(
-          host,
-          ticket,
-          ['dispatching', 'running', 'recovering', 'uncertain'],
-          'uncertain',
-          {
-            goalOnly: true,
-          },
-        ),
-      );
-    },
-
-    async acceptGoal(
-      host: DEntryTaskHost,
-      ticket: DEntryTaskClaim,
-      accepted: DEntryGoalMessage,
-      receiptId: string,
-    ) {
-      const goal = DEntryGoalMessageSchema.parse(accepted);
-      const acceptance = {
-        messageId: goal.messageId,
-        cursor: goal.cursor,
-        receiptId,
-      };
-      assertDEntryTaskNativeAcceptance(acceptance);
-      return Boolean(
-        await change(host, ticket, ['dispatching'], 'running', {
-          goalOnly: true,
-          goalMessage: goal,
-          receiptId,
-          acceptance,
-        }),
-      );
-    },
-
-    async recordGoalMutation(
-      host: DEntryTaskHost,
-      ticket: DEntryTaskClaim,
-      ref: { goalId: string; revision: number },
-    ) {
-      const goalRef = DEntryGoalRefSchema.parse(ref);
-      return Boolean(
-        await hostTransaction(host, async ({ tx }) => {
-          const [recorded] = await tx`update allrice_d_entry_task_queue
-            set input=input || ${tx.json({ goalRef })},updated_at=clock_timestamp()
-            where id=${ticket.id} and source='goal' and person_id=${host.personId}
-              and organization_id=${host.organizationId} and vm_id=${host.vmId}
-              and native_session_id=${ticket.nativeSessionId} and state='dispatching'
-              and claim_generation=${host.generation} and claim_instance_id=${host.instanceId}
-              and claim_epoch=${host.leaseEpoch} and claim_id=${ticket.claimId}
-              and native_attempt_id=${ticket.attempt?.attemptId ?? null}::uuid
-              and (not (input ? 'goalRef') or input->'goalRef'=${tx.json(goalRef)})
-            returning id`;
-          return recorded;
-        }),
-      );
-    },
-
-    /** A verified later native input extends the same activation, without
-     * moving its first native acceptance or allocating another quota slot. */
-    async recordGoalRound(
-      host: DEntryTaskHost,
-      ticket: DEntryTaskClaim,
-      accepted: DEntryGoalMessage,
-    ) {
-      const goal = DEntryGoalMessageSchema.parse(accepted);
-      const round = String(goal.round);
-      const precedingRound = String(goal.round - 1);
-      return Boolean(
-        await hostTransaction(host, async ({ tx }) => {
-          const [recorded] = await tx`update allrice_d_entry_task_queue
-            set input=jsonb_set(input, ${['goalMessages', round]}::text[], ${tx.json(goal)}),
-              updated_at=clock_timestamp()
-            where id=${ticket.id} and source='goal' and person_id=${host.personId}
-              and organization_id=${host.organizationId} and vm_id=${host.vmId}
-              and native_session_id=${ticket.nativeSessionId} and state='running'
-              and claim_generation=${host.generation} and claim_instance_id=${host.instanceId}
-              and claim_epoch=${host.leaseEpoch} and claim_id=${ticket.claimId}
-              and native_attempt_id=${ticket.attempt?.attemptId ?? null}::uuid
-              and input->'goalRef'=${tx.json({ goalId: goal.goalId, revision: goal.revision })}
-              and (
-                input->'goalMessages'->${round}::text=${tx.json(goal)}
-                or (
-                  not ((input->'goalMessages') ? ${round})
-                  and (input->'goalMessages'->${precedingRound}::text->>'cursor')::bigint < ${goal.cursor}
-                  and not exists (
-                    select 1 from jsonb_each(input->'goalMessages') as prior(key, proof)
-                    where prior.proof->>'messageId'=${goal.messageId}
-                  )
-                )
-              )
-            returning id`;
-          return recorded;
-        }),
-      );
-    },
-
-    /** The protected native call has already joined. The supplied proof is
-     * for this exact Goal attempt and says no input was adopted. It never
-     * makes the original mutation eligible for replay. */
-    async finishGoalWithoutMessage(
-      host: DEntryTaskHost,
-      ticket: DEntryTaskClaim,
-      receiptId: string,
-    ) {
-      if (!receiptId || receiptId.length > 256)
-        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
-      return Boolean(
-        await change(host, ticket, ['uncertain'], 'failed', {
-          goalOnly: true,
-          receiptId,
-          noGoalMessage: true,
-          notAcceptedReceiptId: receiptId,
-          confirmExternalEffects: true,
-        }),
-      );
-    },
-
     /** Resolve a billable attempt only from the current A4 acceptance and its
      * matching A3 fence. A reservation, unacknowledged dispatch or recovered
      * old generation is not an admission. */
     async readModelAdmission(
       host: DEntryTaskHost,
       binding: DEntryEmployeeSessionBinding,
-      source: Source,
+      source: Exclude<Source, 'goal'>,
       messageId: string,
       cursor: number,
       transaction?: TransactionSql,
@@ -1248,6 +1018,7 @@ export function createDEntryTaskQueue(
     ) {
       if (!ticket.attempt || !receiptId || receiptId.length > 256)
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      if (ticket.source === 'goal') return false;
       if (acceptance) assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
         await change(
@@ -1259,6 +1030,7 @@ export function createDEntryTaskQueue(
             receiptId,
             acceptance,
             matchAttemptOnly: true,
+            skipGoal: true,
             confirmExternalEffects: true,
             clearCheckpoint: true,
           },

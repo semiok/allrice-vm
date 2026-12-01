@@ -23,7 +23,6 @@ import {
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
   writeDEntryAccountSessionMetadata,
-  withDEntryBusinessAuthority,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
@@ -48,7 +47,6 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
-import { createAccountGoalActivation } from './account-goal.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -486,177 +484,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
 
-  it.each(['pause', 'revoke'] as const)(
-    'keeps the real A3/A4 slot through %s after Goal mutation and before input acceptance',
-    async (stop) => {
-      const f = await setup();
-      const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
-      await queue.configureAccount(f.initial.personId, 1);
-      const wrote = deferred();
-      const releaseMutation = deferred();
-      const enteredClose = deferred();
-      const releaseClose = deferred();
-      const revoked = new AbortController();
-      let ticket: DEntryTaskClaim | undefined;
-      const native = {
-        current: vi.fn(async () => null),
-        mutate: vi.fn(async (_command: unknown, attempt: DEntryTaskClaim) => {
-          ticket = attempt;
-          wrote.resolve();
-          await releaseMutation.promise;
-          return { id: 'goal-native', revision: 1 };
-        }),
-        close: vi.fn(async (attempt: DEntryTaskClaim) => {
-          enteredClose.resolve();
-          await releaseClose.promise;
-          return {
-            executionId: attempt.id,
-            attemptId: attempt.attempt!.attemptId,
-            generation: f.initial.generation,
-            sessionId: f.a.nativeSessionId,
-            receiptId: 'native-close-without-input',
-            acceptance: null,
-          };
-        }),
-      };
-      const activation = createAccountGoalActivation({
-        host: f.initial,
-        context: f.context,
-        binding: f.a,
-        queue,
-        native,
-        revoked: revoked.signal,
-        withCurrent: (active, use) =>
-          f.sessionAuthority.dispatch(
-            f.context,
-            f.initial,
-            f.a,
-            f.a.nativeSessionId,
-            active,
-            (_id, current) => use(current),
-          ),
-      });
-      expect(() =>
-        activation.start(
-          {
-            method: 'goals/create',
-            objective: 'fixture',
-            maxGoalRounds: 17,
-          },
-          randomUUID(),
-        ),
-      ).toThrow();
-      expect(native.mutate).not.toHaveBeenCalled();
-      const started = activation.start(
-        {
-          method: 'goals/create',
-          objective: 'fixture',
-        },
-        randomUUID(),
-      );
-      const result = started.catch(() => null);
-      try {
-        await Promise.race([
-          wrote.promise,
-          started.then(() => {
-            throw Error('The native mutation returned before the fixture gate');
-          }),
-        ]);
-        expect(ticket).toMatchObject({
-          state: 'dispatching',
-          source: 'goal',
-          loginSessionId: f.context.sessionId,
-        });
-        expect(native.mutate.mock.calls[0]?.[0]).toMatchObject({
-          maxGoalRounds: 16,
-        });
-        const facts = () => isolated.db`select stage, message_id
-          from allrice_d_entry_account_execution_fences where execution_id=${ticket!.id}`;
-        expect(await facts()).toEqual([
-          { stage: 'dispatching', message_id: null },
-        ]);
-        const [schedule] = await Promise.all([
-          f.submitScheduled(f.b),
-          queue
-            .reserveGoal(
-              f.initial,
-              f.context,
-              f.b,
-              { requestId: randomUUID(), input: {} },
-              signal,
-            )
-            .then((row) => expect(row).toBeNull()),
-        ]);
-        expect(await queue.reserve(f.initial)).toBeNull();
-        expect(await f.state(schedule.id)).toBe('queued');
-        if (stop === 'revoke') revoked.abort();
-        const closed = activation.close();
-        void closed.catch(() => {});
-        await vi.waitFor(async () =>
-          expect(await facts()).toEqual([
-            { stage: 'effect-unknown', message_id: null },
-          ]),
-        );
-        expect(native.close).not.toHaveBeenCalled();
-        expect(
-          await queue.accepted(f.initial, ticket!, acceptance(ticket!)),
-        ).toBe(false);
-        releaseMutation.resolve();
-        await Promise.race([
-          enteredClose.promise,
-          closed.then(() => {
-            throw Error('The close returned before the fixture gate');
-          }),
-        ]);
-        expect(await queue.reserve(f.initial)).toBeNull();
-        releaseClose.resolve();
-        await closed;
-        expect(await facts()).toEqual([
-          { stage: 'finished', message_id: null },
-        ]);
-        expect(await f.state(ticket!.id)).toBe('failed');
-        expect(await queue.reserve(f.initial)).toMatchObject({
-          id: schedule.id,
-        });
-      } finally {
-        releaseMutation.resolve();
-        releaseClose.resolve();
-        await result;
-        await activation.close();
-      }
-    },
-    30_000,
-  );
-
-  it('contends with a scheduled task for the last slot in the real quota transaction', async () => {
+  it('accepts only login-bound Goal source records and keeps them out of legacy dispatch', async () => {
     const f = await setup();
-    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
-    await queue.configureAccount(f.initial.personId, 1);
-    const schedule = await f.submitScheduled(f.b);
-    const [scheduled, goal] = await Promise.all([
-      queue.reserve(f.initial),
-      queue.reserveGoal(
-        f.initial,
-        f.context,
-        f.a,
-        { requestId: randomUUID(), input: {} },
-        signal,
-      ),
-    ]);
-    expect([scheduled, goal].filter(Boolean)).toHaveLength(1);
-    expect(await queue.readHostActivity(f.initial)).toMatchObject({
-      active: 1,
+    const task = await f.prompt(f.a);
+    const update = (source: string, session: string | null) => isolated.db`
+      update allrice_d_entry_task_queue
+      set source=${source},login_session_id=${session}
+      where id=${task.id} returning id`;
+    const sessionId = f.context.sessionId!;
+    await expect(update('unsupported', sessionId)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_source_check',
     });
-    if (scheduled) {
-      expect(scheduled.id).toBe(schedule.id);
-      expect(await queue.unsent(f.initial, scheduled, false)).toBe(true);
-    } else {
-      expect(await f.state(schedule.id)).toBe('queued');
-      expect(await queue.fenceGoalClose(f.initial, goal!)).toBe(true);
-      expect(
-        await queue.finishGoalWithoutMessage(f.initial, goal!, 'never-called'),
-      ).toBe(true);
-    }
+    await expect(update('goal', null)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(update('schedule', sessionId)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(update('prompt', null)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(
+      isolated.db`update allrice_d_entry_task_queue
+        set dispatch_position=position-1 where id=${task.id}`,
+    ).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_check',
+    });
+    await expect(update('goal', sessionId)).resolves.toEqual([{ id: task.id }]);
+    expect(await f.queue.reserve(f.initial)).toBeNull();
+    const scheduled = await f.submitScheduled(f.b);
+    expect(await f.queue.reserve(f.initial)).toMatchObject({
+      id: scheduled.id,
+    });
+    expect(await f.state(task.id)).toBe('queued');
   });
 
   it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
@@ -1874,119 +1739,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
-
-  it('only attributes the exact current accepted Goal message and login to A5', async () => {
-    const f = await setup();
-    await openModelGate();
-    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
-    const ticket = (await queue.reserveGoal(
-      f.initial,
-      f.context,
-      f.a,
-      {
-        requestId: randomUUID(),
-        input: {},
-      },
-      signal,
-    ))!;
-    expect(ticket.source).toBe('goal');
-    const loginSessionId = f.context.sessionId!;
-    const message = {
-      goalId: 'goal-native',
-      revision: 1,
-      round: 1,
-      messageId: randomUUID(),
-      cursor: 12,
-    };
-    const source = {
-      kind: 'goal' as const,
-      activationId: ticket.id,
-      attemptId: ticket.attempt!.attemptId,
-      generation: ticket.generation,
-      loginSessionId,
-      message,
-    };
-    const authorize = (goal = source) =>
-      withDEntryBusinessAuthority(
-        { host: f.initial, address: f.a, source: goal },
-        signal,
-        async ({ origin }) => origin.subject.employeeInstanceId,
-        (run) => f.hostStore.withWriter(f.initial, ({ tx }) => run(tx)),
-      );
-    await expect(authorize()).rejects.toThrow(DataAccessError);
-    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
-      false,
-    );
-    expect(
-      await queue.recordGoalMutation(f.initial, ticket, {
-        goalId: message.goalId,
-        revision: message.revision,
-      }),
-    ).toBe(true);
-    expect(
-      await queue.acceptGoal(
-        f.initial,
-        ticket,
-        { ...message, revision: 2 },
-        'first',
-      ),
-    ).toBe(false);
-    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
-      true,
-    );
-    await expect(authorize()).resolves.toBe(f.a.employeeInstanceId);
-    const next = { ...message, round: 2, messageId: randomUUID(), cursor: 25 };
-    await expect(authorize({ ...source, message: next })).rejects.toThrow(
-      DataAccessError,
-    );
-    expect(
-      await queue.recordGoalRound(f.initial, ticket, {
-        ...next,
-        cursor: message.cursor,
-      }),
-    ).toBe(false);
-    expect(
-      await queue.recordGoalRound(f.initial, ticket, { ...next, round: 3 }),
-    ).toBe(false);
-    expect(await queue.recordGoalRound(f.initial, ticket, next)).toBe(true);
-    expect(
-      await queue.recordGoalRound(f.initial, ticket, {
-        ...next,
-        messageId: randomUUID(),
-      }),
-    ).toBe(false);
-    await expect(authorize({ ...source, message: next })).resolves.toBe(
-      f.a.employeeInstanceId,
-    );
-    await expect(isolated.db`update allrice_d_entry_task_queue
-      set dispatch_position=position-1 where id=${ticket.id}`).rejects.toMatchObject(
-      { code: '23514' },
-    );
-    await expect(
-      authorize({
-        ...source,
-        message: { ...message, messageId: randomUUID() },
-      }),
-    ).rejects.toThrow(DataAccessError);
-    await expect(
-      authorize({ ...source, loginSessionId: randomUUID() }),
-    ).rejects.toThrow(DataAccessError);
-    await expect(
-      isolated.db`update allrice_d_entry_task_queue set login_session_id=null where id=${ticket.id}`,
-    ).rejects.toMatchObject({ code: '23514' });
-    expect(await queue.fenceGoalClose(f.initial, ticket)).toBe(true);
-    await expect(authorize()).rejects.toThrow(DataAccessError);
-    expect(
-      await queue.finishGoalWithoutMessage(f.initial, ticket, 'incorrect'),
-    ).toBe(false);
-    expect(
-      await queue.terminal(f.initial, ticket, 'failed', 'joined', {
-        receiptId: 'first',
-        messageId: message.messageId,
-        cursor: message.cursor,
-      }),
-    ).toBe(true);
-  });
 
   it('locks the current employee model grant through the first upstream write', async () => {
     const f = await setup();

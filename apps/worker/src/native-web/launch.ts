@@ -11,6 +11,7 @@ import {
   accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
+  D_ENTRY_GOAL_MAX_ROUNDS,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
   type DEntryAccountHostKey,
@@ -31,7 +32,7 @@ import {
 } from '@allrice/person-vm';
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import {
-  nativeEmployeeSkillPatches,
+  nativeEmployeePresetPatches,
   nativeWebBundlePatches,
   nativeSearchToolPatches,
 } from './search-tools.js';
@@ -271,7 +272,7 @@ export async function prepareNativeWebLaunch(
       ? nativeScopedModelPatches(modelAdapter.scoped)
       : nativeSearchToolPatches(modelAdapter.webSearchEnabled === true)
     : [];
-  const skillPatches = nativeEmployeeSkillPatches(modelPatches);
+  const presetPatches = nativeEmployeePresetPatches(modelPatches);
   const permissionPatches = [
     {
       id: 'sandbox-policy',
@@ -298,7 +299,7 @@ export async function prepareNativeWebLaunch(
     const standard = composeEntries([
       ...nativeWebBundlePatches(),
       modelPatches,
-      skillPatches,
+      presetPatches,
       permissionPatches,
     ]).find(
       ({ id, name }) =>
@@ -549,18 +550,26 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     ]),
               ]
             : []),
-          ...skillPatches,
+          ...presetPatches,
           ...permissionPatches,
           ...(config.employeeInstructions !== undefined
             ? nativeEmployeePersonaPatches([
                 ...modelPatches,
-                ...skillPatches,
+                ...presetPatches,
                 ...permissionPatches,
               ])
             : []),
           // rc.2 applies this Host-owned overlay after profile and home patches.
           { id: 'session-log-deepseek', disabled: true },
           { id: 'ui-settings-session-log', disabled: true },
+          {
+            id: 'goal',
+            config: { defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS },
+          },
+          { id: 'command-goal', disabled: true },
+          { id: 'tool-goal', disabled: true },
+          { id: 'goal-round-driver', disabled: true },
+          { id: 'ui-goal', disabled: true },
         ]),
         mode: 0o600,
       },

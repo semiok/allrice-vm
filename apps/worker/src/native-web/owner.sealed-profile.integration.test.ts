@@ -440,7 +440,7 @@ it(
           import { fileURLToPath } from 'node:url';
 
           export const inject = ['agents', 'agentPresets', 'sessions', 'permissionPresets',
-            'sandboxPolicy', 'approval', 'appReady'];
+            'sandboxPolicy', 'approval', 'appReady', 'commands', 'goals'];
           export function apply(ctx) {
             const root = fileURLToPath(new URL('../../', import.meta.url));
             const workspace = resolve(root, 'workspace');
@@ -521,6 +521,11 @@ it(
                     exitCode: outsideWrite.value.exitCode, sandbox: outsideWrite.value.sandbox,
                   },
                   escalated: escalated.isError,
+                  goal: {
+                    command: Boolean(ctx.commands.find(agent, 'goal')),
+                    tools: ['get_goal', 'create_goal', 'update_goal'].filter(name => ctx.tools.get(name, agent)),
+                    readable: ctx.goals.get(agent) === undefined,
+                  },
                 };
               } finally {
                 await resumed.dispose();
@@ -564,6 +569,7 @@ it(
         sandbox: expect.objectContaining({ mode: 'workspace-write' }),
       },
       escalated: true,
+      goal: { command: false, tools: [], readable: true },
     });
     expect(receipt.outsideWrite.exitCode).not.toBe(0);
     expect(await read('workspace/inside')).toBe('ok');

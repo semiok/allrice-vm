@@ -31,26 +31,6 @@ export type DEntryTaskSource = z.infer<typeof DEntryTaskSourceSchema>;
 
 export const D_ENTRY_GOAL_MAX_ROUNDS = 16;
 
-export const DEntryGoalRefSchema = z.strictObject({
-  goalId: z.string().min(1).max(256),
-  revision: z.int().positive(),
-});
-export const DEntryGoalMessageSchema = DEntryGoalRefSchema.extend({
-  round: z.int().min(1).max(D_ENTRY_GOAL_MAX_ROUNDS),
-  messageId: z.string().min(1).max(256),
-  cursor: z.int().nonnegative(),
-});
-export type DEntryGoalMessage = z.infer<typeof DEntryGoalMessageSchema>;
-
-export const DEntryGoalRunSourceSchema = z.strictObject({
-  kind: z.literal('goal'),
-  activationId: UuidSchema,
-  generation: UuidSchema,
-  attemptId: UuidSchema,
-  loginSessionId: UuidSchema,
-  message: DEntryGoalMessageSchema,
-});
-export type DEntryGoalRunSource = z.infer<typeof DEntryGoalRunSourceSchema>;
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(

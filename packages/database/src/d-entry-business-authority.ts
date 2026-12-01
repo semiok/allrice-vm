@@ -1,15 +1,12 @@
 import { createHash } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import {
   UuidSchema,
-  DEntryGoalRunSourceSchema,
   supportsEmployeeFileMentionText,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
-  type DEntryGoalRunSource,
   type EmployeeFileMentionPin,
   type StorageObject,
   type RequestContext,
@@ -59,8 +56,7 @@ export type DEntryBusinessSource =
       parentRunId: string;
       inheritedRequestIds: readonly string[];
     }>
-  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>
-  | Readonly<DEntryGoalRunSource>;
+  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>;
 
 export type DEntryBusinessRequest = Readonly<{
   address: DEntryEmployeeSessionAddress;
@@ -131,8 +127,7 @@ type RunOrigin = {
         parentSessionId: string;
         inheritedRequestIds: readonly string[];
       }
-    | { kind: 'schedule'; scheduleId: string; messageId: string }
-    | DEntryGoalRunSource;
+    | { kind: 'schedule'; scheduleId: string; messageId: string };
 };
 
 async function readRunOrigin(
@@ -337,42 +332,12 @@ export async function withDEntryBusinessAuthority<T>(
         return deny();
       if (source.kind === 'schedule-admission' && !source.occurrenceId)
         return deny();
-    } else if (source.kind === 'goal') {
-      const parsed = DEntryGoalRunSourceSchema.parse(source);
-      if (session.parentNativeSessionId !== null) return deny();
-      await assertDEntryAccountHostWriter(
-        tx,
-        { ...host, generation: parsed.generation },
-        true,
-      );
-      const [admission] = await tx`select q.id
-        from allrice_d_entry_task_queue q
-        join allrice_d_entry_account_execution_fences f
-          on f.execution_id=q.id and f.person_id=q.person_id and f.organization_id=q.organization_id
-          and f.generation=q.claim_generation and f.vm_id=q.vm_id
-          and f.native_session_id=q.native_session_id and f.message_id=q.native_message_id
-          and f.cursor=q.native_cursor
-        where q.id=${parsed.activationId} and q.source='goal' and q.state='running'
-          and q.person_id=${session.personId} and q.organization_id=${session.organizationId}
-          and q.workspace_id=${session.workspaceId} and q.employee_instance_id=${session.employeeInstanceId}
-          and q.thread_id=${session.threadId} and q.vm_id=${session.vmId}
-          and q.native_session_id=${session.nativeSessionId}
-          and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
-          and q.claim_generation=${parsed.generation} and q.native_attempt_id=${parsed.attemptId}
-          and q.native_instance_id=${host.instanceId} and q.native_epoch=${host.leaseEpoch}
-          and q.native_generation=${parsed.generation} and q.login_session_id=${parsed.loginSessionId}
-          and q.native_receipt_id is not null
-          and q.input->'goalMessages'->${String(parsed.message.round)}::text=${tx.json(parsed.message)}
-          and f.stage in ('accepted','streaming') and f.superseded_by is null
-        for share of q,f`;
-      if (!admission) return deny();
     }
     const principal: ContentIdentity = {
       actor: { type: 'user', id: session.personId },
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
       ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
-      ...(source.kind === 'goal' && { sessionId: source.loginSessionId }),
     };
     if (!(await readContentPrincipal(principal, tx, true))?.writable)
       return deny();
@@ -423,8 +388,7 @@ export async function withDEntryBusinessAuthority<T>(
     };
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
-      if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
-        return deny();
+      if (!sameOrigin(origin, old.employee)) return deny();
       const [ledger] = await tx<{ unsettled: boolean }[]>`
         select ${unsettledDEntryModelAttempts(
           tx,
@@ -445,10 +409,7 @@ export async function withDEntryBusinessAuthority<T>(
       );
       if (!parent) return deny();
       const old = await readRunOrigin(tx, source.parentRunId, session, false);
-      if (
-        old.source.kind === 'goal' ||
-        !sameOrigin({ ...origin, session: parent.binding }, old.employee)
-      )
+      if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
         return deny();
       if (!source.inheritedRequestIds.length) return deny();
       const [accepted] = await tx`
@@ -840,9 +801,7 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'schedule' &&
       (stored.source.kind !== 'schedule' ||
         source.scheduleId !== stored.source.scheduleId ||
-        source.messageId !== stored.source.messageId)) ||
-    (source.kind === 'goal' && !isDeepStrictEqual(source, stored.source)) ||
-    (source.kind === 'resume' && stored.source.kind === 'goal')
+        source.messageId !== stored.source.messageId))
   )
     return deny();
 }
