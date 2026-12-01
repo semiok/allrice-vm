@@ -1,3 +1,4 @@
+import type { createAccountAntCollab } from './account-ant-collab.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -366,6 +367,14 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    antCollab?: {
+      definition(agent: Agent, name: string): ToolDefinition | undefined;
+      assertToolExecution(
+        agent: Agent,
+        name: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    };
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -375,8 +384,11 @@ export function installAccountEmployeeToolGuard(
     const { agent, name } = exec;
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
-    if (!definition || options.admitted().get(name) !== definition) return null;
-    return { agent, definition };
+    if (!definition) return null;
+    if (options.admitted().get(name) === definition)
+      return { agent, definition, ant: false };
+    if (options.antCollab?.definition(agent, name) !== definition) return null;
+    return { agent, definition, ant: true };
   }
   ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
   if (!options) return;
@@ -406,6 +418,13 @@ export function installAccountEmployeeToolGuard(
       );
       read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
+      active.throwIfAborted();
+      if (access.ant)
+        await options.antCollab!.assertToolExecution(
+          access.agent,
+          exec.name,
+          active,
+        );
       active.throwIfAborted();
       if (approved(exec)?.definition !== access.definition)
         throw Error(unavailable);
@@ -463,12 +482,17 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      'definition' | 'assertToolExecution'
+    >;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,
     lifetime: input.lifetime,

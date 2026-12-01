@@ -1,3 +1,6 @@
+import type { z as Zod } from 'zod';
+import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
@@ -16,6 +19,8 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
+import { createAccountAntCollab } from './account-ant-collab.js';
+import type { AntCollabPreference } from './account-ant-collab.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
@@ -38,6 +43,8 @@ type WriteCommand =
 export const name = 'allrice-account-guest-control';
 export const inject = [
   'agentPresets',
+  'agentTeams',
+  'storageDomain',
   'agents',
   'attachments',
   'connection',
@@ -210,7 +217,12 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
+    command:
+      | 'read-session'
+      | 'read-model'
+      | 'register-child'
+      | 'admit-ant-collab'
+      | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
@@ -353,7 +365,65 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
   });
+  const nativeRequire = createRequire(config.cliPath);
+  const teamTools = await import(
+    pathToFileURL(
+      nativeRequire.resolve('@deepseek-ai/dsh-experimental-tool-agent-team'),
+    ).href
+  );
+  const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const preferences = await ctx.storageDomain.open({
+    name: 'allrice-ant-collab',
+    version: 1,
+    tables: {
+      sessions: {
+        valueSchema: z.strictObject({
+          enabled: z.boolean(),
+          revision: z.int().nonnegative(),
+        }),
+      },
+    },
+  });
+  const records = preferences.table('sessions');
+  const ant = createAccountAntCollab(
+    ctx,
+    teamTools,
+    {
+      get: (id) => records.get(id) as AntCollabPreference | undefined,
+      async compareAndSet(id, expected, state) {
+        if ((records.get(id)?.revision ?? 0) !== expected)
+          throw Error('ANT_COLLAB_REVISION_CHANGED');
+        await records.put(id, state);
+      },
+    },
+    {
+      signal: closing.signal,
+      async assertExecution(member, lead, signal) {
+        const response = await reverse(
+          'admit-ant-collab',
+          {
+            id: member.id,
+            lead: lead.id,
+          },
+          signal,
+        );
+        await response.body?.cancel();
+        signal.throwIfAborted();
+        if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+      },
+    },
+  );
+  ctx.on('agent/created', async ({ agent }) => {
+    if (agent.session.header.parentSession === undefined)
+      await ant.restore(agent.id);
+  });
+  ctx.effect(() => async () => {
+    closing.abort();
+    await ant.close();
+    await preferences.close();
+  });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
+    antCollab: ant,
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
     linux: guest.linux,
@@ -424,6 +494,29 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const commands = {
     prove: async () => ({ host }),
+    'read-ant-collab': async (args: { id: string }, signal: AbortSignal) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const target = await readSession(args.id, signal);
+      if (!target || target.binding.parentNativeSessionId !== null)
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      await ant.restore(args.id);
+      signal.throwIfAborted();
+      return ant.read(args.id);
+    },
+    'set-ant-collab': async (
+      args: { id: string; state: AntCollabPreference },
+      signal: AbortSignal,
+    ) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const target = await readSession(args.id, signal);
+      if (!target || target.binding.parentNativeSessionId !== null)
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      const state = z
+        .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+        .parse(args.state);
+      signal.throwIfAborted();
+      return ant.set(args.id, state, signal);
+    },
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>

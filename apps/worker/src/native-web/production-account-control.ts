@@ -12,6 +12,7 @@ import {
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryEmployeeSessionBindingSchema,
+  accountAntCollabStateSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -31,6 +32,7 @@ import {
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
@@ -117,6 +119,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     command: z.literal('read-model'),
     generation: z.uuid(),
     args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
+    command: z.literal('admit-ant-collab'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId, lead: nativeId }),
   }),
   z.strictObject({
     command: z.literal('register-child'),
@@ -1510,6 +1517,44 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'admit-ant-collab') {
+            if (!origin) throw denied();
+            const accepted = await input.store.withWriter(
+              entry.host,
+              async ({ tx }) => {
+                const root = await readDEntryEmployeeSessionRoot(
+                  tx,
+                  origin.binding,
+                );
+                if (!root || root.binding.nativeSessionId !== body.args.lead)
+                  throw denied();
+                await assertDEntryA2WriteOpen(tx, origin.binding);
+                const [activeTask] = await tx`
+                select q.id
+                from allrice_d_entry_task_queue q
+                join allrice_d_entry_account_execution_fences f
+                  on f.person_id=q.person_id and f.organization_id=q.organization_id
+                  and f.execution_id=q.id and f.generation=q.claim_generation
+                  and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+                  and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+                where q.person_id=${entry.host.personId} and q.organization_id=${entry.host.organizationId}
+                  and q.vm_id=${entry.host.vmId} and q.thread_id=${root.binding.threadId}
+                  and q.workspace_id=${root.binding.workspaceId} and q.employee_instance_id=${root.binding.employeeInstanceId}
+                  and q.native_session_id=${root.binding.nativeSessionId}
+                  and q.claim_generation=${entry.host.generation} and q.claim_epoch=${entry.host.leaseEpoch}
+                  and q.claim_instance_id=${entry.host.instanceId} and q.native_generation=${entry.host.generation}
+                  and q.native_epoch=${entry.host.leaseEpoch} and q.native_instance_id=${entry.host.instanceId}
+                  and q.state='running' and q.native_receipt_id is not null
+                  and f.stage in ('accepted','streaming') and f.superseded_by is null
+                for share of q,f`;
+                return Boolean(activeTask);
+              },
+            );
+            if (!accepted) throw denied();
+            await verify(active);
+            response.writeHead(204).end();
+            return;
+          }
           if (body.command === 'discard-terminal-a2-write') {
             const { operationId } = body.args;
             const terminals = terminalAdmissions(entry);
@@ -1986,6 +2031,37 @@ export function createProductionStageAAccountControl(input: {
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,
+        async antCollab(
+          context: RequestContext,
+          rootSessionId: string,
+          state: z.infer<typeof accountAntCollabStateSchema> | undefined,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const verify = () =>
+            withAccountSessionAuthority(
+              entry,
+              context,
+              rootSessionId,
+              signal,
+              async ({ origin }, tx) => {
+                if (origin.session.parentNativeSessionId !== null)
+                  throw denied();
+                await assertDEntryA2WriteOpen(tx, origin.session);
+              },
+            );
+          await verify();
+          const reply = await call(
+            entry,
+            state ? 'set-ant-collab' : 'read-ant-collab',
+            { id: rootSessionId, ...(state && { state }) },
+            signal,
+            owner,
+          );
+          await verify();
+          await assertCurrent(context, signal);
+          return accountAntCollabStateSchema.parse(reply);
+        },
         async listWorkspaceDirectory(
           context: RequestContext,
           rootSessionId: string,

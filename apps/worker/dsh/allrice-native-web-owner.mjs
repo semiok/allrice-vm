@@ -1501,6 +1501,26 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     },
     global,
   );
+  function sameNativeTeam(sender, receiver, from, to) {
+    if (
+      from?.child !== sender ||
+      to?.child !== receiver ||
+      from.parent !== to.parent ||
+      root(sender.session) !== original(from.parent.session) ||
+      root(receiver.session) !== original(from.parent.session)
+    )
+      return false;
+    const teams = scope.get?.('agentTeams');
+    const first = teams?.tryMembership(sender);
+    const second = teams?.tryMembership(receiver);
+    return (
+      first?.role === 'teammate' &&
+      second?.role === 'teammate' &&
+      original(first.root) === from.parent &&
+      original(second.root) === from.parent
+    );
+  }
+
   scope.on(
     'agent/inbox/inserted',
     ({ agent: subject, message }) => {
@@ -1522,7 +1542,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           sender &&
           ((recipient?.child === agent && recipient.parent === sender) ||
             (senderActivation?.child === sender &&
-              senderActivation.parent === agent))
+              senderActivation.parent === agent) ||
+            sameNativeTeam(sender, agent, senderActivation, recipient))
         )
           record.origin = currentOrigin(sender.session);
       } else if (

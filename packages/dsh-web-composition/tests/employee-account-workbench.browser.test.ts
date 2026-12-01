@@ -882,8 +882,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
               patch: [
                 ...accountNativeProfileRestrictions.filter(
-                  ({ id }) =>
-                    id === 'cordis-client-runner' || id === 'ui-cordis',
+                  (entry) =>
+                    'insert' in entry ||
+                    entry.id === 'cordis-client-runner' ||
+                    entry.id === 'ui-cordis',
                 ),
                 {
                   id: 'agent-default-model',
@@ -1438,6 +1440,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Unexpected fixture asset read');
               },
             });
+          const antPreferences = new Map<
+            string,
+            { enabled: boolean; revision: number }
+          >();
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1455,6 +1461,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
                   task: runtime,
+                  async antCollab(
+                    _login: typeof context,
+                    id: string,
+                    state: { enabled: boolean; revision: number } | undefined,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    if (!roots.some((root) => root.nativeSessionId === id))
+                      throw Error('Unexpected collaboration root');
+                    const current = antPreferences.get(id) ?? {
+                      enabled: false,
+                      revision: 0,
+                    };
+                    if (!state) return current;
+                    if (current.revision !== state.revision)
+                      throw Error('Stale collaboration option');
+                    const next = {
+                      enabled: state.enabled,
+                      revision: state.revision + 1,
+                    };
+                    antPreferences.set(id, next);
+                    return next;
+                  },
                   async listWorkspaceDirectory(
                     _login: typeof context,
                     id: string,
@@ -2277,6 +2306,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          const antToggle = page.getByRole('button', {
+            name: '蚂蚁协作',
+            exact: true,
+          });
+          const nativeTeam = page.getByRole('button', {
+            name: /智能体团队|Agent Team/,
+          });
+          await antToggle.waitFor();
+          expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+          expect(await nativeTeam.count()).toBe(0);
+          await vi.waitFor(() => expect(antPreferences.size).toBe(0));
+          await antToggle.click();
+          await nativeTeam.waitFor({ state: 'visible' });
+          expect(await antToggle.getAttribute('aria-pressed')).toBe('true');
+          expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+            enabled: true,
+            revision: 1,
+          });
+          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          await antToggle.click();
+          await nativeTeam.waitFor({ state: 'hidden' });
+          expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+          expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+            enabled: false,
+            revision: 2,
+          });
           await editor(roots[0]!).focus();
           await page.evaluate(() => window.__a6Observed!.openFiles());
           await visibleText(page, 'a-workspace-note.txt');

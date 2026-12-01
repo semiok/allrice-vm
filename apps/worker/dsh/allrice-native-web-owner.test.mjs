@@ -156,10 +156,15 @@ function fixture(claimed = () => true) {
   const callbacks = new Map();
   const agents = new Map();
   const sessions = new Map();
+  const teams = new Map();
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
       sessions,
+      get: (name) =>
+        name === 'agentTeams'
+          ? { tryMembership: (agent) => teams.get(agent) }
+          : undefined,
       agents: {
         get: (id) => agents.get(id),
         isOwnedBy: (id, parent) => agents.get(id)?.parent === parent,
@@ -245,6 +250,7 @@ function fixture(claimed = () => true) {
     emit('agent/disposed', { agent });
   }
   return {
+    teams,
     agent,
     append,
     claimed: delegations.claimed,
@@ -363,6 +369,25 @@ it('binds an inbox relay to its accepted sender origin when the child resumes la
   f.input(child, { id: 'later', source: { kind: 'user' } }, 3);
   expect(f.proof(child, 3)).toBeNull();
 });
+
+it.each(['team', 'ordinary'])(
+  'requires actual native membership for a %s sibling relay',
+  (kind) => {
+    const f = fixture();
+    const root = f.agent('root');
+    f.openRoot(root, 1, 'origin');
+    const sender = f.createChild(root, 'sender');
+    const receiver = f.createChild(root, 'receiver');
+    f.teams.set(sender, { role: 'teammate', root });
+    if (kind === 'team') f.teams.set(receiver, { role: 'teammate', root });
+    f.append(receiver, 'turn/end', { turn: 1 });
+    f.append(receiver, 'turn/start', { turn: 2 });
+    f.input(receiver, relay('sibling-relay', sender), 2);
+    expect(f.proof(receiver, 2)?.ids).toEqual(
+      kind === 'team' ? ['origin'] : undefined,
+    );
+  },
+);
 
 it('allows a settlement notice only after its paired native activation ends', () => {
   const f = fixture();
