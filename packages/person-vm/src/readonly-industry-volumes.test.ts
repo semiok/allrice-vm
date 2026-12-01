@@ -13,11 +13,11 @@ import {
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { realpath } from 'node:fs/promises';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmError } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
-import { context, harness } from './test-support.ts';
+import { context, currentReceipt, harness } from './test-support.ts';
 import {
   assertLaunchImagePlatform,
   assertNoUnsealedNativeMounts,
@@ -643,6 +643,7 @@ it.each([
   'legacy',
   'with work disk',
   'work disk replaced during pull',
+  'account attestation uses the disk custody fence',
 ] as const)(
   'guards native startup and cleans up failed readiness: %s',
   checkFailedStartupCleanup,
@@ -685,10 +686,20 @@ it('requires the sealed writable work disk before attesting an account Guest', a
 });
 
 async function checkFailedStartupCleanup(
-  scenario: 'legacy' | 'with work disk' | 'work disk replaced during pull',
+  scenario:
+    | 'legacy'
+    | 'with work disk'
+    | 'work disk replaced during pull'
+    | 'account attestation uses the disk custody fence',
 ) {
   const withWork = scenario !== 'legacy';
   const replaceWork = scenario === 'work disk replaced during pull';
+  const checkAccount =
+    scenario === 'account attestation uses the disk custody fence';
+  const lostCustody = new PersonVmError('LEASE_LOST');
+  let rejectCustodyAfterLaunch = false;
+  let probeAcknowledged = false;
+  const cleanupCalls: { args: string[]; diskHeld: boolean }[] = [];
   const f = await library();
   const launch = await f.resolve(f.selected, signal);
   const home = join(f.dir, 'owned-vm');
@@ -741,9 +752,12 @@ async function checkFailedStartupCleanup(
             expect(diskHeld).toBe(false);
             diskHeld = true;
             try {
-              return await operation(active, async () =>
-                active.throwIfAborted(),
-              );
+              return await operation(active, async () => {
+                active.throwIfAborted();
+                expect(diskHeld).toBe(true);
+                if (rejectCustodyAfterLaunch && probeAcknowledged)
+                  throw lostCustody;
+              });
             } finally {
               diskHeld = false;
             }
@@ -796,6 +810,7 @@ async function checkFailedStartupCleanup(
             pending_changes: [],
           });
         case 'exec':
+          if (checkAccount) expect(diskHeld).toBe(true);
           expect(args).toContain('--detach');
           expect(args[args.indexOf('--workdir') + 1]).toBe(
             '/opt/allrice/readonly-volume-probe',
@@ -808,10 +823,21 @@ async function checkFailedStartupCleanup(
             '/mnt/b',
             ...(withWork ? ['/'] : []),
           ]);
+          probeAcknowledged = true;
           return 'job-owned-vm';
+        case 'kill':
+          cleanupCalls.push({ args: [...args], diskHeld });
+          return '';
         case 'wait':
+          if (rejectCustodyAfterLaunch)
+            cleanupCalls.push({ args: [...args], diskHeld });
+          else if (checkAccount) {
+            expect(diskHeld).toBe(true);
+            expect(args[args.indexOf('--job') + 1]).toBe('job-owned-vm');
+          }
           return JSON.stringify({ code: 0, timed_out: false, success: true });
         case 'logs':
+          if (checkAccount) expect(diskHeld).toBe(true);
           return JSON.stringify({
             id: 'job-owned-vm',
             s: 'stdout',
@@ -827,6 +853,76 @@ async function checkFailedStartupCleanup(
       }
     },
   });
+  if (checkAccount) {
+    const binding = { ...accountVm(), organizationId: rc.organizationId };
+    const disk = { vmId: binding.vmId, tier: 'warm' as const };
+    await h.disk.create(disk, signal);
+    await h.disk.attach(disk, signal);
+    await native.prepare(binding, home, signal);
+    await expect(
+      native.create(binding, currentReceipt(binding), signal),
+    ).rejects.toMatchObject(failure);
+    expect(state).toBe('Running');
+    seen.length = 0;
+    vi.spyOn(native, 'requireAccountLaunchProfile').mockReturnValue(f.selected);
+    const renew = vi.fn(async () => {
+      // Production withCurrent holds FOR SHARE while this lease guard would
+      // UPDATE the same VM row on a separate connection.
+      expect(diskHeld).toBe(false);
+    });
+    await expect(
+      native.attestAccountGuest(
+        { binding, signal, assertCurrent: renew },
+        f.selected,
+        { attachedMount: home, stage: 'before-layout' },
+      ),
+    ).rejects.toMatchObject(failure);
+    // The fixture fails on its deliberately missing Guest proof, after the
+    // detached probe has executed and joined under the custody transaction.
+    expect(seen.slice(-3)).toEqual(['exec', 'wait', 'logs']);
+    expect(renew).toHaveBeenCalled();
+
+    seen.length = 0;
+    probeAcknowledged = false;
+    rejectCustodyAfterLaunch = true;
+    await expect(
+      native.attestAccountGuest(
+        { binding, signal, assertCurrent: renew },
+        f.selected,
+        { attachedMount: home, stage: 'before-layout' },
+      ),
+    ).rejects.toBe(lostCustody);
+    expect(seen.slice(-3)).toEqual(['exec', 'kill', 'wait']);
+    expect(cleanupCalls).toEqual([
+      { args: ['kill', name, '--job', 'job-owned-vm'], diskHeld: true },
+      {
+        args: ['wait', name, '--job', 'job-owned-vm', '--format', 'json'],
+        diskHeld: true,
+      },
+    ]);
+    expect(seen).not.toContain('logs');
+
+    seen.length = 0;
+    rejectCustodyAfterLaunch = false;
+    const lostOwner = new PersonVmError('LEASE_LOST');
+    await expect(
+      native.attestAccountGuest(
+        {
+          binding,
+          signal,
+          async assertCurrent() {
+            // The later host-start guard is read-only and must still reject
+            // a competing owner discovered after disk custody begins.
+            if (diskHeld) throw lostOwner;
+          },
+        },
+        f.selected,
+        { attachedMount: home, stage: 'host-start' },
+      ),
+    ).rejects.toBe(lostOwner);
+    expect(seen).not.toContain('exec');
+    return;
+  }
   const service = new PersonVmService({ ...h.options, native });
   await expect(
     service.prewarm(rc, { trigger: 'page' }, signal),

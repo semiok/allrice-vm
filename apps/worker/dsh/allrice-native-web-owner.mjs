@@ -555,7 +555,9 @@ export function installNativeMemoryTools(scope, definitions) {
   )
     throw Error('Invalid native memory tool configuration');
   const names = new Set(definitions.map(({ id }) => 'mcp__allrice__' + id));
-  for (const { id, version, description, parameters } of definitions)
+  for (const { id, version, description, parameters } of definitions) {
+    if (scope.tools.get('mcp__allrice__' + id))
+      throw Error('Native memory tool is already registered');
     scope.tools.register(
       withNativeMemoryToolPublication(
         {
@@ -574,6 +576,7 @@ export function installNativeMemoryTools(scope, definitions) {
         true,
       ),
     );
+  }
   scope.on(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
@@ -587,6 +590,7 @@ export function installNativeMemoryTools(scope, definitions) {
     },
     { global: true, prepend: true },
   );
+  return [...names].map((name) => scope.tools.get(name));
 }
 
 function readMemoryToolVersions(scope, session, toolSchemas, selected) {
@@ -1966,8 +1970,13 @@ export function applyNativeWebOwner(
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
-          if (modelAdapter.memoryTools !== undefined)
-            installNativeMemoryTools(scope, modelAdapter.memoryTools);
+          if (modelAdapter.memoryTools !== undefined) {
+            const definitions = installNativeMemoryTools(
+              scope,
+              modelAdapter.memoryTools,
+            );
+            ctx.get('allriceAccountGuestReady')?.admitMemoryTools(definitions);
+          }
           const delegations = observeDelegatedInputs(
             scope,
             modelAdapter.webSearchEnabled ? promptFacts.claimed : undefined,

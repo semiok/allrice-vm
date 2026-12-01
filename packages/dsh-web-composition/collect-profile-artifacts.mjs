@@ -24,6 +24,7 @@ export async function collectProfileArtifacts({
   resolutionAnchor = installAnchor,
   host,
   terminalEnabled = true,
+  profileRestrictions = [],
 }) {
   const require = createRequire(resolutionAnchor);
   const fromNative = (name) =>
@@ -55,12 +56,13 @@ export async function collectProfileArtifacts({
         id: 'web-runtime',
         config: { openBrowser: false, printUrl: false, surfaceContext: true },
       },
-      ...(terminalEnabled
+      ...(terminalEnabled || profileRestrictions.length
         ? []
         : [
             { id: 'terminal-controller', disabled: true },
             { id: 'ui-sidebar-terminal', disabled: true },
           ]),
+      ...profileRestrictions,
     ]),
   );
   const profile = loadProfileDirectory(

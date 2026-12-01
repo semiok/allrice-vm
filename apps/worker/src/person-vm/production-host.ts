@@ -811,7 +811,10 @@ export function createProductionPersonVmHost(input: {
         },
         accountDatabase && { lane: 'account', database: accountDatabase },
       );
-      await primeWorkerEmployeeWebRelease(lifetime);
+      await primeWorkerEmployeeWebRelease(
+        lifetime,
+        input.account ? 'account' : 'employee',
+      );
       lifetime.throwIfAborted();
       current = createProductionPersonVmAuthority(lifetime);
       // The shared client supplies trusted connection options only. Every

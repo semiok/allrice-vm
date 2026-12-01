@@ -82,6 +82,16 @@ import {
   type VmRecord,
 } from './store.ts';
 
+export function isUnfinishedPersonVmCreate(row: VmRecord | null) {
+  return (
+    row !== null &&
+    row.instanceId === null &&
+    !row.nativeCreated &&
+    row.diskRetained &&
+    (row.phase === 'failed' || row.phase === 'starting')
+  );
+}
+
 export function sameVmBinding(left: PersonVmBinding, right: PersonVmBinding) {
   return (
     Boolean(left && right) &&
@@ -651,7 +661,7 @@ export class PersonVmService
           await target.assertAuthority(signal);
           signal.throwIfAborted();
         }
-        const retry = this.unfinishedCreate(lease.row);
+        const retry = isUnfinishedPersonVmCreate(lease.row);
         if (lease.row && lease.row.phase !== 'deleted' && !retry) {
           const catalog = await this.creationCatalog(lease.row, lease, signal);
           if (
@@ -722,16 +732,6 @@ export class PersonVmService
           },
         }),
       },
-    );
-  }
-
-  private unfinishedCreate(row: VmRecord | null) {
-    return (
-      row &&
-      !row.instanceId &&
-      !row.nativeCreated &&
-      row.diskRetained &&
-      (row.phase === 'failed' || row.phase === 'starting')
     );
   }
 
@@ -1005,7 +1005,7 @@ export class PersonVmService
               await lease.assertAdmissionOpen();
               const row = lease.row;
               if (row) this.checkOrganization(row, target.organizationId);
-              if (row && !this.unfinishedCreate(row)) {
+              if (row && !isUnfinishedPersonVmCreate(row)) {
                 await this.assertNoPendingDisk(row, signal);
                 return 'already-prepared';
               }
@@ -1467,22 +1467,25 @@ export class PersonVmService
       if (this.options.diskPool && assertAuthority)
         await assertAuthority(signal);
       await this.mounted(row, signal, lease);
+      // The account Host enrolls employees over its existing control port.
+      // Its page reload must not require rewriting an older port-slot census.
+      const accountRuntime = this.options.runtime.afterAccountPhysicalStart;
       if (roster) {
         await lease.guard();
         await this.options.native.prepareWebEndpoints!(
           bindingOf(row),
           roster,
           signal,
-          { runningOnly: true },
+          accountRuntime ? { runningAccount: true } : { runningOnly: true },
         );
         await lease.guard();
       }
-      if (this.options.runtime.afterAccountPhysicalStart)
-        await this.pingRunning(row, signal);
+      if (accountRuntime) await this.pingRunning(row, signal);
       else
         await this.ready(row, signal, context, false, selectedStartup?.editor);
       if (
         roster &&
+        !accountRuntime &&
         (await this.webRoster(context, signal))?.digest !== roster.digest
       )
         throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
@@ -4135,7 +4138,7 @@ export class PersonVmService
               (await this.options.diskPool?.status(row, current)) === 'pending';
             if (
               pending &&
-              (!this.unfinishedCreate(row) ||
+              (!isUnfinishedPersonVmCreate(row) ||
                 row.holds.length ||
                 row.egressReceipt)
             )

@@ -6,6 +6,9 @@ import { dirname, join } from 'node:path';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
+  accountAttachmentMaxBytes,
+  accountPromptImageBytes,
+  accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
@@ -92,25 +95,6 @@ export type NativeWebModelAdapter = Readonly<{
   historicalModels?: readonly LlmResolvedModelInfo[];
   webSearchEnabled?: boolean;
 }>;
-
-// Keep fileUploads for sessionController. The account carrier never forwards
-// its raw HTTP route or upload RPC and the upload UI remains disabled.
-export const accountNativeProfileRestrictions = Object.freeze(
-  [
-    'bash-sandbox',
-    'terminal-controller',
-    'ui-sidebar-terminal',
-    'workspace-files',
-    'workspace-changes',
-    'ui-sidebar-files',
-    'ui-sidebar-documentpreview',
-    'file-reference-local',
-    'ui-attachment',
-    'office-to-pdf',
-    'mcp-resources',
-    'ui-settings-shell',
-  ].map((id) => Object.freeze({ id, disabled: true })),
-);
 
 async function managedModelFiles(directory: string, cliPath: string) {
   const resolve = createRequire(import.meta.url);
@@ -334,6 +318,7 @@ export async function prepareNativeWebLaunch(
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         egressCapability: modelAdapter.capability,
       },
     };
@@ -473,7 +458,20 @@ export function apply(ctx, config) {
                 { id: 'ui-sidebar-terminal', disabled: true },
               ]
             : []),
-          ...(config.account ? accountNativeProfileRestrictions : []),
+          ...(config.account
+            ? [
+                ...accountNativeProfileRestrictions,
+                {
+                  id: 'attachment-local',
+                  name: 'file:///run/allrice-stage-a/account-attachment-store.js',
+                  config: {
+                    dshHome: config.dshHome,
+                    maxImageBytes: accountPromptImageBytes,
+                    maxMessageImageBytes: accountPromptImageBytes,
+                  },
+                },
+              ]
+            : []),
           ...(commandMemory ?? []),
           ...modelPatches,
           ...(modelAdapter
@@ -499,6 +497,9 @@ export function apply(ctx, config) {
                 ...permissionPatches,
               ])
             : []),
+          // rc.2 applies this Host-owned overlay after profile and home patches.
+          { id: 'session-log-deepseek', disabled: true },
+          { id: 'ui-settings-session-log', disabled: true },
         ]),
         mode: 0o600,
       },

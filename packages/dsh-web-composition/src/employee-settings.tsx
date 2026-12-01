@@ -225,7 +225,7 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
   const notificationsEnabled = options.notifications === true;
   const renderLauncher = options.renderLauncher;
   const Hidden = () => null;
-  for (const id of ['permission', 'developer-tools', 'session-log-deepseek'])
+  for (const id of ['permission', 'developer-tools'])
     ctx.slots.inject('settings.general.item', () =>
       ctx.slots.register(
         { name: 'settings.general.item', id, priority: -100 },

@@ -27,7 +27,11 @@ export {
 } from './native-web-auth.ts';
 export * from './admission-boundary.ts';
 export { PersonVmAdmissionHost } from './admission-host.ts';
-export { PersonVmService, sameVmBinding } from './person-vm.ts';
+export {
+  PersonVmService,
+  isUnfinishedPersonVmCreate,
+  sameVmBinding,
+} from './person-vm.ts';
 export { PersonVmDiskPool, type PersonVmDiskPoolOptions } from './disk-pool.ts';
 export { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 export type {

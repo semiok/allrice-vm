@@ -2,6 +2,7 @@ import {
   DataAccessError,
   createChatSession,
   listChatSessions,
+  openDEntryAccountThread,
   readDEntrySessionArchivePage,
 } from '@allrice/database';
 
@@ -77,10 +78,20 @@ export async function POST(request: Request) {
       );
       if (expectedSession !== null && expectedSession !== context.sessionId)
         throw new DataAccessError('authentication_required');
-      if (entry.length !== 1 || entry[0] !== '4.0')
+      if (entry.length !== 1 || (entry[0] !== '4.0' && entry[0] !== '4.1'))
         throw new SyntaxError('Invalid session entry');
       const input = dEntryThreadRequest.parse(await request.json());
-      const selection = await openDEntryThread(context, input, request.signal);
+      const account = entry[0] === '4.1';
+      if (account && (!input.operationId || expectedSession === null))
+        throw new SyntaxError('Missing account session creation scope');
+      const selection = account
+        ? await openDEntryAccountThread(
+            context,
+            input.selection,
+            input.operationId,
+            request.signal,
+          )
+        : await openDEntryThread(context, input, request.signal);
       return Response.json(selection, {
         headers: { 'cache-control': 'private, no-store' },
       });

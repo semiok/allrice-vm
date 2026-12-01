@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import {
+  DEntryEmployeeSessionBindingSchema,
+  dEntryEmployeeAgentPresetId,
+} from '@allrice/contracts';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import { describe, expect, it, vi } from 'vitest';
 import * as client from '../../../packages/database/src/core/client.ts';
 import { readLockedNativeMemoryExecutionEvidence } from '../../../packages/database/src/d-entry-native-memory-evidence.ts';
+import { dEntryBusinessRootDigest } from '../../../packages/database/src/d-entry-business-authority.ts';
 import { readLockedDEntryNativeRootPin } from '../../../packages/database/src/d-entry-native-root.ts';
 import { ensureGeneralEmployeeInstance } from '../../../packages/database/src/employees/employee-instances.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
@@ -22,7 +27,13 @@ import {
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'native execution evidence in the original PostgreSQL ledger',
   () => {
-    it('keeps one original B, links exact dispatches, and refuses ambiguity and repeated facts', async () => {
+    it.each(['legacy', 'account'] as const)(
+      'keeps one original %s B and fences exact dispatches',
+      checkEvidence,
+      120_000,
+    );
+
+    async function checkEvidence(lane: 'legacy' | 'account') {
       const { db, close } = await createRuntimeFixtureDatabase({
         ownSchemaOnly: true,
       });
@@ -41,6 +52,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const { runId, organizationId, workspaceId, ownerId } = run;
         const userRequest = randomUUID();
         const loginSessionId = randomUUID();
+        const nativeOwnerRef = randomUUID();
+        const accountGeneration = randomUUID();
         const vm = {
           vmId: randomUUID(),
           personId: ownerId,
@@ -57,8 +70,50 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           employeeVersionId: f.version,
           threadId: f.session,
         };
+        const root = DEntryEmployeeSessionBindingSchema.parse({
+          vmId: vm.vmId,
+          organizationId,
+          personId: ownerId,
+          workspaceId,
+          employeeInstanceId: f.assignment,
+          threadId: f.session,
+          nativeWorkspaceId: 'fixture-workspace',
+          cwd: '/work/employees/' + f.assignment,
+          nativeSessionId: 'native-root',
+          parentNativeSessionId: null,
+          preset: {
+            agentPreset: dEntryEmployeeAgentPresetId(
+              f.assignment,
+              1,
+              f.version,
+            ),
+            employeeRevision: 1,
+            employeeVersionId: f.version,
+          },
+        });
         const pin = await db.begin(async (tx) => {
           await ensureGeneralEmployeeInstance(tx, f.assignment);
+          await tx`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${ownerId},${vm.vmId},${organizationId},'running','warm',true,
+            ${vm.instanceId},${vm.leaseEpoch},'{}')`;
+          if (lane === 'account') {
+            await tx`update allrice_chat_sessions set employee_instance_id=${f.assignment},
+            execution_generation='4.0', visibility='private' where id=${f.session}`;
+            await tx`insert into allrice_d_entry_employee_presets
+            (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+            values (${root.preset.agentPreset},${organizationId},${workspaceId},${ownerId},${f.assignment},1,${f.version},'Fixture employee')`;
+            await tx`insert into allrice_d_entry_employee_root_claims
+            (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+            values (${f.session},${randomUUID()},${vm.vmId},${root.nativeWorkspaceId},${root.preset.agentPreset})`;
+            await tx`insert into allrice_d_entry_employee_sessions
+            (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+            values (${vm.vmId},${root.nativeSessionId},${organizationId},${workspaceId},${ownerId},${f.assignment},${f.session},${root.nativeWorkspaceId},${root.cwd},${root.preset.agentPreset})`;
+            await tx`insert into allrice_d_entry_account_hosts
+            (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+            values (${ownerId},${organizationId},${vm.vmId},${vm.instanceId},${vm.leaseEpoch},${accountGeneration},'running',${nativeOwnerRef},clock_timestamp())`;
+            return { rootOriginDigest: dEntryBusinessRootDigest(root) };
+          }
           const creation = {
             schemaVersion: 1,
             identity,
@@ -71,17 +126,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseRevision: 'fixture',
           };
           await tx`update allrice_chat_sessions set d_entry_native_root_claim=${tx.json(creation)}
-            where id=${f.session}`;
+          where id=${f.session}`;
           await tx`update allrice_chat_sessions set d_entry_native_root=${tx.json(
             {
               ...creation,
               nativeSessionId: 'native-root',
             },
           )} where id=${f.session}`;
-          await tx`insert into person_virtual_machines
-            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-            values (${ownerId},${vm.vmId},${organizationId},'running','warm',true,
-              ${vm.instanceId},${vm.leaseEpoch},'{}')`;
           return readLockedDEntryNativeRootPin(tx, identity);
         });
         if (!pin) throw Error('Root pin is missing');
@@ -102,7 +153,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           human: adopted,
           rootOriginRef: pin.rootOriginDigest,
           rootSessionRef: 'native-root',
-          nativeOwnerRef: randomUUID(),
+          nativeOwnerRef,
           nativeProfileRef: 'profile',
           applicationBuild: {
             sourceSha: 'a'.repeat(40),
@@ -170,8 +221,48 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           personId: ownerId,
         };
         await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
-          values (${runId},${organizationId},${workspaceId},${ownerId},'running',
-          ${db.json(spec)})`;
+        values (${runId},${organizationId},${workspaceId},${ownerId},'running',
+        ${db.json(spec)})`;
+        if (lane === 'account') {
+          await db.begin(async (tx) => {
+            // Seed the open lane in this schema. The production transition
+            // takes a database-wide exclusive lock tested in the cutover suite.
+            await tx`insert into allrice_settings(scope_type,key,value)
+              values ('system','d_entry_account_cutover',${tx.json({
+                cutoverId: randomUUID(),
+                generation: '41',
+                fence: randomUUID(),
+                plan: 'a'.repeat(64),
+                state: 'new-open',
+                activation: 'b'.repeat(64),
+              })})`;
+            const { messageId } = adopted.occurrence;
+            await tx`insert into allrice_d_entry_task_quotas(person_id,next_position)
+              values (${ownerId},1)`;
+            await tx`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+                thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+                claim_id,claim_instance_id,claim_epoch,claim_generation,native_attempt_id,native_operation,
+                native_instance_id,native_epoch,native_generation,native_receipt_id,native_message_id,native_cursor)
+              values (${runId},1,1,${ownerId},${organizationId},${workspaceId},${f.assignment},${f.session},${vm.vmId},
+                ${root.nativeSessionId},'prompt',${userRequest},${loginSessionId},'{}','running',${randomUUID()},
+                ${vm.instanceId},${vm.leaseEpoch},${accountGeneration},${randomUUID()},'dispatch',${vm.instanceId},
+                ${vm.leaseEpoch},${accountGeneration},${messageId},${messageId},3)`;
+            await tx`insert into allrice_d_entry_account_execution_fences
+              (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+              values (${ownerId},${organizationId},${runId},${accountGeneration},${vm.vmId},${root.nativeSessionId},
+                'accepted',${messageId},3)`;
+          });
+          await db`insert into allrice_d_entry_business_run_origins(run_id,origin)
+          values (${runId},${db.json({
+            employee: {
+              subject: { kind: 'employee', employeeInstanceId: f.assignment },
+              session: root,
+              rootNativeSessionId: root.nativeSessionId,
+            },
+            source: { kind: 'human', loginSessionId },
+          })})`;
+        }
         const write = (
           value: ModelCallBinding,
           human:
@@ -187,23 +278,23 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await tx`select id from allrice_runs where id=${runId} for update`;
             if (!retry)
               await tx`insert into allrice_run_events
-              (id,run_id,organization_id,workspace_id,sequence,event_type,payload)
-              select ${value.execution.executionId},${runId},${organizationId},${workspaceId},
-                coalesce(max(sequence)+1,0),'step.started',${tx.json({
-                  source: 'dsh-native-attempt',
-                  kind: 'assistant',
-                  profile: value.native.profile,
-                  sessionId: value.native.sessionId,
-                  parentSessionId: value.native.parentSessionId,
-                  nativeInstanceId: value.native.instanceId,
-                  vmInstanceId: vm.instanceId,
-                  leaseEpoch: vm.leaseEpoch,
-                  attemptId: value.native.attemptId!,
-                  cursor: value.native.attemptCursor!,
-                  turn: value.native.attemptTurn!,
-                  contributingRequestIds: [userRequest],
-                })}
-              from allrice_run_events where run_id=${runId}`;
+            (id,run_id,organization_id,workspace_id,sequence,event_type,payload)
+            select ${value.execution.executionId},${runId},${organizationId},${workspaceId},
+              coalesce(max(sequence)+1,0),'step.started',${tx.json({
+                source: 'dsh-native-attempt',
+                kind: 'assistant',
+                profile: value.native.profile,
+                sessionId: value.native.sessionId,
+                parentSessionId: value.native.parentSessionId,
+                nativeInstanceId: value.native.instanceId,
+                vmInstanceId: vm.instanceId,
+                leaseEpoch: vm.leaseEpoch,
+                attemptId: value.native.attemptId!,
+                cursor: value.native.attemptCursor!,
+                turn: value.native.attemptTurn!,
+                contributingRequestIds: [userRequest],
+              })}
+            from allrice_run_events where run_id=${runId}`;
             return recordNativeExecutionRequest(
               tx,
               run,
@@ -252,6 +343,55 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           read(firstSelection, { ...first.context, sessionId: randomUUID() }),
         ).rejects.toThrow();
+        if (lane === 'account') {
+          const locked = deferredPromptFact<number>();
+          const unlocked = deferredPromptFact<void>();
+          const writer = db.begin(async (tx) => {
+            await tx`select person_id from allrice_d_entry_account_hosts
+              where person_id=${ownerId} for update`;
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            locked.resolve(backend!.pid);
+            await unlocked.promise;
+          });
+          const writerPid = await locked.promise;
+          const dispatchSelection = { mode: 'dispatch' as const, runId };
+          const started = deferredPromptFact<number>();
+          const pending = db.begin(async (tx) => {
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            started.resolve(backend!.pid);
+            return readLockedNativeMemoryExecutionEvidence(
+              tx,
+              first.context,
+              identity,
+              dispatchSelection,
+              signal,
+            );
+          });
+          const settled = expect(pending).resolves.toMatchObject({
+            nativeRequestRef: null,
+            original: receipt.origin,
+          });
+          try {
+            const readerPid = await started.promise;
+            await expect
+              .poll(
+                async () => {
+                  const [row] = await db<{ waiting: boolean }[]>`select
+                    ${writerPid} = any(pg_blocking_pids(${readerPid})) as waiting`;
+                  return row?.waiting;
+                },
+                { interval: 10, timeout: 350 },
+              )
+              .toBe(true);
+          } finally {
+            unlocked.resolve();
+            await Promise.all([writer, settled]);
+          }
+        }
         const rolledBack = Error('fixture transaction rollback');
         await expect(
           db.begin(async (tx) => {
@@ -426,7 +566,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).rejects.toMatchObject({ code: '55P03' });
           const [written] = await db`select id from allrice_run_events
-            where run_id=${runId} and payload->>'kind'='memory-tool'`;
+          where run_id=${runId} and payload->>'kind'='memory-tool'`;
           expect(written).toBeUndefined();
         } finally {
           unlocked.resolve();
@@ -486,6 +626,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           mode: 'stored-call' as const,
           runId,
         };
+        if (lane === 'account') {
+          await db`update person_virtual_machines set phase='running' where vm_id=${vm.vmId}`;
+          await expect(read(toolSelection)).resolves.toMatchObject({
+            nativeRequestRef: toolRef,
+          });
+          await db`update allrice_d_entry_account_execution_fences set stage='effect-unknown' where execution_id=${runId}`;
+          await expect(read(toolSelection)).rejects.toThrow(
+            'authorization_denied',
+          );
+          await db`update allrice_d_entry_account_execution_fences set stage='streaming' where execution_id=${runId}`;
+          await db`update allrice_d_entry_account_hosts set job_id=${randomUUID()} where person_id=${ownerId}`;
+          await expect(read(toolSelection)).rejects.toThrow(
+            'authorization_denied',
+          );
+          await expect(read(firstSelection)).rejects.toThrow(
+            'authorization_denied',
+          );
+          await expect(read({ mode: 'dispatch', runId })).rejects.toThrow(
+            'authorization_denied',
+          );
+        }
         await expect(
           read(storedToolSelection, {
             ...first.context,
@@ -506,23 +667,23 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`update person_virtual_machines set phase='running' where vm_id=${vm.vmId}`;
         const refused = call(4);
         await db`create function refuse_native_evidence_fixture()
-          returns trigger language plpgsql as $body$
-          begin
-            raise exception 'synthetic native evidence failure';
-          end;
-          $body$`;
+        returns trigger language plpgsql as $body$
+        begin
+          raise exception 'synthetic native evidence failure';
+        end;
+        $body$`;
         await db`create trigger refuse_native_evidence_fixture
-          before insert on allrice_run_events for each row
-          when ((new.payload->>'source')='dsh-native-execution-evidence-v1')
-          execute function refuse_native_evidence_fixture()`;
+        before insert on allrice_run_events for each row
+        when ((new.payload->>'source')='dsh-native-execution-evidence-v1')
+        execute function refuse_native_evidence_fixture()`;
         expect(await write(refused, adopted)).toBeNull();
         const [priorAudit] = await db`select event_type from allrice_run_events
-          where run_id=${runId} and id=${refused.execution.executionId}`;
+        where run_id=${runId} and id=${refused.execution.executionId}`;
         expect(priorAudit?.event_type).toBe('step.started');
         const rows = await db<{ payload: NativeExecutionEvidence }[]>`
-          select payload from allrice_run_events
-          where run_id=${runId} and payload->>'source'=${nativeExecutionEvidenceSource}
-          order by sequence`;
+        select payload from allrice_run_events
+        where run_id=${runId} and payload->>'source'=${nativeExecutionEvidenceSource}
+        order by sequence`;
         expect(rows.map(({ payload }) => payload)).toMatchObject([
           {
             kind: 'origin',
@@ -554,6 +715,6 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         database.mockRestore();
         await close();
       }
-    }, 120_000);
+    }
   },
 );

@@ -134,7 +134,7 @@ else if(a[0]==='inspect'){
   else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
   return;
  }
- const ports=v.ports??[],active=(mode.startsWith('web-inspect')||(v.retained&&mode==='retained-web-drift'))?[]:ports;
+ const ports=v.ports??[],active=(v.activePortDrift||mode.startsWith('web-inspect')||(v.retained&&mode==='retained-web-drift'))?[]:ports;
  const mounts=v.mounts??[],activeMounts=(mode==='artifact-inspect-drift'||(v.retained&&mode==='retained-mount-drift'))?mounts.map(m=>({...m,options:{...m.options,readonly:false}})):mounts;
  const policy=v.policy;
  const resources={memory_mib:2048,max_memory_mib:2048};
@@ -1799,6 +1799,40 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         ),
     ).toBe(false);
   });
+  it('checks the original running account ports after employee enrollment', async () => {
+    const f = await bootstrapFixture();
+    const initial = roster(f);
+    const service = new PersonVmService({
+      ...f.h.options,
+      native: f.native,
+      nativeWeb: { prepare: async () => initial },
+    });
+    await service.prewarm(f.rc, { trigger: 'page' }, signal());
+    const binding = await service.resolve(f.rc, signal());
+    const next = roster(f, 1);
+    expect(next.digest).not.toBe(initial.digest);
+    const manifest = join(
+      f.mount,
+      'microsandbox/allrice-native-web-endpoints.json',
+    );
+    const previous = await readFile(manifest);
+    const inspect = () =>
+      f.native.prepareWebEndpoints(binding, next, signal(), {
+        runningAccount: true,
+      });
+    await expect(inspect()).resolves.toMatchObject({
+      rosterDigest: initial.digest,
+    });
+    const statePath = join(f.mount, 'host-home/state.json');
+    const state = JSON.parse(await readFile(statePath, 'utf8'));
+    await writeFile(
+      statePath,
+      JSON.stringify({ ...state, activePortDrift: true }),
+    );
+    await expect(inspect()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(await readFile(manifest)).toEqual(previous);
+  });
+
   it.each(['web-inspect-mismatch', 'web-inspect-unknown-stop'])(
     'active端口缺失即使pending_changes=[]也拒绝，%s清理必须真实off才detach',
     async (mode) => {

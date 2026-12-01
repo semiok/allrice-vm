@@ -215,7 +215,7 @@ function checkCall(evidence: Evidence, expected: NativeMemoryToolObservation) {
 
 export function workflowMemoryRuntime(
   expected?:
-    | { root: NativeMemoryRootObservation }
+    | { root: NativeMemoryRootObservation; dispatch?: true }
     | { call: NativeMemoryToolObservation },
 ): MemoryRuntimeAssembly {
   return {
@@ -287,7 +287,13 @@ export function workflowMemoryRuntime(
           return project(evidence, authority());
         },
         async stored(selector) {
-          const evidence = await read({ mode: 'restore', runId: selector.b });
+          const evidence = await read({
+            mode:
+              expected && 'root' in expected && expected.dispatch
+                ? 'dispatch'
+                : 'restore',
+            runId: selector.b,
+          });
           if (expected && 'root' in expected)
             checkRoot(evidence, expected.root);
           return project(evidence, authority());

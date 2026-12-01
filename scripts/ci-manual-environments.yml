@@ -148,6 +148,7 @@ files:
   publicHost:
     - apps/worker/src/native-schedule-once.test.ts
   db:
+    - apps/worker/src/d-entry/account-stream-authority.integration.test.ts
     - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
     - apps/worker/src/native-web/employee-session-authority.integration.test.ts
     - apps/worker/src/native-web/employee-task-queue.integration.test.ts

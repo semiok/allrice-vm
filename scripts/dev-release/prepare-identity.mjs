@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { accountNativeProfileRestrictions } from '../../packages/contracts/dist/d-entry-account-workbench.js';
 import { stagePersonVmConfiguration } from './stage-person-vm-config.mjs';
 import { resolveServiceBuildSource } from './prepare-identity-root.mjs';
 import { stageDshProfileAssets } from './stage-dsh-profile-assets.mjs';
@@ -74,21 +75,37 @@ if (hostConfiguration) {
   const runtime = employeeProfileRuntime(config?.native);
   const { prepareEmployeeWebServiceArtifact } =
     await import('../../packages/dsh-web-composition/build-web-entry.mjs');
-  const linuxCapture = runtime
-    ? (
-        await import('../person-vm-image/employee-profile.mjs')
-      ).createEmployeeLinuxCapture(config.native, {
-        ...runtime,
-        terminalEnabled,
-      })
-    : undefined;
-  await prepareEmployeeWebServiceArtifact(
-    join(root, 'apps/worker/dist/d-entry-web'),
-    sourceSha,
-    linuxCapture,
-    terminalEnabled,
-  );
-  await stageDshProfileAssets(root, sourceSha);
+  const accountProfile = config.native?.accountLaunch !== undefined;
+  const profiles = [
+    { name: 'd-entry-web', terminalEnabled, restrictions: [] },
+    ...(accountProfile
+      ? [
+          {
+            name: 'd-entry-account-web',
+            terminalEnabled: false,
+            restrictions: accountNativeProfileRestrictions,
+          },
+        ]
+      : []),
+  ];
+  for (const profile of profiles) {
+    const linuxCapture = runtime
+      ? (
+          await import('../person-vm-image/employee-profile.mjs')
+        ).createEmployeeLinuxCapture(config.native, {
+          ...runtime,
+          terminalEnabled: profile.terminalEnabled,
+        })
+      : undefined;
+    await prepareEmployeeWebServiceArtifact(
+      join(root, 'apps/worker/dist', profile.name),
+      sourceSha,
+      linuxCapture,
+      profile.terminalEnabled,
+      profile.restrictions,
+    );
+  }
+  await stageDshProfileAssets(root, sourceSha, accountProfile);
 }
 const manifest = await prepareServiceBuildManifest(source);
 // The build inventory reopens the staged file. Its bytes must be the ones

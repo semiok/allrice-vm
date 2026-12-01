@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DEntryTaskActiveLimitSchema,
@@ -345,6 +345,35 @@ export type AuthorizeQueuedSchedule = (
   requestId: string,
 ) => Promise<void>;
 
+/** Exact account inbox acceptance and execution fence in the caller transaction. */
+export async function readLockedDEntryTaskModelAdmission(
+  tx: Sql | TransactionSql,
+  host: DEntryTaskHost,
+  binding: DEntryEmployeeSessionBinding,
+  source: Source,
+  messageId: string,
+  cursor: number,
+) {
+  const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
+    join allrice_d_entry_account_execution_fences f
+      on f.person_id=q.person_id and f.organization_id=q.organization_id
+      and f.execution_id=q.id and f.generation=q.claim_generation
+      and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+      and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+    where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.workspace_id=${binding.workspaceId}
+      and q.employee_instance_id=${binding.employeeInstanceId}
+      and q.thread_id=${binding.threadId} and q.native_session_id=${binding.nativeSessionId}
+      and q.claim_generation=${host.generation} and q.claim_epoch=${host.leaseEpoch}
+      and q.claim_instance_id=${host.instanceId} and q.native_generation=${host.generation}
+      and q.native_epoch=${host.leaseEpoch} and q.native_instance_id=${host.instanceId}
+      and q.state='running' and q.source=${source} and q.native_receipt_id is not null
+      and q.native_message_id=${messageId} and q.native_cursor<=${cursor}
+      and f.stage in ('accepted','streaming') and f.superseded_by is null
+      for share of q,f`;
+  return row ?? null;
+}
+
 export function createDEntryTaskQueue(
   db = getDatabase(),
   authority?: DEntryTaskHostAuthority,
@@ -567,25 +596,14 @@ export function createDEntryTaskQueue(
       if (source === 'schedule' && !schedule) return deny();
       const scheduleIds = schedule && assertScheduleTurn(schedule, cursor);
       async function read(tx: TransactionSql) {
-        const [row] = await tx<
-          Row[]
-        >`select q.* from allrice_d_entry_task_queue q
-          join allrice_d_entry_account_execution_fences f
-            on f.person_id=q.person_id and f.organization_id=q.organization_id
-            and f.execution_id=q.id and f.generation=q.claim_generation
-            and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-            and f.message_id=q.native_message_id and f.cursor=q.native_cursor
-          where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-            and q.vm_id=${host.vmId} and q.workspace_id=${binding.workspaceId}
-            and q.employee_instance_id=${binding.employeeInstanceId}
-            and q.thread_id=${binding.threadId} and q.native_session_id=${binding.nativeSessionId}
-            and q.claim_generation=${host.generation} and q.claim_epoch=${host.leaseEpoch}
-            and q.claim_instance_id=${host.instanceId} and q.native_generation=${host.generation}
-            and q.native_epoch=${host.leaseEpoch} and q.native_instance_id=${host.instanceId}
-            and q.state='running' and q.source=${source} and q.native_receipt_id is not null
-            and q.native_message_id=${messageId} and q.native_cursor<=${cursor}
-            and f.stage in ('accepted','streaming') and f.superseded_by is null
-            for share of q,f`;
+        const row = await readLockedDEntryTaskModelAdmission(
+          tx,
+          host,
+          binding,
+          source,
+          messageId,
+          cursor,
+        );
         if (!row) return null;
         if (schedule && scheduleIds)
           await assertModelScheduleReceipts(tx, row, schedule, scheduleIds);
