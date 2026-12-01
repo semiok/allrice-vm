@@ -1,3 +1,4 @@
+import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement } from 'react';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
@@ -6,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
+  type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import {
   employeeChoice,
@@ -58,6 +60,11 @@ export interface EmployeeAccountWorkbenchPort {
     selection: DEntrySelectionInput,
     options: { readonly create: boolean; readonly signal: AbortSignal },
   ): Promise<string>;
+  antCollab?(
+    root: DEntryAccountWorkbenchRoot,
+    wanted: { enabled: boolean; revision: number } | undefined,
+    signal: AbortSignal,
+  ): Promise<{ enabled: boolean; revision: number }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,
@@ -439,6 +446,33 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      if (port.antCollab)
+        bindEmployeeAntCollab(
+          native,
+          port.antCollab,
+          {
+            subscribe,
+            getSnapshot() {
+              const root = activeRoot();
+              const id = nativeSelection.selected();
+              if (!root || !id) return null;
+              if (id === root.target.nativeSessionId) return selected;
+              const child = native.sessions.binding(id)?.session.getSnapshot()
+                .subagent?.address;
+              return child?.parentSessionId === root.target.nativeSessionId &&
+                child.childSessionId === id
+                ? selected
+                : null;
+            },
+          },
+          (employeeId) => {
+            const workspace = port.getDirectory()?.workspace;
+            return workspace
+              ? employeeChoice(workspace, employeeId)?.currentVersion.manifest
+                  .name
+              : undefined;
+          },
+        );
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);

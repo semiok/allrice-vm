@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
+  accountAntCollabEndpointSchema,
+  accountAntCollabStateSchema,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
@@ -939,6 +941,34 @@ export function createProductionAccountCarrier(
               if (presentation) return presentation;
             }
             if (method !== request.endpoint) throw denied();
+            const antEndpoint =
+              accountAntCollabEndpointSchema.safeParse(method);
+            if (antEndpoint.success) {
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              const root = selection;
+
+              const { sessionId, state } = z
+                .strictObject({
+                  sessionId: z.string().min(1).max(256),
+                  state: accountAntCollabStateSchema.optional(),
+                })
+                .parse(args);
+              if (
+                sessionId !== root.nativeSessionId ||
+                (antEndpoint.data === 'allrice-ant-collab/set') !==
+                  Boolean(state)
+              )
+                throw denied();
+              const result = await native.antCollab(
+                context,
+                sessionId,
+                state,
+                signal,
+              );
+              if (selection !== root) throw denied();
+              return encodeResult(rpcId, result, []);
+            }
             if (method === 'session/selectModel') {
               try {
                 const checked = await invocation(

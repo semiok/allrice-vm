@@ -180,12 +180,14 @@ export function createProductionAccountModel(
       );
     }
     const attempt = await readAttempt(selector, active);
+    const teamRelay =
+      attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
-      attempt.delegated !== Boolean(parent) ||
+      (attempt.delegated !== Boolean(parent) && !teamRelay) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -200,12 +202,17 @@ export function createProductionAccountModel(
     // A root holds one A4 slot. The human anchor and every co-adopted
     // schedule must have current native receipts for this turn.
     if (
+      (teamRelay &&
+        (parent ||
+          messages ||
+          kind === 'session-title' ||
+          attempt.inheritedPromptIndexes[0] !== 0)) ||
       (messages && (parent || kind === 'session-title')) ||
       attempt.prompts.length > 1 ||
       (!messages && attempt.prompts.length !== 1) ||
       (parent
         ? attempt.inheritedPromptIndexes[0] !== 0
-        : attempt.inheritedPromptIndexes.length !== 0)
+        : !teamRelay && attempt.inheritedPromptIndexes.length !== 0)
     )
       return denied();
     const prompted = attempt.prompts[0];
@@ -216,7 +223,7 @@ export function createProductionAccountModel(
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
           prompted.parentSessionId !== undefined ||
-          (!parent && prompted.turn !== attempt.sourceTurn)))
+          (!parent && !teamRelay && prompted.turn !== attempt.sourceTurn)))
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -331,7 +338,10 @@ export function createProductionAccountModel(
       ? { ...selector, sessionId: task.loginSessionId }
       : selector;
     source ??= { kind: 'human', context };
-    let runId = task.id;
+    let runId =
+      teamRelay && attempt.delegated
+        ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
+        : task.id;
     if (parent && prompted) {
       // The authenticated child carries the exact inherited native input.
       // Only a persisted A5 parent Run that used that source may authorize it.
@@ -344,6 +354,7 @@ export function createProductionAccountModel(
           and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
           and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
           and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
           and e.payload->'contributingRequestIds' ? ${prompted.requestId}
           and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
           and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
@@ -458,6 +469,7 @@ export function createProductionAccountModel(
       messages,
       scheduleTurn,
       scheduledOnly: Boolean(scheduledOnly),
+      ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,
       assertAdmission,
@@ -467,6 +479,7 @@ export function createProductionAccountModel(
         kind === 'assistant' &&
         source.kind === 'human' &&
         !messages &&
+        !teamRelay &&
         prompted &&
         attempt.observation?.proofState === 'adopted'
           ? await guest.accountMemoryPrompt?.(prompted, active)
