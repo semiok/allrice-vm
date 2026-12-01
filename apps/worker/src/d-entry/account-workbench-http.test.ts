@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
+import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { DataAccessError } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { expect, it, vi } from 'vitest';
@@ -261,8 +262,8 @@ it('relays exact native upload bytes only for the admitted login and cutover', a
 
 it('joins a stalled upload when access to its document is withdrawn', async (t) => {
   const f = await fixture(t);
-  const read = Promise.withResolvers<void>();
-  const joined = Promise.withResolvers<void>();
+  const read = deferred<void>();
+  const joined = deferred<void>();
   f.uploadAttachment.mockImplementationOnce(
     async (_context, _request, body) => {
       try {
@@ -275,7 +276,7 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
       }
     },
   );
-  const interrupted = Promise.withResolvers<Error>();
+  const interrupted = deferred<Error>();
   const sending = request(f.attachmentUrl(randomUUID()), {
     method: 'POST',
     headers: {

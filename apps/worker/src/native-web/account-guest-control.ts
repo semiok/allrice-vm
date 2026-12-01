@@ -421,7 +421,7 @@ export async function apply(ctx: Context, config: Configuration) {
       return { messageId, cursor: args.cursor };
     },
 
-    'restore-attachment-receipts': async (
+    'has-attachment-receipts': async (
       { id, receipts }: { id: string; receipts: string[] },
       signal: AbortSignal,
     ) => {
@@ -440,43 +440,16 @@ export async function apply(ctx: Context, config: Configuration) {
       const origin = await readSession(id, signal);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-      const attachments = ctx.attachments as AccountAttachmentStore;
-      // Establish that each receipt belongs to this Session before offering
-      // any bytes to the native Agent.
-      const originals = await Promise.all(
-        receipts.map((receipt) => attachments.readReceipt(id, receipt)),
-      );
-      if (!originals.every((original) => original !== null)) return null;
       const live = ctx.agents.get(sessionId);
-      const restored: string[] = [];
-      for (const [index, original] of originals.entries()) {
-        signal.throwIfAborted();
-        const receipt = receipts[index]!;
-        if (
-          live &&
+      return Boolean(
+        live &&
+        receipts.every((receipt) =>
           ctx.fileUploads.resolve(
             live,
             receipt as Parameters<Context['fileUploads']['resolve']>[1],
-          )
-        ) {
-          restored.push(receipt);
-          continue;
-        }
-        const staged = await ctx.fileUploads.uploadStream({
-          sessionId,
-          data: attachments.readFileStream(original, signal),
-          name: original.name,
-          signal,
-        });
-        if (
-          staged.file.attachmentId !== original.attachmentId ||
-          staged.file.bytes !== original.bytes ||
-          staged.file.name !== original.name
-        )
-          throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-        restored.push(staged.receiptId);
-      }
-      return restored;
+          ),
+        ),
+      );
     },
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
@@ -621,7 +594,6 @@ export async function apply(ctx: Context, config: Configuration) {
           () => observeWrite('publish-attachment', id, operationId, signal),
           signal,
         );
-        await attachments.writeReceipt(id, value.receiptId, value.file, signal);
         return Response.json({ ok: true, value });
       } finally {
         await submitAccountWriteReceipt(

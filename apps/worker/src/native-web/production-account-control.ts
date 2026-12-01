@@ -816,24 +816,23 @@ export function createProductionStageAAccountControl(input: {
         const files = prompt.request.content.filter(
           (part) => part.type === 'file',
         );
-        let content = prompt.request.content;
         if (files.length) {
           const receipts = [
             ...new Set(files.map(({ receiptId }) => receiptId)),
           ];
-          const reminted = z
-            .array(nativeId)
-            .length(receipts.length)
-            .nullable()
+          // Native staged receipts are one-use and live-Session scoped. Loss
+          // during queueing requires a fresh upload. No prompt was dispatched.
+          const staged = z
+            .boolean()
             .parse(
               await call(
                 entry,
-                'restore-attachment-receipts',
+                'has-attachment-receipts',
                 { id: binding.nativeSessionId, receipts },
                 signal,
               ),
             );
-          if (!reminted) {
+          if (!staged) {
             return {
               kind: 'not-accepted',
               executionId: task.id,
@@ -842,19 +841,6 @@ export function createProductionStageAAccountControl(input: {
               retryable: false,
             };
           }
-          const replacements = new Map(
-            receipts.map((id, index) => [id, reminted[index]!]),
-          );
-          content = content.map((part) =>
-            part.type === 'file'
-              ? {
-                  ...part,
-                  receiptId: replacements.get(
-                    part.receiptId,
-                  )! as typeof part.receiptId,
-                }
-              : part,
-          );
         }
         const scopeId = randomUUID();
         const instance = owner.acquirePrincipal(
@@ -895,7 +881,7 @@ export function createProductionStageAAccountControl(input: {
               {
                 endpoint: 'session/prompt',
                 scopeId,
-                args: { request: { ...prompt.request, content } },
+                args: prompt,
               },
               signal,
             );
