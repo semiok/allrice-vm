@@ -36,7 +36,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
-import { createProductionAccountModel } from '../person-vm/production-account-model.js';
+import {
+  createProductionAccountModel,
+  type AccountNativeModelGuest,
+} from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
@@ -1715,7 +1718,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       modelAdapterId: 'd'.repeat(64),
       nativeInstanceId: randomUUID(),
       revoked: signal,
-      readNativeAttemptFor: vi.fn(async () => ({
+      readNativeAttemptFor: vi.fn<
+        () => Promise<
+          NonNullable<
+            Awaited<ReturnType<AccountNativeModelGuest['readNativeAttemptFor']>>
+          >
+        >
+      >(async () => ({
         kind: 'assistant' as const,
         id: randomUUID(),
         turn: 1,
@@ -1743,6 +1752,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       readManagedModelImageFor: vi.fn(async () => {
         throw Error('No image in the fixture');
       }),
+      accountMemoryPrompt: vi.fn(async () => ({
+        revoked: signal,
+        register: vi.fn(),
+      })),
     };
     const authorize = createProductionAccountModel({
       runJournalOwners: () => [],
@@ -1762,9 +1775,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     const native = await guest.readNativeAttemptFor();
+    if (!native.recipient || !native.prompts[0])
+      throw Error('Missing original fixture prompt');
+    const occurrence = { ...native.prompts[0]!, requestId: 'model-source' };
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
-      prompts: [{ ...native.prompts[0]!, requestId: 'model-source' }],
+      prompts: [occurrence],
     });
     await expect(
       authorize(
@@ -1774,7 +1790,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal,
       ),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     const admitted = await authorize(f.initial, selector, 'assistant', signal);
+    expect(admitted.memoryPrompt).toBeUndefined();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+      observation: {
+        request: null,
+        human: {
+          occurrence,
+          kind: 'ordinary-human-message',
+          sequence: 0,
+          digest: 'sha256:' + '1'.repeat(64),
+        },
+        proofState: 'adopted',
+      },
+    });
+    const withMemory = await authorize(
+      f.initial,
+      selector,
+      'assistant',
+      signal,
+    );
+    expect(withMemory.memoryPrompt).toBeDefined();
+    expect(guest.accountMemoryPrompt).toHaveBeenCalledExactlyOnceWith(
+      occurrence,
+      expect.any(AbortSignal),
+    );
     expect(admitted.execution.runId).toBe(task.id);
     expect(admitted.context.sessionId).toBe(login.sessionId);
     const binding = await admitted.bind(

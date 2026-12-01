@@ -232,6 +232,197 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
+  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence',
+  { tags: [tag], timeout: 45000 },
+  async () => {
+    const signal = AbortSignal.timeout(35000);
+    const source = deferred<{
+      f: Awaited<ReturnType<typeof setup>>;
+      sessionId: string;
+    }>();
+    const ack = deferred();
+    const used = deferred();
+    const outcome = deferred();
+    const attempts = new Map<string, number>();
+    const capability = 'm'.repeat(43);
+    const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
+    const candidate = { summary: '周报先写结论', details: '按用户原话保存' };
+    const result = '候选记忆已记录，等待用户确认';
+    let count = 0;
+    const server = createServer((request, response) => {
+      void (async () => {
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        const input: Buffer[] = [];
+        for await (const chunk of request) input.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(input).toString());
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          if (request.url === '/v1/reference') {
+            await ack.promise;
+            const { f, sessionId } = await source.promise;
+            const native = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(sessionId) },
+              signal,
+            );
+            expect(native?.observation).toMatchObject({
+              proofState: 'adopted',
+              memoryToolVersions: {
+                memory_read: 'allrice-native-employee-memory-v1',
+                memory_remember: 'allrice-native-employee-memory-v1',
+              },
+            });
+            expect(native?.recipient).toBe(body.recipient);
+            if (!native) throw Error('Missing native model attempt');
+            const occurrence = native.prompts[0]!;
+            if (++count === 1) {
+              await expect(
+                f.owner.accountMemoryPrompt(
+                  { ...occurrence, scopeId: randomUUID() },
+                  signal,
+                ),
+              ).resolves.toBeNull();
+              await expect(
+                f.owner.accountMemoryPrompt(
+                  { ...occurrence, messageId: 'another-message' },
+                  signal,
+                ),
+              ).rejects.toBeDefined();
+              const observer = await f.owner.accountMemoryPrompt(
+                occurrence,
+                signal,
+              );
+              if (!observer)
+                throw Error('The exact prompt observer was retired on ACK');
+              observer.register(
+                native.id,
+                async (fact, active, argumentsFromTool) => {
+                  active.throwIfAborted();
+                  expect(fact.name).toBe('mcp__allrice__memory_remember');
+                  expect(fact.human.occurrence).toEqual(occurrence);
+                  expect(argumentsFromTool?.value).toMatchObject(candidate);
+                  used.resolve();
+                  return { outcome: 'result', text: result };
+                },
+              );
+            }
+            attempts.set(reference, count);
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const attempt = attempts.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        if (attempt === 2) {
+          expect(JSON.stringify(body)).toContain(result);
+          outcome.resolve();
+        }
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            attempt === 1
+              ? {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: randomUUID(),
+                  name: 'mcp__allrice__memory_remember',
+                  argumentsDelta: JSON.stringify(candidate),
+                }
+              : { type: 'text-delta', index: 0, text: '已收到。' },
+            {
+              type: 'finish',
+              reason: { kind: attempt === 1 ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((value) => JSON.stringify(value) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        outcome.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        ...route,
+        origin,
+        capability,
+        modelInfo: {
+          provider: route.provider,
+          id: route.model,
+          name: route.model,
+        },
+      },
+    );
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    const sessionId = root.value.sessionId;
+    source.resolve({ f, sessionId });
+    const { activity, issue, scope } = await openPromptScope(
+      f,
+      sessionId,
+      signal,
+    );
+    cleanup.push(() => activity.close());
+    const requestId = randomUUID();
+    const observer = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: issue.scopeId,
+      },
+      signal,
+      true,
+    );
+    await observer.ready;
+    const completed = Promise.all([
+      used.promise,
+      outcome.promise,
+      observer.settled,
+    ]);
+    void completed.catch(() => {});
+    expect(
+      await scope.invoke(
+        {
+          endpoint: 'session/prompt',
+          scopeId: issue.scopeId,
+          args: NATIVE_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                sessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: '记住，以后周报先写结论。' }],
+              },
+            }),
+        },
+        signal,
+      ),
+    ).toMatchObject({ endpoint: 'session/prompt', value: { accepted: true } });
+    expect(await observer.readInsertedMessageId(signal)).toBeTruthy();
+    await activity.close();
+    ack.resolve();
+    await expect(waitForPromptFact(completed, signal)).resolves.toEqual([
+      undefined,
+      undefined,
+      'ended',
+    ]);
+  },
+);
+
+it.skipIf(!cli)(
   'links outer and native blank sessions to the same real rc.2 workspace before workspace/follow',
   { tags: [tag], timeout: 30000 },
   async () => {
