@@ -75,9 +75,11 @@ suite('4.1 account entry cache warmup', () => {
         const first = mode !== 'existing';
         let rejectFirst = mode === 'retry';
         let acceptAssets = !rejectFirst;
+        const failedCreate = deferred();
         const account = deferred();
         const create = deferred();
         const starts: string[] = [];
+        const failedDownloads = new Set<string>();
         const downloads: { path: string; cookie: string | undefined }[] = [];
         const unexpected: string[] = [];
         const server = createServer(async (req, res) => {
@@ -86,7 +88,8 @@ suite('4.1 account entry cache warmup', () => {
           const body = publicAssets.get(pathname);
           if (body !== undefined) {
             if (!acceptAssets) {
-              res.writeHead(503).end();
+              failedDownloads.add(pathname);
+              res.writeHead(503, { 'cache-control': 'no-store' }).end();
               return;
             }
             downloads.push({ path: pathname, cookie: req.headers.cookie });
@@ -120,6 +123,7 @@ suite('4.1 account entry cache warmup', () => {
             );
             if (rejectFirst) {
               rejectFirst = false;
+              await failedCreate.promise;
               res.writeHead(503).end();
               return;
             }
@@ -165,9 +169,10 @@ suite('4.1 account entry cache warmup', () => {
           await network.send('Network.enable');
           const pending = new Map<string, string>();
           const completed = new Set<string>();
-          network.on('Network.requestWillBeSent', ({ requestId, request }) => {
-            const path = new URL(request.url).pathname;
-            if (publicAssets.has(path)) pending.set(requestId, path);
+          network.on('Network.responseReceived', ({ requestId, response }) => {
+            const path = new URL(response.url).pathname;
+            if (response.status === 200 && publicAssets.has(path))
+              pending.set(requestId, path);
           });
           network.on('Network.loadingFinished', ({ requestId }) => {
             const path = pending.get(requestId);
@@ -182,9 +187,11 @@ suite('4.1 account entry cache warmup', () => {
             expect(downloads).toHaveLength(0);
             await button.click();
             if (mode === 'retry') {
+              await expect
+                .poll(() => failedDownloads.size)
+                .toBe(publicAssets.size);
+              failedCreate.resolve();
               await page.getByRole('alert').waitFor();
-              completed.clear();
-              pending.clear();
               starts.length = 0;
               acceptAssets = true;
               await button.click();
@@ -220,6 +227,7 @@ suite('4.1 account entry cache warmup', () => {
             { cause },
           );
         } finally {
+          failedCreate.resolve();
           create.resolve();
           account.resolve();
           await context.close();
