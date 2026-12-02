@@ -2065,14 +2065,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
     const writeTeamFrame = vi.fn(async () => {});
-    const dispatchTeamFrame = (tx: TransactionSql) =>
+    const dispatchTeamFrame = (tx: TransactionSql, wake = teamWake) =>
       withDEntryAccountFirstModelDispatch(
-        teamWake.context,
+        wake.context,
         f.a,
         signal,
         writeTeamFrame,
         tx,
-        () => teamWake.lockAdmission(signal, tx),
+        () => wake.lockAdmission(signal, tx),
       );
     await isolated.db.begin(dispatchTeamFrame);
     const rollbackTeamClaim = Error('restore original Team task claim');
@@ -2087,7 +2087,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }),
     ).rejects.toBe(rollbackTeamClaim);
     expect(writeTeamFrame).toHaveBeenCalledOnce();
-    await changeTeamTaskPlugin(
+    const disabledTeam = await changeTeamTaskPlugin(
       login,
       teamEmployee,
       {
@@ -2192,11 +2192,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     await binding.assertCanIssue(signal);
+    await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'configure',
+        revision: disabledTeam.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: true },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    const freshGrant = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    expect(freshGrant).not.toBe(teamGrantEpoch);
+    if (!freshGrant) throw Error('Missing reinstalled Team grant');
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+      observation: adoptedObservation,
+    });
+    const freshWake = await authorize(
+      f.initial,
+      { ...selector, teamGrantEpoch: freshGrant },
+      'assistant',
+      signal,
+    );
     await revokeSession(f.login.token);
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
-    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+    await expect(
+      isolated.db.begin((tx) => dispatchTeamFrame(tx, freshWake)),
+    ).rejects.toMatchObject({
       code: 'authorization_denied',
     });
     expect(writeTeamFrame).toHaveBeenCalledOnce();

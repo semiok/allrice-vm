@@ -415,12 +415,12 @@ it('will not adopt a Team relay queued by a retired mount', () => {
   f.teams.set(lead, { role: 'lead', root: lead });
   f.teams.set(child, { role: 'teammate', root: lead });
   f.teamRelays.add(child.id + ':' + lead.id);
-  const original = new AbortController();
+  const original = new globalThis.AbortController();
   f.teamMounts.set(child, original.signal);
   const message = relay('queued-wake', child);
   f.emit('agent/inbox/inserted', { agent: lead, message });
   original.abort();
-  f.teamMounts.set(child, new AbortController().signal);
+  f.teamMounts.set(child, new globalThis.AbortController().signal);
   f.append(lead, 'turn/end', { turn: 1 });
   f.append(lead, 'turn/start', { turn: 2 });
   f.emit('agent/inbox/claimed', { agent: lead, message, turn: 2 });

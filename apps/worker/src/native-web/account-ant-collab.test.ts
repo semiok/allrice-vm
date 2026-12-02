@@ -632,7 +632,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       const prior = agent.session.requestHeader()!;
       const oldTools = [...prior.tools!];
       expect(oldTools).toHaveLength(9);
-      for await (const _ of ctx.llm.stream({
+      for await (const chunk of ctx.llm.stream({
         ...prior.config,
         messages: [...agent.session.deriveMessages()],
         tools: oldTools,
@@ -641,7 +641,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         signal: lifetime.signal,
         purpose: 'compaction',
       })) {
-        // The maintenance route still consumes the original rc.2 header.
+        if (chunk.type === 'finish') expect(chunk.reason.kind).toBe('stop');
       }
       const summary = calls.pop()!;
       expect(summary.purpose).toBe('compaction');
