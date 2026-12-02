@@ -457,6 +457,10 @@ export function finishDEntryBrowserRun(
 ) {
   const { binding } = op.snapshot;
   return db.begin(async (tx) => {
+    const { scope } = binding.task;
+    await tx`select root_run_id from allrice_runtime_roots
+      where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId} for update`;
     if (outcome === 'succeeded') {
       await assertDEntryOperationLease(tx, { binding, leaseToken });
       await createRuntimePolicyAdmission(op.ledger.policyOptions)({
@@ -494,5 +498,6 @@ export function finishDEntryBrowserRun(
         set status=${outcome},completed_at=clock_timestamp()
         where id=${op.taskId} and a5_call_id=${binding.policy.snapshotId}
           and status in ('queued','running')`;
+    return op.ledger.recordReceipt(receipt, tx);
   });
 }

@@ -193,8 +193,13 @@ export async function runDEntryBrowserOperation(
       signal: event,
       evidence: { physicallyStopped: closed, outcome },
     };
-    await finishDEntryBrowserRun(op, lease.leaseToken, outcome, sealed, db);
-    const recorded = await op.ledger.recordReceipt(sealed);
+    const recorded = await finishDEntryBrowserRun(
+      op,
+      lease.leaseToken,
+      outcome,
+      sealed,
+      db,
+    );
     if (
       recorded.disposition !== 'applied' ||
       outcome !== 'succeeded' ||

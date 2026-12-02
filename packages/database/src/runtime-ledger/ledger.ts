@@ -1719,7 +1719,7 @@ export function createRuntimeOperationLedger(options: {
       });
     },
 
-    async recordReceipt(input: RuntimeLedgerReceipt) {
+    async recordReceipt(input: RuntimeLedgerReceipt, transaction?: Tx) {
       UuidSchema.parse(input.receiptId);
       const content = receiptContent(input);
       bounded(content);
@@ -1735,8 +1735,10 @@ export function createRuntimeOperationLedger(options: {
         ].includes(content.signal.type)
       )
         throw new RuntimeLedgerError('invalid_state');
-      return db.begin(async (tx) => {
+      const record = async (tx: Tx) => {
         const { row } = await lockOperation(tx, input.scope, input.operationId);
+        if (transaction && row.snapshot.binding.policy.source !== 'd-entry-a5')
+          throw new RuntimeLedgerError('scope_mismatch');
         verifyLease(row, input.leaseToken); // Expired/revoked leases may still deliver facts, never new execution.
         const [previous] = await tx<
           {
@@ -2172,7 +2174,8 @@ export function createRuntimeOperationLedger(options: {
         await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
           values(${input.receiptId},${row.id},${json(tx, content)},${disposition})`;
         return { snapshot: row.snapshot, disposition };
-      });
+      };
+      return transaction ? transaction.savepoint(record) : db.begin(record);
     },
 
     async expireLeases(scope: RuntimeScope, rootRunId: string) {

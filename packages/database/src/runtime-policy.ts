@@ -45,6 +45,7 @@ import {
   checkBrowserBindingAuthority,
   lockBrowserBindingOperations,
 } from './browser-control-authority.ts';
+import { checkDEntryBrowserRun } from './d-entry-browser-run.ts';
 
 type Transaction = postgres.TransactionSql;
 type Database = ReturnType<typeof getDatabase>;
@@ -350,7 +351,7 @@ async function checkBindingAuthority(
       binding.action === 'local.browser.act' ||
       binding.action === 'local.browser.observe'
     ) {
-      await checkBrowserBindingAuthority(transaction, context, binding);
+      await checkDEntryBrowserRun(transaction, context, binding);
     } else if (binding.execution.targetKind === 'cloud_sandbox') {
       await checkCloudBindingAuthority(transaction, context, binding);
     } else {

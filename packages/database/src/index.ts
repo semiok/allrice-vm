@@ -165,6 +165,10 @@ export {
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
 } from './d-entry-browser-run.ts';
+export {
+  createDEntryReconciliationExport,
+  publishDEntryReconciliationExport,
+} from './d-entry-reconciliation-source.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';
 export * from './local-browser-operations.ts';
