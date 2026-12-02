@@ -842,7 +842,7 @@ export async function recordDEntryBrowserObservation(
   publish?: (tx: TransactionSql) => Promise<string>,
 ) {
   const { binding } = op.snapshot;
-  await db.begin(async (tx) => {
+  return db.begin(async (tx) => {
     if (publish)
       await lockWorkspaceStorageQuota(
         tx,

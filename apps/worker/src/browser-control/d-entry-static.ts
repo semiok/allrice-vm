@@ -37,26 +37,27 @@ export async function verifyDEntryStaticBrowser(
     async run({ capacity, signal, leaseToken, onClosed, assertCurrent }) {
       const bytes = await readArtifactBytes(storage, args.object, 100_000);
       await assertCurrent();
-      const verification = await backend.executeStaticBrowser(
-        { target, contentBase64: bytes.toString('base64') },
-        plan,
-        {
-          attemptId,
-          deadlineAt: capacity.deadlineAt,
-          signal,
-          maintainLease: async () => {
-            try {
-              await assertCurrent();
-              return !signal.aborted;
-            } catch {
-              return false;
-            }
-          },
-          onCreated: async (id) => {
-            if (!/^[a-f0-9]{64}$/.test(id))
-              throw Error('STATIC_BROWSER_CONTAINER_INVALID');
-            const [saved] =
-              await db`update allrice_static_browser_verifications v
+      const verification = await backend
+        .executeStaticBrowser(
+          { target, contentBase64: bytes.toString('base64') },
+          plan,
+          {
+            attemptId,
+            deadlineAt: capacity.deadlineAt,
+            signal,
+            maintainLease: async () => {
+              try {
+                await assertCurrent();
+                return !signal.aborted;
+              } catch {
+                return false;
+              }
+            },
+            onCreated: async (id) => {
+              if (!/^[a-f0-9]{64}$/.test(id))
+                throw Error('STATIC_BROWSER_CONTAINER_INVALID');
+              const [saved] =
+                await db`update allrice_static_browser_verifications v
               set container_id=${id}
               from allrice_browser_operation_inputs i
               where v.id=${operationId} and v.a5_call_id=${binding.policy.snapshotId}
@@ -64,11 +65,21 @@ export async function verifyDEntryStaticBrowser(
                 and v.state='running' and (v.container_id is null or v.container_id=${id})
                 and i.operation_id=v.id and i.lease_token=${leaseToken}
               returning v.id`;
-            if (!saved) throw Error('STATIC_BROWSER_CONTAINER_CHANGED');
-            containerId = id;
+              if (!saved) throw Error('STATIC_BROWSER_CONTAINER_CHANGED');
+              containerId = id;
+            },
           },
-        },
-      );
+        )
+        .catch(async (error: unknown) => {
+          if (
+            containerId &&
+            (await backend.stop(attemptId).catch(() => false))
+          ) {
+            await backend.cleanup(attemptId);
+            onClosed();
+          }
+          throw error;
+        });
       if (
         !verification.stopped ||
         !containerId ||

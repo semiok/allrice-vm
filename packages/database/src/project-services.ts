@@ -42,6 +42,7 @@ import {
   assertPublishingRun,
 } from './artifact-review.ts';
 import { readProjectSource } from './saved-project-authority.ts';
+import { readDEntryRecordedProjectSource } from './d-entry-project-workspace.ts';
 import { checkContinuingCloudProjectAuthority } from './cloud-authority.ts';
 import {
   withDEntryDataAction,
@@ -642,8 +643,34 @@ export async function projectServiceWorkerControl(
       authorizeControl,
     );
   }
+  return syncProjectService(
+    p,
+    args,
+    authorizeControl,
+    (tx) => readProjectSource(tx, ctx, args.project.snapshot, storage),
+    db,
+  );
+}
+
+async function syncProjectService(
+  p: Principal,
+  args: Extract<
+    ReturnType<typeof ProjectServiceControlInputSchema.parse>,
+    { action: 'service_sync' }
+  >,
+  authorize: (tx: TransactionSql) => Promise<unknown>,
+  source: (
+    tx: TransactionSql,
+  ) => Promise<{
+    document: ReturnType<
+      typeof ProjectServiceSourceUpdateSchema.parse
+    >['snapshot'];
+  }>,
+  db: DB,
+) {
   await db.begin(async (tx) => {
     const row = await ownedLocked(tx, p, args.serviceId);
+    await authorize(tx);
     const [prior] = await tx<
       { payload: unknown }[]
     >`select payload from allrice_project_service_controls where service_id=${row.id} and request_id=${args.requestId}`;
@@ -651,7 +678,6 @@ export async function projectServiceWorkerControl(
       if (!runtimeContractEqual(prior.payload, args)) denied();
       return;
     }
-    await authorizeControl(tx);
     const { command } = await currentProjectService(tx, row.id, p, true);
     if (
       row.pending_update ||
@@ -660,12 +686,7 @@ export async function projectServiceWorkerControl(
       args.project.projectId !== args.expectedProject.projectId
     )
       denied();
-    const loaded = await readProjectSource(
-      tx,
-      ctx,
-      args.project.snapshot,
-      storage,
-    );
+    const loaded = await source(tx);
     const prep = command.arguments.projectPreparation!;
     if (
       loaded.document.projectId !== args.project.projectId ||
@@ -697,17 +718,17 @@ export async function projectServiceWorkerControl(
     });
     await tx`update allrice_project_services set pending_update=${json(tx, update)},update_count=update_count+1 where id=${row.id}`;
     await tx`insert into allrice_project_service_controls(service_id,request_id,payload,result) values(${row.id},${args.requestId},${json(tx, args)},${json(tx, { accepted: true })})`;
-    await authorizeControl(tx);
+    await authorize(tx);
   });
   return readProjectService(p, args.serviceId, db);
 }
 
 export async function controlDEntryProjectService(
   authority: DEntryDataAction,
+  storage: StoragePort,
   db: DB = getDatabase(),
 ) {
   const args = ProjectServiceControlInputSchema.parse(authority.arguments);
-  if (args.action === 'service_sync') denied();
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
   const principal: Principal = {
@@ -715,18 +736,9 @@ export async function controlDEntryProjectService(
     workspaceId,
     actor: { type: 'user', id: personId },
   };
-  return projectServiceUserAction(
-    principal,
-    args.serviceId,
-    args.action === 'service_status'
-      ? { action: 'status' }
-      : args.action === 'service_stop'
-        ? { action: 'stop' }
-        : { action: 'renew', requestId: args.requestId, leaseMs: args.leaseMs },
-    db,
-    async (tx) =>
-      withDEntryDataAction(tx, authority, 'workspace.project', async () => {
-        const [owned] = await tx`
+  const authorize = async (tx: TransactionSql) =>
+    withDEntryDataAction(tx, authority, 'workspace.project', async () => {
+      const [owned] = await tx`
         select s.id from allrice_project_services s
         join allrice_cloud_execution_inputs i on i.operation_id=s.id and i.run_id=s.run_id
           and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
@@ -736,12 +748,35 @@ export async function controlDEntryProjectService(
           and s.owner_id=${personId} and s.session_id=${threadId}
           and claim.payload#>>'{session,employeeInstanceId}'=${authority.claim.session.employeeInstanceId}
         for share of claim`;
-        if (!owned) denied();
-      }),
+      if (!owned) denied();
+    });
+  if (args.action === 'service_sync')
+    return syncProjectService(
+      principal,
+      args,
+      authorize,
+      (tx) =>
+        readDEntryRecordedProjectSource(
+          tx,
+          authority.claim.session,
+          args.project.snapshot,
+          storage,
+        ),
+      db,
+    );
+  return projectServiceUserAction(
+    principal,
+    args.serviceId,
+    args.action === 'service_status'
+      ? { action: 'status' }
+      : args.action === 'service_stop'
+        ? { action: 'stop' }
+        : { action: 'renew', requestId: args.requestId, leaseMs: args.leaseMs },
+    db,
+    authorize,
   );
 }
 
-/** Receipt-only source updates cannot extend the lease or invent a new version. */
 export async function applyProjectServiceSourceReceipt(
   tx: TransactionSql,
   id: string,

@@ -86,7 +86,7 @@ export async function withDEntryToolOperationPolicy<T>(
             and o.snapshot->>'cancelRequestId' is null
             and o.lease_expires_at>clock_timestamp()
             and least(s.expires_at,s.hard_deadline_at)>clock_timestamp()
-          for share of s,a)
+          for share of s,a nowait)
         else null end as service_expires
     from allrice_run_events event
     join allrice_runs run on run.id=event.run_id

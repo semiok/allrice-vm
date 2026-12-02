@@ -173,6 +173,7 @@ export function openDEntryBrowserWorkspace(
             lifetime.throwIfAborted();
           },
           requestSent: () => {},
+          requestStarted: () => () => {},
           requestApproval: async () => {
             throw Error('BROWSER_READ_ONLY');
           },

@@ -120,7 +120,7 @@ export async function prepareDEntryVocationalBackend(
     claim.tool === 'workspace.project' &&
     ProjectServiceControlInputSchema.safeParse(input.arguments).success
   )
-    return () => controlDEntryProjectService(input, db);
+    return () => controlDEntryProjectService(input, storage, db);
   if (
     ['cloud.process.execute', 'python.execute', 'workspace.project'].includes(
       claim.tool,
