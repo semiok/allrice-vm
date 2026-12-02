@@ -600,6 +600,7 @@ export function createEgressGateway(
                     if (value.includes(state.capability)) throw denied();
                   },
                 );
+                let dispatching = false;
                 try {
                   const context = resolved
                     ? resolved.context
@@ -617,6 +618,7 @@ export function createEgressGateway(
                   );
                   stateFor(receipt);
                   serviceSignal.throwIfAborted();
+                  dispatching = true;
                   if (resolved) await resolved.dispatch(res, serviceSignal);
                   else if (service.handle)
                     await service.handle(
@@ -626,6 +628,15 @@ export function createEgressGateway(
                       serviceSignal,
                     );
                   else throw new EgressError('POLICY_INVALID');
+                } catch (error) {
+                  if (!dispatching) {
+                    try {
+                      resolved?.onAuthorizationFailure?.(error, serviceSignal);
+                    } catch {
+                      // Diagnostics cannot change the original gateway error.
+                    }
+                  }
+                  throw error;
                 } finally {
                   await resolved?.close?.();
                 }

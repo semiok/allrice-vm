@@ -315,16 +315,28 @@ export function createHostSearch({
   ) {
     const started = performance.now();
     const active = AbortSignal.any([caller, signal]);
-    active.throwIfAborted();
-    const permit = await admission.admit(
-      context,
-      binding,
-      {
-        participant: 'gateway',
-        operationId: randomUUID(),
-      },
-      active,
-    );
+    let reported = false;
+    function report(diagnostic: SearchFailure) {
+      if (reported || !provider.codex) return;
+      reported = true;
+      logSearchFailure(diagnostic, started);
+    }
+    let permit: Awaited<ReturnType<typeof admission.admit>>;
+    try {
+      active.throwIfAborted();
+      permit = await admission.admit(
+        context,
+        binding,
+        {
+          participant: 'gateway',
+          operationId: randomUUID(),
+        },
+        active,
+      );
+    } catch (error) {
+      report({ stage: 'authority_init', error, aborted: active.aborted });
+      throw error;
+    }
     try {
       if (permit.disposition !== 'queued') throw new EgressError('UNAVAILABLE');
       const outcome = await admission.queued(
@@ -452,18 +464,20 @@ export function createHostSearch({
                   // A normal HTTP close can abort the gateway's caller signal
                   // after the response has already finished successfully.
                   if (delivered) return { ok: true as const };
-                  if (provider.codex)
-                    logSearchFailure(
-                      failure ??
-                        (slotRevoked?.aborted
-                          ? {
-                              stage: 'slot_renew',
-                              error: slotRevoked.reason,
-                              aborted: true,
-                            }
-                          : { stage, error, aborted: current.aborted }),
-                      started,
-                    );
+                  if (stage !== 'authority_init' && current.aborted) {
+                    failure = {
+                      stage: caller.aborted ? 'deliver' : 'authority_renew',
+                      error: current.reason,
+                      aborted: true,
+                    };
+                  } else if (slotRevoked?.aborted && !failure) {
+                    failure = {
+                      stage: 'slot_renew',
+                      error: slotRevoked.reason,
+                      aborted: true,
+                    };
+                  }
+                  report(failure ?? { stage, error, aborted: current.aborted });
                   if (!transportJoined) throw error;
                   return { ok: false as const, error };
                 }
@@ -478,9 +492,21 @@ export function createHostSearch({
         active,
       );
       if (!outcome.ok) throw outcome.error;
+    } catch (error) {
+      report({
+        stage: 'authority_init',
+        error,
+        aborted: active.aborted || permit.signal.aborted,
+      });
+      throw error;
     } finally {
-      await closeProof();
-      await admission.finish(permit);
+      try {
+        await closeProof();
+        await admission.finish(permit);
+      } catch (error) {
+        report({ stage: 'deliver', error, aborted: active.aborted });
+        throw error;
+      }
     }
   };
 }

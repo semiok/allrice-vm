@@ -195,7 +195,10 @@ it('checks the exact binding before and after search and shares the rate limit a
 
 it('joins a successfully finished HTTP response when the gateway closes its caller signal', async () => {
   const f = fixture();
-  const completed = Promise.withResolvers<unknown>();
+  let complete!: (outcome: unknown) => void;
+  const completed = new Promise<unknown>((resolve) => {
+    complete = resolve;
+  });
   await local(
     async (response, caller) => {
       try {
@@ -205,9 +208,9 @@ it('joins a successfully finished HTTP response when the gateway closes its call
           response,
           caller,
         );
-        completed.resolve({ ok: true, aborted: caller.aborted });
+        complete({ ok: true, aborted: caller.aborted });
       } catch (error) {
-        completed.resolve({ ok: false, error });
+        complete({ ok: false, error });
       }
     },
     async (origin) => {
@@ -216,7 +219,7 @@ it('joins a successfully finished HTTP response when the gateway closes its call
       await expect(result.json()).resolves.toMatchObject({
         sources: [{ url: 'https://one.example' }],
       });
-      await expect(completed.promise).resolves.toEqual({
+      await expect(completed).resolves.toEqual({
         ok: true,
         aborted: true,
       });
@@ -243,14 +246,28 @@ it('cancels the upstream and does not emit a result after revocation', async () 
     };
   });
   const signal = new AbortController().signal;
-  await local(
-    (response) => f.dispatch(f.authority, wire, response, signal),
-    async (origin) => {
-      const response = await fetch(origin);
-      expect(response.status).toBe(403);
-      expect(await response.text()).toBe('AbortError');
-    },
-  );
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await local(
+      (response) => f.dispatch(f.authority, wire, response, signal),
+      async (origin) => {
+        const response = await fetch(origin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('AbortError');
+      },
+    );
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      '[person-vm.web-search] failed',
+      {
+        stage: 'authority_renew',
+        errorCode: 'AbortError',
+        elapsedMs: expect.any(Number),
+        aborted: true,
+      },
+    );
+  } finally {
+    warning.mockRestore();
+  }
   expect(upstreamAborted).toBe(true);
   expect(f.release).toHaveBeenCalledTimes(1);
 });
@@ -283,6 +300,37 @@ it('joins a revoked pre-activation error without retaining an unsafe permit', as
   ).rejects.toThrow('lease revoked during admission');
   expect(f.search).not.toHaveBeenCalled();
   expect(persisted.size).toBe(0);
+});
+
+it('reports an admission failure once before the provider can start', async () => {
+  const f = fixture();
+  const denied = new EgressError('STALE_BINDING');
+  f.admission.admit = async () => {
+    throw denied;
+  };
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(
+      f.dispatch(
+        f.authority,
+        wire,
+        {} as ServerResponse,
+        new AbortController().signal,
+      ),
+    ).rejects.toBe(denied);
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      '[person-vm.web-search] failed',
+      {
+        stage: 'authority_init',
+        errorCode: 'STALE_BINDING',
+        elapsedMs: expect.any(Number),
+        aborted: false,
+      },
+    );
+    expect(f.search).not.toHaveBeenCalled();
+  } finally {
+    warning.mockRestore();
+  }
 });
 
 it('renews account authority and joins a canceled upstream before returning the permit', async () => {

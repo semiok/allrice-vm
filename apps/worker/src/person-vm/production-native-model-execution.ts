@@ -2439,10 +2439,7 @@ export function createProductionNativeModelExecution(
                 assertNoCapability(wanted.query);
                 if (authorizeAccountSearch) {
                   const started = performance.now();
-                  const failInit = (
-                    error: unknown,
-                    aborted: boolean,
-                  ): never => {
+                  const reportInit = (error: unknown, aborted: boolean) => {
                     if (provider.codex)
                       logSearchFailure(
                         {
@@ -2452,33 +2449,43 @@ export function createProductionNativeModelExecution(
                         },
                         started,
                       );
-                    throw error;
                   };
                   const authority = await authorizeAccountSearch(
                     binding,
                     wanted,
                     active,
-                  ).catch((error: unknown) => failInit(error, active.aborted));
+                  ).catch((error: unknown) => {
+                    reportInit(error, active.aborted);
+                    throw error;
+                  });
                   try {
-                    bind(authority.context, binding, signal, (current) =>
-                      authority
-                        .assertCurrent(current)
-                        .catch((error: unknown) =>
-                          failInit(
-                            error,
-                            current.aborted || authority.signal.aborted,
-                          ),
-                        ),
+                    bind(
+                      authority.context,
+                      binding,
+                      signal,
+                      authority.assertCurrent,
                     );
                     return {
                       context: authority.context,
                       close: authority.closeProof,
+                      onAuthorizationFailure: (
+                        error: unknown,
+                        current: AbortSignal,
+                      ) =>
+                        reportInit(
+                          error,
+                          current.aborted || authority.signal.aborted,
+                        ),
                       dispatch: (response, caller) =>
                         dispatchSearch(authority, wanted, response, caller),
                     };
                   } catch (error) {
+                    reportInit(
+                      error,
+                      active.aborted || authority.signal.aborted,
+                    );
                     await authority.closeProof();
-                    return failInit(error, active.aborted);
+                    throw error;
                   }
                 }
                 const checked = new Set<string>();
