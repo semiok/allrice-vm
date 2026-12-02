@@ -54,6 +54,7 @@ import {
 import { z } from 'zod';
 
 import { getDatabase } from '../core/client.ts';
+import { insertDEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 import {
   RuntimeLedgerError,
   type CreateRuntimeOperationInput,
@@ -910,6 +911,14 @@ export function createRuntimeOperationLedger(options: {
         ensureRootAdmits(root, at);
         await assertRun(tx, root.task, true);
         await assertRun(tx, snapshot.binding.task, true);
+        if (input.dEntrySource) {
+          await insertDEntryToolOperationClaim(
+            tx,
+            snapshot.binding,
+            input.dEntrySource.claim,
+          );
+          await input.dEntrySource.registerBackendInputs(tx);
+        }
         const decision = await options.admission({
           transaction: tx,
           binding: snapshot.binding,

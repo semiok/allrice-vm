@@ -22,6 +22,7 @@ import type {
 } from './types.ts';
 import { ensureRuntimeOperationRoot } from './root-service.ts';
 import { unsettledDEntryToolOperations } from '../d-entry-business-authority.ts';
+import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -41,7 +42,7 @@ const allow: RuntimeLedgerAdmission = async () => {};
 const ledger = () =>
   createRuntimeOperationLedger({ database: db, admission: allow });
 
-async function fixture(capacity = 10) {
+async function fixture(capacity = 10, chatSessionId: string | null = null) {
   const ids = {
     organizationId: randomUUID(),
     workspaceId: randomUUID(),
@@ -62,7 +63,7 @@ async function fixture(capacity = 10) {
       workspaceId: ids.workspaceId,
       projectId: null,
     },
-    chatSessionId: null,
+    chatSessionId,
     runId: ids.runId,
     rootRunId: ids.runId,
     parentRunId: null,
@@ -369,6 +370,11 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     for (const [table, fields, jobFields] of inputs) {
       const insert = (source: Record<string, string | number>) =>
         db`insert into ${db(table)} ${db({ ...tenant, ...fields(), ...source })}`;
+      const exactOperation: Record<string, string> =
+        table === 'allrice_cloud_execution_inputs' ||
+        table === 'allrice_task_resource_waits'
+          ? { operation_id: operation }
+          : {};
       await insert({ job_id: jobId, ...jobFields });
       await expect(insert({})).rejects.toMatchObject({ code: '23514' });
       await expect(
@@ -380,13 +386,13 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         code: '23503',
       });
       await expect(
-        insert({ a5_call_id: callId, job_id: jobId, ...jobFields }),
+        insert({
+          a5_call_id: callId,
+          job_id: jobId,
+          ...jobFields,
+          ...exactOperation,
+        }),
       ).rejects.toMatchObject({ code: '23514' });
-      const exactOperation: Record<string, string> =
-        table === 'allrice_cloud_execution_inputs' ||
-        table === 'allrice_task_resource_waits'
-          ? { operation_id: operation }
-          : {};
       await insert({ a5_call_id: callId, ...exactOperation });
       await expect(
         insert({ a5_call_id: callId, ...exactOperation }),
@@ -487,6 +493,148 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         leaseMs: 60_000,
       }),
     ).resolves.toBeDefined();
+  });
+
+  it('atomically consumes only an observed tool call declared for that native attempt', async () => {
+    const threadId = randomUUID();
+    const f = await fixture(10, threadId);
+    const { runId, organizationId, workspaceId, userId } = f.ids;
+    const input = f.make();
+    const { binding } = input.snapshot;
+    const nativeSessionId = randomUUID();
+    const callId = randomUUID();
+    const attemptId = randomUUID();
+    const executionId = randomUUID();
+    const witnessId = randomUUID();
+    const snapshotId = randomUUID();
+    const turn = 3;
+    const cursor = 8;
+    const tool = 'cloud.process.execute';
+    const operationId = binding.attempt.operationId;
+    binding.attempt.generation = 1;
+    const proof: DEntryToolOperationClaim = {
+      source: 'dsh-native-tool-operation-v1',
+      kind: 'claim',
+      callKey: runtimeLedgerInputDigest([nativeSessionId, turn, callId]),
+      operationId,
+      operationDigest: runtimeLedgerInputDigest({ ...binding, policy: null }),
+      session: {
+        organizationId,
+        workspaceId,
+        personId: userId,
+        threadId,
+        nativeSessionId,
+        employeeInstanceId: randomUUID(),
+        vmId: randomUUID(),
+        parentNativeSessionId: null,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employee',
+        preset: {
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+          agentPreset: 'sealed-employee',
+        },
+      },
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+      taskId: randomUUID(),
+      taskClaimId: randomUUID(),
+      loginSessionId: randomUUID(),
+      executionId,
+      attemptId,
+      callId,
+      turn,
+      cursor,
+      assistantSequence: 10,
+      callSequence: 11,
+      witnessId,
+      tool,
+      toolVersion: digest,
+      toolSchemaDigest: digest,
+      argumentsDigest: digest,
+      skillPins: [{ id: randomUUID(), revision: digest }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const witness = {
+      source: proof.source,
+      kind: 'witness',
+      executionId,
+      nativeSessionId,
+      attemptId,
+      turn,
+      cursor,
+      assistantSequence: 10,
+      callSequence: 11,
+      callId,
+      tool,
+      toolVersion: digest,
+      toolSchemaDigest: digest,
+      argumentsDigest: digest,
+    };
+    const request = {
+      source: 'dsh-native-execution-evidence-v1',
+      kind: 'request',
+      b: runId,
+      executionId,
+      nativeAttemptId: attemptId,
+      nativeCursor: cursor,
+      turn,
+      managedTools: { [tool]: { version: digest, schemaDigest: digest } },
+    };
+    await db`update allrice_runs set execution_spec='{"generation":"4.0"}' where id=${runId}`;
+    await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
+    await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values(${randomUUID()},${organizationId},${workspaceId},${runId},0,'harness.native',${db.json(request)}),
+        (${witnessId},${organizationId},${workspaceId},${runId},1,'harness.native',${db.json(witness)})`;
+    let deny = true;
+    const governed = createRuntimeOperationLedger({
+      database: db,
+      async admission() {
+        if (deny) throw Error('fixture denied admission');
+      },
+    });
+    async function create(claim: DEntryToolOperationClaim) {
+      binding.policy = {
+        source: 'd-entry-a5',
+        snapshotId,
+        digest: runtimeLedgerInputDigest(claim),
+      };
+      return governed.createOperation({
+        ...input,
+        dEntrySource: {
+          claim,
+          async registerBackendInputs(tx) {
+            await tx`insert into allrice_task_resource_waits
+              (id,organization_id,workspace_id,run_id,worker_id,call_id,operation_id,a5_call_id,state,reason)
+              values(${randomUUID()},${organizationId},${workspaceId},${runId},
+                ${randomUUID()},${callId},${operationId},${snapshotId},'waiting','fair_queue')`;
+          },
+        },
+      });
+    }
+    await expect(
+      create({
+        ...proof,
+        toolSchemaDigest: runtimeLedgerInputDigest('different'),
+      }),
+    ).rejects.toThrow('d_entry_tool_authority_unavailable');
+    await expect(create(proof)).rejects.toThrow('fixture denied admission');
+    expect(
+      await db`select id from allrice_run_events where id=${snapshotId}`,
+    ).toHaveLength(0);
+    expect(
+      await db`select id from allrice_task_resource_waits where a5_call_id=${snapshotId}`,
+    ).toHaveLength(0);
+    deny = false;
+    expect((await create(proof)).status).toBe('ready');
+    expect((await create(proof)).status).toBe('ready');
+    expect(
+      await db`select id from allrice_run_events where id=${snapshotId}`,
+    ).toHaveLength(1);
+    expect(
+      await db`select id from allrice_task_resource_waits where a5_call_id=${snapshotId}`,
+    ).toHaveLength(1);
   });
 
   it('revokes only operations that lost their last pinned Skill in the selected employee', async () => {

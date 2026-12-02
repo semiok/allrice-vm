@@ -44,14 +44,27 @@ begin
     then
       raise exception 'A5 native tool claim is referenced by an operation' using errcode = '23503';
     end if;
+    if old.event_type = 'harness.native'
+      and old.payload->>'source' = 'dsh-native-tool-operation-v1'
+      and old.payload->>'kind' = 'witness'
+      and exists (
+        select 1 from allrice_run_events claim where claim.run_id = old.run_id
+          and claim.event_type = 'harness.native'
+          and claim.payload->>'source' = 'dsh-native-tool-operation-v1'
+          and claim.payload->>'kind' = 'claim'
+          and claim.payload->>'witnessId' = old.id::text
+      )
+    then
+      raise exception 'A5 native tool witness is referenced by a claim' using errcode = '23503';
+    end if;
     return old;
   end if;
   if (old.event_type = 'harness.native'
       and old.payload->>'source' = 'dsh-native-tool-operation-v1'
-      and old.payload->>'kind' = 'claim')
+      and old.payload->>'kind' in ('claim', 'witness'))
     or (new.event_type = 'harness.native'
       and new.payload->>'source' = 'dsh-native-tool-operation-v1'
-      and new.payload->>'kind' = 'claim')
+      and new.payload->>'kind' in ('claim', 'witness'))
   then
     raise exception 'A5 native tool claims are insert-only';
   end if;

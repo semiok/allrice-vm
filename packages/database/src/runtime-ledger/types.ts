@@ -10,6 +10,7 @@ import type {
   BrowserCommand,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
+import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 
 export type RuntimeLedgerTransaction = postgres.TransactionSql;
 
@@ -46,6 +47,12 @@ export interface CreateRuntimeOperationInput {
   bridgePayload?: RuntimeBridgePayload;
   /** Dedicated browser adapter; never the folder-bound Bridge operation port. */
   localBrowserPayload?: BrowserCommand;
+  /** Authenticated A5 producer only. The callback stores immutable SQL
+   * inputs for the existing adapter, with no external side effects. */
+  dEntrySource?: Readonly<{
+    claim: DEntryToolOperationClaim;
+    registerBackendInputs(transaction: RuntimeLedgerTransaction): Promise<void>;
+  }>;
 }
 
 export interface RuntimeLedgerReceipt {

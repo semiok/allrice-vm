@@ -1,13 +1,12 @@
 import {
-  ChecksumSchema,
-  DEntryEmployeeSessionBindingSchema,
-  TimestampSchema,
-  UuidSchema,
   type RequestContext,
   type RuntimeActionBinding,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
-import { z } from 'zod';
+import {
+  assertDEntryToolClaimWitness,
+  dEntryToolOperationClaim,
+} from './d-entry-tool-operation-claim.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import {
   assertDEntryBusinessRunOrigin,
@@ -18,32 +17,6 @@ import {
   runtimePolicyDigest,
   RuntimePolicyError,
 } from './runtime-policy-digest.ts';
-
-const operationClaim = z.strictObject({
-  source: z.literal('dsh-native-tool-operation-v1'),
-  kind: z.literal('claim'),
-  callKey: ChecksumSchema,
-  operationId: UuidSchema,
-  operationDigest: ChecksumSchema,
-  session: DEntryEmployeeSessionBindingSchema,
-  instanceId: UuidSchema,
-  leaseEpoch: z.int().positive(),
-  generation: UuidSchema,
-  taskId: UuidSchema,
-  taskClaimId: UuidSchema,
-  loginSessionId: UuidSchema,
-  executionId: UuidSchema,
-  attemptId: z.string().min(1).max(512),
-  callId: z.string().min(1).max(256),
-  tool: z.string().min(1).max(160),
-  toolVersion: ChecksumSchema,
-  argumentsDigest: ChecksumSchema,
-  skillPins: z
-    .array(z.strictObject({ id: UuidSchema, revision: ChecksumSchema }))
-    .min(1)
-    .max(32),
-  expiresAt: TimestampSchema,
-});
 
 /** A5 approval and renewals read the immutable exact operation call. The
  * originating login, Run, native step, Host and A4 task remain independent
@@ -70,7 +43,7 @@ export async function requireDEntryToolOperationPolicy(
       and run.execution_spec->>'generation'='4.0'
       and event.payload->>'expiresAt' is not null
     for share of event,run`;
-  const claim = operationClaim.safeParse(record?.payload);
+  const claim = dEntryToolOperationClaim.safeParse(record?.payload);
   if (!claim.success || !record) throw denied();
   const proof = claim.data;
   const { session } = proof;
@@ -91,6 +64,7 @@ export async function requireDEntryToolOperationPolicy(
     expiresAt <= record.occurred_at
   )
     throw denied();
+  await assertDEntryToolClaimWitness(tx, binding, proof);
 
   const host = {
     personId: session.personId,
@@ -151,6 +125,8 @@ export async function requireDEntryToolOperationPolicy(
           and step.payload->>'kind'='assistant'
           and step.payload->>'sessionId'=${session.nativeSessionId}
           and step.payload->>'attemptId'=${proof.attemptId}
+          and step.payload->>'turn'=${String(proof.turn)}
+          and step.payload->>'cursor'=${String(proof.cursor)}
           and step.payload->>'vmInstanceId'=${host.instanceId}
           and step.payload->>'leaseEpoch'=${String(host.leaseEpoch)}
           and (step.payload->'contributingRequestIds') ? queue.request_id
