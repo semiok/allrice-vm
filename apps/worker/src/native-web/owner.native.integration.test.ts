@@ -443,6 +443,7 @@ it.skipIf(!cli)(
     const wire = brandMediaTools[0].dshWireName;
     const grant = 'sha256:' + 'a'.repeat(64);
     const marker = 'synthetic-owned-brand-topic';
+    const guideTitle = '品牌自媒体使用说明';
     const answer = deferred();
     const references = new Map<
       string,
@@ -537,27 +538,32 @@ it.skipIf(!cli)(
         );
         if (enabled) {
           expect(body.tools).toEqual(
-            expect.arrayContaining([expect.objectContaining({ name: wire })]),
+            expect.arrayContaining([
+              expect.objectContaining({ name: wire }),
+              expect.objectContaining({ name: 'skill' }),
+            ]),
           );
-          if (step === 1) expect(skills).toContain('brand-media');
-          else expect(projected).toContain(marker);
+          if (step === 2) expect(projected).toContain(guideTitle);
+          if (step === 3) expect(projected).toContain(marker);
         } else {
           expect(projected).not.toContain(wire);
           expect(projected).not.toContain(marker);
+          expect(projected).not.toContain(guideTitle);
           expect(projected).not.toContain('allrice:brand-media');
           expect(skills).not.toContain('brand-media');
         }
         const chunk =
-          step === 1
+          step === 1 || step === 2
             ? {
                 type: 'tool-call-delta',
                 index: 0,
                 id: 'call-0',
-                name: wire,
-                argumentsDelta: '{"view":"topics"}',
+                name: step === 1 ? 'skill' : wire,
+                argumentsDelta:
+                  step === 1 ? '{"name":"brand-media"}' : '{"view":"topics"}',
               }
             : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
-        respond(chunk, step === 1 ? 'tool-calls' : 'stop');
+        respond(chunk, step === 1 || step === 2 ? 'tool-calls' : 'stop');
         if (!enabled) answer.resolve();
       })().catch((error: unknown) => {
         answer.reject(error);
@@ -640,11 +646,11 @@ it.skipIf(!cli)(
       }
     }
     await prompt('看看品牌自媒体选题。');
-    expect(step).toBe(2);
+    expect(step).toBe(3);
     expect(reads).toHaveBeenCalledOnce();
     enabled = false;
     await prompt('接下来整理今天的待办。');
-    expect(step).toBe(3);
+    expect(step).toBe(4);
     expect(reads).toHaveBeenCalledOnce();
   },
 );
