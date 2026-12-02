@@ -86,6 +86,21 @@ it('projects real search text and only portable citation fields from the pinned 
   expect(assertCurrent).toHaveBeenCalledOnce();
 });
 
+it('does not start Codex when the search requires a BrandMedia request write fence', async () => {
+  const { route, resolve, call } = fixture();
+  const guard = vi.fn(async () => {});
+  await expect(
+    route.search(
+      { query: 'synthetic private query' },
+      new AbortController().signal,
+      guard,
+    ),
+  ).resolves.toMatchObject({ ok: false, error: { code: 'DENIED' } });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(call).not.toHaveBeenCalled();
+  expect(guard).not.toHaveBeenCalled();
+});
+
 it('cancels the joined provider on slot revocation, and never returns results after logout', async () => {
   const { route, slot, call, assertCurrent } = fixture();
   call.mockImplementationOnce(async (_query, _limit, signal) => {

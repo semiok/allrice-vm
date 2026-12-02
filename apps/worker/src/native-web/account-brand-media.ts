@@ -51,7 +51,10 @@ export function createAccountBrandMedia(
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
   const toolScope = new AsyncLocalStorage<{ agent: Agent; grant: string }>();
   const listening = new WeakMap<Agent, string>();
-  const turns = new WeakMap<Agent, { input: string; grant: string | null }>();
+  const turns = new WeakMap<
+    Agent,
+    { input: string; grant: string | null; usedBrandMedia: boolean }
+  >();
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
@@ -162,7 +165,7 @@ export function createAccountBrandMedia(
     },
     searchGrant(agent: Agent, input: string | undefined) {
       const turn = turns.get(agent);
-      if (turn && turn.input === input) {
+      if (turn?.usedBrandMedia && turn.input === input) {
         if (turn.grant === null) throw Error(unavailable);
         return turn.grant;
       }
@@ -180,6 +183,8 @@ export function createAccountBrandMedia(
       )
         throw Error(unavailable);
       signal.throwIfAborted();
+      const turn = turns.get(agent);
+      if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
       return toolScope.run(proof, next);
     },
     async prepare(request: GenerateOptions, join: typeof joinContextSections) {
@@ -223,7 +228,8 @@ export function createAccountBrandMedia(
           // A restarted Guest has no proof for replayed tool calls in this
           // turn. Keep the conversation running with the plugin projected out.
           const grant = recovered ? null : active?.grant;
-          if (grant !== undefined) turns.set(proof.agent, { input, grant });
+          if (grant !== undefined)
+            turns.set(proof.agent, { input, grant, usedBrandMedia: recovered });
         }
         // A new installation cannot authorize output from the previous
         // installation inside the same native turn.

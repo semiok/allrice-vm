@@ -225,7 +225,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     );
     expect(fresh.grant).toBe(newGrant);
     expect(fresh.request.messages).toEqual([human]);
-    expect(brand.searchGrant(a, human.id)).toBe(newGrant);
+    expect(brand.searchGrant(a, human.id)).toBeUndefined();
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
