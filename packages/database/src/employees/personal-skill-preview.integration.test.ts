@@ -376,7 +376,15 @@ suite('browser Skill source preview and confirmation', () => {
       undefined,
       undefined,
       await createFileArchive([
-        { path: 'SKILL.md', bytes: Buffer.from(sourceText) },
+        {
+          path: 'SKILL.md',
+          bytes: Buffer.from(
+            sourceText.replace(
+              'Read references/rules.md.',
+              'Prepare the summary.',
+            ),
+          ),
+        },
       ]),
     );
     const { GET, POST } = await import(vocationalRoute);

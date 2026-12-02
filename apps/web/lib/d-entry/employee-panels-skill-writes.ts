@@ -75,11 +75,10 @@ async function requireSkillWrite(
       candidate.sessionId !== context.sessionId
     )
       throw new DataAccessError('authorization_denied');
-    const current = await dependencies.authorize(
-      candidate,
-      scope.selection,
-      tx,
-    );
+    const authorize = vocational
+      ? authorizeVocationalSkillPanel
+      : requireEmployeePanelsAccess;
+    const current = await authorize(candidate, scope.selection, tx);
     if (!sameDEntryIdentity(current, identity))
       throw new DataAccessError('authorization_denied');
     request.signal.throwIfAborted();

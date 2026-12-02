@@ -38,6 +38,7 @@ import type {
 import {
   readVocationalCatalog,
   readVocationalWorkflow,
+  readVocationalWorkflows,
   vocationalSkillHeaders,
   VocationalSkillRequestError,
   writeVocationalSkill,
@@ -46,6 +47,7 @@ import {
   type VocationalSkillWrite,
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
+import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
 import css from './employee-vocational-skills.module.css';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
@@ -58,6 +60,13 @@ const sections = [
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
+type EmployeeCapabilityView =
+  | {
+      section: 'workflows';
+      items: Awaited<ReturnType<typeof readVocationalWorkflows>>;
+    }
+  | { section: 'plugins'; brandAvailable: boolean }
+  | { section: 'workflows' | 'plugins'; error: true };
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -124,6 +133,35 @@ export function bindEmployeeVocationalSkills(
         </VocationalPage>
       );
     if (owned && !viewKeys.has(owned)) viewKeys.set(owned, ++nextViewKey);
+    const sessionId = owned?.root.target.nativeSessionId as
+      Parameters<Context['sessions']['binding']>[0] | undefined;
+    const currentBinding = () => {
+      if (
+        !owned ||
+        !sessionId ||
+        selection.getSnapshot() !== owned ||
+        owned.signal.aborted
+      )
+        return undefined;
+      const binding = ctx.sessions.binding(sessionId);
+      return binding?.session.getSnapshot().openState === 'open'
+        ? binding
+        : undefined;
+    };
+    function writeDraft(text: string) {
+      const binding = currentBinding();
+      if (!binding) return false;
+      const written = ctx.conversation.input.requestDraftInitialization(
+        binding,
+        {
+          prompt: text,
+          clearPreviousDraft: false,
+        },
+      );
+      if (written !== 'applied') return false;
+      back();
+      return true;
+    }
     return (
       <VocationalView
         key={owned ? viewKeys.get(owned) : scope.employeeInstanceId}
@@ -132,33 +170,33 @@ export function bindEmployeeVocationalSkills(
         employees={employees}
         writes={writes}
         back={back}
-        openPlugin={(moduleId, signal) =>
-          ctx.allriceEmployeePluginCarrier.open(moduleId, undefined, signal)
-        }
+        openPlugin={async (moduleId, signal) => {
+          const carrier = ctx.get('allriceEmployeePluginCarrier');
+          if (!carrier) throw new Error('Employee plugin carrier unavailable');
+          await carrier.open(moduleId, undefined, signal);
+        }}
         createSkillDraft={
           owned
-            ? () => {
-                if (selection.getSnapshot() !== owned || owned.signal.aborted)
-                  return false;
-                const sessionId = owned.root.target
-                  .nativeSessionId as Parameters<
-                  Context['sessions']['binding']
-                >[0];
-                const native = ctx.sessions.binding(sessionId);
-                if (
-                  !native ||
-                  native.session.getSnapshot().openState !== 'open'
-                )
-                  return false;
-                const written =
-                  ctx.conversation.input.requestDraftInitialization(native, {
-                    prompt:
-                      '请帮我把下面的工作方法整理成一项可复用的职业技能：',
-                    clearPreviousDraft: false,
-                  });
-                if (written !== 'applied') return false;
-                back();
-                return true;
+            ? () =>
+                writeDraft('请帮我把下面的工作方法整理成一项可复用的职业技能：')
+            : undefined
+        }
+        useBuiltinSkill={
+          sessionId
+            ? async (name, signal, stage) => {
+                const binding = currentBinding();
+                if (!binding) return false;
+                const catalog = await ctx.remote.skills.list(
+                  { sessionId },
+                  signal,
+                );
+                signal.throwIfAborted();
+                return (
+                  currentBinding() === binding &&
+                  catalog.ok &&
+                  catalog.value.skills.some((entry) => entry.name === name) &&
+                  (!stage || writeDraft(`/${name} `))
+                );
               }
             : undefined
         }
@@ -229,6 +267,7 @@ type CardDetail = Readonly<{
   status?: '内置' | '已安装' | '未安装';
   version?: string | number | null;
   installationId?: string;
+  builtinName?: string;
   workflow?: VocationalWorkflowRef;
 }>;
 
@@ -240,6 +279,7 @@ function VocationalView({
   back,
   openPlugin,
   createSkillDraft,
+  useBuiltinSkill,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
@@ -248,9 +288,15 @@ function VocationalView({
   back(): void;
   openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
   createSkillDraft?: () => boolean;
+  useBuiltinSkill?: (
+    name: string,
+    signal: AbortSignal,
+    stage?: true,
+  ) => Promise<boolean>;
 }) {
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>('skills');
+  const [capability, setCapability] = useState<EmployeeCapabilityView>();
   const [catalog, setCatalog] = useState<VocationalCatalog>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [readBusy, setReadBusy] = useState(true);
@@ -262,8 +308,11 @@ function VocationalView({
   };
   const [selection, setSelection] = useState<CardDetail>();
   const [workflowBody, setWorkflowBody] = useState<string>();
-  const [workflowFailed, setWorkflowFailed] = useState(false);
+  const [workflowError, setWorkflowError] = useState<'changed' | 'retry'>();
   const [workflowRetry, setWorkflowRetry] = useState(0);
+  const [builtinAvailability, setBuiltinAvailability] = useState<
+    'available' | 'unavailable'
+  >();
   const [uninstalling, setUninstalling] = useState(false);
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState<VocationalSkillWrite>();
@@ -302,6 +351,42 @@ function VocationalView({
     return () => read.abort();
   }, [scope, scopeSignal, revision]);
 
+  useEffect(() => {
+    if (!scope.threadId || (section !== 'workflows' && section !== 'plugins'))
+      return;
+    const read = new AbortController();
+    const signal = AbortSignal.any([read.signal, scopeSignal]);
+    const task: Promise<EmployeeCapabilityView> =
+      section === 'workflows'
+        ? readVocationalWorkflows(scope, signal).then((items) => ({
+            section,
+            items,
+          }))
+        : readEmployeePluginDirectory(
+            { ...scope, threadId: scope.threadId },
+            signal,
+          ).then((modules) =>
+            modules === null
+              ? { section, error: true }
+              : {
+                  section,
+                  brandAvailable: modules.some(
+                    ({ release }) =>
+                      release.moduleId === brandMediaRelease.moduleId,
+                  ),
+                },
+          );
+    void task.then(
+      (result) => {
+        if (!signal.aborted) setCapability(result);
+      },
+      () => {
+        if (!signal.aborted) setCapability({ section, error: true });
+      },
+    );
+    return () => read.abort();
+  }, [scope, scopeSignal, section, revision]);
+
   const workflow = selection?.workflow;
   useEffect(() => {
     if (!workflow) return;
@@ -311,12 +396,35 @@ function VocationalView({
       (text) => {
         if (!signal.aborted) setWorkflowBody(text);
       },
-      () => {
-        if (!signal.aborted) setWorkflowFailed(true);
+      (error) => {
+        if (signal.aborted) return;
+        setWorkflowError(
+          error instanceof VocationalSkillRequestError &&
+            [401, 403, 404, 409].includes(error.status)
+            ? 'changed'
+            : 'retry',
+        );
       },
     );
     return () => read.abort();
   }, [scope, scopeSignal, workflow, workflowRetry]);
+
+  const builtinName = selection?.builtinName;
+  useEffect(() => {
+    if (!builtinName || !useBuiltinSkill) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, scopeSignal]);
+    void useBuiltinSkill(builtinName, signal).then(
+      (available) => {
+        if (!signal.aborted)
+          setBuiltinAvailability(available ? 'available' : 'unavailable');
+      },
+      () => {
+        if (!signal.aborted) setBuiltinAvailability('unavailable');
+      },
+    );
+    return () => controller.abort();
+  }, [builtinName, scopeSignal, useBuiltinSkill]);
 
   const skill = catalog?.library.find(
     ({ id }) => id === selection?.installationId,
@@ -395,21 +503,61 @@ function VocationalView({
     const checked = item.bindings.some(
       (binding) => binding.instanceId === employee.id && binding.enabled,
     );
+    const disabled = !catalog?.canManage || busy || !!uncertain;
+    if (item.resourceCount)
+      return (
+        <span className={css.catalogActions}>
+          <span className={css.muted}>未生效 · 含资源文件</span>
+          {checked && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() =>
+                void submit(makeWrite(item, 'disable', employee.id))
+              }
+            >
+              停用绑定
+            </Button>
+          )}
+        </span>
+      );
     return (
       <Switch
         label={`${employee.name} · ${item.name}`}
         checked={checked}
-        disabled={
-          !catalog?.canManage ||
-          busy ||
-          !!uncertain ||
-          (!checked && !!item.resourceCount)
-        }
+        disabled={disabled}
         onChange={(next) =>
           void submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }
       />
     );
+  }
+
+  async function bringIntoConversation(name: string) {
+    const owned = abort.current;
+    if (
+      !owned ||
+      !useBuiltinSkill ||
+      actionInFlight.current ||
+      scopeSignal.aborted ||
+      owned.signal.aborted
+    )
+      return;
+    const signal = AbortSignal.any([owned.signal, scopeSignal]);
+    actionInFlight.current = true;
+    setPending(true);
+    setNotice('');
+    try {
+      if (!(await useBuiltinSkill(name, signal, true)) && !signal.aborted)
+        setNotice('此技能暂时无法带入当前对话，原输入已保留。');
+    } catch {
+      if (!signal.aborted) setNotice('暂时无法确认此技能可用，请重试。');
+    } finally {
+      actionInFlight.current = false;
+      if (!signal.aborted) setPending(false);
+    }
   }
 
   async function openBrandMedia() {
@@ -479,7 +627,8 @@ function VocationalView({
                 className={css.cardTitle}
                 onClick={() => {
                   setWorkflowBody(undefined);
-                  setWorkflowFailed(false);
+                  setWorkflowError(undefined);
+                  setBuiltinAvailability(undefined);
                   setSelection(item);
                 }}
               >
@@ -506,6 +655,65 @@ function VocationalView({
       return <p className={css.empty}>行业解决方案将随 4.2 行业包开放。</p>;
     if (!scope.threadId && (section === 'workflows' || section === 'plugins'))
       return <p className={css.empty}>打开员工对话后可查看这一页。</p>;
+    if (section === 'workflows' || section === 'plugins') {
+      if (capability?.section !== section)
+        return (
+          <p role="status" className={css.empty}>
+            正在读取…
+          </p>
+        );
+      if ('error' in capability)
+        return (
+          <div className={css.empty}>
+            <p role="alert">暂时无法读取这一页。</p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setCapability(undefined);
+                refresh();
+              }}
+            >
+              重试
+            </Button>
+          </div>
+        );
+      if (capability.section === 'workflows')
+        return capability.items.length ? (
+          cards(
+            capability.items.map((item) => ({
+              id: item.id,
+              title: item.name,
+              description: item.description,
+              version: item.version,
+              source: '已发布',
+              workflow: item.ref,
+            })),
+          )
+        ) : (
+          <p className={css.empty}>当前员工暂无已发布的工作流程。</p>
+        );
+      return capability.brandAvailable ? (
+        <div className={css.grid}>
+          <article className={css.card}>
+            <h2>品牌自媒体</h2>
+            <p>集中管理品牌内容的选题、稿件和发布排期。</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={pending}
+              onClick={() => void openBrandMedia()}
+            >
+              打开
+            </Button>
+          </article>
+        </div>
+      ) : (
+        <p className={css.empty}>当前员工暂无已启用的应用插件。</p>
+      );
+    }
     if (!catalog)
       return loadFailed ? (
         <div className={css.empty}>
@@ -527,6 +735,7 @@ function VocationalView({
           description: item.description,
           source: '平台技能',
           status: '内置' as const,
+          builtinName: item.name,
           version: item.version,
         })),
         ...catalog.library.map((item) => ({
@@ -546,46 +755,6 @@ function VocationalView({
         cards(items)
       ) : (
         <p className={css.empty}>暂无可用技能。</p>
-      );
-    }
-    if (section === 'workflows') {
-      return catalog.workflows.length ? (
-        cards(
-          catalog.workflows.map((item) => ({
-            id: item.id,
-            title: item.name,
-            description: item.description,
-            version: item.version,
-            source: '已发布',
-            workflow: item.ref,
-          })),
-        )
-      ) : (
-        <p className={css.empty}>当前员工暂无已发布的工作流程。</p>
-      );
-    }
-    if (section === 'plugins') {
-      const brand = catalog.modules.find(
-        ({ release }) => release.moduleId === brandMediaRelease.moduleId,
-      );
-      return brand ? (
-        <div className={css.grid}>
-          <article className={css.card}>
-            <h2>品牌自媒体</h2>
-            <p>集中管理品牌内容的选题、稿件和发布排期。</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() => void openBrandMedia()}
-            >
-              打开
-            </Button>
-          </article>
-        </div>
-      ) : (
-        <p className={css.empty}>当前员工暂无已启用的应用插件。</p>
       );
     }
     return (
@@ -674,7 +843,11 @@ function VocationalView({
         <SegmentedTabs
           items={tabs}
           value={section}
-          onChange={setSection}
+          onChange={(next) => {
+            if (next === section) return;
+            setCapability(undefined);
+            setSection(next);
+          }}
           label="职业技能类型"
           className={css.tabs}
         />
@@ -794,6 +967,21 @@ function VocationalView({
                 </Button>
               )}
             </>
+          ) : selection.builtinName &&
+            catalog?.canManage &&
+            builtinAvailability === 'available' ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                if (selection.builtinName)
+                  void bringIntoConversation(selection.builtinName);
+              }}
+            >
+              带入对话
+            </Button>
           ) : undefined
         }
       >
@@ -807,22 +995,37 @@ function VocationalView({
               {selection.version ? ` · ${selection.version}` : ''}
             </p>
             <p>{selection.description}</p>
+            {selection.builtinName && scope.threadId && (
+              <p role="status" className={css.muted}>
+                {builtinAvailability === 'available'
+                  ? '当前对话可用。'
+                  : builtinAvailability === 'unavailable'
+                    ? '当前对话暂不可直接使用此技能。'
+                    : '正在确认当前对话可用性…'}
+              </p>
+            )}
             {selection.workflow &&
-              (workflowFailed ? (
+              (workflowError ? (
                 <>
                   <p role="alert" className={css.notice}>
-                    暂时无法读取此版本。
+                    {workflowError === 'changed'
+                      ? '工作流程版本或权限已变化。'
+                      : '暂时无法读取此版本。'}
                   </p>
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
                     onClick={() => {
-                      setWorkflowFailed(false);
-                      setWorkflowRetry((counter) => counter + 1);
+                      setWorkflowError(undefined);
+                      if (workflowError === 'changed') {
+                        setSelection(undefined);
+                        setCapability(undefined);
+                        refresh();
+                      } else setWorkflowRetry((counter) => counter + 1);
                     }}
                   >
-                    重试
+                    {workflowError === 'changed' ? '刷新工作流程' : '重试'}
                   </Button>
                 </>
               ) : workflowBody === undefined ? (

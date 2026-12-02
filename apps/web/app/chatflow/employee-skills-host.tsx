@@ -1050,6 +1050,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       title = page.current ? `更新“${page.current.displayName}”` : '添加技能';
       content = (
         <EmployeeSkillSourceForm
+          standalone={!!scope.dEntryThreadId}
           operation={page.current ? 'update' : 'install'}
           name={page.current?.displayName}
           draft={page.draft}

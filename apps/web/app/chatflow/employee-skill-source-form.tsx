@@ -97,6 +97,7 @@ export function EmployeeSkillSourceForm({
   name,
   draft,
   reading,
+  standalone,
   error,
   onChange,
   onRead,
@@ -107,6 +108,7 @@ export function EmployeeSkillSourceForm({
   name?: string;
   draft: EmployeeSkillSourceDraft;
   reading: boolean;
+  standalone?: boolean;
   error?: string;
   onChange: (draft: EmployeeSkillSourceDraft) => void;
   onRead: () => void;
@@ -151,6 +153,9 @@ export function EmployeeSkillSourceForm({
         </>
       }
     >
+      {standalone && (
+        <p className={css.caption}>当前工作台支持只含一个 SKILL.md 的技能。</p>
+      )}
       <fieldset className={css.tabsField} disabled={reading}>
         <SegmentedTabs
           label="安装来源"
