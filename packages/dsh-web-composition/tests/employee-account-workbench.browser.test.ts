@@ -3301,6 +3301,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             instanceId: pendingB.employeeInstanceId,
             title,
             async openFromCatalog(captureVocationalCatalog) {
+              await page
+                .getByRole('button', { name: '收起右侧边栏', exact: true })
+                .click();
               const brandShortcut = quickDock.getByRole('button', {
                 name: '品牌自媒体',
                 exact: true,
