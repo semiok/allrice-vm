@@ -18,7 +18,6 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
-import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
@@ -55,6 +54,7 @@ export function accountEmployeePresetTools(
           // The stock file tools use the preset filesystem, and read
           // registration also directs the model away from managed Bash.
           name !== '@deepseek-ai/dsh-tool-fs' &&
+          name !== '@deepseek-ai/dsh-tool-fs-search' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
       )
@@ -69,6 +69,7 @@ export function accountEmployeePresetTools(
 
 export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
+  delegationDepthOf(agent: Agent): number;
   tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
 };
 
@@ -95,7 +96,16 @@ export async function loadAccountEmployeeToolModules(
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
-  return { shell, tools };
+  // The copied Guest control module has no DSH packages in its ancestors.
+  // Resolve the exact helper used by the sealed native schedule plugin.
+  const scheduleRequire = createRequire(
+    webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
+  );
+  const { delegationDepthOf } = (await import(
+    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
+  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
+  return { shell, tools, delegationDepthOf };
 }
 
 type ShellAuthority = {
@@ -388,6 +398,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       'definition' | 'executeTool'
@@ -417,7 +428,7 @@ export function installAccountEmployeeToolGuard(
     async (_assembly, { agent }, next) => {
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
-      const delegated = delegationDepthOf(agent) > 0;
+      const delegated = options.delegationDepthOf(agent) > 0;
       return {
         ...prompt,
         tools: prompt.tools.filter((schema) => {
@@ -542,6 +553,7 @@ export async function installAccountEmployeeTools(
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,

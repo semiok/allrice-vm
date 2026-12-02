@@ -296,6 +296,7 @@ it('keeps native file references without mounting preset filesystem tools or the
       name: 'cordis:group',
       config: [
         { name: '@deepseek-ai/dsh-tool-fs' },
+        { name: '@deepseek-ai/dsh-tool-fs-search' },
         { name: '@deepseek-ai/dsh-tool-bash' },
         { name: '@deepseek-ai/dsh-working-directory' },
       ],
