@@ -125,6 +125,8 @@ const READ_RETAINED_ACCOUNT_CONTROL = `
       nonce: owner.nonce,
       modelAdapterId: owner.modelAdapter?.id,
       ...(control.modelSelection === true && { modelSelection: true }),
+      ...(Array.isArray(owner.modelAdapter?.vocationalTools) &&
+        owner.modelAdapter.vocationalTools.length > 0 && { vocationalTools: true }),
       origin: owner.baseUrl,
     }));
   } catch {

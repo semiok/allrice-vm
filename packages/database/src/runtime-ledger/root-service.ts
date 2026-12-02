@@ -1,7 +1,7 @@
 import type { RuntimeTaskRef } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import type { createRuntimeOperationLedger } from './ledger.ts';
-import type { RuntimeBudgetLimit } from './types.ts';
+import type { RuntimeBudgetLimit, RuntimeLedgerTransaction } from './types.ts';
 
 /** Trusted adapters share one immutable root. Never allocates another budget
  * for switching local/cloud/MCP target, and never raises an existing limit. */
@@ -10,12 +10,14 @@ export async function ensureRuntimeOperationRoot(
   task: RuntimeTaskRef,
   deadlineAt: string,
   database = getDatabase(),
+  transaction?: RuntimeLedgerTransaction,
 ) {
-  const [root] = await database<
+  const sql = transaction ?? database;
+  const [root] = await sql<
     { deadline_at: Date }[]
   >`select deadline_at from allrice_runtime_roots where root_run_id=${task.rootRunId} and organization_id=${task.scope.organizationId} and workspace_id=${task.scope.workspaceId}`;
   const rows = root
-    ? await database<
+    ? await sql<
         {
           metric: RuntimeBudgetLimit['metric'];
           unit: RuntimeBudgetLimit['unit'];
@@ -37,11 +39,14 @@ export async function ensureRuntimeOperationRoot(
         },
       ];
   try {
-    await ledger.createRoot({
-      task,
-      deadlineAt: root?.deadline_at.toISOString() ?? deadlineAt,
-      budgets,
-    });
+    await ledger.createRoot(
+      {
+        task,
+        deadlineAt: root?.deadline_at.toISOString() ?? deadlineAt,
+        budgets,
+      },
+      transaction,
+    );
   } catch (error) {
     // Another trusted adapter can win first creation. Re-read, never force or
     // modify its limits; createRoot still compares task/frozen identity exactly.
@@ -51,11 +56,17 @@ export async function ensureRuntimeOperationRoot(
       error.message === 'idempotency_conflict'
     ) {
       const [winner] =
-        await database`select root_run_id from allrice_runtime_roots where root_run_id=${task.rootRunId} and organization_id=${task.scope.organizationId} and workspace_id=${task.scope.workspaceId}`;
+        await sql`select root_run_id from allrice_runtime_roots where root_run_id=${task.rootRunId} and organization_id=${task.scope.organizationId} and workspace_id=${task.scope.workspaceId}`;
       // A conflicting ID in another scope is not a creation race and must not
       // recurse indefinitely. The ledger remains the source of scope validation.
       if (winner)
-        return ensureRuntimeOperationRoot(ledger, task, deadlineAt, database);
+        return ensureRuntimeOperationRoot(
+          ledger,
+          task,
+          deadlineAt,
+          database,
+          transaction,
+        );
     }
     throw error;
   }

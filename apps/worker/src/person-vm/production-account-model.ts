@@ -65,6 +65,7 @@ export type AccountNativeModelGuest = Pick<
 > & {
   readonly revoked: AbortSignal;
   accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
+  readVocationalFilesFor?: NativeWebOwner['readVocationalFilesFor'];
   observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];
   readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
 };
@@ -632,6 +633,16 @@ export function createProductionAccountModel(
       identity,
       context,
       loginSessionId: task.loginSessionId ?? undefined,
+      vocationalSource: task.loginSessionId
+        ? {
+            instanceId: key.instanceId,
+            leaseEpoch: key.leaseEpoch,
+            generation: key.generation,
+            taskId: exactTaskId,
+            taskClaimId: exactClaimId,
+            loginSessionId: task.loginSessionId,
+          }
+        : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,

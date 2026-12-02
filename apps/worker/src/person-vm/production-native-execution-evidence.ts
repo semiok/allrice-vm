@@ -57,6 +57,9 @@ export type NativeExecutionRequestEvidence = Readonly<{
   adoptedModelConfiguration: NativeRequestObservation['request'];
   contributingRequestIds: readonly string[];
   human: NativeRequestObservation['human'];
+  managedTools?: Readonly<
+    Record<string, { version: string; schemaDigest: string }>
+  >;
 }>;
 
 export type NativeExecutionToolEvidence = Readonly<{
@@ -233,6 +236,7 @@ export async function recordNativeExecutionRequest(
   contributingRequestIds: readonly string[],
   alreadyPersisted: boolean,
   originalHuman?: NativeRequestObservation['originalHuman'],
+  managedTools?: NativeExecutionRequestEvidence['managedTools'],
 ): Promise<Receipt | null> {
   return transaction
     .savepoint(async (tx) => {
@@ -319,6 +323,7 @@ export async function recordNativeExecutionRequest(
         turn: call.native.attemptTurn!,
         contributingRequestIds,
         adoptedModelConfiguration: origin.adoptedModelConfiguration,
+        ...(managedTools && { managedTools }),
         human:
           sameHuman ||
           (originalMatches && origin.human?.kind === 'adopted-steering')

@@ -95,14 +95,21 @@ export const RuntimeSavedProjectSourceSchema = z
     architecture: z.enum(['amd64', 'arm64']),
     cacheKey: ChecksumSchema,
     executionOrigin: ProjectExecutionOriginSchema.optional(),
-    origin: z
-      .object({
+    origin: z.union([
+      z.strictObject({
         jobId: UuidSchema,
         workerId: UuidSchema,
         attempt: z.number().int().nonnegative(),
         leaseTokenDigest: z.string().regex(/^[a-f0-9]{64}$/),
-      })
-      .strict(),
+      }),
+      z.strictObject({
+        source: z.literal('d-entry-a5'),
+        runId: UuidSchema,
+        callId: UuidSchema,
+        operationId: UuidSchema,
+        policyDigest: ChecksumSchema,
+      }),
+    ]),
   })
   .strict()
   .refine(

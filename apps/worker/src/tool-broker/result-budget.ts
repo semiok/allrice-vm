@@ -2,6 +2,7 @@ import { memoryIndexPolicy } from '@allrice/contracts';
 import { HandlerError } from '../errors.js';
 import { createHash } from 'node:crypto';
 import {
+  assertLegacyToolBrokerExportAvailable,
   createToolBrokerExportObject,
   registerToolBrokerExport,
 } from '@allrice/database';
@@ -116,7 +117,11 @@ export async function boundToolResult(
       checksum,
     });
     const fileName = `tool-result-${input.call.name.replaceAll('.', '-')}-${object.id}.txt`;
+    let writeStarted = false;
     try {
+      await assertLegacyToolBrokerExportAvailable(input.context);
+      input.signal?.throwIfAborted();
+      writeStarted = true;
       await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
       await registerToolBrokerExport({
         context: input.context,
@@ -142,7 +147,7 @@ export async function boundToolResult(
           : {}),
       };
     } catch {
-      await storage.delete(object).catch(() => undefined);
+      if (writeStarted) await storage.delete(object).catch(() => undefined);
       unavailableReason = 'result_storage_unavailable';
     }
   }

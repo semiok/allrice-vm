@@ -1,0 +1,157 @@
+import {
+  ChecksumSchema,
+  DEntryEmployeeSessionBindingSchema,
+  TimestampSchema,
+  UuidSchema,
+  type RuntimeActionBinding,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
+import {
+  runtimePolicyDigest,
+  RuntimePolicyError,
+} from './runtime-policy-digest.ts';
+
+export const dEntryToolOperationClaim = z.strictObject({
+  source: z.literal('dsh-native-tool-operation-v1'),
+  kind: z.literal('claim'),
+  callKey: ChecksumSchema,
+  operationId: UuidSchema,
+  operationDigest: ChecksumSchema,
+  session: DEntryEmployeeSessionBindingSchema,
+  instanceId: UuidSchema,
+  leaseEpoch: z.int().positive(),
+  generation: UuidSchema,
+  taskId: UuidSchema,
+  taskClaimId: UuidSchema,
+  loginSessionId: UuidSchema,
+  executionId: UuidSchema,
+  attemptId: z.string().min(1).max(512),
+  callId: z.string().min(1).max(256),
+  turn: z.int().positive(),
+  cursor: z.int().nonnegative(),
+  assistantSequence: z.int().nonnegative(),
+  callSequence: z.int().nonnegative(),
+  witnessId: UuidSchema,
+  toolSchemaDigest: ChecksumSchema,
+  tool: z.string().min(1).max(160),
+  toolVersion: ChecksumSchema,
+  argumentsDigest: ChecksumSchema,
+  skillPins: z
+    .array(z.strictObject({ id: UuidSchema, revision: ChecksumSchema }))
+    .min(1)
+    .max(32),
+  expiresAt: TimestampSchema,
+});
+
+export type DEntryToolOperationClaim = z.infer<typeof dEntryToolOperationClaim>;
+
+const managedToolDeclarations = z.record(
+  z.string().min(1).max(160),
+  z.strictObject({
+    version: ChecksumSchema,
+    schemaDigest: ChecksumSchema,
+  }),
+);
+
+export async function assertDEntryToolClaimWitness(
+  tx: TransactionSql,
+  binding: Pick<RuntimeActionBinding, 'task'>,
+  proof: Omit<DEntryToolOperationClaim, 'operationId' | 'operationDigest'>,
+) {
+  const denied = () =>
+    new RuntimePolicyError('d_entry_tool_authority_unavailable');
+  if (
+    proof.callKey !==
+      runtimePolicyDigest([
+        proof.session.nativeSessionId,
+        proof.turn,
+        proof.callId,
+      ]) ||
+    proof.assistantSequence <= proof.cursor ||
+    proof.callSequence <= proof.assistantSequence
+  )
+    throw denied();
+  const { scope, runId } = binding.task;
+  const expected = {
+    source: 'dsh-native-tool-operation-v1',
+    kind: 'witness',
+    executionId: proof.executionId,
+    nativeSessionId: proof.session.nativeSessionId,
+    attemptId: proof.attemptId,
+    turn: proof.turn,
+    cursor: proof.cursor,
+    assistantSequence: proof.assistantSequence,
+    callSequence: proof.callSequence,
+    callId: proof.callId,
+    tool: proof.tool,
+    toolVersion: proof.toolVersion,
+    toolSchemaDigest: proof.toolSchemaDigest,
+    argumentsDigest: proof.argumentsDigest,
+  };
+  const matches = await tx<{ declared_tools: unknown }[]>`
+    select request.payload->'managedTools' as declared_tools
+    from allrice_run_events witness
+    join allrice_run_events request on request.run_id=witness.run_id
+      and request.organization_id=witness.organization_id and request.workspace_id=witness.workspace_id
+      and request.event_type='harness.native'
+      and request.payload->>'source'='dsh-native-execution-evidence-v1'
+      and request.payload->>'kind'='request'
+      and request.payload->>'b'=witness.run_id::text
+      and request.payload->>'executionId'=${proof.executionId}
+      and request.payload->>'nativeAttemptId'=${proof.attemptId}
+      and request.payload->>'nativeCursor'=${String(proof.cursor)}
+      and request.payload->>'turn'=${String(proof.turn)}
+      and request.payload->'managedTools'->(${proof.tool}::text)=
+        ${tx.json({ version: proof.toolVersion, schemaDigest: proof.toolSchemaDigest })}
+      and request.sequence<witness.sequence
+    where witness.id=${proof.witnessId} and witness.run_id=${runId}
+      and witness.organization_id=${scope.organizationId} and witness.workspace_id=${scope.workspaceId}
+      and witness.event_type='harness.native' and witness.payload=${tx.json(expected)}
+    limit 2 for share of witness,request`;
+  if (matches.length !== 1) throw denied();
+  const declarations = managedToolDeclarations.safeParse(
+    matches[0]?.declared_tools,
+  );
+  if (!declarations.success) throw denied();
+  const names = Object.keys(declarations.data);
+  if (names.length > 64) throw denied();
+  return new Set(names);
+}
+
+/** The adapter supplies the observed native tool fact, never the model or
+ * browser. Store the single-use claim under the Run's existing sequence
+ * lock, in the same transaction as the operation and its backend inputs. */
+export async function insertDEntryToolOperationClaim(
+  tx: TransactionSql,
+  binding: RuntimeActionBinding,
+  input: DEntryToolOperationClaim,
+) {
+  const proof = dEntryToolOperationClaim.parse(input);
+  const { scope, runId } = binding.task;
+  if (
+    binding.policy.source !== 'd-entry-a5' ||
+    runtimePolicyDigest(proof) !== binding.policy.digest ||
+    runtimePolicyDigest({ ...binding, policy: null }) !==
+      proof.operationDigest ||
+    binding.attempt.operationId !== proof.operationId ||
+    runId !== binding.task.rootRunId ||
+    binding.requestedBy.type !== 'user' ||
+    binding.requestedBy.id !== proof.session.personId ||
+    scope.organizationId !== proof.session.organizationId ||
+    scope.workspaceId !== proof.session.workspaceId ||
+    binding.task.chatSessionId !== proof.session.threadId
+  )
+    throw new RuntimePolicyError('d_entry_tool_authority_unavailable');
+  const [run] = await tx`select r.id from allrice_runs r
+    where r.id=${runId} and r.organization_id=${scope.organizationId} and r.workspace_id=${scope.workspaceId}
+      and r.owner_id=${binding.requestedBy.id} and r.state='running' and r.visibility='private'
+      and r.execution_spec->>'generation'='4.0' and ${proof.expiresAt}::timestamptz>clock_timestamp()
+    for no key update of r`;
+  if (!run) throw new RuntimePolicyError('d_entry_tool_authority_unavailable');
+  await assertDEntryToolClaimWitness(tx, binding, proof);
+  await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+    select ${binding.policy.snapshotId},${scope.organizationId},${scope.workspaceId},${runId},
+      coalesce(max(sequence)+1,0),'harness.native',${tx.json(proof)}
+    from allrice_run_events where run_id=${runId}`;
+}

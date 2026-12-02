@@ -10,6 +10,8 @@ import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
+const isVocationalTool = (name: string) =>
+  name.startsWith('mcp__allrice__vocational_');
 
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
@@ -49,6 +51,7 @@ export function createAccountBrandMedia(
     { agent: Agent; grant: string | null }
   >();
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
+  const vocationalBlocked = new WeakMap<AbortSignal, Agent>();
   const toolScope = new AsyncLocalStorage<{ agent: Agent; grant: string }>();
   const listening = new WeakMap<Agent, string>();
   const turns = new WeakMap<
@@ -170,6 +173,9 @@ export function createAccountBrandMedia(
         return turn.grant;
       }
     },
+    assertVocationalAllowed(agent: Agent, signal: AbortSignal) {
+      if (vocationalBlocked.get(signal) === agent) throw Error(unavailable);
+    },
     async execute<T>(
       agent: Agent,
       assembledSignal: AbortSignal,
@@ -185,6 +191,7 @@ export function createAccountBrandMedia(
       signal.throwIfAborted();
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
+      vocationalBlocked.set(assembledSignal, agent);
       return toolScope.run(proof, next);
     },
     async prepare(request: GenerateOptions, join: typeof joinContextSections) {
@@ -201,6 +208,24 @@ export function createAccountBrandMedia(
               id === input && role === 'user' && source?.kind === 'user',
           )
         : -1;
+      const lastUserInput =
+        currentInput >= 0
+          ? currentInput
+          : request.messages.findLastIndex(
+              ({ role, source }) => role === 'user' && source?.kind === 'user',
+            );
+      const brandDerived = request.messages
+        .slice(lastUserInput + 1)
+        .some(
+          (message) =>
+            message.role === 'assistant' &&
+            message.content.some(
+              (block) =>
+                block.type === 'tool-call' &&
+                (toolNames.includes(block.name) ||
+                  isBrandSkillCall(block.name, block.arguments, skillName)),
+            ),
+        );
       const active =
         proof &&
         proof.grant &&
@@ -213,23 +238,15 @@ export function createAccountBrandMedia(
       if (proof && input && currentInput >= 0 && request.signal) {
         const turn = turns.get(proof.agent);
         if (turn?.input !== input) {
-          const recovered = request.messages
-            .slice(currentInput + 1)
-            .some(
-              (message) =>
-                message.role === 'assistant' &&
-                message.content.some(
-                  (block) =>
-                    block.type === 'tool-call' &&
-                    (toolNames.includes(block.name) ||
-                      isBrandSkillCall(block.name, block.arguments, skillName)),
-                ),
-            );
           // A restarted Guest has no proof for replayed tool calls in this
           // turn. Keep the conversation running with the plugin projected out.
-          const grant = recovered ? null : active?.grant;
+          const grant = brandDerived ? null : active?.grant;
           if (grant !== undefined)
-            turns.set(proof.agent, { input, grant, usedBrandMedia: recovered });
+            turns.set(proof.agent, {
+              input,
+              grant,
+              usedBrandMedia: brandDerived,
+            });
         }
         // A new installation cannot authorize output from the previous
         // installation inside the same native turn.
@@ -237,6 +254,16 @@ export function createAccountBrandMedia(
           permitted.set(request.signal, active);
       }
       const admitted = request.signal && permitted.get(request.signal);
+      const turn = proof && turns.get(proof.agent);
+      const hideVocational =
+        brandDerived ||
+        Boolean(turn && turn.input === input && turn.usedBrandMedia);
+      // These physical backends do not hold a BrandMedia grant. After a
+      // brand read, keep its derived data within the authorized tool path.
+      if (proof && request.signal) {
+        if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
+        else vocationalBlocked.delete(request.signal);
+      }
       return {
         request: projectAccountBrandMediaRequest(
           request,
@@ -244,6 +271,7 @@ export function createAccountBrandMedia(
           join,
           descriptor,
           currentInput,
+          hideVocational,
         ),
         ...(admitted && { grant: admitted.grant }),
       };
@@ -257,9 +285,11 @@ export function projectAccountBrandMediaRequest(
   join: typeof joinContextSections,
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
+  hideVocational = false,
 ): GenerateOptions {
   const keep = ({ name }: { name: string }) =>
-    !toolNames.includes(name) || (allowed && name === readTool.name);
+    (!hideVocational || !isVocationalTool(name)) &&
+    (!toolNames.includes(name) || (allowed && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
   let brandHistory = false;
@@ -282,11 +312,14 @@ export function projectAccountBrandMediaRequest(
         brandHistory ||= calls.some(isBrandCall);
         if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
-          // A follow-up search can quote the raw BrandMedia tool result in
-          // its query. Drop the structured call, reply and replay together.
+          // Follow-up searches and vocational tools can carry BrandMedia
+          // results. Drop the structured call, reply and replay together.
           if (
             !isBrandCall(call) &&
-            !(brandHistory && call.name === 'web_search')
+            !(
+              brandHistory &&
+              (call.name === 'web_search' || isVocationalTool(call.name))
+            )
           )
             return true;
           revokedCalls.add(call.id);

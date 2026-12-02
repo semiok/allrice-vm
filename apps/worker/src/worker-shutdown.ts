@@ -60,7 +60,10 @@ export async function closeWorkerResources(input: {
         failures.push({ name: tasks[i]!.name, error: result.reason });
     });
   }
-  await settle(input.drainTasks);
+  await settle([
+    ...input.drainTasks,
+    { name: 'd_entry_browser_workspaces', run: stopDEntryBrowserWorkspaces },
+  ]);
   // In-flight claim/admission/retained children must settle before pool close.
   await settle([{ name: 'producer_roots', run: input.waitForProducerRoots }]);
   await settle([{ name: 'cloud_services', run: input.stopCloudProjects }]);
@@ -81,3 +84,4 @@ export async function closeWorkerResources(input: {
   ]);
   if (failures.length) throw new WorkerShutdownError(failures);
 }
+import { stopDEntryBrowserWorkspaces } from './browser-control/d-entry-workspace.js';

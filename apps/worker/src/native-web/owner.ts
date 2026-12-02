@@ -1226,6 +1226,7 @@ export async function openNativeWebOwner(input: {
         wanted: Parameters<typeof observeNativePrompt>[1],
         caller: AbortSignal,
         memory = false,
+        vocational = false,
       ) {
         const key = accountPromptKey(wanted);
         if (
@@ -1242,12 +1243,13 @@ export async function openNativeWebOwner(input: {
           AbortSignal.any([signal, caller, stop.signal]),
           input.launch.auth.timeoutMs,
           undefined,
-          memory
+          memory || vocational
             ? async (fact, active, args) =>
                 (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
             : undefined,
+          vocational,
         );
-        if (memory)
+        if (memory || vocational)
           accountPrompts.set(key, { observer: observation, calls, stop });
         own(
           observation.settled.finally(() => {
@@ -2319,6 +2321,62 @@ export async function openNativeWebOwner(input: {
           if (retiredGoal && end.reason === 'interrupted') return null;
           return end;
         });
+      },
+      async readVocationalFilesFor(
+        context: RequestContext,
+        proof: {
+          recipient: string;
+          nativeAttemptId: string;
+          cursor: number;
+          turn: number;
+          occurrence: NativePromptOccurrence;
+          fileScope: 'all' | 'document' | 'csv';
+        },
+        caller: AbortSignal,
+      ) {
+        if (!input.account || proof.occurrence.parentSessionId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(
+          current,
+          (active) => input.vm.assertCurrentBinding(context, binding, active),
+          async (active) => {
+            if (!installedModelAdapter)
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            const result = await transport.readManagedModelProof(
+              JSON.stringify({
+                action: 'read-adopted-vocational-files',
+                adapterId: installedModelAdapter,
+                sessionId: proof.occurrence.sessionId,
+                purpose: 'assistant',
+                recipient: proof.recipient,
+                nativeAttemptId: proof.nativeAttemptId,
+                cursor: proof.cursor,
+                turn: proof.turn,
+                occurrence: proof.occurrence,
+                fileScope: proof.fileScope,
+              }),
+              active,
+              false,
+              undefined,
+              28_000_000,
+            );
+            if (!result) throw new PersonVmError('AUTHORIZATION_DENIED');
+            return z
+              .array(
+                z.strictObject({
+                  name: z.string().min(1).max(124),
+                  checksum: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+                  data: z.string().min(4).max(28_000_000),
+                }),
+              )
+              .max(16)
+              .parse(JSON.parse(result));
+          },
+        );
       },
       readManagedModelImageFor(
         context: RequestContext,

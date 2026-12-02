@@ -114,6 +114,13 @@ export type NativeWebModelAdapter = Readonly<{
   }>;
   historicalModels?: readonly LlmResolvedModelInfo[];
   webSearchEnabled?: boolean;
+  vocationalTools?: readonly Readonly<{
+    ref: string;
+    name: string;
+    version: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }>[];
 }>;
 
 async function managedModelFiles(directory: string, cliPath: string) {

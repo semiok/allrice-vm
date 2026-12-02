@@ -40,6 +40,8 @@ export async function executeResearchTool(input: {
   signal?: AbortSignal;
 }): Promise<RiceToolResult> {
   const args = input.arguments;
+  const { signal } = input;
+  signal?.throwIfAborted();
   if (input.name === 'web.search') {
     const query = stringValue(args.query, 'query');
     if (query.length > 2_000) {
@@ -54,6 +56,7 @@ export async function executeResearchTool(input: {
       limitValue(args.maxResults, 5, 10),
       input.signal,
     );
+    signal?.throwIfAborted();
     return {
       // Internal transport of the public provider contract. DSH alone renders it.
       modelContent: JSON.stringify({
@@ -70,6 +73,7 @@ export async function executeResearchTool(input: {
       stringValue(args.url, 'url'),
       input.signal,
     );
+    signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify(page),
       summary: `已读取 ${new URL(page.url).hostname}`,
@@ -78,9 +82,12 @@ export async function executeResearchTool(input: {
   }
   if (input.name === 'wechat.article.search') {
     const query = stringValue(args.query, 'query');
-    const articles = await (
-      input.overrides?.wechatSearch ?? searchWechatArticles
-    )(query, limitValue(args.limit, 5, 10));
+    const limit = limitValue(args.limit, 5, 10);
+    const search = input.overrides?.wechatSearch ?? searchWechatArticles;
+    const articles = await (signal
+      ? search(query, limit, { signal })
+      : search(query, limit));
+    signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify({
         provider: 'sogou-weixin',
@@ -93,9 +100,10 @@ export async function executeResearchTool(input: {
     };
   }
   if (input.name === 'wechat.article.read') {
-    const article = await (input.overrides?.wechatRead ?? readWechatArticle)(
-      stringValue(args.url, 'url'),
-    );
+    const url = stringValue(args.url, 'url');
+    const read = input.overrides?.wechatRead ?? readWechatArticle;
+    const article = await (signal ? read(url, { signal }) : read(url));
+    signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify(article),
       summary: `已读取公众号文章《${article.title}》`,
@@ -105,18 +113,24 @@ export async function executeResearchTool(input: {
   if (input.name === 'market.quote') {
     const quote = await (input.overrides?.marketQuote ?? getMarketQuote)(
       stringValue(args.symbol, 'symbol'),
+      signal,
     );
+    signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify(quote),
       summary: `已查询 ${quote.symbol} 公开行情`,
       itemCount: 1,
     };
   }
-  const history = await (input.overrides?.marketHistory ?? getMarketHistory)({
-    symbol: stringValue(args.symbol, 'symbol'),
-    ...(typeof args.range === 'string' ? { range: args.range } : {}),
-    ...(typeof args.interval === 'string' ? { interval: args.interval } : {}),
-  });
+  const history = await (input.overrides?.marketHistory ?? getMarketHistory)(
+    {
+      symbol: stringValue(args.symbol, 'symbol'),
+      ...(typeof args.range === 'string' ? { range: args.range } : {}),
+      ...(typeof args.interval === 'string' ? { interval: args.interval } : {}),
+    },
+    signal,
+  );
+  signal?.throwIfAborted();
   return {
     modelContent: JSON.stringify(history),
     summary: `已查询 ${history.symbol} · ${history.range} 历史行情`,

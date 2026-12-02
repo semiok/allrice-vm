@@ -931,7 +931,13 @@ export function createDEntryTaskQueue(
           current.noAcceptance?.retryable === false &&
           current.noAcceptance.receiptId === options.receiptId;
         if (
-          (await hasUnsettledDEntryRootEffects(tx, current)) ||
+          (await hasUnsettledDEntryRootEffects(
+            tx,
+            current,
+            to === 'succeeded' &&
+              previous.source === 'prompt' &&
+              previous.state === 'running',
+          )) ||
           (!rejectedBeforeAcceptance &&
             (await hasUnfinishedDEntryTaskWrites(
               tx,

@@ -396,29 +396,11 @@ export async function publishStaticBrowserVerification(
     db,
     trusted,
   );
-  const label = { passed: '通过', failed: '未通过', unknown: '未能确认' }[
-    outcome.report.verdict
-  ];
-  const text = [
-    '# 页面验证：' + label,
-    '',
-    `来源：${row.target.fileName} · 版本 ${row.target.versionId}`,
-    `内容校验：${row.target.checksum}`,
-    '',
-    `执行位置：${row.location === 'local' ? '我的电脑' : '云端隔离环境'} · 浏览器 ${outcome.browserVersion}`,
-    '浏览器已确认停止。此验证只读取已保存的页面，没有重新构建项目。',
-    '',
-    ...outcome.report.steps.map(
-      (s) =>
-        `${s.index + 1}. ${s.type}：${s.status}${s.expected === null ? '' : `；期望 ${JSON.stringify(s.expected)}；实际 ${JSON.stringify(s.actual)}`}`,
-    ),
-    '',
-    `[下载验证截图](/api/v1/files/${image.object.id}/download?name=${encodeURIComponent(image.version.fileName)})`,
-    `计划校验：${outcome.report.planDigest}`,
-    `验证记录：${row.id}`,
-    '',
-    ...(outcome.report.errorCode ? ['原因：' + outcome.report.errorCode] : []),
-  ].join('\n');
+  const text = staticBrowserReportText(
+    outcome,
+    image.object.id,
+    image.version.fileName,
+  );
   const report = await publishWorkbenchArtifact(
     {
       context: row.execution_context,
@@ -440,6 +422,36 @@ export async function publishStaticBrowserVerification(
       where id=${row.id} and state='running'`;
   });
   return { outcome, report, screenshot: image };
+}
+
+export function staticBrowserReportText(
+  outcome: BrowserVerificationOutcome,
+  screenshotId: string,
+  screenshotName: string,
+) {
+  const label = { passed: '通过', failed: '未通过', unknown: '未能确认' }[
+    outcome.report.verdict
+  ];
+  return [
+    '# 页面验证：' + label,
+    '',
+    `来源：${outcome.report.target.fileName} · 版本 ${outcome.report.target.versionId}`,
+    `内容校验：${outcome.report.target.checksum}`,
+    '',
+    `执行位置：${outcome.location === 'local' ? '我的电脑' : '云端隔离环境'} · 浏览器 ${outcome.browserVersion}`,
+    '浏览器已确认停止。此验证只读取已保存的页面，没有重新构建项目。',
+    '',
+    ...outcome.report.steps.map(
+      (s) =>
+        `${s.index + 1}. ${s.type}：${s.status}${s.expected === null ? '' : `；期望 ${JSON.stringify(s.expected)}；实际 ${JSON.stringify(s.actual)}`}`,
+    ),
+    '',
+    `[下载验证截图](/api/v1/files/${screenshotId}/download?name=${encodeURIComponent(screenshotName)})`,
+    `计划校验：${outcome.report.planDigest}`,
+    `验证记录：${outcome.verificationId}`,
+    '',
+    ...(outcome.report.errorCode ? ['原因：' + outcome.report.errorCode] : []),
+  ].join('\n');
 }
 
 export async function readArtifactBrowserVerification(

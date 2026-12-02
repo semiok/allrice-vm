@@ -1,7 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { on, once } from 'node:events';
-import { watch } from 'node:fs';
+import { once } from 'node:events';
 import {
   access,
   cp,
@@ -19,6 +18,7 @@ import { createServer } from 'node:net';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { expect, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
@@ -70,27 +70,21 @@ async function releaseNativeStartup(
   authPath: string,
   signal: AbortSignal,
 ) {
-  signal.throwIfAborted();
-  const file = watch(eventsPath);
-  const changes = on(file, 'change', { signal });
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const events = (await readFile(eventsPath, 'utf8')).split('\n');
-      if (events.includes('before-app-ready')) {
-        await expect(access(authPath)).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
-        if (events.includes('reader-enoent')) {
-          await writeFile(releasePath, '', { flag: 'wx' });
-          return;
-        }
+  for (;;) {
+    signal.throwIfAborted();
+    const events = (await readFile(eventsPath, 'utf8')).split('\n');
+    if (events.includes('before-app-ready')) {
+      await expect(access(authPath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      if (events.includes('reader-enoent')) {
+        await writeFile(releasePath, '', { flag: 'wx' });
+        return;
       }
-      await changes.next();
     }
-  } finally {
-    file.close();
-    await changes.return?.();
+    // Directory notifications can coalesce under load. Wait for the
+    // persisted witness within the owner's original startup deadline.
+    await delay(20, undefined, { signal });
   }
 }
 
@@ -376,7 +370,8 @@ export async function setupNativeWebFixture(
           if (
             isolated.nativeMemoryEnabled ||
             isolated.accountBrandMedia ||
-            managedModel?.webSearchEnabled
+            managedModel?.webSearchEnabled ||
+            managedModel?.vocationalTools?.length
           ) {
             // This fixture does not provision employee presets on macOS.
             // Use the production tool roster for its stock stand-in preset.
@@ -476,11 +471,30 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
+       import { createAccountVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
-         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia)} ? ['systemPrompt'] : []),
-         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : [])];
+         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
+         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'connection', 'fileUploads'] : [])];
        export async function apply(ctx, config) {
+         if (${Boolean(managedModel?.vocationalTools?.length)}) {
+           // Stage the upload through the real rc.2 service on the isolated
+           // CLI. This fixture does not publish into a Linux /work volume.
+           ctx.connection.fetch.register({
+             path: '/api/allrice-account/attachment', methods: ['POST'], requestBody: 'streaming',
+             async fetch(request) {
+               const url = new URL(request.url);
+               if (request.headers.get('x-allrice-account-control') !== config.secret || !request.body)
+                 return new Response(null, {status: 404});
+               const value = await ctx.fileUploads.uploadStream({
+                 sessionId: url.searchParams.get('sessionId'), name: url.searchParams.get('name'),
+                 data: request.body, signal: request.signal,
+               });
+               return Response.json({ok: true, value});
+             },
+           });
+         }
          const goalEnabled = config.goalEnabled === true;
          if (goalEnabled !== ${isolated.accountGoalEnabled === true})
            throw Error('Account Goal startup flag does not match the fixture');
@@ -489,13 +503,21 @@ export async function setupNativeWebFixture(
            await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
          }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
-         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(isolated.accountBrandMedia)}) {
+         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(managedModel?.vocationalTools?.length)} || ${Boolean(isolated.accountBrandMedia)}) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
+           const vocational = ${Boolean(managedModel?.vocationalTools?.length)} &&
+             createAccountVocationalTools(ctx, ${JSON.stringify(cliPath)}, lifetime.signal, async (agent, signal) => {
+               const response = await fetch(new URL('/fixture-vocational-grants', config.reverseOrigin), {
+                 method: 'POST', body: JSON.stringify({ id: agent.id }), signal,
+               });
+               if (!response.ok) throw Error('Fixture unavailable');
+               return (await response.json()).tools;
+             });
            let brandMedia, brandOrigin, joinContextSections;
            if (${Boolean(isolated.accountBrandMedia)}) {
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
@@ -521,6 +543,7 @@ export async function setupNativeWebFixture(
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              brandMedia, joinContextSections,
              webSearchEnabled: config.webSearchEnabled,
+             ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
              async readCurrent(agent) {
@@ -532,7 +555,10 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
-             admitMemoryTools,
+             admitMemoryTools, ...(vocational && {
+               ...vocational.tools,
+               async prepareTeamModelRequest(request) { return { request }; },
+             }),
              ...(brandMedia && {
                setAntProof(_read, _busy, _children, _drain, readBrandMedia) {
                  brandOrigin = readBrandMedia;
@@ -575,7 +601,7 @@ export async function setupNativeWebFixture(
     await writeFile(
       bootGate,
       `
-      import { appendFileSync, existsSync, watch } from 'node:fs';
+      import { appendFileSync, existsSync } from 'node:fs';
       export { inject } from ${JSON.stringify(pathToFileURL(join(dshHome, 'native-web/owner.mjs')).href)};
       export async function apply(ctx) {
         const { fiber: owner } = await new Promise(resolve => {
@@ -598,13 +624,13 @@ export async function setupNativeWebFixture(
           const base = ${JSON.stringify(eventPrefix)} + '.' + process.pid;
           await new Promise(resolve => {
             const stop = () => {
-              changes.close();
+              clearInterval(check);
               process.off('SIGTERM', stop);
               resolve();
             };
-            const changes = watch(${JSON.stringify(root)}, () => {
+            const check = setInterval(() => {
               if (existsSync(base + '.release')) stop();
-            });
+            }, 20);
             process.once('SIGTERM', stop);
             appendFileSync(base + '.events', 'before-app-ready\\n');
           });
@@ -705,6 +731,7 @@ export async function setupNativeWebFixture(
   const startup = new AbortController(),
     lifetime = new AbortController();
   const diagnostics = new Set<string>();
+  const vocationalStartup: string[] = [];
   const startupTraces = new Map<
     ReturnType<typeof spawn>,
     {
@@ -741,7 +768,11 @@ export async function setupNativeWebFixture(
             DO_NOT_TRACK: '1',
             NPM_CONFIG_OFFLINE: 'true',
           },
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: [
+            'ignore',
+            managedModel?.vocationalTools?.length ? 'pipe' : 'ignore',
+            'pipe',
+          ],
         },
       );
       if (child.stderr) {
@@ -749,6 +780,11 @@ export async function setupNativeWebFixture(
         const lines = createInterface({ input: child.stderr });
         lines.on('line', (line) => {
           const visible = stripVTControlCharacters(line);
+          if (
+            managedModel?.vocationalTools?.length &&
+            vocationalStartup.length < 20
+          )
+            vocationalStartup.push(visible.slice(0, 300));
           for (const code of visible.matchAll(/\bERR_[A-Z_]+\b/g))
             diagnostics.add(code[0]);
           for (const missing of visible.matchAll(
@@ -769,6 +805,14 @@ export async function setupNativeWebFixture(
               message,
             );
           report(safe ? message : '<invalid auth diagnostic>');
+        });
+      }
+      if (child.stdout && managedModel?.vocationalTools?.length) {
+        createInterface({ input: child.stdout }).on('line', (line) => {
+          if (vocationalStartup.length < 20)
+            vocationalStartup.push(
+              stripVTControlCharacters(line).slice(0, 300),
+            );
         });
       }
       exited = new Promise<{ exitCode: number; timedOut: boolean }>(
@@ -901,7 +945,7 @@ export async function setupNativeWebFixture(
       () => 'unavailable',
     );
     throw new Error(
-      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})`,
+      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})${vocationalStartup.length ? '\n' + vocationalStartup.join('\n') : ''}`,
       { cause: error },
     );
   });

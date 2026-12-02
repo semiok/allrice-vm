@@ -13,7 +13,9 @@ import { projectFail } from './project-source.ts';
  * session authority locks. Registration later takes its existing series lock. */
 export async function assertExplicitOutputParent(
   input: {
-    context: ExecutionContext;
+    context: Pick<ExecutionContext, 'organizationId' | 'workspaceId'> & {
+      policySnapshot: Pick<ExecutionContext['policySnapshot'], 'subjectId'>;
+    };
     sessionId: string;
     parentObjectId: string;
     format: DeliveryFormat;

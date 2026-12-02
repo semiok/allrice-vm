@@ -371,6 +371,7 @@ it.each([
   'account-employee-tool-prompt-v4',
   'account-employee-tool-prompt-v5',
   'account-employee-tool-prompt-v6',
+  'account-employee-tool-prompt-v7',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
@@ -383,7 +384,7 @@ it.each([
     );
     await expect(
       requireAccountGuestProviders(
-        { providers, toolPrompt: 'account-employee-tool-prompt-v7', webSearch },
+        { providers, toolPrompt: 'account-employee-tool-prompt-v8', webSearch },
         stop,
         signal,
         accountEmployeeToolPromptProof,

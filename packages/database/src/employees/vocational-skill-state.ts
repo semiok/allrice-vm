@@ -4,6 +4,7 @@ import {
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
+import type { z } from 'zod';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
@@ -19,9 +20,18 @@ import {
   readOfficialSkillSources,
   verifyOfficialSkillPackage,
 } from '../platform-content/vocational-skill-sources.ts';
-import { runtimePolicyDigest } from '../runtime-policy.ts';
+import {
+  runtimePolicyDigest,
+  RuntimePolicyError,
+} from '../runtime-policy-digest.ts';
+import {
+  assertDEntryToolClaimWitness,
+  dEntryToolOperationClaim,
+} from '../d-entry-tool-operation-claim.ts';
+import { cancelDEntryToolOperationsForSkill } from '../runtime-ledger/ledger.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import {
+  EmployeeInstanceError,
   getEmployeeInstance,
   listEmployeeInstances,
 } from './employee-instances.ts';
@@ -107,8 +117,11 @@ async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
   );
 }
 
-export async function getOfficialVocationalSkills(context: RequestContext) {
-  const { skills } = await readOfficialSkillSources();
+export async function getOfficialVocationalSkills(
+  context: RequestContext,
+  registeredTools?: ReadonlySet<string>,
+) {
+  const { skills } = await readOfficialSkillSources(undefined, registeredTools);
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -128,23 +141,30 @@ export async function readActiveOfficialSkills(
   context: RequestContext,
   instanceId: string,
   signal: AbortSignal,
+  tx?: ContentTx,
+  registeredTools?: ReadonlySet<string>,
 ) {
-  const { skills, read } = await readOfficialSkillSources(signal);
-  const db = getDatabase();
-  const selection = await db.begin(
-    'isolation level repeatable read read only',
-    async (tx) => {
-      if ((await readDEntryCutoverState(tx)) !== 'new-open') return null;
-      const states = await readSelections(tx, context);
-      const occupied = await invocableSkillNames(
-        tx,
-        context,
-        instanceId,
-        signal,
-      );
-      return { states, occupied };
-    },
+  const { skills, read } = await readOfficialSkillSources(
+    signal,
+    registeredTools,
   );
+  const select = async (transaction: ContentTx) => {
+    if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
+    const states = await readSelections(transaction, context);
+    const occupied = await invocableSkillNames(
+      transaction,
+      context,
+      instanceId,
+      signal,
+    );
+    return { states, occupied };
+  };
+  const selection = tx
+    ? await select(tx)
+    : await getDatabase().begin(
+        'isolation level repeatable read read only',
+        select,
+      );
   signal.throwIfAborted();
   if (!selection) return { read, managedNames: new Set<string>(), skills: [] };
   const { states, occupied } = selection;
@@ -174,15 +194,100 @@ export async function readActiveOfficialSkills(
   };
 }
 
+async function cancelRemovedOfficialOperations(
+  tx: ContentTx,
+  context: RequestContext,
+  args: Pick<
+    z.infer<typeof OfficialSkillWriteSchema>,
+    'instanceId' | 'workspaceId' | 'installationId' | 'requestId'
+  >,
+) {
+  const active = new Map<
+    string,
+    Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills']
+  >();
+  await cancelDEntryToolOperationsForSkill(
+    tx,
+    {
+      organizationId: context.organizationId,
+      personId: owner(context),
+      ...(args.instanceId && {
+        employee: {
+          workspaceId: args.workspaceId,
+          instanceId: args.instanceId,
+        },
+      }),
+      skillId: args.installationId,
+      requestId: args.requestId,
+    },
+    async ({ workspaceId, instanceId, binding, claim }) => {
+      const proof = dEntryToolOperationClaim.safeParse(claim);
+      if (
+        !proof.success ||
+        binding.policy.source !== 'd-entry-a5' ||
+        binding.policy.digest !== runtimePolicyDigest(proof.data)
+      )
+        return false;
+      let tools: ReadonlySet<string>;
+      try {
+        tools = await assertDEntryToolClaimWitness(tx, binding, proof.data);
+      } catch (error) {
+        if (
+          error instanceof RuntimePolicyError &&
+          error.code === 'd_entry_tool_authority_unavailable'
+        )
+          return false;
+        throw error;
+      }
+      const key = JSON.stringify([workspaceId, instanceId, [...tools].sort()]);
+      let candidates = active.get(key);
+      if (!candidates) {
+        try {
+          ({ skills: candidates } = await readActiveOfficialSkills(
+            { ...context, workspaceId },
+            instanceId,
+            AbortSignal.timeout(3_000),
+            tx,
+            tools,
+          ));
+        } catch (error) {
+          if (!(
+            (error instanceof DataAccessError &&
+              ['authorization_denied', 'not_found'].includes(error.code)) ||
+            (error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived')
+          ))
+            throw error;
+          // A known retired employee has no alternative permit. It must not
+          // prevent the account from uninstalling or fence the other recipients.
+          candidates = [];
+        }
+      }
+      active.set(key, candidates);
+      return candidates.some(
+        ({ source, revision }) =>
+          source.requiredToolRefs.some((name) => name === proof.data.tool) &&
+          proof.data.skillPins.some(
+            (pin) => pin.id === source.id && pin.revision === revision,
+          ),
+      );
+    },
+  );
+}
+
 export async function manageOfficialVocationalSkill(
   context: RequestContext,
   input: unknown,
   requireAccess: (context: RequestContext, tx: ContentTx) => Promise<void>,
+  registeredTools?: ReadonlySet<string>,
 ) {
   const args = OfficialSkillWriteSchema.parse(input);
   if (!context.sessionId || context.workspaceId !== args.workspaceId)
     throw new DataAccessError('authorization_denied');
-  const { skills, read } = await readOfficialSkillSources();
+  const { skills, read } = await readOfficialSkillSources(
+    undefined,
+    registeredTools,
+  );
   const source = skills.find(({ id }) => id === args.installationId);
   if (!source || source.tier === 'builtin')
     throw new PersonalSkillError('unavailable');
@@ -251,6 +356,8 @@ export async function manageOfficialVocationalSkill(
       values ('user',${personId},${userKey(context)},${tx.json(states)},${personId})
       on conflict(scope_type,scope_id,key) do update
         set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`;
+    if (args.operation === 'disable' || args.operation === 'uninstall')
+      await cancelRemovedOfficialOperations(tx, context, args);
     const result = project(source, next, await employeeSkillNames(context, tx));
     await tx`
       insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)

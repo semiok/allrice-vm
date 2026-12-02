@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CloudRunnerBackend } from '../../../apps/worker/src/cloud-runner/backend.js';
-import { runCloudCommandOperation } from '../../../apps/worker/src/cloud-runner/executor.js';
+import {
+  recoverCloudCommandOperations,
+  runCloudCommandOperation,
+} from '../../../apps/worker/src/cloud-runner/executor.js';
 import { createCloudExecutionFixture } from './cloud-execution.fixture.ts';
+import { pinDEntryToolOperationFixture } from './d-entry-tool-operation.fixture.ts';
 import { cancelCloudRuntimeRun } from './cloud-operation-view.ts';
 import { cloudStableId } from './cloud-execution.ts';
+import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import type * as Client from './core/client.ts';
 
 let db: ReturnType<typeof postgres>, admin: ReturnType<typeof postgres>;
@@ -122,6 +127,127 @@ suite('finite cloud interruption reconciliation', () => {
       await rm(storageRoot, { recursive: true, force: true });
     vi.unstubAllEnvs();
   });
+
+  it.each(['unknown', 'canceled'] as const)(
+    'leaves a leased A5 attempt running without a Job and recovers %s after cancellation',
+    async (status) => {
+      const f = await fixture();
+      const runId = randomUUID();
+      const operationId = randomUUID();
+      const attemptId = randomUUID();
+      const workerId = randomUUID();
+      const base = f.created.snapshot.binding;
+      const task = {
+        ...base.task,
+        chatSessionId: base.task.chatSessionId ?? randomUUID(),
+        runId,
+        rootRunId: runId,
+      };
+      const spec = { generation: '4.0' };
+      await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+      values(${runId},${f.org},${f.workspace},${base.requestedBy.id},'running',${db.json(spec)},'{}')`;
+      await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
+      const ledger = createRuntimeOperationLedger({
+        database: db,
+        admission: async () => {},
+      });
+      const binding = {
+        ...base,
+        task,
+        attempt: { ...base.attempt, operationId, attemptId },
+      };
+      const claim = await pinDEntryToolOperationFixture(db, binding);
+      await ledger.createRoot({
+        task,
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        budgets: [
+          {
+            metric: 'tool_calls',
+            unit: 'calls',
+            currency: null,
+            capacity: 1,
+            source: { kind: 'worker', sourceId: 'a5-cloud-recovery-fixture' },
+          },
+        ],
+      });
+      await ledger.createOperation({
+        snapshot: {
+          ...f.created.snapshot,
+          binding,
+          status: 'planned',
+          idempotencyKey: randomUUID(),
+        },
+        reservations: [
+          { metric: 'tool_calls', accountingId: randomUUID(), amount: 1 },
+        ],
+        dEntrySource: {
+          claim,
+          async registerBackendInputs(tx) {
+            await tx`insert into allrice_cloud_execution_inputs
+              (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
+              values(${operationId},${f.org},${f.workspace},${base.requestedBy.id},${runId},
+                ${binding.execution.grantId},${workerId},${binding.policy.snapshotId},
+                ${tx.json(binding)},${tx.json(f.created.payload)})`;
+          },
+        },
+      });
+      const lease = await ledger.dispatch({
+        scope: task.scope,
+        operationId,
+        leaseOwner: workerId,
+        leaseMs: 60_000,
+      });
+      const containerId = createHash('sha256').update(attemptId).digest('hex');
+      const outcome =
+        status === 'unknown'
+          ? { stopped: true }
+          : {
+              containerId,
+              stopped: true,
+              reason: 'canceled',
+              imageDigest: f.created.payload.imageDigest,
+              artifacts: [],
+              exitCode: null,
+              elapsedMs: 10,
+              output: '',
+            };
+      await db`insert into allrice_cloud_execution_attempts(operation_id,lease_token,container_id,outcome)
+      values(${operationId},${lease.leaseToken},${containerId},${db.json(outcome)})`;
+      const backend = new InterruptedBackend();
+      const inspect = vi.spyOn(backend, 'inspect');
+      const recover = () =>
+        recoverCloudCommandOperations({ database: db, backend });
+      expect(await recover()).toEqual({ recovered: 0, failed: 0 });
+      expect(inspect).not.toHaveBeenCalled();
+      expect((await ledger.readOperation(task.scope, operationId)).status).toBe(
+        'dispatched',
+      );
+      await ledger.cancelDEntryOperation(task.scope, operationId, randomUUID());
+      expect(await recover()).toEqual({ recovered: 1, failed: 0 });
+      expect(inspect).toHaveBeenCalledExactlyOnceWith(attemptId);
+      expect(backend.cleanups).toBe(1);
+      expect(backend.executions).toBe(0);
+      expect((await ledger.readOperation(task.scope, operationId)).status).toBe(
+        status,
+      );
+      if (status === 'canceled') {
+        expect(
+          (await ledger.readReceipts(task.scope, operationId)).filter(
+            ({ payload }) =>
+              (payload as { signal?: { type?: string } }).signal?.type ===
+              'operation.stopped',
+          ),
+        ).toHaveLength(1);
+        const [usage] =
+          await db`select observation from allrice_runtime_reservations
+        where operation_id=${operationId} and metric='tool_calls'`;
+        expect(usage?.observation).toMatchObject({
+          state: 'settled',
+          amount: 1,
+        });
+      }
+    },
+  );
 
   for (const formal of [false, true])
     it(`settles a confirmed stop once after ${formal ? 'formal cancellation' : 'signal-only interruption'}`, async () => {

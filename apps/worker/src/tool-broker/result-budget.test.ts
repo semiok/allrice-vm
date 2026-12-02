@@ -3,9 +3,11 @@ const storage = vi.hoisted(() => ({
   put: vi.fn(),
   delete: vi.fn(),
   register: vi.fn(),
+  legacyAllowed: vi.fn(),
   create: vi.fn(() => ({ id: 'export-id' })),
 }));
 vi.mock('@allrice/database', () => ({
+  assertLegacyToolBrokerExportAvailable: storage.legacyAllowed,
   createToolBrokerExportObject: storage.create,
   registerToolBrokerExport: storage.register,
 }));
@@ -101,6 +103,26 @@ describe('bounded tool data previews', () => {
     });
     expect(JSON.stringify(preview)).toContain('999');
     expect(JSON.stringify(preview)).not.toContain('500');
+  });
+  it('denies an unbound result export before writing any bytes', async () => {
+    storage.legacyAllowed.mockRejectedValueOnce(Error('authorization_denied'));
+    const input = {
+      context: { runId: 'native-run' },
+      call: { name: 'market.history' },
+      sessionId: 'session',
+    } as RiceToolExecutionInput;
+    const result = await boundToolResult(input, {
+      modelContent: 'x'.repeat(12_001),
+      summary: 'market',
+    });
+    expect(JSON.parse(result.modelContent)).toMatchObject({
+      fullResultStored: false,
+      unavailableReason: 'result_storage_unavailable',
+    });
+    expect(storage.legacyAllowed).toHaveBeenCalledWith(input.context);
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(storage.register).not.toHaveBeenCalled();
+    expect(storage.delete).not.toHaveBeenCalled();
   });
   it('bounds nested or non-JSON text without representing it as a complete result', () => {
     for (const text of [

@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   preview: vi.fn(),
   publish: vi.fn(),
   register: vi.fn(),
+  legacyAllowed: vi.fn(),
   object: vi.fn(),
   workbench: vi.fn(),
   content: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@allrice/database', async (original) => ({
   getToolBrokerFile: mocks.getFile,
   publishWorkbenchArtifact: mocks.publish,
   registerToolBrokerExport: mocks.register,
+  assertLegacyToolBrokerExportAvailable: mocks.legacyAllowed,
   createToolBrokerExportObject: mocks.object,
   workbenchEnabled: mocks.workbench,
 }));
@@ -214,6 +216,19 @@ describe('server-owned business publication composition', () => {
     expect(mocks.publish).not.toHaveBeenCalled();
     expect(mocks.register).not.toHaveBeenCalled();
     expect(mocks.put).not.toHaveBeenCalled();
+  });
+
+  it('requires authority before bytes are written through the legacy fallback', async () => {
+    const { input, args } = await setupText();
+    const denied = Error('native operation authority required');
+    mocks.workbench.mockReturnValue(false);
+    mocks.legacyAllowed.mockRejectedValueOnce(denied);
+    await expect(
+      createWorkspaceExport({ input, arguments: args }),
+    ).rejects.toBe(denied);
+    expect(mocks.legacyAllowed).toHaveBeenCalledWith(input.context);
+    expect(mocks.put).not.toHaveBeenCalled();
+    expect(mocks.register).not.toHaveBeenCalled();
   });
 });
 

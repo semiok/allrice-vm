@@ -10,17 +10,19 @@ import type {
   BrowserCommand,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
+import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 
 export type RuntimeLedgerTransaction = postgres.TransactionSql;
 
 /** Trusted server adapter, never a browser-supplied authorization boolean.
- * The ledger rechecks create/heartbeat after its last write: those phases must
- * be repeatable and never consume approvals. Only dispatch consumes once.
+ * Create, replay and heartbeat recheck authority without consuming approval.
+ * Replay checks the existing receipt without changing its policy snapshot.
+ * Only dispatch consumes once.
  */
 export type RuntimeLedgerAdmission = (input: {
   transaction: RuntimeLedgerTransaction;
   binding: RuntimeActionBinding;
-  phase: 'create' | 'dispatch' | 'heartbeat';
+  phase: 'create' | 'replay' | 'dispatch' | 'heartbeat';
   now: Date;
 }) => Promise<void | { status: 'waiting_user' }>;
 
@@ -46,6 +48,12 @@ export interface CreateRuntimeOperationInput {
   bridgePayload?: RuntimeBridgePayload;
   /** Dedicated browser adapter; never the folder-bound Bridge operation port. */
   localBrowserPayload?: BrowserCommand;
+  /** Authenticated A5 producer only. The callback stores immutable SQL
+   * inputs for the existing adapter, with no external side effects. */
+  dEntrySource?: Readonly<{
+    claim: DEntryToolOperationClaim;
+    registerBackendInputs(transaction: RuntimeLedgerTransaction): Promise<void>;
+  }>;
 }
 
 export interface RuntimeLedgerReceipt {

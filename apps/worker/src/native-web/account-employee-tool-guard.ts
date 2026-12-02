@@ -43,7 +43,13 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v7';
+type VocationalRegistration = {
+  definition(agent: Agent, name: string): ToolDefinition | undefined;
+  definitions(agent: Agent): readonly ToolDefinition[];
+  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+};
+
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v8';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -558,6 +564,7 @@ export function installAccountEmployeeToolGuard(
       | 'executeTool'
     >;
     joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -577,6 +584,9 @@ export function installAccountEmployeeToolGuard(
     if (
       options.admitted().get(name) === definition ||
       options.goalDefinition?.(agent, name) === definition ||
+      (!goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0 &&
+        options.vocational?.definition(agent, name) === definition) ||
       options.brandMedia?.definition(agent, name) === definition
     )
       return { agent, definition, ant: false };
@@ -621,6 +631,20 @@ export function installAccountEmployeeToolGuard(
         (await options.brandMedia?.observe(agent, signal))
       )
         return ctx.systemPrompt.assemble(context);
+      const active = signal ?? options.lifetime;
+      if (
+        agent &&
+        scope === agent &&
+        !goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0
+      ) {
+        // A lost optional projection hides its tools. The native core and
+        // other account capabilities still use their independent grants.
+        await options.vocational?.refresh(agent, active).catch(() => {
+          active.throwIfAborted();
+          return false;
+        });
+      }
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already
       // holds a tool snapshot. Reassemble once after the mount is published.
@@ -642,6 +666,17 @@ export function installAccountEmployeeToolGuard(
         : await options.antCollab?.liveGrant(agent, signal ?? options.lifetime);
       const grant = before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
+      const known = new Set(prompt.tools.map(({ name }) => name));
+      const additions =
+        scope === agent && !goalRound(agent) && !delegated
+          ? (options.vocational?.definitions(agent) ?? [])
+              .filter(({ name }) => !known.has(name))
+              .map(({ name, description, parameters }) => ({
+                name,
+                description,
+                parameters: structuredClone(parameters),
+              }))
+          : [];
       if (signal) {
         if (grant) assemblies.set(signal, { agent, ...grant });
         else assemblies.delete(signal);
@@ -657,7 +692,7 @@ export function installAccountEmployeeToolGuard(
               ({ name }) => name !== 'team:identity',
             ),
           }),
-        tools: prompt.tools.filter((schema) => {
+        tools: [...prompt.tools, ...additions].filter((schema) => {
           if (
             delegated &&
             (schema.name === 'web_search' ||
@@ -665,19 +700,24 @@ export function installAccountEmployeeToolGuard(
           )
             return false;
           const managed = admitted.get(schema.name);
+          const vocational =
+            scope === agent && !goalRound(agent) && !delegated
+              ? options.vocational?.definition(agent, schema.name)
+              : undefined;
           const ant = team?.get(schema.name);
           const brand = options.brandMedia?.definition(agent, schema.name);
           const goal =
             scope === agent
               ? options.goalDefinition?.(agent, schema.name)
               : undefined;
-          if (!managed && !ant && !goal && !brand) return false;
+          if (!managed && !ant && !goal && !vocational && !brand) return false;
           const definition = ctx.tools.get(schema.name, agent);
           if (
             !definition ||
             (definition !== managed &&
               definition !== ant &&
               definition !== goal &&
+              definition !== vocational &&
               definition !== brand)
           )
             return false;
@@ -775,7 +815,13 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const observed = shell || access.ant || exec.name === 'web_search';
+      const vocational =
+        options.vocational?.definition(access.agent, exec.name) ===
+        access.definition;
+      if (vocational)
+        options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+      const observed =
+        shell || access.ant || exec.name === 'web_search' || vocational;
       const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
@@ -803,7 +849,14 @@ export function installAccountEmployeeToolGuard(
           if (live?.get(exec.name) !== access.definition)
             throw Error(unavailable);
         }
+        if (vocational) {
+          options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+          await options.vocational!.refresh(access.agent, readSignal);
+          if (approved(exec.agent, exec.name)?.definition !== access.definition)
+            throw Error(unavailable);
+        }
       };
+      if (vocational) await assertCurrent(read);
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
       if (observed) {
@@ -919,6 +972,7 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
     joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
@@ -945,6 +999,7 @@ export async function installAccountEmployeeTools(
     brandMedia: input.brandMedia,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
+    vocational: input.vocational,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,

@@ -1,4 +1,8 @@
-import { sameDEntryIdentity, type RequestContext } from '@allrice/contracts';
+import {
+  sameDEntryIdentity,
+  vocationalManagedTools,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   createBuiltinSkillSourcesPort,
   createPostgresPersonalSkillPackageSource,
@@ -174,6 +178,8 @@ export function nativeWebSkillSource(
           context,
           identity.employeeInstanceId,
           signal,
+          undefined,
+          vocationalManagedTools,
         )
       : undefined;
     const official =

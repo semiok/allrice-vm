@@ -5,6 +5,7 @@ import {
   UuidSchema,
   OfficialSkillWriteSchema,
   sameDEntryIdentity,
+  vocationalManagedTools,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -152,7 +153,7 @@ export async function readVocationalSkills(
         scope.selection.employeeInstanceId,
       ),
       listPersonalSkills(scope.context),
-      getOfficialVocationalSkills(scope.context),
+      getOfficialVocationalSkills(scope.context, vocationalManagedTools),
     ]);
     await scope.current();
     return Response.json(
@@ -184,6 +185,7 @@ export async function manageVocationalSkills(
         scope.context,
         official.data,
         verify,
+        vocationalManagedTools,
       );
       return Response.json(
         { official: skill },

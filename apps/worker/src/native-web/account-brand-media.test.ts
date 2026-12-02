@@ -28,6 +28,7 @@ import {
 
 const wire = brandMediaTools[0].dshWireName;
 const { skillName } = accountBrandMediaDescriptor;
+const vocationalWire = 'mcp__allrice__vocational_wechat_article_search';
 
 it('recognizes the first claimed native prompt before its journal receipt and excludes mixed schedule input', async () => {
   const url = new URL(
@@ -140,6 +141,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     sessionId: a.id,
     signal,
     messages: [human],
+    tools: [{ name: vocationalWire, description: 'Search', parameters: {} }],
   } satisfies GenerateOptions;
   try {
     expect(await brand.observe(b, signal)).toBe(false);
@@ -164,6 +166,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect((await brand.prepare(options, joinContextSections)).grant).toBe(
       grant,
     );
+    expect(() => brand.assertVocationalAllowed(a, signal)).not.toThrow();
     const received = await brand.execute(a, signal, signal, () =>
       ctx.tools.execute({
         agent: a,
@@ -175,6 +178,9 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     );
     expect(received.isError).toBe(false);
     expect(read).toHaveBeenCalledOnce();
+    expect(() => brand.assertVocationalAllowed(a, signal)).toThrow(
+      'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE',
+    );
     grant = null;
     await expect(
       brand.execute(a, signal, signal, async () => read()),
@@ -183,9 +189,13 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(await ctx.skills.list({ scope: a })).toEqual([
       expect.objectContaining({ name: 'brand-media', source: 'custom' }),
     ]);
-    expect(
-      (await brand.prepare(options, joinContextSections)).grant,
-    ).toBeUndefined();
+    const revoked = await brand.prepare(options, joinContextSections);
+    expect(revoked.grant).toBeUndefined();
+    expect(revoked.request.tools).toEqual([]);
+    expect(() => brand.assertVocationalAllowed(a, signal)).toThrow(
+      'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE',
+    );
+    expect(() => brand.assertVocationalAllowed(b, signal)).not.toThrow();
     expect(read).toHaveBeenCalledOnce();
     const originalGrant = 'sha256:' + 'a'.repeat(64);
     const newGrant = 'sha256:' + 'b'.repeat(64);
@@ -241,6 +251,8 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     );
     expect(fresh.grant).toBe(newGrant);
     expect(fresh.request.messages).toEqual([human]);
+    expect(fresh.request.tools).toEqual(options.tools);
+    expect(() => brand.assertVocationalAllowed(a, signal)).not.toThrow();
     expect(brand.searchGrant(a, human.id)).toBeUndefined();
     await brand.observe(resumed, signal);
     expect(
@@ -255,6 +267,51 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     lifetime.abort();
     await ctx.fiber.dispose();
   }
+});
+
+it('withholds a vocational query and its result derived from a revoked brand read', () => {
+  const privateTopic = 'Private brand topic passes through the search query';
+  const callId = 'reused-call' as ToolCallId;
+  const assistant = (name: string, argumentsValue: string) =>
+    createAssistantMessage({
+      content: [
+        { type: 'tool-call', id: callId, name, arguments: argumentsValue },
+      ],
+      source: { provider: 'openai', model: 'placeholder' },
+    });
+  const result = (text: string) =>
+    createToolResultMessage({
+      callId,
+      isError: false,
+      content: [{ type: 'text', text }],
+    });
+  const human = () =>
+    createUserMessage({ source: { kind: 'user' }, content: [] });
+  const initial = human();
+  const next = human();
+  const ordinary = assistant(vocationalWire, '{"query":"ordinary"}');
+  const ordinaryResult = result('ordinary result');
+  const request = {
+    provider: 'openai',
+    model: 'placeholder',
+    messages: [
+      initial,
+      assistant(wire, '{}'),
+      result(privateTopic),
+      assistant(vocationalWire, JSON.stringify({ query: privateTopic })),
+      result('downstream search: ' + privateTopic),
+      next,
+      ordinary,
+      ordinaryResult,
+    ],
+  } satisfies GenerateOptions;
+  const output = projectAccountBrandMediaRequest(
+    request,
+    false,
+    joinContextSections,
+    accountBrandMediaDescriptor,
+  );
+  expect(output.messages).toEqual([initial, next, ordinary, ordinaryResult]);
 });
 
 it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {

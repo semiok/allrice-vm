@@ -160,6 +160,37 @@ export * from './browser-control.ts';
 export * from './browser-control-management.ts';
 export * from './browser-control-artifact.ts';
 export * from './browser-control-authority.ts';
+export {
+  createDEntryBrowserRun,
+  createDEntryBrowserAction,
+  finishDEntryBrowserAction,
+  listDEntryBrowserProfiles,
+  recordDEntryBrowserObservation,
+  requestDEntryBrowserClose,
+  reserveDEntryBrowserRun,
+  finishDEntryBrowserRun,
+} from './d-entry-browser-run.ts';
+export {
+  createDEntryReconciliationExport,
+  publishDEntryReconciliationExport,
+} from './d-entry-reconciliation-source.ts';
+export type { DEntryDataAction } from './d-entry-data-action.ts';
+export { withDEntryDataAction } from './d-entry-data-action.ts';
+export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
+export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
+export {
+  lockDEntryVocationalInputSkills,
+  publishDEntryVocationalInputs,
+  withDEntryVocationalInputTransaction,
+} from './d-entry-vocational-input.ts';
+export { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
+export {
+  dEntryDataObjectId,
+  publishDEntryNativeData,
+  stageDEntryNativeData,
+  type RenderedDEntryData,
+} from './d-entry-data-publication.ts';
+export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';
 export * from './local-browser-operations.ts';

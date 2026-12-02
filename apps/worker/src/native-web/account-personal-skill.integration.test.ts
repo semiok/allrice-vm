@@ -348,7 +348,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         issue,
         context!,
         requestId,
-        false,
+        { memory: false },
         AbortSignal.any([dispatch.signal, signal]),
         async (scope, observer) => {
           await scope.invoke(

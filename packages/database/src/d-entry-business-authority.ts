@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { TransactionSql } from 'postgres';
+import type { Fragment, TransactionSql } from 'postgres';
 import {
   DEntryGoalModelReceiptSchema,
   UuidSchema,
@@ -38,6 +38,7 @@ import {
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
 import {
   dEntryGoalRoundFromModelReceipt,
   readLockedDEntryGoalModelAdmission,
@@ -257,6 +258,64 @@ export function unsettledDEntryModelAttempts(
   )`;
 }
 
+/** Native turn end does not prove that a separately leased backend operation
+ * has settled. Unknown outcomes remain fenced across Host replacement. */
+export function unsettledDEntryToolOperations(
+  tx: TransactionSql,
+  scope: {
+    organizationId: string;
+    workspaceId: string | Fragment;
+    runId: string | Fragment;
+  },
+  continuingServiceIds: string[] = [],
+) {
+  return tx`(exists (
+    select 1 from allrice_runtime_operations op
+    where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
+      and op.run_id=${scope.runId}
+      and not (op.id=any(${continuingServiceIds}::uuid[]))
+      and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+        or exists (select 1 from allrice_cloud_execution_attempts cloud
+          where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null))
+  ) or exists (
+    select 1 from allrice_run_events claim
+    where claim.organization_id=${scope.organizationId} and claim.workspace_id=${scope.workspaceId}
+      and claim.run_id=${scope.runId} and claim.event_type='harness.native'
+      and claim.payload->>'source'='dsh-native-tool-operation-v1' and claim.payload->>'kind'='claim'
+      and (exists (select 1 from allrice_browser_workspaces workspace
+        where workspace.a5_call_id=claim.id and workspace.stopped_at is null)
+      or exists (select 1 from allrice_managed_browser_tasks browser
+        where browser.a5_call_id=claim.id and browser.status in ('queued','running'))
+      or exists (select 1 from allrice_task_resource_waits resource
+        where resource.a5_call_id=claim.id and resource.state in ('waiting','executing','unknown'))
+      or exists (select 1 from allrice_static_browser_verifications verifier
+        where verifier.a5_call_id=claim.id and verifier.state in ('admitted','running','unknown')))
+  ))`;
+}
+
+/** A Host generation change does not settle an older physical operation
+ * belonging to the same retained VM. */
+export async function hasUnfinishedDEntryHostToolOperations(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sql = getDatabase(),
+) {
+  return sql.begin(async (tx) => {
+    const [pending] = await tx`
+      select r.id from allrice_d_entry_business_run_origins o
+      join allrice_runs r on r.id=o.run_id
+      where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
+        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
+        and ${unsettledDEntryToolOperations(tx, {
+          organizationId: host.organizationId,
+          workspaceId: tx`r.workspace_id`,
+          runId: tx`r.id`,
+        })}
+      limit 1`;
+    return Boolean(pending);
+  });
+}
+
 /** Call under the account writer before advancing an A4 terminal or accepting
  * recovery. A native terminal event cannot settle the business Run or any
  * gateway attempt of the root or its delegated descendants. */
@@ -266,16 +325,33 @@ export async function hasUnsettledDEntryRootEffects(
     workspaceId: string;
     threadId: string;
   },
+  allowContinuingPreviews = false,
 ) {
-  const [pending] = await tx`
-    select r.id from allrice_d_entry_business_run_origins o
+  const scopedRuns = tx`from allrice_d_entry_business_run_origins o
     join allrice_runs r on r.id=o.run_id
     where r.organization_id=${root.organizationId} and r.owner_id=${root.personId}
       and r.workspace_id=${root.workspaceId}
       and o.origin->'employee'->'session'->>'vmId'=${root.vmId}
       and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
-      and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
-      and (r.state in ('queued','running','waiting_approval','needs_attention') or exists (
+      and o.origin->'employee'->'rootNativeSessionId'=${root.nativeSessionId}`;
+  // A successful A4 completion can free its slot while an earlier,
+  // still-authorized preview has a separate service lease. VM teardown and
+  // unknown execution recovery still require physical cleanup.
+  const continuing: string[] = [];
+  if (allowContinuingPreviews) {
+    const runs = await tx<{ id: string }[]>`select r.id ${scopedRuns}
+      and r.state='succeeded' and exists (
+        select 1 from allrice_project_services s
+        where s.run_id=r.id and not s.stop_requested
+          and s.expires_at>clock_timestamp() and s.hard_deadline_at>clock_timestamp()
+      )`;
+    for (const { id } of runs)
+      continuing.push(...(await continuingProjectServiceIds(tx, id)));
+  }
+  const [pending] = await tx`select r.id ${scopedRuns}
+      and (r.state in ('queued','running','waiting_approval','needs_attention')
+        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
+        or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
         where c.organization_id=r.organization_id and c.person_id=r.owner_id
@@ -846,8 +922,14 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
+  allowCompletedProjectService = false,
 ) {
-  const stored = await readRunOrigin(tx, runId, scope.origin.session, true);
+  const stored = await readRunOrigin(
+    tx,
+    runId,
+    scope.origin.session,
+    !allowCompletedProjectService,
+  );
   if (
     !sameOrigin(scope.origin, stored.employee) ||
     (source.kind === 'resume'

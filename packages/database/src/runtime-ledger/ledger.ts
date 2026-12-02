@@ -54,6 +54,7 @@ import {
 import { z } from 'zod';
 
 import { getDatabase } from '../core/client.ts';
+import { insertDEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 import {
   RuntimeLedgerError,
   type CreateRuntimeOperationInput,
@@ -158,7 +159,12 @@ async function now(tx: Tx): Promise<Date> {
   return row!.now;
 }
 
-async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
+async function lockRoot(
+  tx: Tx,
+  scopeInput: RuntimeScope,
+  rootRunId: string,
+  noWait = false,
+) {
   const scope = RuntimeScopeSchema.parse(scopeInput);
   UuidSchema.parse(rootRunId);
   const [root] = await tx<RootRow[]>`
@@ -166,7 +172,7 @@ async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
     where root_run_id = ${rootRunId}
       and organization_id = ${scope.organizationId}
       and workspace_id = ${scope.workspaceId}
-    for update
+    for update ${noWait ? tx`nowait` : tx``}
   `;
   if (!root || !matchesRuntimeScope(root.task.scope, scope))
     throw new RuntimeLedgerError('scope_mismatch');
@@ -175,7 +181,12 @@ async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
   return root;
 }
 
-async function lockOperation(tx: Tx, scope: RuntimeScope, operationId: string) {
+async function lockOperation(
+  tx: Tx,
+  scope: RuntimeScope,
+  operationId: string,
+  noWait = false,
+) {
   RuntimeScopeSchema.parse(scope);
   UuidSchema.parse(operationId);
   // Discovery is not a lock: all mutations lock root before operation.
@@ -185,9 +196,10 @@ async function lockOperation(tx: Tx, scope: RuntimeScope, operationId: string) {
       and workspace_id = ${scope.workspaceId}
   `;
   if (!reference) throw new RuntimeLedgerError('scope_mismatch');
-  const root = await lockRoot(tx, scope, reference.root_run_id);
+  const root = await lockRoot(tx, scope, reference.root_run_id, noWait);
   const [row] = await tx<OperationRow[]>`
-    select * from allrice_runtime_operations where id = ${operationId} for update
+    select * from allrice_runtime_operations where id = ${operationId}
+    for update ${noWait ? tx`nowait` : tx``}
   `;
   if (!row || !matchesRuntimeScope(row.snapshot.binding.task.scope, scope))
     throw new RuntimeLedgerError('scope_mismatch');
@@ -356,6 +368,80 @@ export async function cancelRuntimeAgentOperationsTransaction(
   return cancelOperationRows(tx, rows, requestId);
 }
 
+/** Runs inside the existing Skill-selection transaction. Dispatch takes the
+ * root first, then reads selections. NOWAIT lets the selection writer retry
+ * its whole transaction instead of deadlocking or leaving a half revocation. */
+export async function cancelDEntryToolOperationsForSkill(
+  tx: Tx,
+  input: Readonly<{
+    organizationId: string;
+    personId: string;
+    employee?: { workspaceId: string; instanceId: string };
+    skillId: string;
+    requestId: string;
+  }>,
+  stillPermitted: (source: {
+    workspaceId: string;
+    instanceId: string;
+    claim: unknown;
+    binding: RuntimeActionBinding;
+  }) => Promise<boolean>,
+) {
+  const candidates = await tx<
+    {
+      id: string;
+      workspace_id: string;
+      instance_id: string;
+      claim: unknown;
+      snapshot: RuntimeOperationSnapshot;
+      scope: RuntimeScope;
+    }[]
+  >`
+    select o.id,o.workspace_id,event.payload#>>'{session,employeeInstanceId}' as instance_id,
+      event.payload as claim,o.snapshot,
+      o.snapshot#>'{binding,task,scope}' as scope
+    from allrice_runtime_operations o
+    join allrice_run_events event on event.id::text=o.snapshot#>>'{binding,policy,snapshotId}'
+      and event.run_id=o.run_id and event.organization_id=o.organization_id
+      and event.workspace_id=o.workspace_id
+    where o.organization_id=${input.organizationId}
+      and o.snapshot#>>'{binding,requestedBy,id}'=${input.personId}
+      and o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and o.snapshot->>'status' in
+        ('planned','waiting_user','waiting_dependency','waiting_device','ready','dispatched','running','unknown')
+      and o.snapshot->>'cancelRequestId' is null
+      and event.event_type='harness.native'
+      and event.payload->>'source'='dsh-native-tool-operation-v1' and event.payload->>'kind'='claim'
+      and event.payload#>>'{session,personId}'=${input.personId}
+      and event.payload#>>'{session,workspaceId}'=o.workspace_id::text
+      and event.payload->'skillPins' @> ${json(tx, [{ id: input.skillId }])}
+      ${
+        input.employee
+          ? tx`and o.workspace_id=${input.employee.workspaceId}
+        and event.payload#>>'{session,employeeInstanceId}'=${input.employee.instanceId}`
+          : tx``
+      }
+    order by o.root_run_id,o.id`;
+  for (const candidate of candidates) {
+    if (
+      await stillPermitted({
+        workspaceId: candidate.workspace_id,
+        instanceId: candidate.instance_id,
+        claim: candidate.claim,
+        binding: candidate.snapshot.binding,
+      })
+    )
+      continue;
+    const { row } = await lockOperation(
+      tx,
+      candidate.scope,
+      candidate.id,
+      true,
+    );
+    await cancelOperationRows(tx, [row], input.requestId);
+  }
+}
+
 async function cancelOperationRows(
   tx: Tx,
   rows: OperationRow[],
@@ -388,7 +474,8 @@ async function cancelOperationRows(
             'local.mcp.call',
           ].includes(
             RuntimeBridgePayloadSchema.parse(row.bridge_payload).capability,
-          )))
+          )) ||
+        row.snapshot.binding.policy.source === 'd-entry-a5')
     ) {
       const evidence = {
         summary: '取消发生在派发前，动作未执行',
@@ -412,9 +499,43 @@ async function cancelOperationRows(
       };
       await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
         values(${randomUUID()},${row.id},${json(tx, payload)},'applied')`;
-      if (row.snapshot.agentInstanceId !== null) {
+      const { binding } = row.snapshot;
+      if (
+        binding.policy.source === 'd-entry-a5' &&
+        binding.action === 'cloud.browser.act'
+      ) {
+        // These entries were reserved with the A5 claim, before any lease
+        // could launch Chromium. Close only the original unopened workspace.
+        const { organizationId, workspaceId } = binding.task.scope;
+        const [closed] = await tx<{ task_id: string }[]>`
+          update allrice_browser_workspaces w
+          set state='closed',desired_control='closed',stopped_at=clock_timestamp()
+          from allrice_browser_operation_inputs i
+          where i.operation_id=${row.id} and i.browser_workspace_id=w.id
+            and i.binding=${json(tx, binding)} and i.lease_token is null and i.started_at is null
+            and w.a5_call_id=${binding.policy.snapshotId} and w.run_id=${binding.task.runId}
+            and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
+            and w.state='starting' and w.stopped_at is null
+          returning w.task_id`;
+        if (closed)
+          await tx`update allrice_managed_browser_tasks
+            set status='canceled',completed_at=clock_timestamp()
+            where id=${closed.task_id} and run_id=${binding.task.runId}
+              and a5_call_id=${binding.policy.snapshotId}
+              and organization_id=${organizationId} and workspace_id=${workspaceId}
+              and status='queued'`;
+        await tx`update allrice_static_browser_verifications
+          set state='failed',completed_at=clock_timestamp()
+          where id=${row.id} and a5_call_id=${binding.policy.snapshotId}
+            and organization_id=${organizationId} and workspace_id=${workspaceId}
+            and state='admitted' and container_id is null`;
+      }
+      if (
+        row.snapshot.agentInstanceId !== null ||
+        row.snapshot.binding.policy.source === 'd-entry-a5'
+      ) {
         // The scheduling lock and absence of any issued lease prove that this
-        // mapped assistant operation consumed no execution budget. This is not
+        // mapped assistant or A5 operation consumed no execution budget. This is not
         // a rule for dispatched/uncertain work or for legacy operation meters.
         const reservations = await tx<
           {
@@ -642,7 +763,7 @@ export function createRuntimeOperationLedger(options: {
   }
 
   return {
-    async createRoot(input: RegisterRuntimeRootInput) {
+    async createRoot(input: RegisterRuntimeRootInput, transaction?: Tx) {
       const task = RuntimeTaskRefSchema.parse(input.task);
       if (task.runId !== task.rootRunId)
         throw new RuntimeLedgerError('scope_mismatch');
@@ -681,12 +802,19 @@ export function createRuntimeOperationLedger(options: {
         new Set(budgets.map((b) => b.metric)).size !== budgets.length
       )
         throw new RuntimeLedgerError('invalid_usage');
-      return db.begin(async (tx) => {
-        // Serialize first creation, including before a root row exists.
-        await tx`select pg_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703))`;
+      const create = async (tx: Tx) => {
+        // A5 enters under the Host's transaction and cannot wait on a lock
+        // held by admission which might itself be waiting on the Host.
+        if (transaction) {
+          const [lock] = await tx<{ locked: boolean }[]>`
+            select pg_try_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703)) as locked`;
+          if (!lock?.locked) throw new RuntimeLedgerError('unavailable');
+        } else {
+          await tx`select pg_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703))`;
+        }
         const [prior] = await tx<
           RootRow[]
-        >`select * from allrice_runtime_roots where root_run_id = ${task.runId} for update`;
+        >`select * from allrice_runtime_roots where root_run_id = ${task.runId} for update ${transaction ? tx`nowait` : tx``}`;
         // Re-entry races operation admission and task-clock refresh, both of
         // which lock root before run. Reversing that order deadlocks parallel
         // MCP calls even when they only read from the remote service.
@@ -725,10 +853,14 @@ export function createRuntimeOperationLedger(options: {
           insert into allrice_runtime_budgets (root_run_id,metric,unit,currency,capacity,source)
           values (${task.runId},${budget.metric},${budget.unit},${budget.currency},${budget.capacity},${json(tx, budget.source)})
         `;
-      });
+      };
+      return transaction ? transaction.savepoint(create) : db.begin(create);
     },
 
-    async createOperation(input: CreateRuntimeOperationInput) {
+    async createOperation(
+      input: CreateRuntimeOperationInput,
+      transaction?: Tx,
+    ) {
       const snapshot = RuntimeOperationSnapshotSchema.parse(input.snapshot);
       if (
         snapshot.status !== 'planned' ||
@@ -772,8 +904,15 @@ export function createRuntimeOperationLedger(options: {
         amount: integer.parse(r.amount),
       }));
       bounded({ snapshot, payload, browserPayload, reservations });
-      return db.begin(async (tx) => {
-        if (browserPayload) {
+      const a5 = snapshot.binding.policy.source === 'd-entry-a5';
+      if (
+        (!a5 && (transaction || input.dEntrySource)) ||
+        (a5 && !input.dEntrySource)
+      )
+        throw new RuntimeLedgerError('scope_mismatch');
+      const create = async (tx: Tx) => {
+        const assertBrowserInput = async () => {
+          if (!browserPayload) return;
           const [registered] =
             await tx`select i.operation_id from allrice_browser_operation_inputs i
             join allrice_browser_workspaces w on w.id=i.browser_workspace_id
@@ -782,11 +921,13 @@ export function createRuntimeOperationLedger(options: {
               and w.organization_id=${snapshot.binding.task.scope.organizationId} and w.workspace_id=${snapshot.binding.task.scope.workspaceId}
               and w.run_id=${snapshot.binding.task.runId} and w.owner_id=${snapshot.binding.requestedBy.id}`;
           if (!registered) throw new RuntimeLedgerError('scope_mismatch');
-        }
+        };
+        if (!input.dEntrySource) await assertBrowserInput();
         const root = await lockRoot(
           tx,
           snapshot.binding.task.scope,
           snapshot.binding.task.rootRunId,
+          Boolean(transaction),
         );
         const [prior] = await tx<OperationRow[]>`
           select * from allrice_runtime_operations where organization_id = ${root.organization_id}
@@ -811,6 +952,28 @@ export function createRuntimeOperationLedger(options: {
             )
           )
             throw new RuntimeLedgerError('idempotency_conflict');
+          if (input.dEntrySource) {
+            if (
+              runtimeLedgerInputDigest(input.dEntrySource.claim) !==
+              snapshot.binding.policy.digest
+            )
+              throw new RuntimeLedgerError('scope_mismatch');
+            await assertBrowserInput();
+            const at = await now(tx);
+            ensureRootAdmits(root, at);
+            const decision = await options.admission({
+              transaction: tx,
+              binding: prior.snapshot.binding,
+              phase: 'replay',
+              now: at,
+            });
+            if (
+              decision?.status === 'waiting_user' &&
+              prior.snapshot.status !== 'waiting_user'
+            )
+              throw new RuntimeLedgerError('unavailable');
+            ensureRootAdmits(root, await now(tx));
+          }
           await options.assertCreateReplayAuthority?.({
             transaction: tx,
             binding: prior.snapshot.binding,
@@ -821,6 +984,15 @@ export function createRuntimeOperationLedger(options: {
         ensureRootAdmits(root, at);
         await assertRun(tx, root.task, true);
         await assertRun(tx, snapshot.binding.task, true);
+        if (input.dEntrySource) {
+          await insertDEntryToolOperationClaim(
+            tx,
+            snapshot.binding,
+            input.dEntrySource.claim,
+          );
+          await input.dEntrySource.registerBackendInputs(tx);
+          await assertBrowserInput();
+        }
         const decision = await options.admission({
           transaction: tx,
           binding: snapshot.binding,
@@ -889,7 +1061,11 @@ export function createRuntimeOperationLedger(options: {
           throw new RuntimeLedgerError('unavailable');
         ensureRootAdmits(root, await now(tx));
         return created;
-      });
+      };
+      // The A5 authority caller can retain its Host and task locks through
+      // commit. A savepoint confines a failed claim even if that caller catches
+      // the error and commits other work.
+      return transaction ? transaction.savepoint(create) : db.begin(create);
     },
 
     async dispatch(input: {
@@ -1574,7 +1750,7 @@ export function createRuntimeOperationLedger(options: {
       });
     },
 
-    async recordReceipt(input: RuntimeLedgerReceipt) {
+    async recordReceipt(input: RuntimeLedgerReceipt, transaction?: Tx) {
       UuidSchema.parse(input.receiptId);
       const content = receiptContent(input);
       bounded(content);
@@ -1590,8 +1766,10 @@ export function createRuntimeOperationLedger(options: {
         ].includes(content.signal.type)
       )
         throw new RuntimeLedgerError('invalid_state');
-      return db.begin(async (tx) => {
+      const record = async (tx: Tx) => {
         const { row } = await lockOperation(tx, input.scope, input.operationId);
+        if (transaction && row.snapshot.binding.policy.source !== 'd-entry-a5')
+          throw new RuntimeLedgerError('scope_mismatch');
         verifyLease(row, input.leaseToken); // Expired/revoked leases may still deliver facts, never new execution.
         const [previous] = await tx<
           {
@@ -2027,7 +2205,8 @@ export function createRuntimeOperationLedger(options: {
         await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
           values(${input.receiptId},${row.id},${json(tx, content)},${disposition})`;
         return { snapshot: row.snapshot, disposition };
-      });
+      };
+      return transaction ? transaction.savepoint(record) : db.begin(record);
     },
 
     async expireLeases(scope: RuntimeScope, rootRunId: string) {
@@ -2045,6 +2224,62 @@ export function createRuntimeOperationLedger(options: {
             reason: 'lease_lost',
           });
         return rows.map((row) => row.snapshot);
+      });
+    },
+
+    /** Fence an A5 orphan against concurrent transport heartbeats before
+     * inspecting/stopping its physical backend. An unknown ledger state
+     * prevents further renewal and preserves the need for exact cleanup. */
+    async fenceDEntryCloudRecovery(input: {
+      scope: RuntimeScope;
+      operationId: string;
+      leaseToken: string;
+      attempt: RuntimeAttemptRef;
+    }) {
+      return db.begin(async (tx) => {
+        const { root, row } = await lockOperation(
+          tx,
+          input.scope,
+          input.operationId,
+        );
+        const { binding, status } = row.snapshot;
+        if (
+          binding.policy.source !== 'd-entry-a5' ||
+          binding.execution.targetKind !== 'cloud_sandbox' ||
+          binding.action !== 'cloud.process.execute' ||
+          !runtimeContractEqual(binding.attempt, input.attempt)
+        )
+          throw new RuntimeLedgerError('scope_mismatch');
+        verifyLease(row, input.leaseToken);
+        const [journal] = await tx`select a.operation_id
+          from allrice_cloud_execution_attempts a
+          join allrice_cloud_execution_inputs i on i.operation_id=a.operation_id
+          where a.operation_id=${row.id} and a.lease_token=${input.leaseToken}
+            and a.cleanup_confirmed_at is null and i.a5_call_id=${binding.policy.snapshotId}
+            and i.organization_id=${input.scope.organizationId}
+            and i.workspace_id=${input.scope.workspaceId} and i.run_id=${binding.task.runId}
+          for share of a,i`;
+        if (!journal) return false;
+        const at = await now(tx);
+        if (
+          ['dispatched', 'running'].includes(status) &&
+          !row.snapshot.cancelRequestId &&
+          !root.cancel_request_id &&
+          root.deadline_at > at &&
+          row.lease_expires_at &&
+          row.lease_expires_at > at
+        )
+          return false;
+        if (['dispatched', 'running', 'cancel_requested'].includes(status))
+          await append(tx, row, {
+            type: 'operation.uncertain',
+            reason: 'receipt_missing',
+          });
+        return (
+          status === 'unknown' ||
+          row.snapshot.status === 'unknown' ||
+          isTerminalRuntimeOperationStatus(status)
+        );
       });
     },
 
@@ -2066,16 +2301,39 @@ export function createRuntimeOperationLedger(options: {
       return transaction ? apply(transaction) : db.begin(apply);
     },
 
-    async settleUsage(input: {
-      scope: RuntimeScope;
-      operationId: string;
-      leaseToken: string;
-      observation: RuntimeUsageObservation;
-    }) {
+    /** Skill revocation cancels the exact operation, keeping the root and
+     * sibling operations available. Only a backend receipt can settle a
+     * previously leased operation. */
+    async cancelDEntryOperation(
+      scope: RuntimeScope,
+      operationId: string,
+      requestId: string,
+      transaction?: Tx,
+    ) {
+      UuidSchema.parse(requestId);
+      const apply = async (tx: Tx) => {
+        const { row } = await lockOperation(tx, scope, operationId);
+        if (row.snapshot.binding.policy.source !== 'd-entry-a5')
+          throw new RuntimeLedgerError('scope_mismatch');
+        await cancelOperationRows(tx, [row], requestId);
+        return row.snapshot;
+      };
+      return transaction ? apply(transaction) : db.begin(apply);
+    },
+
+    async settleUsage(
+      input: {
+        scope: RuntimeScope;
+        operationId: string;
+        leaseToken: string;
+        observation: RuntimeUsageObservation;
+      },
+      transaction?: Tx,
+    ) {
       const observation = RuntimeUsageObservationSchema.parse(
         input.observation,
       );
-      return db.begin(async (tx) => {
+      const settle = async (tx: Tx) => {
         const { root, row } = await lockOperation(
           tx,
           input.scope,
@@ -2134,7 +2392,8 @@ export function createRuntimeOperationLedger(options: {
         )
           await cancelLocked(tx, root, randomUUID(), 'budget_exhausted');
         return { duplicate: false };
-      });
+      };
+      return transaction ? settle(transaction) : db.begin(settle);
     },
 
     async readBudget(scope: RuntimeScope, rootRunId: string) {

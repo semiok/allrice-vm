@@ -20,7 +20,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   issue: DEntryPrincipalIssue,
   context: RequestContext,
   requestId: string,
-  memory: boolean,
+  features: Readonly<{ memory: boolean; vocational?: boolean }>,
   signal: AbortSignal,
   send: (
     scope: DEntryPrincipalControlScope,
@@ -44,7 +44,8 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
         sessionId: issue.root.nativeSessionId,
       },
       owner.revoked,
-      memory,
+      features.memory,
+      features.vocational,
     );
     await waitForPromptFact(observer.ready, signal);
     signal.throwIfAborted();

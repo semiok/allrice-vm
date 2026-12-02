@@ -464,6 +464,8 @@ const personVmHost = startCurrentDEntryPersonVmHost(
   (lane) => {
     const execution = createProductionNativeModelExecution(
       new LocalStorageAdapter(storageRoot),
+      undefined,
+      { workerId, storageRoot },
     );
     return createProductionPersonVmHost({
       lifetime: httpAborter.signal,

@@ -25,6 +25,7 @@ import {
   accountAntCollabStateSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
+  vocationalManagedTools,
   type DEntryAccountHostKey,
   type DEntryAccountHostStop,
   type DEntryEmployeeSessionBinding,
@@ -45,6 +46,7 @@ import {
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
   readContentPrincipal,
+  readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
@@ -206,6 +208,7 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({
       id: nativeId,
       peers: z.array(z.uuid()).optional(),
+      vocational: z.literal(true).optional(),
     }),
   }),
   z.strictObject({
@@ -1182,6 +1185,7 @@ export function createProductionStageAAccountControl(input: {
             nonce: z.uuid(),
             modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
             modelSelection: z.literal(true).optional(),
+            vocationalTools: z.literal(true).optional(),
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
@@ -1210,9 +1214,10 @@ export function createProductionStageAAccountControl(input: {
         );
         // A previous Guest can still be adopted without a refreshed model
         // catalog. Only a Guest launched with model sync needs this adapter.
-        const adapter = recovered.data.modelSelection
-          ? await input.prepareGuestModelAdapter(host, active)
-          : undefined;
+        const adapter =
+          recovered.data.modelSelection || recovered.data.vocationalTools
+            ? await input.prepareGuestModelAdapter(host, active)
+            : undefined;
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,
@@ -1527,7 +1532,10 @@ export function createProductionStageAAccountControl(input: {
             },
             authority.context,
             task.requestId,
-            input.configuration.nativeMemoryEnabled,
+            {
+              memory: input.configuration.nativeMemoryEnabled,
+              vocational: Boolean(entry.adapter?.vocationalTools?.length),
+            },
             signal,
             async (scope, observer) => {
               offered = true;
@@ -1796,16 +1804,17 @@ export function createProductionStageAAccountControl(input: {
       const { personId, organizationId } = entry.host;
       const origin = finishing ? null : await currentOrigin(entry, id);
       if (!finishing && !origin) throw denied();
+      const context: RequestContext = {
+        requestId: randomUUID(),
+        sessionId: randomUUID(),
+        actor: { type: 'user', id: personId },
+        organizationId,
+        workspaceId: origin?.binding.workspaceId ?? null,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
       return {
-        context: {
-          requestId: randomUUID(),
-          sessionId: randomUUID(),
-          actor: { type: 'user', id: personId },
-          organizationId,
-          workspaceId: origin?.binding.workspaceId ?? null,
-          memberships: [],
-          authenticatedAt: new Date().toISOString(),
-        },
+        context,
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
@@ -2181,7 +2190,7 @@ export function createProductionStageAAccountControl(input: {
             return;
           }
           if (body.command === 'read-session') {
-            const peerEmployeeIds = await getDatabase().begin(async (tx) => {
+            const projection = await getDatabase().begin(async (tx) => {
               await assertDEntryA2WriteOpen(tx, value);
               const requested = [...new Set(body.args.peers)];
               const peers = await Promise.all(
@@ -2191,13 +2200,34 @@ export function createProductionStageAAccountControl(input: {
                     readCurrentPersonVmWakeEmployee(tx, entry.host, id),
                   ),
               );
-              return peers.flatMap((peer) =>
+              const peerEmployeeIds = peers.flatMap((peer) =>
                 peer ? [peer.employeeInstanceId] : [],
               );
+              if (!body.args.vocational) return { peerEmployeeIds };
+              if (
+                !entry.adapter?.vocationalTools?.length ||
+                value.parentNativeSessionId !== null
+              )
+                return { peerEmployeeIds, vocational: [] };
+              const { skills } = await readActiveOfficialSkills(
+                { ...context, workspaceId: value.workspaceId },
+                value.employeeInstanceId,
+                active,
+                tx,
+                vocationalManagedTools,
+              );
+              return {
+                peerEmployeeIds,
+                vocational: [
+                  ...new Set(
+                    skills.flatMap(({ source }) => source.requiredToolRefs),
+                  ),
+                ],
+              };
             });
             await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(JSON.stringify({ binding: value, peerEmployeeIds }));
+            response.end(JSON.stringify({ binding: value, ...projection }));
             return;
           }
           if (body.command === 'register-child') {

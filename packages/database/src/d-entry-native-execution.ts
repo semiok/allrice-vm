@@ -1,4 +1,7 @@
-import { unsettledDEntryModelAttempts } from './d-entry-business-authority.ts';
+import {
+  unsettledDEntryModelAttempts,
+  unsettledDEntryToolOperations,
+} from './d-entry-business-authority.ts';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { DEntryNativeDeliveryClaim } from './d-entry-native-delivery.ts';
@@ -12,6 +15,7 @@ import {
 } from '@allrice/contracts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
 import { DataAccessError } from './data.ts';
 import {
   assertDEntryAccountHostWriter,
@@ -1175,13 +1179,23 @@ export async function publishDEntryNativeRunTerminal(
           true,
         );
     if (!current) return false;
-    const [row] = await tx`
-      update allrice_runs r set state=${state},
-        completed_at=${end.occurredAt},updated_at=clock_timestamp()
+    // Wait for any operation's admission/read lock first. A subsequent SQL
+    // statement must see a newly committed operation before closing the Run.
+    const [currentRun] = await tx`
+      select r.id from allrice_runs r
       where r.id=${runId} and r.organization_id=${organizationId}
         and r.workspace_id=${workspaceId} and r.owner_id=${ownerId}
         and r.visibility='private' and r.state='running'
         and r.execution_spec=${tx.json(candidate.prompt)}
+      for no key update`;
+    if (!currentRun) return false;
+    const continuing =
+      state === 'succeeded' ? await continuingProjectServiceIds(tx, runId) : [];
+    const [row] = await tx`
+      update allrice_runs r set state=${state},
+        completed_at=${end.occurredAt},updated_at=clock_timestamp()
+      where r.id=${runId}
+        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId }, continuing)}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
         ) or not ${unsettledDEntryModelAttempts(tx, {

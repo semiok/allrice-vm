@@ -17,6 +17,10 @@ import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { NativeWebModelAdapter } from './launch.js';
+import { isDeepStrictEqual } from 'node:util';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
@@ -35,7 +39,6 @@ import {
   createAccountBrandMedia,
   type AccountBrandMediaDescriptor,
 } from './account-brand-media.js';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
@@ -250,6 +253,215 @@ export async function submitAccountWriteReceipt(
   }
 }
 
+export function createAccountVocationalTools(
+  ctx: Context,
+  cliPath: string,
+  lifetime: AbortSignal,
+  readAllowed: (agent: Agent, signal: AbortSignal) => Promise<unknown>,
+) {
+  type Tool = NonNullable<NativeWebModelAdapter['vocationalTools']>[number];
+  const catalog = new Map<string, Tool>();
+  const scopeDisposals = new Set<Promise<void>>();
+  let mountVocational:
+    | ((
+        agent: Agent,
+        tool: Tool,
+      ) => {
+        definition: ToolDefinition;
+        dispose(): void;
+      })
+    | undefined;
+  const vocational = new Map<
+    Agent,
+    Map<string, ReturnType<NonNullable<typeof mountVocational>>>
+  >();
+  function releaseVocational(agent: Agent) {
+    const tools = vocational.get(agent);
+    vocational.delete(agent);
+    for (const tool of tools?.values() ?? []) tool.dispose();
+  }
+  ctx.on('agent/disposed', ({ agent }) => releaseVocational(agent));
+  const vocationalRegistration = {
+    definition(agent: Agent, name: string) {
+      return vocational.get(agent)?.get(name)?.definition;
+    },
+    definitions(agent: Agent) {
+      return [...(vocational.get(agent)?.values() ?? [])].map(
+        ({ definition }) => definition,
+      );
+    },
+    async refresh(agent: Agent, signal: AbortSignal) {
+      if (!mountVocational) return false;
+      let allowed: string[];
+      try {
+        const accessible = await readAllowed(agent, signal);
+        signal.throwIfAborted();
+        if (
+          !Array.isArray(accessible) ||
+          !accessible.every(
+            (ref: unknown): ref is string =>
+              typeof ref === 'string' && catalog.has(ref),
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        allowed = accessible;
+      } catch (error) {
+        releaseVocational(agent);
+        throw error;
+      }
+      const tools = vocational.get(agent) ?? new Map();
+      vocational.set(agent, tools);
+      const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
+      let changed = false;
+      for (const [name, tool] of tools) {
+        if (desired.has(name)) continue;
+        tools.delete(name);
+        tool.dispose();
+        changed = true;
+      }
+      for (const ref of allowed) {
+        const tool = catalog.get(ref)!;
+        if (tools.has(tool.name)) continue;
+        tools.set(tool.name, mountVocational(agent, tool));
+        changed = true;
+      }
+      return changed;
+    },
+  };
+  return {
+    registration: vocationalRegistration,
+    tools: {
+      setVocationalTools(
+        definitions: readonly Tool[],
+        wrap: (definition: ToolDefinition, version: string) => ToolDefinition,
+      ) {
+        if (mountVocational) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        for (const definition of definitions)
+          catalog.set(definition.ref, definition);
+        const cli = createRequire(cliPath);
+        const initialize = async () => {
+          const sdk = createRequire(
+            cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
+          );
+          const toolPackage = createRequire(
+            sdk.resolve('@deepseek-ai/dsh-tools'),
+          );
+          const scopes: typeof NativeScope = await import(
+            pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
+          );
+          lifetime.throwIfAborted();
+          mountVocational = (agent, tool) => {
+            const scope = scopes.createScope(ctx, agent);
+            const definition = wrap(
+              {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+                output: {
+                  schema: { type: 'string' },
+                  render: (_ctx, output) => [
+                    { type: 'text', text: String(output) },
+                  ],
+                },
+                async execute() {
+                  throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+                },
+              },
+              tool.version,
+            );
+            const remove = scope.ctx.tools.register(definition);
+            return {
+              definition,
+              dispose() {
+                remove();
+                const done = scope.dispose();
+                scopeDisposals.add(done);
+                void done
+                  .finally(() => scopeDisposals.delete(done))
+                  .catch(() => {});
+              },
+            };
+          };
+        };
+        return initialize().then(() => async () => {
+          for (const agent of vocational.keys()) releaseVocational(agent);
+          catalog.clear();
+          mountVocational = undefined;
+          await Promise.all(scopeDisposals);
+        });
+      },
+      async prepareVocationalModelRequest(
+        request: GenerateOptions,
+        eligible: boolean,
+      ) {
+        const names = new Set([...catalog.values()].map(({ name }) => name));
+        if (!names.size) return request;
+        const scopes = request.sessionId && ctx.agents.get(request.sessionId);
+        const announced =
+          request.tools?.filter(({ name }) => names.has(name)) ?? [];
+        if (announced.length && !request.purpose && eligible) {
+          if (!scopes || !request.signal)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          await vocationalRegistration.refresh(scopes, request.signal);
+          if (
+            announced.some(({ name, description, parameters }) => {
+              const definition = vocationalRegistration.definition(
+                scopes,
+                name,
+              );
+              return (
+                !definition ||
+                definition.description !== description ||
+                !isDeepStrictEqual(definition.parameters, parameters)
+              );
+            })
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+        const allowed = request.purpose || !eligible ? [] : announced;
+        const keep = ({ name }: { name: string }) => !names.has(name);
+        const messages = request.messages.flatMap(
+          (message): GenerateOptions['messages'] => {
+            if (
+              message.role !== 'developer' ||
+              message.source.kind !== 'tool-registry'
+            )
+              return [message];
+            const content = message.content.filter(
+              (block) =>
+                (block.type !== 'tool-addition' &&
+                  block.type !== 'tool-removal') ||
+                !names.has(block.toolName),
+            );
+            return content.length ? [{ ...message, content }] : [];
+          },
+        );
+        const history = request.toolHistory;
+        return {
+          ...request,
+          messages,
+          ...(request.tools && {
+            tools: [...request.tools.filter(keep), ...allowed],
+          }),
+          ...(history && {
+            toolHistory: {
+              tools: [...history.tools.filter(keep), ...allowed],
+              updates: history.updates
+                .filter(({ messageId }) =>
+                  messages.some(({ id }) => id === messageId),
+                )
+                .map((update) => ({
+                  ...update,
+                  additions: update.additions.filter(keep),
+                })),
+            },
+          }),
+        };
+      },
+    },
+  };
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
@@ -321,13 +533,23 @@ export async function apply(ctx: Context, config: Configuration) {
     id: string,
     signal: AbortSignal,
     peers?: readonly string[],
+    vocational?: true,
   ) {
-    const response = await reverse('read-session', { id, peers }, signal);
+    const response = await reverse(
+      'read-session',
+      { id, peers, vocational },
+      signal,
+    );
     if (response.status === 404) return null;
     if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const { binding, peerEmployeeIds } = (await response.json()) as {
+    const {
+      binding,
+      peerEmployeeIds,
+      vocational: tools,
+    } = (await response.json()) as {
       binding?: DEntryEmployeeSessionBinding;
       peerEmployeeIds?: unknown;
+      vocational?: unknown;
     };
     signal.throwIfAborted();
     if (
@@ -340,7 +562,7 @@ export async function apply(ctx: Context, config: Configuration) {
       )
     )
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    return { binding, peerEmployeeIds, revoked: closing.signal };
+    return { binding, peerEmployeeIds, revoked: closing.signal, tools };
   }
 
   async function observeWrite(
@@ -711,6 +933,18 @@ export async function apply(ctx: Context, config: Configuration) {
     await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
+  const vocational = createAccountVocationalTools(
+    ctx,
+    config.cliPath,
+    closing.signal,
+    async (agent, signal) => {
+      const session = await readSession(agent.id, signal, undefined, true);
+      if (!session || session.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      assertNativeEmployeeAgent(ctx, agent, session.binding);
+      return session.tools;
+    },
+  );
   function brandMediaRequest(id: string) {
     const source = readBrandMediaOrigin?.(id, 'dispatch');
     if (!source || source.rootSessionId !== id) return null;
@@ -786,6 +1020,7 @@ export async function apply(ctx: Context, config: Configuration) {
       brandMedia,
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
+      vocational: vocational.registration,
       modules: await loadAccountEmployeeToolModules(
         config.cliPath,
         config.webSearchEnabled,
@@ -1457,6 +1692,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
     prepareTeamModelRequest,
+    ...vocational.tools,
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (request: GenerateOptions) =>
         brandMedia.prepare(request, joinContextSections),

@@ -1,0 +1,410 @@
+import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { BrowserObservation, StoragePort } from '@allrice/contracts';
+import {
+  cloudStableId,
+  createRuntimePolicyAdmission,
+  finishDEntryBrowserAction,
+  publishDEntryNativeData,
+  recordDEntryBrowserObservation,
+  requestDEntryBrowserClose,
+  requestRuntimeActionApproval,
+  type createDEntryBrowserAction,
+  type createDEntryBrowserRun,
+  type DEntryDataAction,
+  type getDatabase,
+} from '@allrice/database';
+import { startBrowserControlDriver } from './driver.js';
+import {
+  dEntryBrowserApprovalClosed,
+  runDEntryBrowserPhysicalOperation,
+} from './d-entry-run.js';
+
+type DB = ReturnType<typeof getDatabase>;
+type Opening = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
+type Action = Awaited<ReturnType<typeof createDEntryBrowserAction>>;
+type View = {
+  workspaceId: string;
+  profileId: string;
+  fence: number;
+  executionLocation: 'cloud';
+  observation: BrowserObservation;
+  trusted: false;
+};
+type Controller = {
+  opening: Opening;
+  ready: Promise<View>;
+  driver: Awaited<ReturnType<typeof startBrowserControlDriver>> | undefined;
+  checkAction: (() => Promise<void>) | undefined;
+  busy: boolean;
+  closed: boolean;
+  abort: AbortController;
+  done: Promise<boolean>;
+};
+const owned = new Map<string, Controller>();
+const unavailable = () => Error('BROWSER_CONTROLLER_UNAVAILABLE');
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function screenshotPublisher(
+  authority: DEntryDataAction,
+  storage: StoragePort,
+  screenshot: Buffer,
+) {
+  return async (tx: Parameters<typeof publishDEntryNativeData>[0]) => {
+    const artifact = await publishDEntryNativeData(
+      tx,
+      authority,
+      'browser.workspace',
+      storage,
+      async () => ({
+        bytes: screenshot,
+        fileName: 'browser-screenshot.png',
+        format: 'png',
+        mediaType: 'image/png',
+      }),
+      undefined,
+      'screenshot',
+    );
+    return artifact.object.id;
+  };
+}
+
+function workspaceView(
+  workspaceId: string,
+  observation: BrowserObservation,
+): View {
+  return {
+    workspaceId,
+    profileId: observation.profileId,
+    fence: observation.fence,
+    executionLocation: 'cloud',
+    observation,
+    trusted: false,
+  };
+}
+
+export function openDEntryBrowserWorkspace(
+  op: Opening,
+  storage: StoragePort,
+  signal: AbortSignal,
+  db: DB,
+  open = startBrowserControlDriver,
+) {
+  const previous = owned.get(op.workspaceId);
+  if (previous) {
+    if (previous.opening.claim.witnessId !== op.claim.witnessId)
+      throw unavailable();
+    // The exact claim is rechecked by DB before returning an observation.
+    return previous.ready.then(async (view) => {
+      const admission = createRuntimePolicyAdmission(op.ledger.policyOptions);
+      await db.begin((transaction) =>
+        admission({
+          transaction,
+          binding: op.snapshot.binding,
+          phase: 'replay',
+          now: new Date(),
+        }),
+      );
+      signal.throwIfAborted();
+      if (previous.abort.signal.aborted) throw unavailable();
+      return view;
+    });
+  }
+  if (op.intent.kind !== 'd-entry-a5-browser-workspace') throw unavailable();
+  signal.throwIfAborted();
+  const ready = deferred<View>();
+  const abort = new AbortController();
+  const forward = () => abort.abort(signal.reason);
+  signal.addEventListener('abort', forward, { once: true });
+  const controller: Controller = {
+    opening: op,
+    ready: ready.promise,
+    driver: undefined,
+    checkAction: undefined,
+    busy: false,
+    closed: false,
+    abort,
+    done: Promise.resolve(false),
+  };
+  owned.set(op.workspaceId, controller);
+  controller.done = runDEntryBrowserPhysicalOperation(op, abort.signal, db, {
+    async run({
+      signal: lifetime,
+      capacity,
+      leaseToken,
+      assertCurrent,
+      onStarting,
+      onClosed,
+    }) {
+      const profileId = capacity.payload.profileId;
+      const fence = capacity.payload.fence;
+      const stopped = deferred<void>();
+      let close: Promise<void> | undefined;
+      const closeDriver = () => {
+        if (controller.driver && !close)
+          close = controller.driver.close().then(() => {
+            controller.closed = true;
+            onClosed();
+          });
+        return close;
+      };
+      const closeSignal = () => {
+        void closeDriver()?.catch(() => undefined);
+        stopped.resolve();
+      };
+      lifetime.addEventListener('abort', closeSignal, { once: true });
+      if (lifetime.aborted) closeSignal();
+      try {
+        lifetime.throwIfAborted();
+        const driver = await open({
+          profileId,
+          onStarting,
+          onClosed,
+          profile: {
+            ...capacity.profile,
+            allowDownloads: false,
+            allowUploads: false,
+            allowHumanCredentials: false,
+          },
+          assertCurrent: async () => {
+            lifetime.throwIfAborted();
+            await assertCurrent();
+            await controller.checkAction?.();
+            lifetime.throwIfAborted();
+          },
+          requestSent: () => {},
+          requestStarted: () => () => {},
+          requestApproval: async () => {
+            throw Error('BROWSER_READ_ONLY');
+          },
+        });
+        controller.driver = driver;
+        lifetime.throwIfAborted();
+        await driver.perform(capacity.payload.action, null);
+        const frame = await driver.observe(fence);
+        const observation = await recordDEntryBrowserObservation(
+          op,
+          leaseToken,
+          frame.observation,
+          db,
+          screenshotPublisher(
+            {
+              runId: op.snapshot.binding.task.runId,
+              requestId: op.ctx.requestId,
+              claim: op.claim,
+              arguments: op.arguments,
+              signal: lifetime,
+            },
+            storage,
+            frame.screenshot,
+          ),
+        );
+        lifetime.throwIfAborted();
+        signal.removeEventListener('abort', forward);
+        ready.resolve(workspaceView(op.workspaceId, observation));
+        await stopped.promise;
+      } finally {
+        lifetime.removeEventListener('abort', closeSignal);
+        await closeDriver();
+      }
+    },
+  })
+    .then(
+      ({ physicallyStopped }) => physicallyStopped,
+      () => false,
+    )
+    .finally(() => {
+      signal.removeEventListener('abort', forward);
+      ready.reject(unavailable());
+      owned.delete(op.workspaceId);
+    });
+  return ready.promise;
+}
+
+export async function actDEntryBrowserWorkspace(
+  op: Action,
+  authority: DEntryDataAction,
+  storage: StoragePort,
+  db: DB,
+) {
+  const controller = owned.get(op.command.workspaceId);
+  const { binding } = op.snapshot;
+  const { operationId } = binding.attempt;
+  const { scope } = binding.task;
+  if (
+    !controller?.driver ||
+    controller.closed ||
+    controller.busy ||
+    controller.opening.workerId !== op.workerId
+  ) {
+    await op.ledger.cancelDEntryOperation(
+      scope,
+      operationId,
+      cloudStableId(operationId + ':act-no-owner'),
+    );
+    throw unavailable();
+  }
+  const driver = controller.driver;
+  const signal = AbortSignal.any([
+    authority.signal,
+    controller.abort.signal,
+    AbortSignal.timeout(
+      Math.max(1, Date.parse(op.claim.expiresAt) - Date.now()),
+    ),
+  ]);
+  const admission = createRuntimePolicyAdmission(op.ledger.policyOptions);
+  controller.busy = true;
+  let stopRenewal: (() => Promise<void>) | undefined;
+  try {
+    if (op.snapshot.status === 'waiting_user')
+      await requestRuntimeActionApproval(
+        op.ledger.policyOptions,
+        binding,
+        undefined,
+        db,
+      );
+    let leaseToken: string;
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        ({ leaseToken } = await op.ledger.dispatch({
+          scope,
+          operationId,
+          leaseOwner: op.workerId,
+          leaseMs: 15_000,
+        }));
+        break;
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !['approval_required', 'approval_invalid_or_stale'].includes(
+            error.message,
+          )
+        )
+          throw error;
+        if (await dEntryBrowserApprovalClosed(db, operationId))
+          throw unavailable();
+        await delay(250, undefined, { signal });
+      }
+    }
+    const receipt = {
+      scope,
+      operationId,
+      leaseToken,
+      attempt: binding.attempt,
+    };
+    const started = await op.ledger.startOperation({
+      ...receipt,
+      receiptId: cloudStableId(operationId + ':start'),
+    });
+    if (!started.mayExecute) throw unavailable();
+    const renewLease = inFlightHeartbeat(async () => {
+      signal.throwIfAborted();
+      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+    });
+    let pendingRenewal: Promise<unknown> | undefined;
+    let committing = false;
+    const timer = setInterval(() => {
+      pendingRenewal = renewLease().catch(() => {
+        if (!committing)
+          controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+      });
+    }, 2_000);
+    timer.unref();
+    stopRenewal = async () => {
+      clearInterval(timer);
+      await pendingRenewal;
+    };
+    controller.checkAction = async () => {
+      signal.throwIfAborted();
+      await db.begin(async (transaction) => {
+        const [current] =
+          await transaction`select id from allrice_runtime_operations
+          where id=${operationId} and run_id=${binding.task.runId}
+            and snapshot->'binding'=${transaction.json(binding)}
+            and snapshot->>'status'='running' and snapshot->>'cancelRequestId' is null
+            and lease_expires_at>clock_timestamp()`;
+        if (!current) throw unavailable();
+        await admission({
+          transaction,
+          binding,
+          phase: 'replay',
+          now: new Date(),
+        });
+      });
+      signal.throwIfAborted();
+    };
+    let frame: Awaited<ReturnType<typeof driver.observe>> | undefined;
+    try {
+      await controller.checkAction();
+      await driver.perform(op.command.action, op.observation);
+      frame = await driver.observe(op.command.fence);
+      await controller.checkAction();
+    } catch {
+      frame = undefined;
+      controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+    }
+    committing = true;
+    const latest = await finishDEntryBrowserAction(
+      op,
+      leaseToken,
+      frame?.observation ?? null,
+      db,
+      frame
+        ? screenshotPublisher(
+            { ...authority, signal },
+            storage,
+            frame.screenshot,
+          )
+        : undefined,
+    );
+    await stopRenewal();
+    stopRenewal = undefined;
+    if (!latest) throw unavailable();
+    signal.throwIfAborted();
+    return workspaceView(op.command.workspaceId, latest);
+  } catch (error) {
+    await op.ledger.cancelDEntryOperation(
+      scope,
+      operationId,
+      cloudStableId(operationId + ':act-cancel'),
+    );
+    throw error;
+  } finally {
+    await stopRenewal?.();
+    controller.checkAction = undefined;
+    controller.busy = false;
+  }
+}
+
+export async function closeDEntryBrowserWorkspace(
+  authority: Parameters<typeof requestDEntryBrowserClose>[0],
+  db: DB,
+) {
+  const request = await requestDEntryBrowserClose(authority, db);
+  const controller = owned.get(request.workspaceId);
+  controller?.abort.abort(Error('BROWSER_CLOSE_REQUESTED'));
+  const confirmedStopped = request.stopped || (await controller?.done) === true;
+  return {
+    requested: true,
+    confirmedStopped,
+    executionLocation: 'cloud' as const,
+  };
+}
+
+export async function stopDEntryBrowserWorkspaces() {
+  const workspaces = [...owned.values()];
+  for (const controller of workspaces)
+    controller.abort.abort(Error('BROWSER_WORKER_SHUTDOWN'));
+  const results = await Promise.all(workspaces.map(({ done }) => done));
+  if (results.some((stopped) => !stopped))
+    throw Error('BROWSER_CLOSE_UNCONFIRMED');
+}

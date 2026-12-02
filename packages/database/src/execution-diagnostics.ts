@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import type { ExecutionContext } from '@allrice/contracts';
+import { createHash } from 'node:crypto';
+import type { DEntryOperationLease } from './d-entry-operation-lease.ts';
 import { getDatabase, getDiagnosticsDatabase } from './core/client.ts';
 import { refreshTaskClock } from './task-clock.ts';
 
@@ -79,18 +81,7 @@ export function executionResourceObserver(
 ) {
   const c = input.context;
   return {
-    async isTurn() {
-      const [first] = await db<{ id: string }[]>`
-        select w.id from allrice_task_resource_waits w
-        join allrice_jobs j on j.id=w.job_id and j.worker_id=w.worker_id and j.lease_token=w.lease_token
-        where w.state='waiting' and w.reason not in ('local_busy','local_preparing')
-          and j.status='running' and j.cancel_requested_at is null
-          and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp()
-        order by (select count(*) from allrice_task_resource_waits a join allrice_jobs aj on aj.id=a.job_id
-          where a.organization_id=w.organization_id and a.state='executing' and aj.status='running'
-            and aj.lease_token=a.lease_token and aj.lease_expires_at>clock_timestamp()), w.queued_at,w.id limit 1`;
-      return first?.id === input.attemptId;
-    },
+    isTurn: () => ownsResourceTurn(db, input.attemptId),
     async observe(raw: ExecutionDiagnosticEvent) {
       const event = Event.parse(raw);
       await db.begin(async (tx) => {
@@ -161,6 +152,103 @@ export function executionResourceObserver(
             );
           });
         await refreshTaskClock(tx, c.runId);
+      });
+    },
+  };
+}
+
+async function ownsResourceTurn(
+  db: ReturnType<typeof getDatabase>,
+  attemptId: string,
+) {
+  const [first] = await db<{ id: string }[]>`
+    with active as (
+      select w.id,w.organization_id,w.state,w.reason,w.queued_at
+      from allrice_task_resource_waits w
+      join allrice_jobs j on j.id=w.job_id and j.worker_id=w.worker_id and j.lease_token=w.lease_token
+      where w.state in ('waiting','executing') and j.status='running'
+        and j.lease_expires_at>clock_timestamp()
+        and (w.state='executing' or (j.timeout_at>clock_timestamp() and j.cancel_requested_at is null))
+      union all
+      select w.id,w.organization_id,w.state,w.reason,w.queued_at
+      from allrice_task_resource_waits w
+      join allrice_runtime_operations op on op.id=w.operation_id and op.run_id=w.run_id
+        and op.organization_id=w.organization_id and op.workspace_id=w.workspace_id
+        and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+        and op.snapshot#>>'{binding,policy,snapshotId}'=w.a5_call_id::text
+        and op.lease_owner=w.worker_id
+      where w.state in ('waiting','executing') and w.a5_call_id is not null
+        and (w.state='executing' or (
+          op.snapshot->>'status'='running' and op.snapshot->>'cancelRequestId' is null
+          and op.lease_expires_at>clock_timestamp()
+        ))
+    )
+    select w.id from active w
+    where w.state='waiting' and w.reason not in ('local_busy','local_preparing')
+    order by (select count(*) from active a where a.organization_id=w.organization_id
+      and a.state='executing'),w.queued_at,w.id limit 1`;
+  return first?.id === attemptId;
+}
+
+export function dEntryOperationResourceObserver(
+  input: DEntryOperationLease & { workerId: string; callId: string },
+  db = getDatabase(),
+) {
+  const { binding, workerId, callId, leaseToken } = input;
+  const { scope, runId, rootRunId } = binding.task;
+  const { operationId, attemptId } = binding.attempt;
+  const hash = createHash('sha256').update(leaseToken).digest('hex');
+  return {
+    isTurn: () => ownsResourceTurn(db, attemptId),
+    async observe(raw: ExecutionDiagnosticEvent) {
+      const event = Event.parse(raw);
+      if (binding.policy.source !== 'd-entry-a5')
+        throw Error('execution_observer_lease_lost');
+      return db.begin(async (tx) => {
+        await tx`select root_run_id from allrice_runtime_roots where root_run_id=${rootRunId} for update`;
+        const [current] = await tx<{ live: boolean }[]>`
+          select (lease_expires_at>clock_timestamp() and snapshot->>'status'='running'
+            and snapshot->>'cancelRequestId' is null) as live
+          from allrice_runtime_operations where id=${operationId} and attempt_id=${attemptId}
+            and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+            and run_id=${runId} and lease_owner=${workerId} and lease_token_hash=${hash}
+            and initial_snapshot->'binding'=${tx.json(binding)} for share`;
+        const [owned] = current
+          ? await tx`select id from allrice_task_resource_waits
+          where id=${attemptId} and operation_id=${operationId} and a5_call_id=${binding.policy.snapshotId}
+            and run_id=${runId} and worker_id=${workerId} for update`
+          : [];
+        const closing = [
+          'completed',
+          'failed',
+          'canceled',
+          'unknown',
+          'cleaned',
+        ].includes(event.stage);
+        if (!current || (!current.live && !(owned && closing)))
+          throw Error('execution_observer_lease_lost');
+        if (event.stage === 'queued' && !owned) {
+          await tx`insert into allrice_task_resource_waits(id,run_id,organization_id,workspace_id,
+            worker_id,call_id,operation_id,a5_call_id,state,reason)
+            values(${attemptId},${runId},${scope.organizationId},${scope.workspaceId},${workerId},
+              ${callId},${operationId},${binding.policy.snapshotId},'waiting',${event.reason})`;
+        } else if (!owned) {
+          throw Error('execution_observer_lease_lost');
+        }
+        if (event.stage === 'cleaned') return;
+        const state =
+          event.stage === 'queued' || event.stage === 'waiting'
+            ? 'waiting'
+            : event.stage === 'acquired' || event.stage === 'executing'
+              ? 'executing'
+              : event.stage;
+        await tx`update allrice_task_resource_waits set state=${state},reason=${event.reason},
+          started_at=case when ${state}='executing' then coalesce(started_at,clock_timestamp()) else started_at end,
+          finished_at=case when ${state} not in ('waiting','executing') then coalesce(finished_at,clock_timestamp()) else finished_at end,
+          backend_id=coalesce(${event.backendId ?? null},backend_id),capacity=coalesce(${event.capacity ?? null},capacity),
+          container_id=coalesce(${event.containerId ?? null},container_id),error_code=coalesce(${event.errorCode ?? null},error_code),
+          updated_at=clock_timestamp()
+          where id=${attemptId} and operation_id=${operationId} and a5_call_id=${binding.policy.snapshotId}`;
       });
     },
   };
