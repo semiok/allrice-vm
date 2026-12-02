@@ -39,6 +39,7 @@ import {
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
+import { withAccountPromptScope } from './account-prompt-scope.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { readGuestSearch } from '../person-vm/production-web-search.js';
@@ -171,12 +172,11 @@ async function attachCliWaitRecovery(
   return sandbox.launch({ executable: 'fixture-retained', args: [] });
 }
 
-async function openPromptScope(
+function promptIssue(
   f: Awaited<ReturnType<typeof setup>>,
   sessionId: string,
-  signal: AbortSignal,
-) {
-  const issue: DEntryPrincipalIssue = {
+): DEntryPrincipalIssue {
+  return {
     scopeId: randomUUID(),
     access: 'execute',
     identity: {
@@ -191,6 +191,14 @@ async function openPromptScope(
       rootBindingRef: 'manual-test-no-sql-permit',
     },
   };
+}
+
+async function openPromptScope(
+  f: Awaited<ReturnType<typeof setup>>,
+  sessionId: string,
+  signal: AbortSignal,
+) {
+  const issue = promptIssue(f, sessionId);
   const activity = f.owner.acquirePrincipal(issue, signal, f.context);
   return { activity, issue, scope: await activity.run(signal) };
 }
@@ -707,54 +715,52 @@ it.skipIf(!cli)(
     selected.sessionId = root.value.sessionId;
     async function invoke(id: string, receipts: string[] = []) {
       const sessionId = selected.sessionId;
-      const principal = await openPromptScope(f, sessionId, signal);
-      const proof = f.owner.observeAccountPrompt(
-        {
-          adapterId: f.owner.modelAdapterId!,
-          sessionId,
-          requestId: id,
-          scopeId: principal.issue.scopeId,
+      const issue = promptIssue(f, sessionId);
+      const dispatch = new AbortController();
+      const active = AbortSignal.any([signal, dispatch.signal]);
+      const receipt = await withAccountPromptScope(
+        f.owner,
+        issue,
+        f.context,
+        id,
+        { memory: false, vocational: true },
+        active,
+        async (scope, proof) => {
+          await scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId: id,
+                    content: [
+                      {
+                        type: 'text',
+                        text: 'Use the currently enabled vocational Skill.',
+                      },
+                      ...receipts.map((receiptId) => ({
+                        type: 'file',
+                        receiptId,
+                      })),
+                    ],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            active,
+          );
+          expect(await proof.readInsertedMessageId(active)).toBeTruthy();
+          return { kind: 'accepted', settled: proof.settled };
         },
-        f.owner.revoked,
-        false,
-        true,
       );
-      try {
-        await proof.ready;
-        await principal.scope.invoke(
-          {
-            endpoint: 'session/prompt',
-            scopeId: principal.issue.scopeId,
-            args: NATIVE_REMOTE.methods['session/prompt']
-              .input({ strict: true })
-              .create()
-              .parse({
-                request: {
-                  sessionId,
-                  requestId: id,
-                  content: [
-                    {
-                      type: 'text',
-                      text: 'Use the currently enabled vocational Skill.',
-                    },
-                    ...receipts.map((receiptId) => ({
-                      type: 'file',
-                      receiptId,
-                    })),
-                  ],
-                  mode: 'queue',
-                },
-              }),
-          },
-          signal,
-        );
-        await expect(
-          Promise.race([proof.settled, failure.promise]),
-        ).resolves.toBe('ended');
-      } finally {
-        await proof.close();
-        await principal.activity.close();
-      }
+      dispatch.abort();
+      await expect(
+        Promise.race([receipt.settled, failure.promise]),
+      ).resolves.toBe('ended');
     }
     for (const { requiredToolRefs } of catalog.skills) {
       selected.refs = requiredToolRefs;
