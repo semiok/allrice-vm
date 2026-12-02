@@ -654,11 +654,17 @@ export function createModelGateway(options: {
                 ownedDelivery || binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
                   : undefined;
+              const requireCompleteBody =
+                options.authority.requiresCompleteModelRequest?.(binding) ===
+                true;
+              if (requireCompleteBody && !accountDispatch)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
               transport = createMeteredTransport({
                 ...options,
                 provider,
                 binding,
                 callId,
+                requireCompleteBody,
                 signal,
                 assertCurrent,
                 activate,

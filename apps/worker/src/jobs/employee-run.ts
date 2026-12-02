@@ -10,6 +10,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 
 import {
   withPlatformImageTools,
+  brandMediaModule,
   withoutTaskMemoryTools,
   isMemoryIndexDocuments,
   modelProviderRuntimeSupported,
@@ -47,6 +48,7 @@ import {
   releaseConversationRuntime,
   resolveEmployeeExecution,
   prepareEmployeeContentContext,
+  readBrandMediaConversationHistory,
   prepareRunMemoryContext,
   assertRunMemoryContextCurrent,
   assertEmployeeContentContext,
@@ -384,14 +386,56 @@ export async function executeEmployeeRun({
       throw new HandlerError(error.code, error.message, false);
     throw error;
   }
-  if (contentRuntime?.allowedMessageIds) {
-    const allowed = new Set(contentRuntime.allowedMessageIds);
+  const brandMediaHistory =
+    await readBrandMediaConversationHistory(contentScope);
+  const allowedMessages = contentRuntime?.allowedMessageIds
+    ? new Set(contentRuntime.allowedMessageIds)
+    : undefined;
+  const excludedMessages = new Set(brandMediaHistory.excludedMessageIds);
+  if (allowedMessages || excludedMessages.size) {
     resolved = {
       ...resolved,
       promptSnapshot: {
         ...resolved.promptSnapshot,
         conversation: resolved.promptSnapshot.conversation.filter(
-          (m) => m.id && allowed.has(m.id),
+          (message) =>
+            (!allowedMessages ||
+              (message.id && allowedMessages.has(message.id))) &&
+            !(message.id && excludedMessages.has(message.id)),
+        ),
+      },
+    };
+  }
+  if (brandMediaHistory.excludedReferenceMessageIds.length) {
+    const excluded = new Set(brandMediaHistory.excludedReferenceMessageIds);
+    resolved = {
+      ...resolved,
+      promptSnapshot: {
+        ...resolved.promptSnapshot,
+        sessionReferences: resolved.promptSnapshot.sessionReferences?.flatMap(
+          (reference) => {
+            const messages = reference.messages.filter(
+              ({ id }) => !excluded.has(id),
+            );
+            if (!messages.length) return [];
+            if (messages.length === reference.messages.length)
+              return [reference];
+            const projection = {
+              sessionId: reference.sessionId,
+              label: reference.label,
+              visibility: reference.visibility,
+              capturedAt: reference.capturedAt,
+              originalMessages: reference.originalMessages,
+              truncated: true,
+              messages,
+            };
+            return [
+              {
+                ...projection,
+                checksum: `sha256:${createHash('sha256').update(JSON.stringify(projection)).digest('hex')}`,
+              },
+            ];
+          },
         ),
       },
     };
@@ -411,10 +455,16 @@ export async function executeEmployeeRun({
       throw error;
     }
   };
+  const hasBrandMediaGrant =
+    resolved.executionSnapshot?.schemaVersion === 2 &&
+    !!resolved.executionSnapshot.modules?.some(
+      (module) => module.release.moduleId === brandMediaModule.id,
+    );
   let contentEvidence: Promise<unknown> | undefined;
   const contentGuard = contentRuntime
     ? {
         generationId: contentRuntime.generationId,
+        ...(hasBrandMediaGrant ? { brandMedia: true as const } : {}),
         nativeContextKey: contentRuntime.nativeContextKey,
         scenes: contentRuntime.scenes,
         ...(contentRuntime.snapshot.personalScenes
@@ -532,9 +582,10 @@ export async function executeEmployeeRun({
         },
       }
     : resolved.executionSnapshot?.schemaVersion === 2 &&
-        resolved.executionSnapshot.moduleInvocation
+        (resolved.executionSnapshot.moduleInvocation || hasBrandMediaGrant)
       ? {
           generationId: `module-${execution.context.runId}`,
+          ...(hasBrandMediaGrant ? { brandMedia: true as const } : {}),
           check: () =>
             assertEmployeeContentContext(contentScope, null, workflowLease),
         }
@@ -1401,6 +1452,7 @@ export async function executeEmployeeRun({
             ...ownership,
             generation: runtime.generation,
             turnId: checkpoint.turnId,
+            onlyQuestionAnswer: true,
           })
         : null;
       if (checkpoint && (!command || command.inputKind !== 'ask_user'))
@@ -1561,6 +1613,7 @@ export async function executeEmployeeRun({
         context: execution.context,
         userMessageId,
       }));
+    if (hasBrandMediaGrant) await contentGuard!.check();
     const result: HarnessExecutionResult = await adapter
       .execute({
         nativeFileRead,
@@ -1638,7 +1691,30 @@ export async function executeEmployeeRun({
           : {}),
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
-        contentGuard,
+        contentGuard:
+          hasBrandMediaGrant && contentGuard
+            ? {
+                ...contentGuard,
+                dispatchBrandMedia: (send) =>
+                  assertEmployeeContentContext(
+                    contentScope,
+                    contentRuntime?.generationId ?? null,
+                    workflowLease,
+                    send,
+                  ),
+              }
+            : contentGuard,
+        // A parked, still-authorized answer may resume its original Journal
+        // if that Journal has never mixed incompatible grants or references.
+        nativeHistoryKey:
+          hasBrandMediaGrant &&
+          brandMediaHistory.nativeKey &&
+          brandMediaHistory.legacyHistoryMatches &&
+          questionWait?.resume &&
+          runtime.threadId === questionWait.resume.sessionId &&
+          !runtime.threadId.endsWith(`-${brandMediaHistory.nativeKey}`)
+            ? undefined
+            : brandMediaHistory.nativeKey,
         progress: taskProgress,
         questionWait,
         nativeQuestionWait:

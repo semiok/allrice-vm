@@ -11,6 +11,7 @@ import {
   assertDEntryBusinessRunOrigin,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
+  readAccountBrandMediaGrant,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   withDEntryBusinessAuthority,
@@ -130,7 +131,10 @@ export function createProductionAccountSearchAuthority(
       );
       const gate = createDEntryEmployeeSessionGate(sessions);
       const source = { kind: 'human' as const, context };
-      async function assertCurrent(current: AbortSignal) {
+      async function assertCurrent(
+        current: AbortSignal,
+        write?: (signal: AbortSignal) => Promise<void>,
+      ) {
         const active = AbortSignal.any([current, signal]);
         active.throwIfAborted();
         const now = await owner.currentModel(binding, active);
@@ -164,7 +168,17 @@ export function createProductionAccountSearchAuthority(
             )
               throw deny();
             await assertDEntryBusinessRunOrigin(tx, business, taskId, source);
+            if (
+              proof.brandMediaGrant &&
+              (await readAccountBrandMediaGrant(
+                tx,
+                session,
+                Boolean(write),
+              )) !== proof.brandMediaGrant
+            )
+              throw deny();
             verifying.throwIfAborted();
+            if (write) await write(verifying);
           },
         );
         active.throwIfAborted();
@@ -176,6 +190,7 @@ export function createProductionAccountSearchAuthority(
         assertCurrent,
         closeProof: watch.close,
         renewWhileRunning: true,
+        ...(proof.brandMediaGrant && { withRequestWrite: assertCurrent }),
       };
     } catch (error) {
       await watch.close();

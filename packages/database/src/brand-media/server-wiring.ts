@@ -4,6 +4,7 @@ import {
   BrandMediaGenerateInputSchema,
   BrandMediaInvocationSchema,
   EmployeeExecutionSnapshotSchema,
+  EmployeeManifestSchema,
   brandMediaTools,
   brandMediaIntentReferences,
   allRiceToolManifest,
@@ -17,9 +18,11 @@ import {
   BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
+  BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
   EmployeeModuleScopeSchema,
   brandMediaModule,
+  brandMediaPromptPreamble,
   brandMediaRelease,
   sameDEntryIdentity,
   type BrandMediaArticle,
@@ -29,6 +32,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
+import type { DEntryBusinessScope } from '../d-entry-business-authority.ts';
 import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
@@ -453,7 +457,22 @@ export async function addEmployeeInstanceModule(
       input,
       'module.add',
       async () => requireEmployeeModuleBinding(tx, scope, brandMediaRelease),
-      () => addEmployeeModuleBinding(tx, scope, brandMediaRelease),
+      async () => {
+        // A maintenance deletion must not make an old panel precondition
+        // current again. Prior installs remain in the idempotency ledger.
+        const [history] = await tx<{ revision: number }[]>`
+          select coalesce(max((response->>'revision')::integer), 0) + 1 as revision
+          from allrice_brand_content_requests
+          where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+            and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+            and response#>>'{release,moduleId}'=${brandMediaModule.id}`;
+        return addEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease,
+          history!.revision,
+        );
+      },
     );
     if (access) {
       if (!(await readContentPrincipal(context, tx))?.writable)
@@ -772,15 +791,18 @@ export async function assertFrozenBrandMediaModule(
       module.organizationId !== scope.organizationId ||
       module.workspaceId !== scope.workspaceId ||
       module.ownerId !== scope.ownerId ||
-      module.instanceId !== snapshot.instance?.id
+      module.instanceId !== snapshot.instance?.id ||
+      !sameEmployeeModuleRelease(module.release, brandMediaRelease)
     )
       throw new DataAccessError('authorization_denied');
-    await requireEmployeeModuleBinding(
+    const live = await requireEmployeeModuleBinding(
       tx,
       { ...ownerScope, instanceId: module.instanceId },
       module.release,
       module.revision,
     );
+    if (live.enabledAt !== module.enabledAt)
+      throw new DataAccessError('authorization_denied');
   }
   if (snapshot.moduleInvocation) {
     if (
@@ -932,7 +954,7 @@ export async function generateBrandMedia(
       deliveryMode: 'follow_up',
       attachmentIds: uploadIds,
       text:
-        '品牌自媒体页面请求。请先读取 brand-media 使用说明，再完成本次固定请求。候选只交付，不加入选题；正文只提交固定 articleId/revision；配图仅用 image.generate，prompt 原样使用冻结 description，一次一张，不修改或自动加入文章。\n' +
+        brandMediaPromptPreamble +
         JSON.stringify(intent) +
         (writingSource
           ? '\n服务端固定选题与写作要求：\n' + JSON.stringify(writingSource)
@@ -1066,7 +1088,7 @@ export async function authorizeBrandMediaTool(
 ) {
   const tool = brandMediaTools.find((entry) => entry.canonicalName === name);
   const imageTool =
-    name === 'image.generate'
+    name === 'image.generate' || name === 'image.edit'
       ? allRiceToolManifest.find((entry) => entry.canonicalName === name)
       : undefined;
   const readingSkill = name === 'workspace.skill.read';
@@ -1124,7 +1146,10 @@ export async function authorizeBrandMediaTool(
       checkTarget &&
         (name === 'workspace.brand_media.article.submit' || !!imageTool),
     );
-    if (tool?.risk === 'managed_write' || imageTool) {
+    if (
+      tool?.risk === 'managed_write' ||
+      (imageTool && snapshot.moduleInvocation)
+    ) {
       const invocation = live.snapshot.moduleInvocation;
       if (
         !invocation ||
@@ -1151,33 +1176,38 @@ export async function authorizeBrandMediaTool(
     beforeCommit,
   };
 }
-/** Only a real frozen module invocation activates the additional gate. Ordinary
- * image generation/editing keeps the original native authority and semantics. */
+/** Any Run with the frozen module can pass workbench output to the image tool.
+ * Only explicit module requests have a fixed image intent and artifact policy. */
 export async function authorizeBrandMediaImage(
   call: EmployeeChatCall,
   name: string,
 ) {
   const { context } = call;
-  const [row] = await getDatabase()<{ invocation: unknown }[]>`
-    select execution_snapshot->'moduleInvocation' invocation from allrice_employee_runs
+  const sql = getDatabase();
+  const [row] = await sql<{ invocation: unknown; has_brand_media: boolean }[]>`
+    select execution_snapshot->'moduleInvocation' invocation,
+      execution_snapshot->'modules' @> ${sql.json([{ release: { moduleId: brandMediaModule.id } }])} as has_brand_media
+    from allrice_employee_runs
     where run_id=${context.runId} and organization_id=${context.organizationId}
       and workspace_id=${context.workspaceId!} and owner_id=${context.policySnapshot.subjectId}`;
-  if (!row?.invocation) return undefined;
+  if (!row?.invocation && !row?.has_brand_media) return undefined;
   if (
     !call.userMessageId ||
     !Number.isSafeInteger(call.worker.attempt) ||
     call.worker.attempt < 0
   )
     throw new DataAccessError('authorization_denied');
-  const { intent } = BrandMediaInvocationSchema.parse(row.invocation);
-  const args = call.arguments as { prompt?: unknown; source?: unknown };
-  if (
-    intent.operation !== 'image' ||
-    name !== 'image.generate' ||
-    args.prompt !== intent.description ||
-    args.source !== undefined
-  )
-    throw new DataAccessError('authorization_denied');
+  if (row.invocation) {
+    const { intent } = BrandMediaInvocationSchema.parse(row.invocation);
+    const args = call.arguments as { prompt?: unknown; source?: unknown };
+    if (
+      intent.operation !== 'image' ||
+      name !== 'image.generate' ||
+      args.prompt !== intent.description ||
+      args.source !== undefined
+    )
+      throw new DataAccessError('authorization_denied');
+  }
   return authorizeBrandMediaTool(call, name);
 }
 export async function readBrandMediaTool(
@@ -1190,31 +1220,127 @@ export async function readBrandMediaTool(
   );
   return transaction(getDatabase(), async (tx) => {
     await authority.beforeCommit(tx);
-    const input = BrandMediaReadInputSchema.parse({
-      ...args,
-      workspaceId: authority.scope.workspaceId,
-      instanceId: authority.scope.instanceId,
-    });
-    const result = await readBrandMediaRecords(tx, authority.scope, input);
-    if (result.view === 'article')
-      await assertArticle(
-        tx,
-        authority.context,
-        authority.scope,
-        result.article,
-      );
-    else
-      for (const item of result.items)
-        await assertResult(
-          tx,
-          authority.context,
-          authority.scope,
-          result.view === 'topics'
-            ? { kind: 'topic', topic: item as BrandMediaTopic }
-            : { kind: 'article', article: item as BrandMediaArticle },
-        );
-    return result;
+    return readBrandMediaToolRecords(
+      tx,
+      authority.context,
+      authority.scope,
+      args,
+    );
   });
+}
+
+type AccountBrandMediaEmployee = Pick<
+  DEntryIdentity,
+  'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
+>;
+
+function accountBrandMediaScope(
+  employee: AccountBrandMediaEmployee,
+): BrandMediaScope {
+  return {
+    organizationId: employee.organizationId,
+    workspaceId: employee.workspaceId,
+    ownerId: employee.personId,
+    instanceId: employee.employeeInstanceId,
+  };
+}
+
+/** The account Host supplies the already authenticated A1 employee. This
+ * receipt also changes on reinstall, even when the release stays identical. */
+export async function readAccountBrandMediaGrant(
+  tx: Tx,
+  employee: AccountBrandMediaEmployee,
+  lock = false,
+) {
+  const scope = accountBrandMediaScope(employee);
+  const [row] = await tx<{ manifest: unknown }[]>`
+    select v.manifest
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    join allrice_employee_versions v on v.id=a.employee_version_id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+    where i.id=${scope.instanceId} and i.organization_id=${scope.organizationId}
+      and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.ownerId}
+      and i.archived_at is null
+    ${lock ? tx`for share of i,a nowait` : tx``}`;
+  const manifest = EmployeeManifestSchema.safeParse(row?.manifest).data;
+  // Storage reads are an ordinary manifest capability, independent of the
+  // tool and Skill grants assembled from an installed module.
+  if (
+    !manifest?.capabilities.includes('storage:read') ||
+    (manifest.schemaVersion === 2 &&
+      manifest.securityPolicy.deniedCapabilities.includes('storage:read'))
+  )
+    return null;
+  try {
+    const binding = await requireEmployeeModuleBinding(
+      tx,
+      scope,
+      brandMediaRelease,
+      undefined,
+      lock,
+    );
+    return brandContentDigest({
+      employee: scope,
+      release: binding.release,
+      enabledAt: binding.enabledAt,
+      revision: binding.revision,
+    });
+  } catch (error) {
+    if (error instanceof EmployeeModuleError) return null;
+    throw error;
+  }
+}
+
+async function readBrandMediaToolRecords(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  args: unknown,
+) {
+  const input = BrandMediaReadInputSchema.parse({
+    ...BrandMediaToolReadSchema.parse(args),
+    workspaceId: scope.workspaceId,
+    instanceId: scope.instanceId,
+  });
+  const result = await readBrandMediaRecords(tx, scope, input);
+  if (result.view === 'article')
+    await assertArticle(tx, context, scope, result.article);
+  else
+    for (const item of result.items)
+      await assertResult(
+        tx,
+        context,
+        scope,
+        result.view === 'topics'
+          ? { kind: 'topic', topic: item as BrandMediaTopic }
+          : { kind: 'article', article: item as BrandMediaArticle },
+      );
+  return result;
+}
+
+/** Read only after A5 has proved the native execution's current principal. */
+export async function readAccountBrandMediaTool(
+  tx: Tx,
+  business: DEntryBusinessScope,
+  requestId: string,
+  grant: string,
+  args: unknown,
+) {
+  const employee = business.origin.session;
+  const scope = accountBrandMediaScope(employee);
+  const context: BrandContentIdentity = {
+    ...business.principal,
+    requestId,
+    actor: { type: 'user', id: scope.ownerId },
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  if ((await readAccountBrandMediaGrant(tx, employee, true)) !== grant)
+    throw new DataAccessError('authorization_denied');
+  return readBrandMediaToolRecords(tx, context, scope, args);
 }
 /** A one-way audit of the existing immutable delivery, committed with it. */
 export async function recordBrandMediaDelivery(

@@ -14,6 +14,7 @@ const database = vi.hoisted(() => ({
   business: vi.fn(),
   writer: vi.fn(),
   run: vi.fn(),
+  brandGrant: vi.fn(),
 }));
 vi.mock('@allrice/database', () => ({
   createDEntryAccountHostStore: () => ({}),
@@ -23,6 +24,7 @@ vi.mock('@allrice/database', () => ({
   assertDEntryAccountHostWriter: database.writer,
   assertDEntryBusinessRunOrigin: database.run,
   withDEntryBusinessAuthority: database.business,
+  readAccountBrandMediaGrant: database.brandGrant,
 }));
 
 beforeEach(() => vi.resetAllMocks());
@@ -76,6 +78,7 @@ function fixture() {
     claims: [claim],
     turn: 2,
     cursor: 12,
+    brandMediaGrant: undefined as string | undefined,
   };
   const task = {
     id: randomUUID(),
@@ -174,6 +177,29 @@ it('rejects a stale VM, wrong adapter or missing A1 session before spending a to
     f.resolve(f.key, f.request, f.caller.signal),
   ).rejects.toMatchObject({ code: 'DENIED' });
   expect(f.guest.observeNativeSearchCallFor).not.toHaveBeenCalled();
+});
+
+it('requires the exact BrandMedia grant inside the actual search write guard', async () => {
+  const f = fixture();
+  const grant = 'sha256:' + 'a'.repeat(64);
+  f.proof.brandMediaGrant = grant;
+  database.brandGrant.mockResolvedValue(grant);
+  const authority = await f.resolve(f.key, f.request, f.caller.signal);
+  await authority.assertCurrent(f.caller.signal);
+  const write = vi.fn(async () => {});
+  database.brandGrant.mockResolvedValueOnce('sha256:' + 'b'.repeat(64));
+  await expect(
+    authority.withRequestWrite!(f.caller.signal, write),
+  ).rejects.toMatchObject({ code: 'DENIED' });
+  expect(write).not.toHaveBeenCalled();
+  await authority.withRequestWrite!(f.caller.signal, write);
+  expect(database.brandGrant.mock.calls.map(([, , lock]) => lock)).toEqual([
+    false,
+    true,
+    true,
+  ]);
+  expect(write).toHaveBeenCalledOnce();
+  await authority.closeProof();
 });
 
 it('closes a consumed receipt if its accepted task or employee does not match', async () => {

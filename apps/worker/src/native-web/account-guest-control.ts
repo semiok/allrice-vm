@@ -31,6 +31,11 @@ import {
   openAccountAntCollabPreferences,
 } from './account-ant-collab.js';
 import type { AntCollabPreference } from './account-ant-collab.js';
+import {
+  createAccountBrandMedia,
+  type AccountBrandMediaDescriptor,
+} from './account-brand-media.js';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
@@ -111,6 +116,7 @@ type Configuration = {
   >;
   webSearchEnabled?: true;
   goalEnabled?: true;
+  brandMedia?: AccountBrandMediaDescriptor;
 };
 
 type AccountModel = {
@@ -268,6 +274,8 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'record-goal-mutation'
       | 'admit-ant-collab'
       | 'read-ant-collab-grant'
+      | 'read-brand-media-grant'
+      | 'brand-media'
       | WriteCommand,
     args: object,
     signal: AbortSignal,
@@ -515,6 +523,15 @@ export async function apply(ctx: Context, config: Configuration) {
         cursor: number;
       } | null)
     | undefined;
+  let readBrandMediaOrigin:
+    | {
+        (id: string, phase: 'assembly'): AbortSignal | null;
+        (
+          id: string,
+          phase: 'dispatch',
+        ): ReturnType<NonNullable<typeof readAntOrigin>>;
+      }
+    | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
@@ -694,9 +711,79 @@ export async function apply(ctx: Context, config: Configuration) {
     await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
+  function brandMediaRequest(id: string) {
+    const source = readBrandMediaOrigin?.(id, 'dispatch');
+    if (!source || source.rootSessionId !== id) return null;
+    return source;
+  }
+  const brandMedia =
+    config.brandMedia &&
+    createAccountBrandMedia(
+      ctx,
+      {
+        input(agent) {
+          return brandMediaRequest(agent.id)?.messageId;
+        },
+        async grant(agent, signal, phase) {
+          const claimed =
+            phase === 'assembly'
+              ? readBrandMediaOrigin?.(agent.id, 'assembly')
+              : brandMediaRequest(agent.id)?.signal;
+          if (!claimed) return null;
+          const active = AbortSignal.any([signal, claimed]);
+          const response = await reverse(
+            'read-brand-media-grant',
+            { id: agent.id },
+            active,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            return null;
+          }
+          const receipt = z
+            .strictObject({
+              grant: z
+                .string()
+                .regex(/^sha256:[a-f0-9]{64}$/u)
+                .nullable(),
+            })
+            .parse(await response.json());
+          active.throwIfAborted();
+          return receipt.grant;
+        },
+        async read(agent, grant, input, signal) {
+          const source = brandMediaRequest(agent.id);
+          if (!source) throw Error('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
+          const active = AbortSignal.any([signal, source.signal]);
+          const response = await reverse(
+            'brand-media',
+            {
+              id: agent.id,
+              requestId: source.requestId,
+              messageId: source.messageId,
+              cursor: source.cursor,
+              read: { grant, input },
+            },
+            active,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            throw Error('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
+          }
+          const value = z
+            .strictObject({ result: z.unknown() })
+            .parse(await response.json());
+          active.throwIfAborted();
+          return value.result;
+        },
+      },
+      closing.signal,
+      config.brandMedia,
+    );
   const { admitMemoryTools, prepareTeamModelRequest, hasManagedWebSearch } =
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
+      brandMedia,
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
       modules: await loadAccountEmployeeToolModules(
@@ -1370,6 +1457,11 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
     prepareTeamModelRequest,
+    ...(brandMedia && {
+      prepareBrandMediaModelRequest: (request: GenerateOptions) =>
+        brandMedia.prepare(request, joinContextSections),
+      brandMediaSearchGrant: brandMedia.searchGrant,
+    }),
     isAntRelay: ant.isRelay,
     teamMountSignal: ant.mountSignal,
     setAntProof(
@@ -1377,17 +1469,20 @@ export async function apply(ctx: Context, config: Configuration) {
       busy: NonNullable<typeof readAntBusy>,
       children: NonNullable<typeof readAntChildren>,
       drain: NonNullable<typeof drainAntChildren>,
+      brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
       readAntChildren = children;
       drainAntChildren = drain;
+      readBrandMediaOrigin = brandMediaOrigin;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
           readAntChildren = undefined;
           drainAntChildren = undefined;
+          readBrandMediaOrigin = undefined;
         }
       };
     },

@@ -179,6 +179,7 @@ export async function setupNativeWebFixture(
   isolated?: {
     accountHost?: true;
     accountGoalEnabled?: boolean;
+    accountBrandMedia?: 'synthetic';
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
@@ -352,6 +353,7 @@ export async function setupNativeWebFixture(
           for (const name of [
             'package.json',
             'account-guest-control.js',
+            'account-brand-media.js',
             'account-attachment-store.js',
             'account-terminal-provider.js',
             'attachment-diagnostics.js',
@@ -371,7 +373,11 @@ export async function setupNativeWebFixture(
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
-          if (isolated.nativeMemoryEnabled || managedModel?.webSearchEnabled) {
+          if (
+            isolated.nativeMemoryEnabled ||
+            isolated.accountBrandMedia ||
+            managedModel?.webSearchEnabled
+          ) {
             // This fixture does not provision employee presets on macOS.
             // Use the production tool roster for its stock stand-in preset.
             const standard = composed.find(
@@ -471,7 +477,9 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
-         ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : [])];
+         ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
+         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia)} ? ['systemPrompt'] : []),
+         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : [])];
        export async function apply(ctx, config) {
          const goalEnabled = config.goalEnabled === true;
          if (goalEnabled !== ${isolated.accountGoalEnabled === true})
@@ -481,15 +489,37 @@ export async function setupNativeWebFixture(
            await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
          }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
-         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled) {
+         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(isolated.accountBrandMedia)}) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
+           let brandMedia, brandOrigin, joinContextSections;
+           if (${Boolean(isolated.accountBrandMedia)}) {
+             ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
+             const { createAccountBrandMedia } = await import(${JSON.stringify(new URL('../../dist/native-web/account-brand-media.js', import.meta.url).href)});
+             const ask = async (action, body, signal) => {
+               const response = await fetch(config.reverseOrigin + '/fixture/brand-media-' + action, {
+                 method: 'POST', body: JSON.stringify(body), signal,
+               });
+               if (!response.ok) throw Error('Synthetic BrandMedia authority failed');
+               return response.json();
+             };
+             brandMedia = createAccountBrandMedia(ctx, {
+               input: agent => brandOrigin?.(agent.id, 'dispatch')?.messageId,
+               async grant(agent, signal, phase) {
+                 return brandOrigin?.(agent.id, phase) ? ask('grant', { id: agent.id }, signal) : null;
+               },
+               async read(agent, grant, input, signal) {
+                 return ask('read', { id: agent.id, grant, input }, signal);
+               },
+             }, lifetime.signal, config.brandMedia);
+           }
            const { admitMemoryTools } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
+             brandMedia, joinContextSections,
              webSearchEnabled: config.webSearchEnabled,
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
@@ -501,7 +531,17 @@ export async function setupNativeWebFixture(
              if (typeof ctx.systemPrompt.section !== 'function' || ctx.tools.get('create_goal'))
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
-           ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+           ctx.provide('allriceAccountGuestReady', {
+             admitMemoryTools,
+             ...(brandMedia && {
+               setAntProof(_read, _busy, _children, _drain, readBrandMedia) {
+                 brandOrigin = readBrandMedia;
+                 return () => { brandOrigin = undefined; };
+               },
+               prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
+               brandMediaSearchGrant: brandMedia.searchGrant,
+             }),
+           });
            return;
          }
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {

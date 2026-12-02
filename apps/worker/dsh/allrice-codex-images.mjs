@@ -17,7 +17,7 @@ const workModels = new Set([
   'gpt-5.3-codex-spark',
 ]);
 
-/** One image request, no retries or fallback. OAuth stays inside native DSH. */
+/** Resolve OAuth through native DSH and send one request without retries. */
 export async function generateCodexImage(models, params, request = fetch) {
   if (
     !workModels.has(params?.workModel) ||
@@ -87,8 +87,12 @@ export async function generateCodexImage(models, params, request = fetch) {
       }),
       signal: AbortSignal.timeout(300_000),
     });
-  } catch {
-    throw Error('IMAGE_RESULT_UNKNOWN');
+  } catch (error) {
+    throw Error(
+      error?.message === 'BRAND_MEDIA_SEND_DENIED'
+        ? 'IMAGE_SEND_AUTHORITY_DENIED'
+        : 'IMAGE_RESULT_UNKNOWN',
+    );
   }
   if (!response.ok) {
     await response.body?.cancel();

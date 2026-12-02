@@ -16,6 +16,7 @@ export function observeManagedSearchCalls(
   adapterId,
   lifetime,
   readOrigin,
+  readBrandMediaGrant,
 ) {
   const pending = new Map();
   scope.on(
@@ -25,6 +26,10 @@ export function observeManagedSearchCalls(
       if (exec.name !== 'web_search' || !sessionId) return next();
       const origin = readOrigin(sessionId);
       if (!origin) return next();
+      const brandMediaGrant = readBrandMediaGrant?.(
+        exec.agent,
+        origin.proof.claims[0]?.messageId,
+      );
       const stop = new globalThis.AbortController();
       const active = globalThis.AbortSignal.any([
         lifetime,
@@ -58,7 +63,12 @@ export function observeManagedSearchCalls(
                 sessionId,
                 signal: current,
                 expires: performance.now() + 10_000,
-                proof: { ...origin.proof, callId: exec.callId, sessionId },
+                proof: {
+                  ...origin.proof,
+                  callId: exec.callId,
+                  sessionId,
+                  ...(brandMediaGrant && { brandMediaGrant }),
+                },
               });
               return {
                 id,

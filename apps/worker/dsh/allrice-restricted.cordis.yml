@@ -28,6 +28,8 @@
   config:
     providers:
       openai-codex:
+        # BrandMedia checks each POST, including retries, at the scoped fetch seam.
+        transport: !!js "process.env.ALLRICE_BRAND_MEDIA_AUTHORITY === '1' ? 'sse' : undefined"
         reasoning: !!js process.env.DSH_CODEX_REASONING_EFFORT ?? 'high'
         retryPolicy:
           mode: normal
