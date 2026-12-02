@@ -3,14 +3,17 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
+import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
@@ -175,6 +178,7 @@ async function fixture(t: {
   }
   return {
     owner,
+    original,
     scope,
     directory,
     revoke,
@@ -339,6 +343,34 @@ it.for([
   },
 );
 
+it('renews an exact retired document during a transient RPC receipt read', async (t) => {
+  const f = await fixture(t);
+  const reading = deferred();
+  f.rpc.mockImplementationOnce(async () => {
+    f.assertCurrent.mockImplementationOnce(async () => {
+      reading.resolve();
+      throw new AccountAuthorityLeaseBusy();
+    });
+    return Response.json({ native: true });
+  });
+  const running = f.post('rpc', {
+    endpoint: 'settings/describe',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/describe',
+      rpcId: 'test',
+      payload: { args: {} },
+    }),
+  });
+  await reading.promise;
+  await nextTurn();
+  f.revoke.abort(new PersonVmError('PROVIDER_FAILED'));
+  const response = await running;
+  expect(response.status).toBe(409);
+  expect(response.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(f.rpc).toHaveBeenCalledOnce();
+});
+
 it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {
   const f = await fixture(t);
   const first = f.connect();
@@ -389,9 +421,118 @@ it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
     f.revoke.abort(new PersonVmError(code));
     expect((await closed)[0]).toBe(1012);
     expect(frames).not.toHaveBeenCalled();
-    expect(
-      (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
-    ).toBe(503);
+    const refresh = await f.post('status', {
+      workspaceId: f.scope.workspaceId,
+    });
+    expect(refresh.status).toBe(409);
+    expect(refresh.headers.get('x-allrice-account-renew')).toBe('1');
+  },
+);
+
+it('only renews recently lost documents for the original authenticated login', async (t) => {
+  const f = await fixture(t);
+  f.owner.lookup = () => undefined;
+  f.owner.expired = (id) =>
+    id === f.scope.accountId
+      ? {
+          scope: f.scope,
+          loginSessionId: f.original.sessionId,
+          personId: f.original.actor.id,
+        }
+      : undefined;
+  const request = { workspaceId: f.scope.workspaceId };
+  const status = await f.post('status', request);
+  expect(status.status).toBe(409);
+  expect(await status.json()).toEqual({ state: 'renew' });
+  const settings = await f.post('rpc', {
+    endpoint: 'settings/describe',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/describe',
+      rpcId: 'test',
+      payload: { args: {} },
+    }),
+  });
+  expect(settings.status).toBe(409);
+  expect(settings.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(
+    (
+      await f.post('rpc', {
+        workspaceId: randomUUID(),
+        endpoint: 'settings/describe',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/describe',
+          rpcId: 'test',
+          payload: { args: {} },
+        }),
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (await f.post('rpc', { endpoint: 'settings/describe', envelope: '{' }))
+      .status,
+  ).toBe(400);
+  expect(f.rpc).not.toHaveBeenCalled();
+  expect(
+    (await f.post('status', request, 'Bearer another-web-session')).status,
+  ).toBe(404);
+  expect(
+    (await f.post('status', { ...request, accountId: randomUUID() })).status,
+  ).toBe(404);
+  expect((await f.post('status', { workspaceId: randomUUID() })).status).toBe(
+    404,
+  );
+  f.freeze();
+  expect((await f.post('status', request)).status).toBe(404);
+});
+
+it.for([
+  { frozen: false, failure: 'none', status: 409 },
+  { frozen: true, failure: 'none', status: 404 },
+  { frozen: false, failure: 'thrown', status: 503 },
+  { frozen: false, failure: 'retained-reply', status: 409 },
+  { frozen: true, failure: 'retained-reply', status: 404 },
+])(
+  'rechecks cutover and the exact $failure failure on an in-flight settings write (HTTP $status)',
+  async ({ frozen, failure, status }, t) => {
+    const f = await fixture(t);
+    const admitted = deferred();
+    f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+      admitted.resolve();
+      await once(signal, 'abort');
+      if (failure === 'thrown') throw new PersonVmError('CLEANUP_INCOMPLETE');
+      if (failure === 'retained-reply') {
+        const reply = Response.json({ ok: false });
+        accountRpcFailures.set(reply, new PersonVmError('CLEANUP_INCOMPLETE'));
+        return reply;
+      }
+      signal.throwIfAborted();
+      return Response.json({ ok: true });
+    });
+    const writing = f.post('rpc', {
+      endpoint: 'settings/mutate',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        method: 'settings/mutate',
+        rpcId: 'test',
+        payload: {
+          args: {
+            ns: 'ui-theme',
+            ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+          },
+        },
+      }),
+    });
+    await admitted.promise;
+    if (frozen) f.freeze();
+    f.revoke.abort(new PersonVmError('PROVIDER_FAILED'));
+    const response = await writing;
+    expect(response.status).toBe(status);
+    expect(response.headers.get('x-allrice-account-renew')).toBe(
+      status === 409 ? '1' : null,
+    );
+    expect(f.rpc).toHaveBeenCalledOnce();
   },
 );
 
@@ -401,6 +542,8 @@ it('reads terminal uplink in order without a login activity write per key', asyn
   const inputs: unknown[] = [];
   f.setMux(async (bridge) => {
     for await (const frame of bridge.incoming) {
+      if (frame.type !== 'cancel')
+        await bridge.current(bridge.signal, { observe: true });
       inputs.push(frame);
       if (inputs.length === 3) received.resolve();
     }
@@ -469,6 +612,43 @@ it('writes observed follow frames on the real socket with no new login reads', a
   peer.close();
   await closed;
   expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('lets one cancelled stream drop its end frame while another sends on the same socket', async (t) => {
+  const f = await fixture(t);
+  const joined = deferred();
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    joined.resolve();
+    for await (const frame of bridge.incoming) expect(frame).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await joined.promise;
+  const reading = deferred();
+  f.assertCurrent.mockImplementationOnce(async () => {
+    reading.resolve();
+    throw new AccountAuthorityLeaseBusy();
+  });
+  const received = vi.fn();
+  peer.on('message', received);
+  const cancelled = new AbortController();
+  const ending = socket.send(
+    JSON.stringify({ type: 'end', streamId: 'cancelled' }),
+    undefined,
+    cancelled.signal,
+  );
+  const dropped = expect(ending).rejects.toHaveProperty('name', 'AbortError');
+  await reading.promise;
+  cancelled.abort();
+  await dropped;
+  const neighbor = JSON.stringify({ type: 'end', streamId: 'neighbor' });
+  const next = once(peer, 'message');
+  await socket.send(neighbor);
+  expect(String((await next)[0])).toBe(neighbor);
+  expect(received).toHaveBeenCalledOnce();
+  expect(peer.readyState).toBe(WebSocket.OPEN);
 });
 
 it('keeps the socket authority read in its admitted context when an old VM operation notifies it', async (t) => {

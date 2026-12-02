@@ -100,6 +100,11 @@ export function createAccountWorkbenchBrowser(
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
     if (reply.status === 410) cancel('denied');
+    if (
+      reply.status === 409 &&
+      reply.headers.get('x-allrice-account-renew') === '1'
+    )
+      cancel('renew');
     active.throwIfAborted();
     return reply;
   }
@@ -161,7 +166,11 @@ export function createAccountWorkbenchBrowser(
       const reply = await request('status', { workspaceId }, check.signal);
       check.signal.throwIfAborted();
       if (reply.status === 403) return cancel('denied');
-      if (reply.status === 404) return cancel('renew');
+      if (reply.status === 404) {
+        // This Worker may have restarted and forgotten the document entirely.
+        // Keep the old UI fenced and let the full navigation check authority.
+        return cancel('renew');
+      }
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
@@ -486,6 +495,7 @@ export function createAccountWorkbenchBrowser(
             (event) => {
               if (event.code === 4401) cancel('sign-in');
               else if (event.code === 4403) cancel('denied');
+              else if (event.code === 1012) cancel('renew');
               else if (socket === connecting) void revalidate();
               resolve();
             },

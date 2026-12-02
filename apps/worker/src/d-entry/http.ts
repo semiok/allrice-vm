@@ -135,6 +135,7 @@ export function dEntryHttpProblem(error: unknown) {
   if (
     [
       'authorization_denied',
+      'AUTHORIZATION_DENIED',
       'not_found',
       'tenant_context_invalid',
       'execution_generation_mismatch',

@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import { PersonVmAccountAttestationFailed, PersonVmError } from './contract.ts';
 import {
   assertReadonlyArtifactInspection,
   COMMAND_MEMORY_CONTROL_FILES,
@@ -237,6 +238,25 @@ it('runtime hashes only sealed manifest; trusted published payload and original 
     verifyReadonlyDshDirectory(f.c, image, signal()),
   ).resolves.toEqual({ descriptorSha256: f.c.sealedManifestSha256 });
 });
+it('separates a verified manifest mismatch from a failed read', async () => {
+  const { c } = await fixture();
+  await expect(
+    verifyReadonlyDshDirectory(
+      { ...c, sealedManifestSha256: sha('different manifest') },
+      image,
+      signal(),
+    ),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+  await chmod(dirname(c.descriptorPath), 0o700);
+  await rm(c.descriptorPath);
+  await expect(
+    verifyReadonlyDshDirectory(c, image, signal()),
+  ).rejects.toSatisfy(
+    (error: unknown) =>
+      error instanceof PersonVmError &&
+      !(error instanceof PersonVmAccountAttestationFailed),
+  );
+});
 it('accepts only the sealed, exclusively occupied read-only sandbox directory and pinned executable', async () => {
   const f = await fixture();
   const hostBin = join(f.c.hostDirectory, 'sandbox-bin');
@@ -434,6 +454,17 @@ it('per-VM0600 derived receipt is create-only, exact, and does not confuse epoch
   expect(JSON.parse(await readFile(path, 'utf8')).personId).toBe(
     binding.personId,
   );
+  await writeFile(path, '{');
+  await expect(
+    readonlyArtifactReference(
+      home,
+      binding,
+      f.c,
+      false,
+      signal(),
+      descriptorSha256,
+    ),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
 });
 it('real public inspect desired/active readonly fields are all required; no legacy/extra/pending fallback', async () => {
   const { c } = await fixture();
@@ -577,11 +608,19 @@ it('validates the exact disk receipt, OCI base and bytes, and detects changes af
       image,
       signal(),
     ),
-  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
   await chmod(disk.diskPath, 0o600);
   await writeFile(disk.diskPath, content.replace('test', 'fake'));
   await chmod(disk.diskPath, 0o444);
-  await expect(check()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  await expect(check()).rejects.toBeInstanceOf(
+    PersonVmAccountAttestationFailed,
+  );
+  await rm(disk.diskPath);
+  await expect(check()).rejects.toSatisfy(
+    (error: unknown) =>
+      error instanceof PersonVmError &&
+      !(error instanceof PersonVmAccountAttestationFailed),
+  );
 });
 
 it('pins the existing VM mode and command-memory mount across provisioning changes', async () => {

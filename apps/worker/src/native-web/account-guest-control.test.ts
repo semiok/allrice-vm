@@ -15,6 +15,7 @@ it.each([
   'account-attachment-a2-terminal-team-v2',
   'account-attachment-a2-terminal-team-v3',
   'account-attachment-a2-terminal-team-follow-v4',
+  'account-attachment-a2-terminal-team-follow-v5',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -26,7 +27,7 @@ it.each([
     const stop = vi.fn(() => stopped);
     await expect(
       requireAccountGuestProviders(
-        { providers: 'account-attachment-a2-terminal-team-follow-v5' },
+        { providers: 'account-attachment-a2-terminal-team-follow-v6' },
         stop,
         active.signal,
       ),

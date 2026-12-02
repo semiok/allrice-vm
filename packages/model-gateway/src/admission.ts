@@ -28,6 +28,7 @@ export async function runGatewayAdmission<T>(
   );
   let work: Promise<Outcome<T>> | undefined;
   let activation: Promise<Outcome<T>> | undefined;
+  let workSignal: AbortSignal | undefined;
   let outcome: Outcome<T> | undefined;
   const callbackFailures: unknown[] = [];
   let failed = false;
@@ -47,12 +48,12 @@ export async function runGatewayAdmission<T>(
       permit,
       (queuedSignal) => {
         const activeCancellation = new AbortController();
-        const workSignal = AbortSignal.any([
+        const active = (workSignal = AbortSignal.any([
           signal,
           permit.signal,
           queuedSignal,
           activeCancellation.signal,
-        ]);
+        ]));
         let entered: Promise<void>;
         const activate = () => {
           if (!activation) {
@@ -76,7 +77,7 @@ export async function runGatewayAdmission<T>(
                   activeSignal.removeEventListener('abort', cancel);
                 }
               },
-              workSignal,
+              active,
             );
             // Reject a blocked dispatch if the host refuses activation. This
             // handler also owns a rejection while the real work is unwinding.
@@ -86,7 +87,7 @@ export async function runGatewayAdmission<T>(
         };
         // Defer invocation one microtask so activate always sees this exact
         // real Promise. No synthetic never-settling work or completion signal.
-        work = Promise.resolve().then(() => operation(workSignal, activate));
+        work = Promise.resolve().then(() => operation(active, activate));
         return work;
       },
       signal,
@@ -107,6 +108,10 @@ export async function runGatewayAdmission<T>(
     else callbackFailures.push(workResult.reason);
     if (activeResult.status === 'rejected')
       callbackFailures.push(activeResult.reason);
+    // finish() aborts the signal itself. Record any earlier withdrawal after
+    // both callbacks joined, before releasing the real permit.
+    if (outcome?.ok && workSignal?.aborted)
+      outcome = { ok: false, error: workSignal.reason };
     // c041d94c finish still cancels/joins its own resources after an entered
     // callback rejects. Its sticky unsafe proof retains the durable permit.
     try {

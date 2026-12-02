@@ -23,6 +23,7 @@ import {
   claimUnderMemoryGate,
   createMemoryGate,
   memoryGateSettings,
+  waitForVmStartupMemory,
 } from './memory-gate.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
@@ -470,6 +471,8 @@ const personVmHost = startCurrentDEntryPersonVmHost(
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
+          waitForStartupMemory: (signal, alreadyReady) =>
+            waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },
       }),
     });

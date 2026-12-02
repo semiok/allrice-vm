@@ -46,6 +46,7 @@ import { createProductionPersonVmAuthority } from './production-authority.js';
 import { createProductionEgressAuthority } from './production-egress-authority.js';
 import {
   PersonVmError,
+  PersonVmHostCapacityUnavailable,
   PersonVmService,
   PostgresPersonVmStore,
   PERSON_VM_WAKE_RESUME_AUDIT,
@@ -1059,7 +1060,11 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       where plan_id=${x.planId}`;
     expect(prior!.retry_at).toBeInstanceOf(Date);
     expect(prior!.attempts).toBe(1);
-    await expect(x.user()).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+    const refusal = x.user();
+    await expect(refusal).rejects.toBeInstanceOf(
+      PersonVmHostCapacityUnavailable,
+    );
+    await expect(refusal).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
     expect(await x.vmStore.read(x.f.binding.personId)).toMatchObject({
       phase: 'stopped',
       leaseEpoch: x.f.binding.leaseEpoch,

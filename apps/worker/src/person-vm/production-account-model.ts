@@ -173,10 +173,17 @@ export function createProductionAccountModel(
       tx?: BusinessTransaction,
     ) {
       guest.revoked.throwIfAborted();
-      const now = await owner.currentModel(binding, signal);
-      if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
-        return denied();
-      if (tx) await assertDEntryAccountHostWriter(tx, key, true);
+      if (tx) {
+        // The captured Guest is fenced on replacement. A locked proof must
+        // use its own connection or concurrent calls can exhaust the pool
+        // with transactions waiting for a second connection to resolve it.
+        await assertDEntryAccountHostWriter(tx, key, true);
+      } else {
+        const now = await owner.currentModel(binding, signal);
+        if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
+          return denied();
+      }
+      guest.revoked.throwIfAborted();
       signal.throwIfAborted();
     }
 
