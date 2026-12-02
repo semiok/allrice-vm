@@ -706,9 +706,9 @@ export function installAccountGoalGuest(
       const registry = toolScope.ctx.get('tools');
       if (!registry) throw denied();
       for (const tool of [read, update]) {
-        if (ctx.tools.get(tool.name, agent)) throw denied();
+        if (registry.get(tool.name, agent)) throw denied();
         registry.register(tool);
-        const installed = ctx.tools.get(tool.name, agent);
+        const installed = registry.get(tool.name, agent);
         if (!installed) throw denied();
         install.set(tool.name, installed);
       }
