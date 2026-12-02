@@ -1,6 +1,5 @@
 import {
   changeTeamTaskPlugin,
-  lockTeamTaskSession,
   readTeamTaskPluginGrant,
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
@@ -2599,10 +2598,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(write).toHaveBeenCalledOnce();
           if (teamGrantEpoch) {
             const firstWire = vi.fn(async () => {
-              const acquired = await isolated.db.begin((tx) =>
-                lockTeamTaskSession(tx, f.a, f.a.nativeSessionId, true),
-              );
-              expect(acquired).toBe(false);
+              const key = JSON.stringify([
+                'team-task-session',
+                f.a.organizationId,
+                f.a.personId,
+                f.a.nativeSessionId,
+              ]);
+              const [probe] = await isolated.db<{ acquired: boolean }[]>`
+                select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`;
+              expect(probe?.acquired).toBe(false);
             });
             await execution.authority.withScheduledDispatch!(
               modelCall,
