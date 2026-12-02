@@ -162,12 +162,16 @@ it('keeps account search on the platform Codex slot when the default conversatio
     .spyOn(CodexRuntime, 'createProductionCodexRuntime')
     .mockImplementation(async (...args) => {
       const route = await real(...args);
+      const model = route.route.model;
+      if (model !== 'gpt-6.1-sol' && model !== 'gpt-6.2-sol')
+        throw Error(
+          'Unexpected platform or scoped model in the search fixture',
+        );
       return {
         ...route,
         readSearchSlot: async (signal) => ({
           slot: 1,
-          model:
-            route.route.model === 'gpt-6.1-sol' ? 'gpt-6.1-sol' : 'gpt-6.2-sol',
+          model,
           revoked: signal,
           assertCurrent: async () => {},
         }),
