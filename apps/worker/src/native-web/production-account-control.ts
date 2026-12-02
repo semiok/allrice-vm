@@ -131,9 +131,9 @@ import {
 
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
+const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
 
 type BrandMediaReadStage =
-  | 'request-schema'
   | 'guest-generation'
   | 'resolve-authority'
   | 'root-origin'
@@ -146,7 +146,7 @@ type BrandMediaReadStage =
 
 function logBrandMediaReadFailure(stage: BrandMediaReadStage, error?: unknown) {
   const code = error instanceof Error && 'code' in error ? error.code : null;
-  console.warn('[person-vm] account BrandMedia read rejected', {
+  console.warn(brandMediaReadRejected, {
     stage,
     ...(error !== undefined && {
       code:
@@ -160,6 +160,36 @@ function logBrandMediaReadFailure(stage: BrandMediaReadStage, error?: unknown) {
           ? code
           : 'unavailable',
     }),
+  });
+}
+
+const brandMediaReadSchemaPaths = new Set([
+  'command',
+  'generation',
+  'args',
+  'args.id',
+  'args.requestId',
+  'args.messageId',
+  'args.cursor',
+  'args.read',
+  'args.read.grant',
+  'args.read.input',
+  'args.read.input.view',
+  'args.read.input.articleId',
+  'args.read.input.month',
+  'args.read.input.timezone',
+  'args.read.input.cursor',
+  'args.read.input.cursor.createdAt',
+  'args.read.input.cursor.id',
+]);
+
+function logBrandMediaReadSchemaFailure(error: z.ZodError) {
+  const issue = error.issues[0];
+  const path = issue?.path.map(String).join('.') ?? '';
+  console.warn(brandMediaReadRejected, {
+    stage: 'request-schema',
+    zodPath: brandMediaReadSchemaPaths.has(path) ? path : '$',
+    issueCode: issue?.code ?? 'unknown',
   });
 }
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
@@ -298,6 +328,22 @@ export const AccountGuestReadSessionRequestSchema = z.strictObject({
     vocational: z.literal(true).optional(),
   }),
 });
+const brandMediaOptionalToolFields = new Set([
+  'articleId',
+  'month',
+  'timezone',
+  'cursor',
+]);
+// Responses can encode an omitted tool option as null. Normalize only those
+// exact options on the native wire before the existing strict read validation.
+const nativeBrandMediaReadInput = z.preprocess((value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      ([key, data]) => data !== null || !brandMediaOptionalToolFields.has(key),
+    ),
+  );
+}, BrandMediaToolReadSchema);
 const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('authorize-goal'),
@@ -346,7 +392,7 @@ const reverseRequest = z.discriminatedUnion('command', [
       cursor: z.int().nonnegative(),
       read: z.strictObject({
         grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-        input: BrandMediaToolReadSchema,
+        input: nativeBrandMediaReadInput,
       }),
     }),
   }),
@@ -1875,7 +1921,7 @@ export function createProductionStageAAccountControl(input: {
           'command' in raw &&
           raw.command === 'brand-media'
         )
-          logBrandMediaReadFailure('request-schema');
+          logBrandMediaReadSchemaFailure(parsed.error);
         throw parsed.error;
       }
       const body = parsed.data;
