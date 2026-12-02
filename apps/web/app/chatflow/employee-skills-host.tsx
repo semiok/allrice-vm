@@ -207,12 +207,13 @@ export interface EmployeeSkillsHostProps {
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
 }
 
-interface EmployeeSkillsHostView {
+export interface EmployeeSkillsHostView {
   section: ReactNode;
   layer: EmployeeSkillLayer | null;
   renderSection: (onNavigate?: () => void) => ReactNode;
   navigateHome: () => void;
   addSkill?: () => void;
+  retryAddSkill?: () => void;
 }
 const EmployeeSkillsContext = createContext<EmployeeSkillsHostView | null>(
   null,
@@ -1072,6 +1073,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           pending={page.pending}
           error={page.error}
           reread={page.reread}
+          accountOnly={!!scope.dEntryThreadId}
           disabledBindingLabel={copy.disabledBindingLabel}
           onBack={back}
           onConfirm={() => void confirm()}
@@ -1185,6 +1187,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         !layer
           ? () => openSource()
           : undefined,
+      retryAddSkill:
+        !readOnly && view.status === 'error' ? view.onRetry : undefined,
     });
   });
   return null;

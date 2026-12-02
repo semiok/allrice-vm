@@ -2936,6 +2936,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '添加技能',
                 exact: true,
               });
+              await catalog
+                .getByRole('button', { name: '请员工创建', exact: true })
+                .click();
+              await catalog
+                .getByText('当前对话有草稿或正在提交，原输入已保留。')
+                .waitFor();
               await add.click();
               const dialog = page.getByRole('dialog');
               await dialog
@@ -2960,15 +2966,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await dialog
                 .getByRole('button', { name: '确认添加', exact: true })
                 .click();
+              await dialog
+                .getByRole('button', { name: '完成', exact: true })
+                .click();
               await dialog.waitFor({ state: 'hidden' });
               const skill = catalog
                 .locator('article')
                 .filter({ hasText: 'catalog-weekly' });
               await skill.getByText('已安装', { exact: true }).waitFor();
+              expect(
+                await db`select enabled from allrice_personal_skill_bindings`,
+              ).toEqual([]);
               await captureVocationalCatalog();
               await skill
                 .getByRole('button', { name: 'catalog-weekly', exact: true })
                 .click();
+              const switchForEmployee = dialog.getByRole('switch').first();
+              await expect
+                .poll(() => switchForEmployee.getAttribute('aria-checked'))
+                .toBe('false');
+              await switchForEmployee.click();
+              await expect
+                .poll(() => switchForEmployee.getAttribute('aria-checked'))
+                .toBe('true');
               await dialog
                 .getByRole('button', { name: '卸载', exact: true })
                 .click();

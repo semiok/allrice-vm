@@ -61,6 +61,7 @@ function endpoint(scope: EmployeeSkillScope, suffix = '') {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
     threadId: scope.dEntryThreadId,
+    vocational: '1',
   });
   return `/api/v1/d-entry/panels/${id}/skills${suffix}?${query}`;
 }
@@ -348,8 +349,13 @@ export async function confirmEmployeeSkill(
     !sameValue(receipt.source, skill.source) ||
     skill.name !== preview.item.name ||
     skill.state !== 'installed' ||
-    !binding?.enabled ||
-    binding.workspaceId !== scope.workspaceId
+    !!receipt.accountOnly !== !!scope.dEntryThreadId ||
+    (receipt.accountOnly
+      ? preview.operation !== 'install' ||
+        skill.bindings.some(
+          ({ workspaceId }) => workspaceId !== scope.workspaceId,
+        )
+      : !binding?.enabled || binding.workspaceId !== scope.workspaceId)
   )
     return invalidResponse('confirm');
   if (preview.target.operation === 'update') {

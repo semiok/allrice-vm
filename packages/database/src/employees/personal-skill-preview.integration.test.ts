@@ -271,6 +271,7 @@ suite('browser Skill source preview and confirmation', () => {
       context?: RequestContext;
       instanceId?: string;
       installationId?: string;
+      vocational?: boolean;
     } = {},
   ) {
     browser.context = options.context ?? s.owner.context;
@@ -280,6 +281,7 @@ suite('browser Skill source preview and confirmation', () => {
     url.pathname = `/api/v1/d-entry/panels/${panelEmployeeInstanceId}/skills/${installationId ?? 'confirm'}`;
     url.searchParams.set('workspaceId', s.owner.workspaceId);
     if (threadId) url.searchParams.set('threadId', threadId);
+    if (options.vocational) url.searchParams.set('vocational', '1');
     const viewerId =
       options.viewerId === undefined ? s.owner.user.id : options.viewerId;
     const request = new Request(url, {
@@ -320,12 +322,13 @@ suite('browser Skill source preview and confirmation', () => {
     s: Awaited<ReturnType<typeof setup>>,
     target?: unknown,
     fileName?: string,
+    bytes?: Uint8Array,
   ) {
     const response = await send(
       s.owner.context,
       s.assigned.id,
       s.owner.workspaceId,
-      await zip(),
+      bytes ?? (await zip()),
       undefined,
       target,
       fileName,
@@ -368,7 +371,14 @@ suite('browser Skill source preview and confirmation', () => {
       profile: { name: 'Vocational skill sibling' },
     });
     const threadId = await panelThread(s);
-    const input = await panelPreview(s);
+    const input = await panelPreview(
+      s,
+      undefined,
+      undefined,
+      await createFileArchive([
+        { path: 'SKILL.md', bytes: Buffer.from(sourceText) },
+      ]),
+    );
     const { GET, POST } = await import(vocationalRoute);
     const params = Promise.resolve({ panelEmployeeInstanceId: s.assigned.id });
     const url = new URL(
@@ -390,11 +400,18 @@ suite('browser Skill source preview and confirmation', () => {
     }
     await setPanelRelease(s.owner.context);
     try {
-      const added = await panelWrite(s, threadId, input);
+      const unsupported = await panelPreview(s);
+      expect(
+        (await panelWrite(s, threadId, unsupported, { vocational: true }))
+          .status,
+      ).toBe(422);
+      const added = await panelWrite(s, threadId, input, { vocational: true });
       expect(added.status).toBe(200);
-      const { skill } = PersonalSkillConfirmResponseSchema.parse(
+      const { skill, receipt } = PersonalSkillConfirmResponseSchema.parse(
         await added.json(),
       );
+      expect(receipt.accountOnly).toBe(true);
+      expect(skill.bindings).toEqual([]);
       const enable = {
         workspaceId: s.owner.workspaceId,
         installationId: skill.id,
@@ -408,12 +425,9 @@ suite('browser Skill source preview and confirmation', () => {
       const enabled = await POST(request(s.owner.context, enable), { params });
       expect(enabled.status).toBe(200);
       const result = (await enabled.json()).skill;
-      expect(result.bindings).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ instanceId: employee.id, enabled: true }),
-          expect.objectContaining({ instanceId: s.assigned.id, enabled: true }),
-        ]),
-      );
+      expect(result.bindings).toEqual([
+        expect.objectContaining({ instanceId: employee.id, enabled: true }),
+      ]);
       expect(
         await (await POST(request(s.owner.context, enable), { params })).json(),
       ).toEqual({ skill: result });
@@ -433,6 +447,14 @@ suite('browser Skill source preview and confirmation', () => {
       const directory = await GET(request(s.owner.context), { params });
       expect(directory.status).toBe(200);
       expect((await directory.json()).library).toEqual([removed]);
+      url.searchParams.delete('threadId');
+      expect((await GET(request(s.owner.context), { params })).status).toBe(
+        200,
+      );
+      expect((await GET(request(s.peer.context), { params })).status).not.toBe(
+        200,
+      );
+      url.searchParams.set('threadId', threadId);
       const install = {
         workspaceId: s.owner.workspaceId,
         installationId: skill.id,
@@ -449,12 +471,17 @@ suite('browser Skill source preview and confirmation', () => {
         state: 'installed',
         versionId: skill.versionId,
       });
-      expect(retained.bindings).toHaveLength(2);
+      expect(retained.bindings).toHaveLength(1);
       expect(
         retained.bindings.every(
           (binding: { enabled: boolean }) => !binding.enabled,
         ),
       ).toBe(true);
+      await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+      expect(
+        (await POST(request(s.owner.context, install), { params })).status,
+      ).toBe(403);
+      await f.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
       await setPanelRelease();
       expect(
         (await POST(request(s.owner.context, install), { params })).status,

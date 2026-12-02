@@ -1,5 +1,8 @@
 import {
+  EmployeePublishedSceneSkillSchema,
+  EmployeeSceneSkillPinSchema,
   EmployeeSkillCatalogSchema,
+  PersonalSceneSkillSchema,
   PersonalSkillItemSchema,
   VocationalSkillManageRequestSchema,
   UuidSchema,
@@ -8,6 +11,9 @@ import {
 import { z } from 'zod';
 import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
+
+export type VocationalSkillScope = Omit<EmployeePluginScope, 'threadId'> &
+  Readonly<{ threadId?: string }>;
 
 const skillsSchema = z
   .object({
@@ -24,6 +30,7 @@ const workflowSchema = z.discriminatedUnion('source', [
       workflowSummary.extend({
         sceneId: UuidSchema,
         version: z.string().optional(),
+        revision: z.number().int().positive(),
       }),
     ),
   }),
@@ -32,7 +39,7 @@ const workflowSchema = z.discriminatedUnion('source', [
     source: z.literal('published'),
     skills: z.array(
       workflowSummary.extend({
-        pin: z.object({ sceneId: UuidSchema }),
+        pin: EmployeeSceneSkillPinSchema,
         bundleVersion: z.string(),
       }),
     ),
@@ -42,8 +49,11 @@ const mutationSchema = z.object({ skill: PersonalSkillItemSchema }).strict();
 export type VocationalSkillWrite = z.infer<
   typeof VocationalSkillManageRequestSchema
 >;
+export type VocationalWorkflowRef =
+  | { source: 'personal'; sceneId: string; revision: number }
+  | { source: 'published'; pin: z.infer<typeof EmployeeSceneSkillPinSchema> };
 
-export function vocationalSkillHeaders(scope: EmployeePluginScope) {
+export function vocationalSkillHeaders(scope: VocationalSkillScope) {
   return {
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
@@ -58,15 +68,20 @@ export class VocationalSkillRequestError extends Error {
 }
 
 async function request(
-  scope: EmployeePluginScope,
-  resource: 'vocational-skills' | 'scene-skills',
+  scope: VocationalSkillScope,
+  resource: 'vocational-skills' | 'scene-skills' | 'capabilities/workflows',
   signal: AbortSignal,
   body?: VocationalSkillWrite,
+  reference?: VocationalWorkflowRef,
 ) {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
-    threadId: scope.threadId,
+    ...(scope.threadId && { threadId: scope.threadId }),
   });
+  if (reference?.source === 'personal') query.set('sceneId', reference.sceneId);
+  if (reference?.source === 'published')
+    for (const [key, value] of Object.entries(reference.pin))
+      query.set(key, value);
   const response = await fetch(
     `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`,
     {
@@ -86,26 +101,34 @@ async function request(
   return data;
 }
 
-function sameWorkspace(item: PersonalSkillItem, scope: EmployeePluginScope) {
+function sameWorkspace(item: PersonalSkillItem, scope: VocationalSkillScope) {
   return item.bindings.every(
     (binding) => binding.workspaceId === scope.workspaceId,
   );
 }
 
 export async function readVocationalCatalog(
-  scope: EmployeePluginScope,
+  scope: VocationalSkillScope,
   signal: AbortSignal,
 ) {
-  const [rawSkills, rawWorkflows, modules] = await Promise.all([
+  const [rawSkills, workflows, modules] = await Promise.all([
     request(scope, 'vocational-skills', signal),
-    request(scope, 'scene-skills', signal),
-    readEmployeePluginDirectory(scope, signal),
+    scope.threadId
+      ? request(scope, 'scene-skills', signal).then((raw) =>
+          workflowSchema.parse(raw),
+        )
+      : undefined,
+    scope.threadId
+      ? readEmployeePluginDirectory(
+          { ...scope, threadId: scope.threadId },
+          signal,
+        )
+      : [],
   ]);
   const { employee, library } = skillsSchema.parse(rawSkills);
-  const workflows = workflowSchema.parse(rawWorkflows);
   if (
     employee.instanceId !== scope.employeeInstanceId ||
-    workflows.instanceId !== scope.employeeInstanceId ||
+    (workflows && workflows.instanceId !== scope.employeeInstanceId) ||
     employee.personalSkills.some(
       ({ binding }) =>
         binding.instanceId !== scope.employeeInstanceId ||
@@ -118,22 +141,28 @@ export async function readVocationalCatalog(
     throw new VocationalSkillRequestError(403);
   return {
     platform: employee.platformSkills,
-    canManage: employee.canInstall,
+    canManage: !!scope.threadId && employee.canInstall,
     library,
     workflows:
-      workflows.source === 'personal'
-        ? workflows.skills.map(({ sceneId, name, description, version }) => ({
-            id: sceneId,
-            name,
-            description,
-            version,
-          }))
-        : workflows.skills.map(({ pin, name, description, bundleVersion }) => ({
-            id: pin.sceneId,
-            name,
-            description,
-            version: bundleVersion,
-          })),
+      workflows?.source === 'personal'
+        ? workflows.skills.map(
+            ({ sceneId, name, description, version, revision }) => ({
+              id: sceneId,
+              name,
+              description,
+              version,
+              ref: { source: 'personal' as const, sceneId, revision },
+            }),
+          )
+        : (workflows?.skills.map(
+            ({ pin, name, description, bundleVersion }) => ({
+              id: pin.sceneId,
+              name,
+              description,
+              version: bundleVersion,
+              ref: { source: 'published' as const, pin },
+            }),
+          ) ?? []),
     modules,
   };
 }
@@ -141,6 +170,38 @@ export async function readVocationalCatalog(
 export type VocationalCatalog = Awaited<
   ReturnType<typeof readVocationalCatalog>
 >;
+
+export async function readVocationalWorkflow(
+  scope: VocationalSkillScope,
+  reference: VocationalWorkflowRef,
+  signal: AbortSignal,
+) {
+  const data = await request(
+    scope,
+    'capabilities/workflows',
+    signal,
+    undefined,
+    reference,
+  );
+  if (reference.source === 'personal') {
+    const value = PersonalSceneSkillSchema.parse(data);
+    if (
+      value.sceneId === reference.sceneId &&
+      value.revision === reference.revision
+    )
+      return value.content;
+  } else {
+    const value = EmployeePublishedSceneSkillSchema.parse(data);
+    if (
+      Object.entries(reference.pin).every(
+        ([key, expected]) =>
+          value.pin[key as keyof typeof value.pin] === expected,
+      )
+    )
+      return value.content;
+  }
+  throw new VocationalSkillRequestError(409);
+}
 
 export async function writeVocationalSkill(
   scope: EmployeePluginScope,

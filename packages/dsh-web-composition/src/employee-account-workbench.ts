@@ -479,8 +479,8 @@ export function bindEmployeeAccountWorkbench(
           },
         );
       if (port.loginSessionId) {
-        native.effect(() =>
-          bindEmployeeVocationalSkills(native, port, selection),
+        native.inject(['conversation'], (ctx) =>
+          ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
         );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);

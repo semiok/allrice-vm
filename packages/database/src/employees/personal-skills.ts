@@ -894,6 +894,11 @@ async function manageSkillBinding(
         return unavailable();
       if (args.operation === 'enable') {
         if (requireWorkbench) {
+          const [version] =
+            await tx`select resource_manifest from allrice_personal_skill_versions
+            where id=${row.current_version_id} and installation_id=${row.id}`;
+          if (!version || version.resource_manifest?.resources?.length)
+            throw new PersonalSkillError('source_invalid');
           const base = await readCurrentEmployeeBaseSkills(tx, instance);
           if (base.nativeSkills.some(({ name }) => name === row.name))
             throw new PersonalSkillError('name_conflict');
