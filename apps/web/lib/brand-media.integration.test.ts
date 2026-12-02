@@ -2871,6 +2871,12 @@ suite(
       ).rejects.toMatchObject({ code: 'module_unavailable' });
       await finish(admitted.run.id);
 
+      const [pluginReply] = await f.db<{ assistant_message_id: string }[]>`
+        select assistant_message_id from allrice_employee_runs where run_id=${injected.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
+        content=${f.db.json({ text: '旧插件生成的合成品牌答复。' })}
+        where id=${pluginReply!.assistant_message_id}`;
+
       const off = await ordinary(a, aSession.id, '现在继续聊今天的工作。');
       await includesModule(off, false);
       const after = await readBrandMediaConversationHistory(scope(off));
@@ -2885,11 +2891,13 @@ suite(
       );
       await execution(a, off);
       await finish(off.run.id);
-      const [oldContinuation] = await f.db<{ assistant_message_id: string }[]>`
-        select assistant_message_id from allrice_employee_runs where run_id=${off.run.id}`;
-      await f.db`update allrice_employee_runs set prompt_snapshot=jsonb_set(prompt_snapshot,'{conversation}',
-        ${f.db.json([{ id: injected.userMessage.id, role: 'user', text: '合成的已撤权插件输入' }])})
-        where run_id=${off.run.id}`;
+      const [oldContinuation] = await f.db<
+        { assistant_message_id: string; conversation: { id: string }[] }[]
+      >`select assistant_message_id,prompt_snapshot->'conversation' conversation
+        from allrice_employee_runs where run_id=${off.run.id}`;
+      expect(oldContinuation!.conversation.map(({ id }) => id)).toContain(
+        pluginReply!.assistant_message_id,
+      );
       await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
         content=${f.db.json({ text: '旧普通聊天转述的合成答复。' })}
         where id=${oldContinuation!.assistant_message_id}`;
