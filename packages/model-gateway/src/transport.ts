@@ -198,7 +198,11 @@ export function createMeteredTransport(options: {
   ): Promise<void>;
   withGoalFirstWrite?(
     signal: AbortSignal,
-    dispatch: (signal: AbortSignal, transaction: Sql) => Promise<void>,
+    dispatch: (
+      signal: AbortSignal,
+      transaction: Sql,
+      assertLoginCurrent: () => void,
+    ) => Promise<void>,
   ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
@@ -460,6 +464,7 @@ export function createMeteredTransport(options: {
             releaseBody = resolve;
           });
           let receivedBody = false;
+          let assertFirstPayload: (() => void) | undefined;
           const body = new ReadableStream(
             {
               async pull(controller) {
@@ -467,6 +472,7 @@ export function createMeteredTransport(options: {
                 requestSignal.throwIfAborted();
                 const chunk = await source.read();
                 requestSignal.throwIfAborted();
+                if (!receivedBody) assertFirstPayload?.();
                 if (chunk.done) {
                   source.releaseLock();
                   if (!receivedBody)
@@ -496,12 +502,17 @@ export function createMeteredTransport(options: {
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
             const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
-            const writeFirst = async (active: AbortSignal) => {
+            const writeFirst = async (
+              active: AbortSignal,
+              assertLoginCurrent?: () => void,
+            ) => {
               active.throwIfAborted();
               if (options.canDispatchModel?.() === false) throw proofPending;
               authority?.assertCurrent();
               if (authorized)
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              assertLoginCurrent?.();
+              assertFirstPayload = assertLoginCurrent;
               authorized = true;
               releaseBody();
               try {
@@ -526,11 +537,11 @@ export function createMeteredTransport(options: {
                   // Acquire A3/A4 before route and reference policy locks.
                   await options.withGoalFirstWrite(
                     requestSignal,
-                    (active, tx) =>
+                    (active, tx, assertLoginCurrent) =>
                       withContext(
                         active,
                         authority,
-                        () => writeFirst(active),
+                        () => writeFirst(active, assertLoginCurrent),
                         tx,
                       ),
                   );

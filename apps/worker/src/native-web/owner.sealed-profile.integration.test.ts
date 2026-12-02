@@ -68,12 +68,12 @@ function assertOneNativeLogin(startup: {
   ]);
 }
 
-it(
-  'attests the real rc.2 account Host against its restricted release graph',
+it.each([false, true])(
+  'attests the real rc.2 account Host against its restricted release graph (Goal %s)',
   {
     timeout: 30_000,
   },
-  async () => {
+  async (accountGoalEnabled) => {
     const f = await setupNativeWebFixture(
       releasedCli(),
       roots,
@@ -81,6 +81,7 @@ it(
       undefined,
       {
         accountHost: true,
+        accountGoalEnabled,
       },
     );
     const signal = AbortSignal.timeout(15_000);

@@ -1123,6 +1123,7 @@ export function createDEntryTaskQueue(
             ...evidence,
             mutation: receipt,
           });
+          signal?.throwIfAborted();
           return true;
         }),
       );

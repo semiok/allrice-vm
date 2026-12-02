@@ -80,6 +80,13 @@ export function createAccountGoalRuntime({
     }
   >();
   const pending = new Map<string, Set<symbol>>();
+  const starts = new Map<
+    string,
+    {
+      admitted: Promise<boolean>;
+      receipt?: z.infer<typeof DEntryGoalMutationReceiptSchema>;
+    }
+  >();
   const requestKey = (id: string, login: string, request: string) =>
     JSON.stringify([id, login, request]);
 
@@ -173,6 +180,7 @@ export function createAccountGoalRuntime({
         'unverified'
       )
         throw denied();
+      starts.delete(scope.executionId);
       return { value, commandResult };
     })();
     closes.set(scope.executionId, { disposition, line, result: closing });
@@ -213,28 +221,47 @@ export function createAccountGoalRuntime({
         );
         if (!activation) throw denied();
         const { scope } = activation;
+        if (starts.has(scope.executionId)) throw denied();
+        let decide!: (admitted: boolean) => void;
+        const start: NonNullable<ReturnType<typeof starts.get>> = {
+          admitted: new Promise<boolean>((resolve) => {
+            decide = resolve;
+          }),
+        };
+        starts.set(scope.executionId, start);
         let result: z.infer<typeof mutationReply>;
         try {
+          active.throwIfAborted();
           const raw = await invoke(
             'goal-mutate',
             { scope, mutation, ...(line && { line }) },
-            lifetime,
+            active,
           );
+          active.throwIfAborted();
           result = mutationReply.parse(raw);
           if (
             (line !== undefined && result.commandResult === undefined) ||
             !isDeepStrictEqual(result.receipt.scope, scope) ||
-            !(await queue.recordGoalMutation(host, activation, result.receipt))
+            !isDeepStrictEqual(start.receipt, result.receipt) ||
+            !(await queue.recordGoalMutation(
+              host,
+              activation,
+              result.receipt,
+              active,
+            ))
           )
             throw denied();
+          active.throwIfAborted();
+          decide(true);
         } catch (error) {
           // A lost response can hide a durable mutation. Join in the original
           // Guest before releasing its already committed ticket.
+          decide(false);
+          starts.delete(scope.executionId);
           if (!lifetime.aborted)
             await close(activation, 'revoke', lifetime).catch(() => {});
           throw error;
         }
-        active.throwIfAborted();
         return line === undefined ? result.value : result.commandResult;
       } finally {
         inFlight.delete(operation);
@@ -251,6 +278,8 @@ export function createAccountGoalRuntime({
       await queue.assertGoalActivationCurrent(host, row, signal);
     },
     async authorizeRound(scope: DEntryGoalScope, signal: AbortSignal) {
+      const start = starts.get(scope.executionId);
+      if (!start || !(await start.admitted)) throw denied();
       const row = await exact(scope, signal);
       if (
         !row.mutation ||
@@ -263,12 +292,16 @@ export function createAccountGoalRuntime({
       receipt: z.infer<typeof DEntryGoalMutationReceiptSchema>,
       signal: AbortSignal,
     ) {
-      const row = await exact(scope, signal);
-      if (
-        !isDeepStrictEqual(receipt.scope, scope) ||
-        !(await queue.recordGoalMutation(host, row, receipt, signal))
-      )
+      await exact(scope, signal);
+      if (!isDeepStrictEqual(receipt.scope, scope)) throw denied();
+      // The reverse callback proves what the Guest wrote. It cannot admit a
+      // round while the creating request is still in flight. After a lost
+      // reply, only the joined close may persist that mutation as evidence.
+      const start = starts.get(scope.executionId);
+      if (!start) return;
+      if (start.receipt && !isDeepStrictEqual(start.receipt, receipt))
         throw denied();
+      start.receipt = receipt;
     },
     async pause(
       context: RequestContext,
@@ -322,12 +355,14 @@ export function createAccountGoalRuntime({
             task.requestId,
           );
           if (current && pending.has(key)) return;
+          const admitted =
+            current && (await starts.get(task.scope.executionId)?.admitted);
           // A successor can see a committed ticket that never reached the
           // Guest. An explicit close gives the original Guest a tombstone
           // before it proves that no late mutation can still start.
           await close(
             task,
-            current && task.mutation ? 'natural' : 'revoke',
+            admitted && task.mutation ? 'natural' : 'revoke',
             signal,
             undefined,
             undefined,
@@ -380,6 +415,8 @@ export function createAccountGoalRuntime({
         receipt.nativeTurnStartSequence !== attempt.nativeTurnStartSequence
       )
         throw denied();
+      const start = starts.get(receipt.scope.executionId);
+      if (!start || !(await start.admitted)) throw denied();
       const ticket = await exact(receipt.scope, signal);
       if (!(await queue.recordGoalRound(host, ticket, receipt, signal)))
         throw denied();

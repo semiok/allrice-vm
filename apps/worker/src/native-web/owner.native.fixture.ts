@@ -167,6 +167,7 @@ export async function setupNativeWebFixture(
   ) => void,
   isolated?: {
     accountHost?: true;
+    accountGoalEnabled?: boolean;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
@@ -270,6 +271,7 @@ export async function setupNativeWebFixture(
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
         secret: '3'.repeat(64),
+        goalEnabled: isolated.accountGoalEnabled,
       },
     }),
   };
@@ -357,6 +359,17 @@ export async function setupNativeWebFixture(
           const entries: Entry[] = patch.flatMap(
             ({ insert }: { insert?: Entry[] }) => insert ?? [],
           );
+          const goal = entries.find(
+            ({ id }) => id === 'allrice-account-goal-service',
+          );
+          if (isolated.accountGoalEnabled) {
+            expect(goal?.name).toBe(moduleUrl('account-goal-service.js'));
+            expect(ownerLaunch.files).toContainEqual(
+              expect.objectContaining({
+                path: join(moduleDirectory, 'account-goal-service.js'),
+              }),
+            );
+          } else expect(goal).toBeUndefined();
           const control = entries.find(
             ({ id }) => id === 'allrice-account-guest-control',
           );

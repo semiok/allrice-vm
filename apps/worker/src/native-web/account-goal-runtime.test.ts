@@ -63,7 +63,29 @@ function fixture() {
     invoke,
     lifetime: life.signal,
   });
-  return { host, life, queue, invoke, runtime, row, proof };
+  const receipt = {
+    scope,
+    operation: 'create',
+    receiptId: 'mutation',
+    goalId: 'exact-goal',
+    revision: 1,
+    maxRounds: 2,
+    nextRound: 1,
+    mutationCursor: 4,
+  } as const;
+  function mutate(signal: AbortSignal) {
+    queue.reserveGoal.mockResolvedValue(row);
+    return runtime.mutate(
+      { sessionId: scope.loginSessionId } as RequestContext,
+      {
+        nativeSessionId: scope.nativeSessionId,
+      } as DEntryEmployeeSessionBinding,
+      row.requestId,
+      row.request,
+      signal,
+    );
+  }
+  return { host, life, queue, invoke, runtime, row, proof, receipt, mutate };
 }
 
 it('closes a dispatched reservation after a Worker dies before it reaches the Guest', async () => {
@@ -100,6 +122,46 @@ it('keeps the same Worker reservation while the original request is in flight', 
   resolve(null);
   await expect(opening).rejects.toThrow();
 });
+
+it.each([false, true])(
+  'holds round admission until the original mutation returns (disconnected %s)',
+  async (disconnect) => {
+    const f = fixture();
+    const request = new AbortController();
+    const recorded = deferred<void>();
+    const release = deferred<void>();
+    f.invoke.mockImplementation(async (command) => {
+      if (command === 'goal-close')
+        return { receipt: { ...f.proof, mutation: f.receipt }, value: null };
+      await f.runtime.recordMutation(f.row.scope, f.receipt, f.life.signal);
+      recorded.resolve();
+      await release.promise;
+      return { receipt: f.receipt, value: null };
+    });
+    const opening = f.mutate(request.signal);
+    const result = disconnect
+      ? expect(opening).rejects.toThrow()
+      : expect(opening).resolves.toBeNull();
+    await recorded.promise;
+    const round = f.runtime.authorizeRound(f.row.scope, f.life.signal);
+    const admitted = disconnect
+      ? expect(round).rejects.toThrow()
+      : expect(round).resolves.toBeUndefined();
+    expect(f.queue.recordGoalMutation).not.toHaveBeenCalled();
+    expect(f.queue.readGoalActivationCurrent).not.toHaveBeenCalled();
+    if (disconnect) request.abort();
+    else
+      f.queue.listGoalActivations.mockResolvedValue([
+        { ...f.row, mutation: f.receipt },
+      ]);
+    release.resolve();
+    await Promise.all([result, admitted]);
+    expect(f.queue.recordGoalMutation).toHaveBeenCalledTimes(
+      disconnect ? 0 : 1,
+    );
+    expect(f.queue.fenceGoalClose).toHaveBeenCalledTimes(disconnect ? 1 : 0);
+  },
+);
 
 it.each(['active', 'paused', 'complete', 'blocked'] as const)(
   'settles a durable pause intent only with an exact native terminal outcome (%s)',
@@ -179,18 +241,15 @@ it('keeps a live Goal whose mutation arrived after the observer read the ticket'
 it.each([undefined, '/goal pause'])(
   'reads the concurrent native terminal without acknowledging a pause command (%s)',
   async (line) => {
-    const { life, queue, invoke, runtime, row } = fixture();
+    const { life, queue, invoke, runtime, row, receipt, mutate } = fixture();
     const expected = { id: 'exact-goal', revision: 1 };
-    const mutation = {
-      scope: row.scope,
-      operation: 'create',
-      receiptId: 'mutation',
-      goalId: expected.id,
-      revision: expected.revision,
-      maxRounds: 2,
-      nextRound: 1,
-      mutationCursor: 4,
-    } as const;
+    const mutation = receipt;
+    invoke.mockImplementationOnce(async () => {
+      await runtime.recordMutation(row.scope, receipt, life.signal);
+      return { receipt, value: null };
+    });
+    await mutate(life.signal);
+    invoke.mockClear();
     const ticket = { ...row, mutation };
     queue.listGoalActivations.mockResolvedValue([ticket]);
     const reply = deferred<unknown>();

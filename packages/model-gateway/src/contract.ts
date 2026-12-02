@@ -85,7 +85,11 @@ export interface ModelGatewayAuthority {
   withGoalDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
-    dispatch: (signal: AbortSignal, transaction: Sql) => Promise<void>,
+    dispatch: (
+      signal: AbortSignal,
+      transaction: Sql,
+      assertLoginCurrent: () => void,
+    ) => Promise<void>,
   ): Promise<void>;
   /** Holds live browser authority and applicable model-pool grants through the
    * first write, joining the trusted-context transaction if present. */

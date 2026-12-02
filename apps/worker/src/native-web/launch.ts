@@ -499,7 +499,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 ? [
                     {
                       id: 'allrice-account-goal-service',
-                      name: 'file:///run/allrice-stage-a/account-goal-service.js',
+                      name: `file://${accountModules}/account-goal-service.js`,
                       config: {
                         cliPath: config.cliPath,
                         defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS,

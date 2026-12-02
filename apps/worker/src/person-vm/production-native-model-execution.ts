@@ -35,6 +35,7 @@ import {
   requireCurrentPlatformAdmin,
   requireDEntryNativeIdentity,
   readDEntryNativeExecution,
+  readDEntryGoalDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
@@ -2203,10 +2204,17 @@ export function createProductionNativeModelExecution(
           ]);
           await owned.business.withDispatch(locked, async (tx, current) => {
             if (calls.get(call.native.callId) !== owned) return reject();
+            const deadline = await readDEntryGoalDispatchDeadline(
+              tx,
+              call.context,
+            );
             current.throwIfAborted();
             await dispatch(
               current,
               tx as unknown as ReturnType<typeof getDatabase>,
+              () => {
+                if (performance.now() >= deadline) return reject();
+              },
             );
           });
         });

@@ -245,6 +245,25 @@ export async function withDEntryAccountModelPoolDispatch(
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);
 }
 
+/** Translate the login deadline into the Worker's monotonic clock without
+ * relying on synchronized wall clocks. Anchor before the database round trip. */
+export async function readDEntryGoalDispatchDeadline(
+  tx: Sql,
+  context: RequestContext,
+) {
+  if (!context.sessionId || context.actor.type !== 'user') throw deny();
+  const start = performance.now();
+  const [login] = await tx<{ remaining_ms: number }[]>`
+    select floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 as remaining_ms
+    from allrice_sessions
+    where id=${context.sessionId} and user_id=${context.actor.id} and revoked_at is null
+    for share`;
+  if (!login || !Number.isFinite(login.remaining_ms)) throw deny();
+  const deadline = start + login.remaining_ms;
+  if (performance.now() >= deadline) throw deny();
+  return deadline;
+}
+
 /** Pin first-write grants. A scheduled call brings its own execution fence
  * in place of browser authority, and still pins its selected Codex grant. */
 export async function withDEntryAccountFirstModelDispatch(

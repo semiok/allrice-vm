@@ -144,9 +144,9 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
-it.each([false, true])(
-  'holds the Goal receipt through the first provider write (fenced %s)',
-  async (fenced) => {
+it.each(['current', 'fenced', 'expired'] as const)(
+  'holds the Goal receipt through the first provider write (%s)',
+  async (state) => {
     const upstream = await upstreamFixture();
     cleanup.push(upstream.close);
     const provider = await memoryProvider(upstream.url);
@@ -158,16 +158,19 @@ it.each([false, true])(
     };
     let active = true;
     store.beforeStart = async () => {
-      active = !fenced;
+      active = state !== 'fenced';
     };
     const transaction = {} as Sql;
     const checkReferences = vi.fn();
+    let loginCurrent = true;
     const withGoalDispatch = vi.fn<
       NonNullable<ModelGatewayAuthority['withGoalDispatch']>
     >(async (selected, signal, dispatch) => {
       expect(selected.native.goal).toEqual(goal);
       if (!active) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-      await dispatch(signal, transaction);
+      await dispatch(signal, transaction, () => {
+        if (!loginCurrent) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      });
     });
     const withScheduledDispatch = vi.fn();
     const f = await gatewayFixture({
@@ -181,6 +184,7 @@ it.each([false, true])(
             expect(current).toBe(transaction);
             signal.throwIfAborted();
             checkReferences();
+            loginCurrent = state !== 'expired';
             await dispatch(current);
           },
         };
@@ -206,10 +210,10 @@ it.each([false, true])(
     await f.collect();
     expect(withGoalDispatch).toHaveBeenCalledTimes(1);
     expect(withScheduledDispatch).not.toHaveBeenCalled();
-    expect(checkReferences).toHaveBeenCalledTimes(fenced ? 0 : 1);
-    expect(upstream.requests).toHaveLength(fenced ? 0 : 1);
+    expect(checkReferences).toHaveBeenCalledTimes(state === 'fenced' ? 0 : 1);
+    expect(upstream.requests).toHaveLength(state === 'current' ? 1 : 0);
     expect([...store.rows.values()]).toMatchObject([
-      { dispatchObserved: !fenced },
+      { dispatchObserved: state === 'current' },
     ]);
   },
 );
