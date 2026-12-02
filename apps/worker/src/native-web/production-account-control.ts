@@ -89,6 +89,7 @@ import {
   accountTaskDatabaseUnavailable,
   createAccountTaskRuntime,
 } from './account-task-runtime.js';
+import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import {
   createAccountRecoveryAuthority,
@@ -1614,35 +1615,13 @@ export function createProductionStageAAccountControl(input: {
           return noAcceptance(retryable);
         }
       },
-      async observe(task, signal) {
-        const attempt = task.attempt;
-        if (
-          task.source === 'goal' ||
-          !attempt?.messageId ||
-          attempt.cursor === null ||
-          !attempt.receiptId
-        )
-          return { kind: 'unknown' };
-        const fact = await readInbox(
-          entry,
-          task.nativeSessionId,
-          {
-            messageId: attempt.messageId,
-            source: task.source,
-            ...(task.source === 'prompt' && { requestId: task.requestId }),
-          },
-          signal,
-          owner,
-        );
-        if (
-          !fact ||
-          fact.cursor !== attempt.cursor ||
-          fact.messageId !== attempt.messageId
-        )
-          return { kind: 'unknown' };
-        if (!fact.terminal) {
+      observe: createAccountTaskObserver({
+        host: entry.host,
+        readInbox: (root, wanted, signal) =>
+          readInbox(entry, root, wanted, signal, owner),
+        async readCheckpoint(task, acceptance, signal) {
           if (!(await readAccountRecoveryDecision(entry.host, task)))
-            return { kind: 'unknown' };
+            return null;
           const binding = await taskOrigin(entry, task);
           const proof = z
             .object({ checkpointId: z.hex().length(64) })
@@ -1655,66 +1634,19 @@ export function createProductionStageAAccountControl(input: {
                   binding,
                   nativeSessionId: binding.nativeSessionId,
                   requestId: task.requestId,
-                  messageId: attempt.messageId,
-                  cursor: attempt.cursor,
+                  messageId: acceptance.messageId,
+                  cursor: acceptance.cursor,
                 },
                 signal,
                 owner,
               ),
             );
-          if (!proof) return { kind: 'unknown' };
-          return {
-            kind: 'checkpoint',
-            executionId: task.id,
-            attemptId: attempt.attemptId,
-            receiptId: attempt.receiptId,
-            checkpointId: proof.checkpointId,
-            acceptance: {
-              receiptId: attempt.receiptId,
-              messageId: fact.messageId,
-              cursor: fact.cursor,
-            },
-          };
-        }
-        // A root terminal record is insufficient while delegated native
-        // descendants or PTY/jobs may still be running on its acceptance.
-        const teamBefore = await antActivity(
-          entry,
-          owner,
-          signal,
-          task.nativeSessionId,
-        );
-        if (teamBefore.busy) return { kind: 'unknown' };
-        const activity = await owner.readNativeActivity(
-          verify,
-          signal,
-          task.nativeSessionId,
-        );
-        const teamAfter = await antActivity(
-          entry,
-          owner,
-          signal,
-          task.nativeSessionId,
-        );
-        if (
-          !activity.complete ||
-          activity.work.size > 0 ||
-          teamAfter.busy ||
-          teamBefore.revision !== teamAfter.revision
-        )
-          return { kind: 'unknown' };
-        return {
-          kind: fact.terminal,
-          executionId: task.id,
-          attemptId: attempt.attemptId,
-          receiptId: attempt.receiptId,
-          acceptance: {
-            receiptId: attempt.receiptId,
-            messageId: fact.messageId,
-            cursor: fact.cursor,
-          },
-        };
-      },
+          return proof?.checkpointId ?? null;
+        },
+        readTeam: (root, signal) => antActivity(entry, owner, signal, root),
+        readActivity: (root, signal, purpose) =>
+          owner.readNativeActivity(verify, signal, root, purpose),
+      }),
       async resume(task, checkpointId, signal) {
         const source = task.checkpoint?.source;
         if (
@@ -2161,6 +2093,7 @@ export function createProductionStageAAccountControl(input: {
                 job.jobId,
                 value,
                 operationId,
+                'page-terminal',
               );
             });
             terminals.pending.set(operationId, begin);
