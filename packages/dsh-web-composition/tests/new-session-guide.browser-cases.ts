@@ -187,6 +187,28 @@ export async function captureNewSessionGuide(
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
+        if (detail) {
+          const opacity = await guide
+            .locator('svg[data-guide-illustration]')
+            .evaluateAll((drawings) => {
+              const canvas = document.createElement('canvas');
+              const painter = canvas.getContext('2d')!;
+              return drawings.flatMap((drawing) =>
+                Array.from(
+                  drawing.querySelectorAll('path, rect, circle'),
+                ).flatMap((shape) => {
+                  const fill = getComputedStyle(shape).fill;
+                  if (fill === 'none') return [];
+                  painter.clearRect(0, 0, 1, 1);
+                  painter.fillStyle = fill;
+                  painter.fillRect(0, 0, 1, 1);
+                  return [painter.getImageData(0, 0, 1, 1).data[3]];
+                }),
+              );
+            });
+          expect(opacity.length).toBeGreaterThan(0);
+          expect(new Set(opacity)).toEqual(new Set([255]));
+        }
         if (!detail) {
           const card = await guide
             .locator('[data-guide-page="guide"]')

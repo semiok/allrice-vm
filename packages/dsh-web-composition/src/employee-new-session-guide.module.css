@@ -299,7 +299,7 @@
 }
 
 .previewShade {
-  fill: var(--ar-border-subtle);
+  fill: color-mix(in srgb, var(--ar-surface-raised), var(--ar-text) 11%);
 }
 
 .previewInkFill {
