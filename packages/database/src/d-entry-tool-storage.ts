@@ -12,10 +12,11 @@ const unavailable = () =>
 export async function reserveDEntryToolStorage(
   tx: TransactionSql,
   object: StorageObject,
+  category: 'exports' | 'uploads' = 'exports',
 ) {
   const { organizationId, workspaceId, ownerId } = object;
   const [existing] = await tx<{ id: string; matches: boolean }[]>`
-    select id,(owner_id=${ownerId} and object_key=${object.key} and category='exports'
+    select id,(owner_id=${ownerId} and object_key=${object.key} and category=${category}
       and media_type=${object.mediaType} and size_bytes=${object.sizeBytes} and checksum=${object.checksum}
       and visibility='private' and immutable and state in ('pending','ready') and deleted_at is null) as matches
     from allrice_storage_objects where id=${object.id}
@@ -34,11 +35,11 @@ export async function reserveDEntryToolStorage(
   if (!budget?.available) throw new RuntimePolicyError('quota_exceeded');
   await tx`insert into allrice_storage_objects
     (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable)
-    values(${object.id},${organizationId},${workspaceId},${ownerId},${object.key},'exports',${object.mediaType},
+    values(${object.id},${organizationId},${workspaceId},${ownerId},${object.key},${category},${object.mediaType},
       ${object.sizeBytes},${object.checksum},'private',true)`;
   await tx`insert into allrice_audit_events
     (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
-    values(${organizationId},${workspaceId},${ownerId},'artifact.native_delivery.reserve','storage_object',
+    values(${organizationId},${workspaceId},${ownerId},${category === 'uploads' ? 'workbench.file.upload.scoped' : 'artifact.native_delivery.reserve'},'storage_object',
       ${object.id},'allowed','d_entry_vocational_tool')`;
 }
 
@@ -62,11 +63,12 @@ export async function writeDEntryToolStorage(
 export async function promoteDEntryToolStorage(
   tx: TransactionSql,
   object: StorageObject,
+  category: 'exports' | 'uploads' = 'exports',
 ) {
   const [row] =
     await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp()
     where id=${object.id} and organization_id=${object.organizationId} and workspace_id=${object.workspaceId}
-      and owner_id=${object.ownerId} and object_key=${object.key} and category='exports'
+      and owner_id=${object.ownerId} and object_key=${object.key} and category=${category}
       and media_type=${object.mediaType} and size_bytes=${object.sizeBytes} and checksum=${object.checksum}
       and state='pending' and visibility='private' and immutable and deleted_at is null returning id`;
   if (!row) throw unavailable();

@@ -4,6 +4,7 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
+import { vocationalInputSource } from './d-entry-vocational-input.ts';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
@@ -33,13 +34,29 @@ export async function readDEntryRunInputFile(
       and v.object_id=${object.id} for share of a,v`;
   if (output) return object;
   const [task] = await tx<
-    { input: unknown }[]
-  >`select input from allrice_d_entry_task_queue
+    { input: unknown; native_message_id: string | null }[]
+  >`select input,native_message_id from allrice_d_entry_task_queue
     where id=${taskId} and claim_id=${taskClaimId}
       and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
       and person_id=${session.personId} and employee_instance_id=${session.employeeInstanceId}
       and thread_id=${session.threadId} and native_session_id=${session.nativeSessionId}
       and source='prompt' and native_receipt_id is not null for share`;
+  if (task?.native_message_id) {
+    const [adoptedUpload] = await tx`select id from allrice_run_events
+      where run_id=${runId} and organization_id=${session.organizationId}
+        and workspace_id=${session.workspaceId} and event_type='harness.native'
+        and payload @> ${tx.json({
+          source: vocationalInputSource,
+          taskId,
+          messageId: task.native_message_id,
+          nativeSessionId: session.nativeSessionId,
+          employeeInstanceId: session.employeeInstanceId,
+          threadId: session.threadId,
+          objectId: object.id,
+          checksum: object.checksum,
+        })}`;
+    if (adoptedUpload) return object;
+  }
   const content = queuedContent.safeParse(task?.input);
   const selected =
     content.success &&

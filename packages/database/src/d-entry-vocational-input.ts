@@ -1,0 +1,168 @@
+import { createHash } from 'node:crypto';
+import {
+  StorageObjectSchema,
+  makeObjectKey,
+  type StoragePort,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { cloudStableId } from './cloud-execution.ts';
+import { getDatabase } from './core/client.ts';
+import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
+import {
+  promoteDEntryToolStorage,
+  reserveDEntryToolStorage,
+  writeDEntryToolStorage,
+} from './d-entry-tool-storage.ts';
+import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
+import { RuntimePolicyError } from './runtime-policy-digest.ts';
+
+export const vocationalInputSource = 'dsh-native-vocational-attachment-v1';
+const unavailable = () =>
+  new RuntimePolicyError('d_entry_vocational_input_unavailable');
+type Authority = Pick<
+  DEntryToolOperationClaim,
+  'session' | 'taskId' | 'taskClaimId'
+>;
+
+/** A private projection of the original CSV, never a file grant derived
+ * from the model input. Only the accepted Host occurrence can create it. */
+export async function publishDEntryVocationalInputs(
+  {
+    session,
+    taskId,
+    taskClaimId,
+    runId,
+    messageId,
+    requestId,
+    files,
+    signal,
+  }: Authority & {
+    runId: string;
+    messageId: string;
+    requestId: string;
+    files: readonly { name: string; checksum: string; data: string }[];
+    signal: AbortSignal;
+  },
+  storage: StoragePort,
+  authorize: (
+    tx: TransactionSql,
+    signal: AbortSignal,
+    work: () => Promise<void>,
+  ) => Promise<void>,
+  db = getDatabase(),
+) {
+  const {
+    organizationId,
+    workspaceId,
+    personId,
+    threadId,
+    nativeSessionId,
+    employeeInstanceId,
+  } = session;
+  if (
+    files.length < 1 ||
+    files.length > 2 ||
+    new Set(files.map(({ checksum }) => checksum)).size !== files.length
+  )
+    throw unavailable();
+  const inputs = files.map(({ name, checksum, data }) => {
+    const bytes = Buffer.from(data, 'base64');
+    if (
+      !/^[^\x00-\x1f\\/]{1,120}\.csv$/iu.test(name) ||
+      !bytes.length ||
+      bytes.length > 1_000_000 ||
+      bytes.toString('base64') !== data ||
+      'sha256:' + createHash('sha256').update(bytes).digest('hex') !== checksum
+    )
+      throw unavailable();
+    const id = cloudStableId(
+      JSON.stringify([
+        vocationalInputSource,
+        runId,
+        taskId,
+        messageId,
+        checksum,
+      ]),
+    );
+    const object = StorageObjectSchema.parse({
+      id,
+      organizationId,
+      workspaceId,
+      ownerId: personId,
+      checksum,
+      sizeBytes: bytes.length,
+      key: makeObjectKey({
+        organizationId,
+        workspaceId,
+        ownerId: personId,
+        category: 'uploads',
+        objectId: id,
+      }),
+      mediaType: 'text/csv',
+      immutable: true,
+      deletedAt: null,
+      retentionUntil: null,
+    });
+    return { object, bytes, name };
+  });
+  async function scoped(tx: TransactionSql, callback: () => Promise<void>) {
+    signal.throwIfAborted();
+    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+    return authorize(tx, signal, async () => {
+      const [exact] = await tx`select id from allrice_d_entry_task_queue
+        where id=${taskId} and claim_id=${taskClaimId} and native_message_id=${messageId}
+          and request_id=${requestId} and native_receipt_id is not null and source='prompt' and state='running'
+          and organization_id=${organizationId} and workspace_id=${workspaceId} and person_id=${personId}
+          and employee_instance_id=${employeeInstanceId} and thread_id=${threadId}
+          and native_session_id=${nativeSessionId} for share`;
+      const [run] =
+        await tx`select id from allrice_runs where id=${runId} and organization_id=${organizationId}
+        and workspace_id=${workspaceId} and owner_id=${personId} and visibility='private'
+        and state='running' and execution_spec->>'generation'='4.0' for no key update`;
+      if (!exact || !run) throw unavailable();
+      await callback();
+      signal.throwIfAborted();
+    });
+  }
+  await db.begin((tx) =>
+    scoped(tx, async () => {
+      for (const { object } of inputs)
+        await reserveDEntryToolStorage(tx, object, 'uploads');
+    }),
+  );
+  for (const { object, bytes } of inputs)
+    await writeDEntryToolStorage(storage, object, bytes, signal);
+  await db.begin((tx) =>
+    scoped(tx, async () => {
+      for (const { object, name } of inputs) {
+        const id = cloudStableId(vocationalInputSource + ':event:' + object.id);
+        const payload = {
+          source: vocationalInputSource,
+          taskId,
+          messageId,
+          nativeSessionId,
+          employeeInstanceId,
+          threadId,
+          objectId: object.id,
+          checksum: object.checksum,
+        };
+        const [published] =
+          await tx`select 1 from allrice_run_events where id=${id} and run_id=${runId}
+        and organization_id=${organizationId} and workspace_id=${workspaceId}
+        and event_type='harness.native' and payload=${tx.json(payload)}`;
+        if (published) continue;
+        await promoteDEntryToolStorage(tx, object, 'uploads');
+        await tx`insert into allrice_file_references(organization_id,workspace_id,object_id,session_id,owner_id,file_name)
+        values(${organizationId},${workspaceId},${object.id},${threadId},${personId},${name})`;
+        await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${id},${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),
+          'harness.native',${tx.json(payload)} from allrice_run_events where run_id=${runId}`;
+      }
+    }),
+  );
+  return inputs.map(({ object, name }) => ({
+    name,
+    objectId: object.id,
+    checksum: object.checksum,
+  }));
+}

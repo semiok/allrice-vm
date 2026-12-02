@@ -51,6 +51,7 @@ export const NativeRequestObservationSchema = z
       .nullable()
       .optional(),
     firstMemoryAttempt: z.boolean().optional(),
+    vocationalFiles: z.literal(true).optional(),
     memoryToolVersions: z
       .object({
         memory_read: z.string().min(1).max(256).nullable(),

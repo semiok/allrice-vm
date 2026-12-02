@@ -178,6 +178,7 @@ export type { DEntryDataAction } from './d-entry-data-action.ts';
 export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
 export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
+export { publishDEntryVocationalInputs } from './d-entry-vocational-input.ts';
 export { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
 export {
   publishDEntryNativeData,

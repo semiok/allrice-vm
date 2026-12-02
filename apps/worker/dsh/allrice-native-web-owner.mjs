@@ -720,6 +720,64 @@ function readMemoryToolVersions(scope, session, toolSchemas, selected) {
   };
 }
 
+// The rc.2 prompt controller exchanges scoped upload receipts for durable
+// FileAttachmentRef values before the inbox is claimed.
+function adoptedVocationalCsv(message) {
+  const blocks = message.content;
+  if (!Array.isArray(blocks) || !blocks.length) return null;
+  const refs = [];
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') continue;
+    const ref = block.type === 'file' && block.attachment;
+    if (
+      !ref ||
+      typeof ref.name !== 'string' ||
+      !/^[^\x00-\x1f\\/]{1,120}\.csv$/iu.test(ref.name) ||
+      typeof ref.mediaType !== 'string' ||
+      ref.mediaType.length > 120 ||
+      !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
+      !Number.isSafeInteger(ref.bytes) ||
+      ref.bytes < 1 ||
+      ref.bytes > 1_000_000
+    )
+      return null;
+    refs.push(ref);
+  }
+  if (
+    refs.length < 1 ||
+    refs.length > 2 ||
+    new Set(refs.map(({ attachmentId }) => attachmentId)).size !== refs.length
+  )
+    return null;
+  return refs;
+}
+
+function adoptedInputDigest(message) {
+  const text = adoptedTextDigest(message);
+  if (text) return text;
+  if (!adoptedVocationalCsv(message)) return null;
+  return (
+    'sha256:' +
+    createHash('sha256')
+      .update(
+        JSON.stringify(
+          message.content.map((part) =>
+            part.type === 'text'
+              ? ['text', part.text]
+              : [
+                  'file',
+                  part.attachment.attachmentId,
+                  part.attachment.name,
+                  part.attachment.mediaType,
+                  part.attachment.bytes,
+                ],
+          ),
+        ),
+      )
+      .digest('hex')
+  );
+}
+
 function adoptedTextDigest(message) {
   const blocks = message.content;
   if (
@@ -786,7 +844,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
       continue;
     const occurrence = occurrences.get(event.data.id);
-    const digest = occurrence && adoptedTextDigest(event.data);
+    const digest = occurrence && adoptedInputDigest(event.data);
     group.push(digest ? { occurrence, sequence: event.seq, digest } : null);
     if (occurrence) occurrences.delete(event.data.id);
   }
@@ -797,11 +855,15 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   }
   const originalHuman = originalGroup?.length === 1 ? originalGroup[0] : null;
   const human = latestGroup?.length === 1 ? latestGroup[0] : null;
+  const vocationalFiles =
+    human && adoptedVocationalCsv(events[human.sequence].data);
   return {
     ...empty,
     human,
-    originalHuman,
+    vocationalFiles,
+    originalHuman: vocationalFiles ? null : originalHuman,
     firstMemoryAttempt:
+      !vocationalFiles &&
       !!originalHuman &&
       originalGroup === latestGroup &&
       !currentTurn.some(
@@ -917,7 +979,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
         if (observer.itemId !== message.id || observer.turn !== undefined)
           continue;
         observer.turn = turn;
-        if (capture?.()) observer.contentDigest = adoptedTextDigest(message);
+        if (capture?.()) observer.contentDigest = adoptedInputDigest(message);
         let active = turns.get(session);
         if (!active) turns.set(session, (active = new Map()));
         let claimed = active.get(turn);
@@ -2650,11 +2712,16 @@ export function applyNativeWebOwner(
                       firstMemoryAttempt:
                         origin.request.firstMemoryAttempt === true,
                       originalHuman: origin.request.originalHuman ?? null,
-                      memoryToolVersions: promptFacts.memoryToolVersions(
-                        found.session,
-                        value.nativeAttemptId,
-                        origin.request.toolSchemas,
-                      ),
+                      ...(origin.request.vocationalFiles && {
+                        vocationalFiles: true,
+                      }),
+                      memoryToolVersions: origin.request.vocationalFiles
+                        ? null
+                        : promptFacts.memoryToolVersions(
+                            found.session,
+                            value.nativeAttemptId,
+                            origin.request.toolSchemas,
+                          ),
                       ...(modelAdapter.vocationalTools?.length &&
                         promptFacts.hasVocationalClaim(found.session) && {
                           vocationalToolVersions: readVocationalToolVersions(
@@ -2671,6 +2738,78 @@ export function applyNativeWebOwner(
                   },
                   { headers },
                 );
+              }
+              if (
+                value.action === 'read-adopted-vocational-files' &&
+                value.purpose === 'assistant'
+              ) {
+                if (
+                  value.recipient !== found.recipient ||
+                  !ctx.get('allriceAccountGuestReady')
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const active = globalThis.AbortSignal.any([
+                  found.signal,
+                  request.signal,
+                  signal,
+                ]);
+                const origin = await observePromptOrigins(
+                  scope,
+                  found.session,
+                  value.cursor,
+                  value.turn,
+                  value.purpose,
+                  delegations,
+                  active,
+                );
+                const human = origin?.request?.human;
+                const refs = origin?.request?.vocationalFiles;
+                if (
+                  !refs ||
+                  !human ||
+                  !current() ||
+                  promptFacts.attest(
+                    found.session,
+                    value.nativeAttemptId,
+                    value.cursor,
+                    value.turn,
+                    human,
+                  ).proofState !== 'adopted' ||
+                  !isDeepStrictEqual(human.occurrence, value.occurrence)
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const files = [];
+                for (const ref of refs) {
+                  let bytes = 0;
+                  const chunks = [];
+                  for await (const chunk of scope.attachments.readFileStream(
+                    ref,
+                    active,
+                  )) {
+                    active.throwIfAborted();
+                    bytes += chunk.byteLength;
+                    if (bytes > ref.bytes)
+                      return new globalThis.Response(null, { status: 404 });
+                    chunks.push(chunk);
+                  }
+                  const data = Buffer.concat(chunks);
+                  if (
+                    data.byteLength !== ref.bytes ||
+                    'sha256:' +
+                      createHash('sha256').update(data).digest('hex') !==
+                      ref.attachmentId
+                  )
+                    return new globalThis.Response(null, { status: 404 });
+                  files.push({
+                    name: ref.name,
+                    checksum: ref.attachmentId,
+                    data: data.toString('base64'),
+                  });
+                }
+                active.throwIfAborted();
+                return current()
+                  ? globalThis.Response.json(files, { headers })
+                  : new globalThis.Response(null, { status: 404 });
               }
               if (
                 value.action !== 'read-image' ||

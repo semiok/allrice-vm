@@ -2316,6 +2316,61 @@ export async function openNativeWebOwner(input: {
           return end;
         });
       },
+      async readVocationalCsvFor(
+        context: RequestContext,
+        proof: {
+          recipient: string;
+          nativeAttemptId: string;
+          cursor: number;
+          turn: number;
+          occurrence: NativePromptOccurrence;
+        },
+        caller: AbortSignal,
+      ) {
+        if (!input.account || proof.occurrence.parentSessionId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(
+          current,
+          (active) => input.vm.assertCurrentBinding(context, binding, active),
+          async (active) => {
+            if (!installedModelAdapter)
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            const result = await transport.readManagedModelProof(
+              JSON.stringify({
+                action: 'read-adopted-vocational-files',
+                adapterId: installedModelAdapter,
+                sessionId: proof.occurrence.sessionId,
+                purpose: 'assistant',
+                recipient: proof.recipient,
+                nativeAttemptId: proof.nativeAttemptId,
+                cursor: proof.cursor,
+                turn: proof.turn,
+                occurrence: proof.occurrence,
+              }),
+              active,
+              false,
+              undefined,
+              2_700_000,
+            );
+            if (!result) throw new PersonVmError('AUTHORIZATION_DENIED');
+            return z
+              .array(
+                z.strictObject({
+                  name: z.string().min(1).max(124),
+                  checksum: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+                  data: z.string().min(4).max(1_333_336),
+                }),
+              )
+              .min(1)
+              .max(2)
+              .parse(JSON.parse(result));
+          },
+        );
+      },
       readManagedModelImageFor(
         context: RequestContext,
         attempt: {
