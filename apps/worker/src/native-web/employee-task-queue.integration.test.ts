@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { ServerResponse, type IncomingMessage } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   BrowserProfileSchema,
@@ -27,8 +31,12 @@ import {
   requireDEntryAccountSessionChangeRoot,
   createDEntryTaskQueue,
   createDEntryCloudOperation,
+  createDEntryReconciliationExport,
+  createStorageMetadata,
   recordDEntryBusinessRunOrigin,
   readActiveOfficialSkills,
+  markStorageReady,
+  publishDEntryReconciliationExport,
   withDEntryBusinessAuthority,
   runtimePolicyDigest,
   closeDEntryAuthorityFeeds,
@@ -72,6 +80,7 @@ import { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
 import { runCloudCommandOperation } from '../cloud-runner/executor.js';
+import { reconciliationWorkbook } from '../reconciliation-workbook.js';
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
@@ -2870,6 +2879,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ['cloud', 'revoked'],
     ['browser', 'completed'],
     ['browser', 'revoked'],
+    ['reconciliation', 'completed'],
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
@@ -2976,6 +2986,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const callId = randomUUID();
         const witnessId = randomUUID();
         const digest = runtimePolicyDigest('sealed fixture native declaration');
+        const storage = runtimeFixtureStorage(db);
         const cloudArgs = {
           script:
             "from pathlib import Path\nPath('answer.txt').write_text('42')",
@@ -2989,16 +3000,86 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           captureScreenshot: false,
           steps: [{ type: 'scroll', direction: 'down', pixels: 500 }],
         };
-        const args = kind === 'browser' ? browserArgs : cloudArgs;
+        let reconciliationArgs;
+        if (kind === 'reconciliation') {
+          const installed = {
+            'b04a0000-0019-4000-8000-000000000001': {
+              revision: 2,
+              installed: true,
+              defaultEnabled: false,
+              installationRevision: 1,
+              employees: {
+                [f.a.employeeInstanceId]: { enabled: true, revision: 2 },
+              },
+            },
+          };
+          await db`insert into allrice_settings(scope_type,scope_id,key,value)
+            values('user',${personId},${'vocational-skill-v1:' + organizationId},${db.json(installed)})`;
+          const inputs = [];
+          for (const [path, text] of [
+            ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
+            [
+              'payments.csv',
+              'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
+            ],
+          ] as const) {
+            const bytes = Buffer.from(text);
+            const checksum =
+              'sha256:' + createHash('sha256').update(bytes).digest('hex');
+            const pending = await createStorageMetadata(f.context, {
+              id: randomUUID(),
+              workspaceId,
+              category: 'uploads',
+              mediaType: 'text/csv',
+              sizeBytes: bytes.length,
+              checksum,
+              visibility: 'private',
+              immutable: true,
+            });
+            await storage.put(pending.object, new Blob([bytes]).stream());
+            await markStorageReady(f.context, pending.object.id);
+            await db`insert into allrice_file_references(organization_id,workspace_id,session_id,owner_id,object_id,file_name)
+              values(${organizationId},${workspaceId},${threadId},${personId},${pending.object.id},${path})`;
+            inputs.push({ path, objectId: pending.object.id, checksum });
+          }
+          reconciliationArgs = {
+            frozenScript: {
+              skill: 'business-reconciliation',
+              path: 'scripts/reconcile.mjs',
+            },
+            inputs,
+            outputs: [
+              {
+                path: 'reconciliation.json',
+                fileName: 'reconciliation.json',
+                format: 'json',
+              },
+              {
+                path: 'reconciliation.csv',
+                fileName: 'reconciliation.csv',
+                format: 'csv',
+              },
+            ],
+          };
+        }
+        const args =
+          kind === 'browser' ? browserArgs : (reconciliationArgs ?? cloudArgs);
         const tools = new Set(
           kind === 'browser'
             ? ['browser.run', 'browser.workspace']
-            : [
-                'python.execute',
-                'workspace.export.create',
-                'workspace.document.read',
-                'workspace.skill.read',
-              ],
+            : kind === 'reconciliation'
+              ? [
+                  'cloud.process.execute',
+                  'workspace.reconciliation.export',
+                  'workspace.document.read',
+                  'workspace.skill.read',
+                ]
+              : [
+                  'python.execute',
+                  'workspace.export.create',
+                  'workspace.document.read',
+                  'workspace.skill.read',
+                ],
         );
         const { skills } = await readActiveOfficialSkills(
           f.context,
@@ -3010,10 +3091,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const pinned = skills.find(
           ({ source: skill }) =>
             skill.name ===
-            (kind === 'browser' ? 'browser-research' : 'scientific-analysis'),
+            (kind === 'browser'
+              ? 'browser-research'
+              : kind === 'reconciliation'
+                ? 'business-reconciliation'
+                : 'scientific-analysis'),
         );
         if (!pinned) throw Error('Missing scoped official fixture Skill');
-        const tool = kind === 'browser' ? 'browser.run' : 'python.execute';
+        const tool =
+          kind === 'browser'
+            ? 'browser.run'
+            : kind === 'reconciliation'
+              ? 'cloud.process.execute'
+              : 'python.execute';
         const observed = {
           executionId,
           nativeSessionId,
@@ -3253,7 +3343,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               CloudRunnerBackend['execute']
             >
           ) {
-            expect(inputs).toEqual([]);
+            expect(inputs).toHaveLength(kind === 'reconciliation' ? 2 : 0);
             await options.observe?.({
               stage: 'queued',
               reason: 'sandbox_capacity',
@@ -3289,6 +3379,55 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 artifacts: [],
               };
             }
+            let artifacts = [
+              {
+                path: 'answer.txt',
+                contentBase64: Buffer.from('42').toString('base64'),
+              },
+            ];
+            if (kind === 'reconciliation') {
+              if ('kind' in payload) throw Error('Unexpected project command');
+              const directory = await mkdtemp(
+                join(tmpdir(), 'allrice-a5-reconciliation-'),
+              );
+              try {
+                await mkdir(join(directory, 'input'));
+                await mkdir(join(directory, 'output'));
+                for (const file of inputs) {
+                  if (
+                    !('open' in file) ||
+                    !['invoices.csv', 'payments.csv'].includes(file.path)
+                  )
+                    throw Error('Unexpected unbound reconciliation input');
+                  const bytes = await new Response(
+                    await file.open(signal),
+                  ).arrayBuffer();
+                  await writeFile(
+                    join(directory, 'input', file.path),
+                    Buffer.from(bytes),
+                  );
+                }
+                const script = join(directory, 'reconcile.mjs');
+                await writeFile(script, payload.arguments.script);
+                execFileSync(process.execPath, [script], {
+                  cwd: directory,
+                  timeout: 5_000,
+                  maxBuffer: 65_536,
+                });
+                artifacts = await Promise.all(
+                  ['reconciliation.json', 'reconciliation.csv'].map(
+                    async (path) => ({
+                      path,
+                      contentBase64: (
+                        await readFile(join(directory, 'output', path))
+                      ).toString('base64'),
+                    }),
+                  ),
+                );
+              } finally {
+                await rm(directory, { recursive: true, force: true });
+              }
+            }
             await options.observe?.({ stage: 'completed' });
             return {
               stopped: true,
@@ -3298,12 +3437,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               output: '',
               elapsedMs: 1,
               imageDigest: payload.imageDigest,
-              artifacts: [
-                {
-                  path: 'answer.txt',
-                  contentBase64: Buffer.from('42').toString('base64'),
-                },
-              ],
+              artifacts,
             };
           }
           override async cleanup() {}
@@ -3312,7 +3446,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const execute = vi.spyOn(backend, 'execute');
         const cleanup = vi.spyOn(backend, 'cleanup');
         const options = {
-          storage: runtimeFixtureStorage(db),
+          storage,
           backend,
           database: db,
           signal,
@@ -3352,6 +3486,81 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
         const result = await runCloudCommandOperation(created, options);
         expect(result.status).toBe('succeeded');
+        if (kind === 'reconciliation') {
+          expect(result.artifacts).toHaveLength(2);
+          const original = result.artifacts.find(
+            ({ fileName }) => fileName === 'reconciliation.json',
+          )!;
+          const exportArguments = {
+            artifactId: original.versionId,
+            fileName: '核对.xlsx',
+          };
+          const exportCall = randomUUID();
+          const exportWitness = randomUUID();
+          const exportObserved = {
+            ...observed,
+            callId: exportCall,
+            callSequence: observed.callSequence + 1,
+            tool: 'workspace.reconciliation.export',
+            argumentsDigest: runtimePolicyDigest(exportArguments),
+          };
+          await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            select ${exportWitness},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
+              ${db.json({ ...exportObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
+            from allrice_run_events where run_id=${runId}`;
+          const exportClaim = {
+            ...claim,
+            tool: exportObserved.tool,
+            callId: exportCall,
+            callSequence: exportObserved.callSequence,
+            argumentsDigest: exportObserved.argumentsDigest,
+            witnessId: exportWitness,
+            callKey: runtimePolicyDigest([nativeSessionId, 1, exportCall]),
+          };
+          const plan = (argumentsInput: unknown) =>
+            db.begin((transaction) =>
+              createDEntryReconciliationExport(
+                {
+                  arguments: argumentsInput,
+                  claim: exportClaim,
+                  runId,
+                  workerId,
+                  transaction,
+                  signal,
+                  requestId: randomUUID(),
+                },
+                db,
+              ),
+            );
+          await expect(
+            plan({ ...exportArguments, artifactId: randomUUID() }),
+          ).rejects.toThrow('reconciliation_source_unavailable');
+          const planned = await plan(exportArguments);
+          const workbook = await publishDEntryReconciliationExport(
+            planned,
+            storage,
+            async (bytes, source) => {
+              const rendered = await reconciliationWorkbook(
+                JSON.parse(bytes.toString()),
+                source,
+              );
+              expect(rendered.report.totals.difference_cents).toBe(525);
+              return rendered.bytes;
+            },
+            db,
+          );
+          expect(workbook.sourceChecksum).toBe(original.checksum);
+          expect(workbook.version.fileName).toBe('核对.xlsx');
+          expect(
+            (
+              await planned.ledger.readOperation(
+                planned.snapshot.binding.task.scope,
+                planned.snapshot.binding.attempt.operationId,
+              )
+            ).status,
+          ).toBe('succeeded');
+          return;
+        }
         expect(result.artifacts).toHaveLength(1);
         const [artifact] =
           await db`select run_id,provenance from allrice_workbench_artifacts where version_id=${result.artifacts[0]!.versionId}`;

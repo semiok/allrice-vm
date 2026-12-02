@@ -1,11 +1,42 @@
-import { getWorkbenchArtifact, readArtifactBytes } from '@allrice/database';
+import {
+  getWorkbenchArtifact,
+  publishDEntryReconciliationExport,
+  publishReconciliationWorkbook,
+  readArtifactBytes,
+  type createDEntryReconciliationExport,
+} from '@allrice/database';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 import { reconciliationWorkbook } from '../../reconciliation-workbook.js';
 import { HandlerError } from '../../errors.js';
 import type { RiceToolHandler } from '../types.js';
-import { publishReconciliationWorkbook } from '@allrice/database';
+
+export async function exportDEntryReconciliation(
+  operation: Awaited<ReturnType<typeof createDEntryReconciliationExport>>,
+  storageRoot: string,
+) {
+  const published = await publishDEntryReconciliationExport(
+    operation,
+    new LocalStorageAdapter(storageRoot),
+    async (bytes, source) =>
+      (
+        await reconciliationWorkbook(
+          JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)),
+          source,
+        )
+      ).bytes,
+  );
+  return {
+    artifactId: published.version.id,
+    objectId: published.object.id,
+    sourceObjectId: published.sourceObjectId,
+    sourceChecksum: published.sourceChecksum,
+    fileName: published.version.fileName,
+    version: published.version.version,
+    downloadUrl: `/api/v1/files/${published.object.id}/download?name=${encodeURIComponent(published.version.fileName)}`,
+  };
+}
 
 export const exportReconciliation: RiceToolHandler = async ({
   input,

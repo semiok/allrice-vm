@@ -26,7 +26,7 @@ import {
   assertDEntryOperationLease,
   type DEntryOperationLease,
 } from '../d-entry-operation-lease.ts';
-import { requireDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
+import { withDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
 import {
   getCompanyMaterialForExecution,
   recordCompanyDerivation,
@@ -544,10 +544,26 @@ async function registerScopedToolExport(
     }
     if (lease) {
       await assertDEntryOperationLease(transaction, lease);
-      await requireDEntryToolOperationPolicy(
+      await withDEntryToolOperationPolicy(
         transaction,
         lease.binding,
         randomUUID(),
+        async ({ claim }) => {
+          const action = lease.binding.action;
+          if (
+            (action === 'cloud.process.execute' &&
+              [
+                'cloud.process.execute',
+                'python.execute',
+                'workspace.project',
+              ].includes(claim.tool)) ||
+            (action === 'workspace.reconciliation.export' &&
+              claim.tool === action &&
+              input.format === 'xlsx')
+          )
+            return;
+          throw new DataAccessError('authorization_denied');
+        },
       );
     } else if (legacy) {
       await assertLegacyToolBrokerExportAvailable(legacy, transaction);
