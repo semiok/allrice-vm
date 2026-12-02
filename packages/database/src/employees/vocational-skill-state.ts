@@ -8,7 +8,10 @@ import { z } from 'zod';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
-import { dEntryAuthorityChannel } from '../d-entry-authority-channel.ts';
+import {
+  dEntryAuthorityChannel,
+  dEntryOfficialSkillChange,
+} from '../d-entry-authority-channel.ts';
 import {
   readOfficialSkillSources,
   verifyOfficialSkillPackage,
@@ -26,7 +29,14 @@ const selection = z.strictObject({
   revision: z.int().positive(),
   installed: z.boolean(),
   defaultEnabled: z.boolean(),
-  employees: z.record(z.uuid(), z.boolean()),
+  installationRevision: z.int().nonnegative(),
+  employees: z.record(
+    z.uuid(),
+    z.strictObject({
+      enabled: z.boolean(),
+      revision: z.int().positive(),
+    }),
+  ),
 });
 const stored = z.record(z.uuid(), selection);
 type Stored = z.infer<typeof stored>;
@@ -47,6 +57,7 @@ function current(source: OfficialSkillSource, states: Stored) {
       revision: 0,
       installed: source.tier === 'preinstalled',
       defaultEnabled: source.tier === 'preinstalled',
+      installationRevision: 0,
       employees: {},
     }
   );
@@ -59,7 +70,8 @@ function active(
 ) {
   return (
     source.tier === 'builtin' ||
-    (state.installed && (state.employees[instanceId] ?? state.defaultEnabled))
+    (state.installed &&
+      (state.employees[instanceId]?.enabled ?? state.defaultEnabled))
   );
 }
 
@@ -123,8 +135,8 @@ export async function readActiveOfficialSkills(
   return {
     read,
     managedNames: new Set(skills.map(({ name }) => name)),
-    // A published source change and each mutation invalidate old body locators.
-    // Browser list replies never carry these locators or tool declarations.
+    // Whole-account installation changes and this employee's toggles fence
+    // old body locators independently of writes to a sibling employee.
     skills: skills.flatMap((source) => {
       const state = current(source, states);
       if (!active(source, state, instanceId)) return [];
@@ -133,7 +145,8 @@ export async function readActiveOfficialSkills(
           source,
           revision: runtimePolicyDigest({
             source,
-            revision: state.revision,
+            installationRevision: state.installationRevision,
+            employeeRevision: state.employees[instanceId]?.revision ?? 0,
             owner: owner(context),
             organizationId: context.organizationId,
             instanceId,
@@ -188,14 +201,21 @@ export async function manageOfficialVocationalSkill(
       throw new PersonalSkillError('conflict');
     if (args.operation === 'install' || args.operation === 'enable')
       await verifyOfficialSkillPackage(source, read);
+    const revision = previous.revision + 1;
     const next = {
-      revision: previous.revision + 1,
+      revision,
+      installationRevision: args.instanceId
+        ? previous.installationRevision
+        : revision,
       installed: args.operation !== 'uninstall',
       defaultEnabled: args.instanceId ? previous.defaultEnabled : false,
       employees: args.instanceId
         ? {
             ...previous.employees,
-            [args.instanceId]: args.operation === 'enable',
+            [args.instanceId]: {
+              enabled: args.operation === 'enable',
+              revision,
+            },
           }
         : {},
     };
@@ -210,8 +230,9 @@ export async function manageOfficialVocationalSkill(
       insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)
       values(${context.organizationId},${personId},${args.requestId},${tx.json(args)},${tx.json(result)})`;
     await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-      'schema',current_schema(), 'table','allrice_settings', 'id',null,
-      'organizationId',${context.organizationId}::text,'workspaceId',null,'personId',${personId}::text)::text)`;
+      'schema',current_schema(), 'table',${dEntryOfficialSkillChange}::text,
+      'id',${args.instanceId ?? null}::text,'organizationId',${context.organizationId}::text,
+      'workspaceId',${args.instanceId ? args.workspaceId : null}::text,'personId',${personId}::text)::text)`;
     return result;
   });
 }

@@ -582,8 +582,20 @@ suite('browser Skill source preview and confirmation', () => {
       expect(defaults.enabledEmployeeIds).toEqual(
         expect.arrayContaining([s.assigned.id, sibling.id]),
       );
+      const activeDefault = async (employeeId: string) =>
+        (await active(employeeId)).skills.find(
+          ({ source }) => source.name === defaults.name,
+        );
+      const primaryPin = (await activeDefault(s.assigned.id))!.revision;
+      const siblingPin = (await activeDefault(sibling.id))!.revision;
       const disabled = await perform(input(defaults, 'disable', sibling.id));
       expect(disabled.enabledEmployeeIds).toEqual([s.assigned.id]);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      expect(await activeDefault(sibling.id)).toBeUndefined();
+      const reenabled = await perform(input(disabled, 'enable', sibling.id));
+      expect((await activeDefault(sibling.id))?.revision).not.toBe(siblingPin);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      await perform(input(reenabled, 'disable', sibling.id));
       let catalog = await active(sibling.id);
       expect(catalog.skills.map(({ source }) => source.name)).not.toContain(
         'browser-research',

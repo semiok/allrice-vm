@@ -13,6 +13,7 @@ import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   dEntryAuthorityChannel,
+  dEntryOfficialSkillChange,
   dEntrySessionTitleChannel,
 } from './d-entry-authority-channel.ts';
 import {
@@ -260,6 +261,12 @@ export async function subscribeDEntryScopedChanges(
         if (change.workspaceId && change.workspaceId !== identity.workspaceId)
           return;
         if (change.personId && change.personId !== identity.personId) return;
+        if (
+          change.table === dEntryOfficialSkillChange &&
+          change.id &&
+          change.id !== identity.employeeInstanceId
+        )
+          return;
         if (
           threadId &&
           change.table === 'allrice_chat_sessions' &&
@@ -660,6 +667,7 @@ async function watchDEntryAuthority(
           // current SQL decides, including a permission change during setup.
           if (schema && change.schema !== schema) return;
           if (
+            change.table === dEntryOfficialSkillChange ||
             change.table === 'allrice_personal_skill_bindings' ||
             change.table === 'allrice_personal_skill_installations' ||
             change.table === 'allrice_employee_dsh_skill_bindings' ||
