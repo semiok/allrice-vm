@@ -1302,6 +1302,7 @@ export async function publishCloudOperationArtifacts(
   ) & {
     binding: RuntimeActionBinding;
     payload: CloudExecutionPayload;
+    signal?: AbortSignal;
     artifacts: {
       path: string;
       contentBase64: string;
@@ -1311,7 +1312,8 @@ export async function publishCloudOperationArtifacts(
   storage: StoragePort,
   database: Database = getDatabase(),
 ) {
-  const { binding, payload } = input;
+  const { binding, payload, signal } = input;
+  signal?.throwIfAborted();
   const operationLease =
     'operationLease' in input ? input.operationLease : null;
   const readSettled = 'readSettled' in input && input.readSettled;
@@ -1475,6 +1477,7 @@ export async function publishCloudOperationArtifacts(
           now: new Date(),
         });
       }
+      signal?.throwIfAborted();
       return existing;
     }
     // Every writer shares the quota gate already held above, including generic
@@ -1580,7 +1583,9 @@ export async function publishCloudOperationArtifacts(
         /[^/]+$/,
         object.id,
       ) as StorageObject['key'];
+      signal?.throwIfAborted();
       await storage.put(object, new Blob([bytes]).stream());
+      signal?.throwIfAborted();
       const registration = {
         namePolicy: 'personal-deliverable',
         fileName: output.fileName,
@@ -1646,6 +1651,7 @@ export async function publishCloudOperationArtifacts(
     if (!stillCurrent)
       throw new RuntimePolicyError('cloud_publication_revoked');
     await tx`update allrice_cloud_execution_attempts set artifacts=${tx.json(published)} where operation_id=${binding.attempt.operationId}`;
+    signal?.throwIfAborted();
     return published;
   });
 }

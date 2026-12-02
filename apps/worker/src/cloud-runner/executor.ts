@@ -6,6 +6,7 @@ import {
   type createCloudProjectOperation,
   type createDEntryCloudOperation,
   createCloudOperationLedger,
+  createRuntimePolicyAdmission,
   loadCloudCommandInputs,
   loadDEntryCloudCommandInputs,
   publishCloudOperationArtifacts,
@@ -361,12 +362,22 @@ export async function runCloudCommandOperation(
     const pending = new Set<Promise<void>>();
     const stop = () => revoked.abort(Error('CLOUD_EXECUTION_REVOKED'));
     const { binding } = created.snapshot;
+    const admit = createRuntimePolicyAdmission(created.ledger.policyOptions);
     const recheck = inFlightHeartbeat(async () => {
-      const current = await created.ledger.readOperation(
-        binding.task.scope,
-        id,
-      );
-      if (current.cancelRequestId || current.status === 'canceled') stop();
+      await database.begin(async (transaction) => {
+        const [current] = await transaction<{ canceled: boolean }[]>`
+          select snapshot->>'cancelRequestId' is not null
+            or snapshot->>'status'='canceled' as canceled
+          from allrice_runtime_operations
+          where id=${id} and organization_id=${binding.task.scope.organizationId}
+            and workspace_id=${binding.task.scope.workspaceId}
+            and run_id=${binding.task.runId} and snapshot->'binding'=${transaction.json(binding)}`;
+        if (!current || current.canceled) {
+          stop();
+          return;
+        }
+        await admit({ transaction, binding, phase: 'replay', now: new Date() });
+      });
     });
     const subscription = await subscribeDEntryScopedChanges(
       created.watchIdentity,
@@ -381,8 +392,9 @@ export async function runCloudCommandOperation(
       created.watchIdentity.threadId,
       true,
     );
+    let result: Awaited<ReturnType<typeof executeLeasedCloudOperation>>;
     try {
-      return await executeLeasedCloudOperation(created, {
+      result = await executeLeasedCloudOperation(created, {
         ...options,
         signal: lifetime,
       });
@@ -390,6 +402,8 @@ export async function runCloudCommandOperation(
       subscription.close();
       await Promise.all(pending);
     }
+    if (result.status === 'succeeded') lifetime.throwIfAborted();
+    return result;
   } finally {
     try {
       if (locked)
@@ -435,6 +449,7 @@ async function executeLeasedCloudOperation(
           readSettled: true,
           binding,
           payload,
+          signal: options.signal,
           artifacts: outcome.artifacts,
         },
         options.storage,
@@ -640,6 +655,7 @@ async function executeLeasedCloudOperation(
         return { operationId, status: 'unknown', artifacts: [], output: '' };
       }
     } else {
+      let backendEntered = false;
       try {
         const repositoryExecution =
           !legacy || 'kind' in payload
@@ -688,6 +704,8 @@ async function executeLeasedCloudOperation(
               },
               db,
             );
+        options.signal?.throwIfAborted();
+        backendEntered = true;
         outcome = await backend.execute(payload, files, {
           attemptId,
           ...(payload.executionBudget
@@ -779,7 +797,19 @@ async function executeLeasedCloudOperation(
           },
         });
       } catch (error) {
-        if (
+        if (native && !backendEntered) {
+          outcome = {
+            stopped: true,
+            reason: 'failed',
+            containerId: '',
+            exitCode: null,
+            output: '',
+            elapsedMs: 0,
+            imageDigest: payload.imageDigest,
+            errorCode: 'CLOUD_EXECUTION_NOT_DISPATCHED',
+            artifacts: [],
+          };
+        } else if (
           'kind' in payload &&
           error instanceof CloudProjectPreparationError
         ) {
@@ -813,12 +843,14 @@ async function executeLeasedCloudOperation(
               : {}),
           } satisfies CloudProjectRunResult;
         }
-        const container = await backend.inspect(attemptId).catch(() => null);
-        if (container) {
-          await backend.stop(attemptId).catch(() => false);
-          outcome = await backend
-            .collect(attemptId, payload, Date.now(), 'unknown')
-            .catch(() => null);
+        if (!outcome) {
+          const container = await backend.inspect(attemptId).catch(() => null);
+          if (container) {
+            await backend.stop(attemptId).catch(() => false);
+            outcome = await backend
+              .collect(attemptId, payload, Date.now(), 'unknown')
+              .catch(() => null);
+          }
         }
         if (!outcome) {
           await uncertain(
@@ -859,6 +891,20 @@ async function executeLeasedCloudOperation(
       outcome = { ...outcome, serviceStopReason: firstServiceStopReason };
     await db`update allrice_cloud_execution_attempts set outcome=${db.json(outcome)} where operation_id=${operationId} and outcome is null`;
   }
+  if (native && outcome.containerId !== '') {
+    const [journal] = await db`
+      select operation_id from allrice_cloud_execution_attempts
+      where operation_id=${operationId} and lease_token=${leaseToken}
+        and container_id=${outcome.containerId} and outcome=${db.json(outcome)}`;
+    if (
+      !outcome.stopped ||
+      outcome.imageDigest !== payload.imageDigest ||
+      !journal
+    ) {
+      await uncertain('CLOUD_ATTEMPT_STOP_UNCONFIRMED');
+      return { operationId, status: 'unknown', artifacts: [], output: '' };
+    }
+  }
   const resultReceiptId = cloudStableId(`${operationId}:result`);
   let existing = await ledger.readReceipts(scope, operationId);
   const rejectionFact = () =>
@@ -884,6 +930,7 @@ async function executeLeasedCloudOperation(
   };
   let artifacts: Awaited<ReturnType<typeof publishCloudOperationArtifacts>> =
     [];
+  let canceledBeforePublication = false;
   if (publicationRejected) await assertNoPublishedArtifacts();
   else if (
     outcome.reason === 'completed' &&
@@ -897,30 +944,47 @@ async function executeLeasedCloudOperation(
             : { context: legacy!.context }),
           binding,
           payload,
+          ...(native ? { signal: options.signal } : {}),
           artifacts: outcome.artifacts,
         },
         publishingStorage,
         db,
       );
     } catch (error) {
+      if (native && storageWrites === 0) {
+        const live = await ledger.readOperation(scope, operationId);
+        if (options.signal?.aborted || live.cancelRequestId) {
+          await assertNoPublishedArtifacts();
+          await assertAbsentPublicationStorage(
+            options.storage,
+            binding,
+            payload,
+            outcome,
+          );
+          if (!live.cancelRequestId) await cancel();
+          canceledBeforePublication = true;
+        }
+      }
       // Only a branded permanent latest-parent rejection before every storage
       // write can prove no publication effects. SQL/ACK/storage uncertainty,
       // partial bytes, pre-existing export keys, and cached artifacts retain recovery data.
-      if (
-        !canRejectPublication ||
-        storageWrites !== 0 ||
-        !(error instanceof ProjectWorkspaceError) ||
-        error.code !== 'output_parent_stale'
-      )
-        throw error;
-      await assertNoPublishedArtifacts();
-      await assertAbsentPublicationStorage(
-        options.storage,
-        binding,
-        payload,
-        outcome,
-      );
-      publicationRejected = true;
+      if (!canceledBeforePublication) {
+        if (
+          !canRejectPublication ||
+          storageWrites !== 0 ||
+          !(error instanceof ProjectWorkspaceError) ||
+          error.code !== 'output_parent_stale'
+        )
+          throw error;
+        await assertNoPublishedArtifacts();
+        await assertAbsentPublicationStorage(
+          options.storage,
+          binding,
+          payload,
+          outcome,
+        );
+        publicationRejected = true;
+      }
     }
   }
   // Physical outcome (including base64 bytes) remains untouched in the journal.
@@ -943,7 +1007,7 @@ async function executeLeasedCloudOperation(
       ? { serviceStopReason: outcome.serviceStopReason }
       : {}),
     stopped: outcome.stopped,
-    output: outcome.output,
+    output: canceledBeforePublication ? '' : outcome.output,
     ...(publicationRejected
       ? {
           errorCode: rejectionFact().code,
@@ -980,7 +1044,9 @@ async function executeLeasedCloudOperation(
   // not a cancellation request. This applies to Python/Node as well as project
   // checks; the ledger correctly rejects a synthetic cancellation receipt.
   const stopped =
-    outcome.reason === 'canceled' || (service && outcome.reason === 'deadline');
+    canceledBeforePublication ||
+    outcome.reason === 'canceled' ||
+    (service && outcome.reason === 'deadline');
   const externalOutcomeUnknown = unconfirmedCloudNetworkOutcome(
     payload,
     outcome,
@@ -1065,6 +1131,7 @@ async function executeLeasedCloudOperation(
         readSettled: true,
         binding,
         payload,
+        signal: options.signal,
         artifacts: outcome.artifacts,
       },
       options.storage,
@@ -1076,9 +1143,13 @@ async function executeLeasedCloudOperation(
     operationId,
     status: snapshot.status,
     artifacts: summary.artifacts,
-    output: outcome.output,
+    output: canceledBeforePublication ? '' : outcome.output,
     exitCode: outcome.exitCode,
-    reason: publicationRejected ? 'failed' : outcome.reason,
+    reason: canceledBeforePublication
+      ? 'canceled'
+      : publicationRejected
+        ? 'failed'
+        : outcome.reason,
     stopped: outcome.stopped,
     cleanupConfirmed: true,
     ...(outcome.resolution ? { resolution: outcome.resolution } : {}),

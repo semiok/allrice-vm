@@ -2858,321 +2858,384 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
-  it('dispatches a witnessed A5 cloud call without a legacy Job and publishes its exact receipt', async () => {
-    const vars = {
-      DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
-      ALLRICE_CLOUD_RUNNER_ENABLED: '1',
-      ALLRICE_RUNTIME_POLICY_ENABLED: '1',
-      ALLRICE_PLATFORM_ADMIN_EMAILS: undefined,
-    };
-    const previous = Object.keys(vars).map(
-      (key) => [key, process.env[key]] as const,
-    );
-    for (const [key, value] of Object.entries(vars)) vi.stubEnv(key, value);
-    try {
-      const f = await setup();
-      await openModelGate();
-      const db = isolated.db;
-      const nativeQueue = createDEntryTaskQueue(db, f.hostStore);
-      const requestId = 'cloud-source-prompt';
-      const queued = await nativeQueue.enqueuePrompt(
-        f.context,
-        f.a,
-        { requestId, input: {} },
-        signal,
-      );
-      const reserved = (await nativeQueue.reserve(f.initial))!;
-      const armed = (await nativeQueue.arm(f.initial, reserved, 'dispatch'))!;
-      const accepted = acceptance(armed);
-      await nativeQueue.accepted(f.initial, armed, accepted);
-      const runId = queued.id;
-      const {
-        organizationId,
-        personId,
-        workspaceId,
-        threadId,
-        nativeSessionId,
-      } = f.a;
-      const source = { kind: 'human' as const, context: f.context };
-      const employeeRelease = f.a.preset.employeeVersionId;
-      const targetId = randomUUID();
-      const grantId = randomUUID();
-      const workerId = randomUUID();
-      const profile = {
-        backend: 'cloud-gvisor-v1',
-        imageDigest: cloudToolchainImageV1,
-        runtime: 'runsc',
-        runtimeVersion: 'release-20260831.0',
-        runtimeChecksum: cloudPlatform.runtimeChecksum,
-        architecture: cloudPlatform.architecture,
-        network: 'none',
-        maximumConcurrency: 1,
+  it.each(['completed', 'revoked'] as const)(
+    'dispatches a witnessed A5 cloud call without a legacy Job (%s)',
+    async (outcome) => {
+      const vars = {
+        DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
+        ALLRICE_CLOUD_RUNNER_ENABLED: '1',
+        ALLRICE_RUNTIME_POLICY_ENABLED: '1',
+        ALLRICE_PLATFORM_ADMIN_EMAILS: undefined,
       };
-      await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
+      const previous = Object.keys(vars).map(
+        (key) => [key, process.env[key]] as const,
+      );
+      for (const [key, value] of Object.entries(vars)) vi.stubEnv(key, value);
+      try {
+        const f = await setup();
+        await openModelGate();
+        const db = isolated.db;
+        const nativeQueue = createDEntryTaskQueue(db, f.hostStore);
+        const requestId = 'cloud-source-prompt';
+        const queued = await nativeQueue.enqueuePrompt(
+          f.context,
+          f.a,
+          { requestId, input: {} },
+          signal,
+        );
+        const reserved = (await nativeQueue.reserve(f.initial))!;
+        const armed = (await nativeQueue.arm(f.initial, reserved, 'dispatch'))!;
+        const accepted = acceptance(armed);
+        await nativeQueue.accepted(f.initial, armed, accepted);
+        const runId = queued.id;
+        const {
+          organizationId,
+          personId,
+          workspaceId,
+          threadId,
+          nativeSessionId,
+        } = f.a;
+        const source = { kind: 'human' as const, context: f.context };
+        const employeeRelease = f.a.preset.employeeVersionId;
+        const targetId = randomUUID();
+        const grantId = randomUUID();
+        const workerId = randomUUID();
+        const profile = {
+          backend: 'cloud-gvisor-v1',
+          imageDigest: cloudToolchainImageV1,
+          runtime: 'runsc',
+          runtimeVersion: 'release-20260831.0',
+          runtimeChecksum: cloudPlatform.runtimeChecksum,
+          architecture: cloudPlatform.architecture,
+          network: 'none',
+          maximumConcurrency: 1,
+        };
+        await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
         values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online','["process.execute"]')`;
-      await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
+        await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
         values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
-      const [previousControls] = await db<{ version: number }[]>`
+        const [previousControls] = await db<{ version: number }[]>`
         select version from allrice_runtime_policy_controls
         where organization_id=${organizationId} and workspace_id=${workspaceId}`;
-      const [administrator] = await db<{ email: string }[]>`
+        const [administrator] = await db<{ email: string }[]>`
         select email from allrice_users where id=${personId}`;
-      vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', administrator!.email);
-      const previousVersion = previousControls?.version ?? null;
-      await setRuntimePolicyControls(
-        f.context,
-        {
-          version: (previousVersion ?? 0) + 1,
-          enabled: true,
-          mode: 'execute',
-          rules: [{ action: 'cloud.process.execute', effect: 'allow' }],
-        },
-        previousVersion,
-        db,
-      );
-      await updateWorkAutomation(
-        f.context,
-        workspaceId,
-        { expectedRevision: 0, capability: 'cloud', enabled: true },
-        db,
-      );
-      const spec = {
-        generation: '4.0',
-        source: 'dsh-native-prompt',
-        threadId,
-        vmId: f.initial.vmId,
-        personId,
-        employeeInstanceId: f.a.employeeInstanceId,
-        employeeRelease,
-        rootSessionId: nativeSessionId,
-      };
-      const executionId = randomUUID();
-      const attemptId = randomUUID();
-      const callId = randomUUID();
-      const witnessId = randomUUID();
-      const digest = runtimePolicyDigest('sealed fixture native declaration');
-      const args = {
-        script: "from pathlib import Path\nPath('answer.txt').write_text('42')",
-        outputs: [
-          { path: 'answer.txt', fileName: 'answer.txt', format: 'txt' },
-        ],
-        location: 'cloud',
-      };
-      const tools = new Set([
-        'python.execute',
-        'workspace.export.create',
-        'workspace.document.read',
-        'workspace.skill.read',
-      ]);
-      const { skills } = await readActiveOfficialSkills(
-        f.context,
-        f.a.employeeInstanceId,
-        signal,
-        undefined,
-        tools,
-      );
-      const pinned = skills.find(
-        ({ source: skill }) => skill.name === 'scientific-analysis',
-      );
-      if (!pinned) throw Error('Missing scoped official fixture Skill');
-      const tool = 'python.execute';
-      const observed = {
-        executionId,
-        nativeSessionId,
-        attemptId,
-        turn: 1,
-        cursor: accepted.cursor,
-        assistantSequence: accepted.cursor + 2,
-        callSequence: accepted.cursor + 3,
-        callId,
-        tool,
-        toolVersion: digest,
-        toolSchemaDigest: digest,
-        argumentsDigest: runtimePolicyDigest(args),
-      };
-      await withDEntryBusinessAuthority(
-        { address: f.a, host: f.initial, source },
-        signal,
-        async (scope, tx) => {
-          await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', administrator!.email);
+        const previousVersion = previousControls?.version ?? null;
+        await setRuntimePolicyControls(
+          f.context,
+          {
+            version: (previousVersion ?? 0) + 1,
+            enabled: true,
+            mode: 'execute',
+            rules: [{ action: 'cloud.process.execute', effect: 'allow' }],
+          },
+          previousVersion,
+          db,
+        );
+        await updateWorkAutomation(
+          f.context,
+          workspaceId,
+          { expectedRevision: 0, capability: 'cloud', enabled: true },
+          db,
+        );
+        const spec = {
+          generation: '4.0',
+          source: 'dsh-native-prompt',
+          threadId,
+          vmId: f.initial.vmId,
+          personId,
+          employeeInstanceId: f.a.employeeInstanceId,
+          employeeRelease,
+          rootSessionId: nativeSessionId,
+        };
+        const executionId = randomUUID();
+        const attemptId = randomUUID();
+        const callId = randomUUID();
+        const witnessId = randomUUID();
+        const digest = runtimePolicyDigest('sealed fixture native declaration');
+        const args = {
+          script:
+            "from pathlib import Path\nPath('answer.txt').write_text('42')",
+          outputs: [
+            { path: 'answer.txt', fileName: 'answer.txt', format: 'txt' },
+          ],
+          location: 'cloud',
+        };
+        const tools = new Set([
+          'python.execute',
+          'workspace.export.create',
+          'workspace.document.read',
+          'workspace.skill.read',
+        ]);
+        const { skills } = await readActiveOfficialSkills(
+          f.context,
+          f.a.employeeInstanceId,
+          signal,
+          undefined,
+          tools,
+        );
+        const pinned = skills.find(
+          ({ source: skill }) => skill.name === 'scientific-analysis',
+        );
+        if (!pinned) throw Error('Missing scoped official fixture Skill');
+        const tool = 'python.execute';
+        const observed = {
+          executionId,
+          nativeSessionId,
+          attemptId,
+          turn: 1,
+          cursor: accepted.cursor,
+          assistantSequence: accepted.cursor + 2,
+          callSequence: accepted.cursor + 3,
+          callId,
+          tool,
+          toolVersion: digest,
+          toolSchemaDigest: digest,
+          argumentsDigest: runtimePolicyDigest(args),
+        };
+        await withDEntryBusinessAuthority(
+          { address: f.a, host: f.initial, source },
+          signal,
+          async (scope, tx) => {
+            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
             values(${runId},${organizationId},${workspaceId},${personId},'running',${tx.json(spec)})`;
-          await recordDEntryBusinessRunOrigin(tx, scope, runId, source);
-          const step = {
-            source: 'dsh-native-attempt',
-            sessionId: nativeSessionId,
-            attemptId,
-            kind: 'assistant',
-            turn: 1,
-            cursor: accepted.cursor,
-            vmInstanceId: f.initial.instanceId,
-            leaseEpoch: f.initial.leaseEpoch,
-            contributingRequestIds: [requestId],
-          };
-          const declaration = {
-            source: 'dsh-native-execution-evidence-v1',
-            kind: 'request',
-            b: runId,
-            executionId,
-            nativeAttemptId: attemptId,
-            nativeCursor: accepted.cursor,
-            turn: 1,
-            managedTools: Object.fromEntries(
-              [...tools].map((name) => [
-                name,
-                { version: digest, schemaDigest: digest },
-              ]),
-            ),
-          };
-          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            await recordDEntryBusinessRunOrigin(tx, scope, runId, source);
+            const step = {
+              source: 'dsh-native-attempt',
+              sessionId: nativeSessionId,
+              attemptId,
+              kind: 'assistant',
+              turn: 1,
+              cursor: accepted.cursor,
+              vmInstanceId: f.initial.instanceId,
+              leaseEpoch: f.initial.leaseEpoch,
+              contributingRequestIds: [requestId],
+            };
+            const declaration = {
+              source: 'dsh-native-execution-evidence-v1',
+              kind: 'request',
+              b: runId,
+              executionId,
+              nativeAttemptId: attemptId,
+              nativeCursor: accepted.cursor,
+              turn: 1,
+              managedTools: Object.fromEntries(
+                [...tools].map((name) => [
+                  name,
+                  { version: digest, schemaDigest: digest },
+                ]),
+              ),
+            };
+            await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
             values(${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${tx.json(step)}),
               (${randomUUID()},${organizationId},${workspaceId},${runId},1,'harness.native',${tx.json(declaration)}),
               (${witnessId},${organizationId},${workspaceId},${runId},2,'harness.native',
                 ${tx.json({ ...observed, source: 'dsh-native-tool-operation-v1', kind: 'witness' })})`;
-        },
-      );
-      const {
-        executionId: eventId,
-        attemptId: modelAttemptId,
-        turn,
-        cursor,
-        assistantSequence,
-        callSequence,
-        toolVersion,
-        toolSchemaDigest,
-        argumentsDigest,
-      } = observed;
-      const claim = {
-        executionId: eventId,
-        attemptId: modelAttemptId,
-        turn,
-        cursor,
-        assistantSequence,
-        callSequence,
-        tool,
-        callId,
-        toolVersion,
-        toolSchemaDigest,
-        argumentsDigest,
-        source: 'dsh-native-tool-operation-v1' as const,
-        kind: 'claim' as const,
-        callKey: runtimePolicyDigest([nativeSessionId, 1, callId]),
-        session: f.a,
-        instanceId: f.initial.instanceId,
-        leaseEpoch: f.initial.leaseEpoch,
-        generation: f.initial.generation,
-        taskId: runId,
-        taskClaimId: armed.claimId,
-        loginSessionId: f.context.sessionId!,
-        witnessId,
-        skillPins: [{ id: pinned.source.id, revision: pinned.revision }],
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      };
-      const create = (argumentsInput: unknown) =>
-        db.begin((transaction) =>
-          createDEntryCloudOperation(
-            {
-              transaction,
-              runId,
-              workerId,
-              claim,
-              requestId: randomUUID(),
-              arguments: argumentsInput,
-              signal,
-            },
-            db,
-          ),
+          },
         );
-      await expect(create({ ...args, script: '42' })).rejects.toThrow(
-        'cloud_input_changed',
-      );
-      const created = await create(args);
-      expect(created.snapshot.status).toBe('ready');
-      const { operationId } = created.snapshot.binding.attempt;
-      expect(
-        await db`select id from allrice_jobs where run_id=${runId}`,
-      ).toHaveLength(0);
-      const [registered] =
-        await db`select job_id,a5_call_id from allrice_cloud_execution_inputs where operation_id=${operationId}`;
-      expect(registered).toMatchObject({
-        job_id: null,
-        a5_call_id: created.snapshot.binding.policy.snapshotId,
-      });
-      class IsolatedBackend extends CloudRunnerBackend {
-        override async execute(
-          ...[payload, inputs, options]: Parameters<
-            CloudRunnerBackend['execute']
-          >
-        ) {
-          expect(inputs).toEqual([]);
-          await options.observe?.({
-            stage: 'queued',
-            reason: 'sandbox_capacity',
-          });
-          expect(await options.isTurn?.()).toBe(true);
-          expect(await options.maintainLease()).toBe(true);
-          await options.observe?.({ stage: 'executing' });
-          const containerId = createHash('sha256')
-            .update(options.attemptId)
-            .digest('hex');
-          await options.onCreated?.(containerId);
-          await options.observe?.({ stage: 'completed' });
-          return {
-            stopped: true,
-            reason: 'completed' as const,
-            containerId,
-            exitCode: 0,
-            output: '',
-            elapsedMs: 1,
-            imageDigest: payload.imageDigest,
-            artifacts: [
+        const {
+          executionId: eventId,
+          attemptId: modelAttemptId,
+          turn,
+          cursor,
+          assistantSequence,
+          callSequence,
+          toolVersion,
+          toolSchemaDigest,
+          argumentsDigest,
+        } = observed;
+        const claim = {
+          executionId: eventId,
+          attemptId: modelAttemptId,
+          turn,
+          cursor,
+          assistantSequence,
+          callSequence,
+          tool,
+          callId,
+          toolVersion,
+          toolSchemaDigest,
+          argumentsDigest,
+          source: 'dsh-native-tool-operation-v1' as const,
+          kind: 'claim' as const,
+          callKey: runtimePolicyDigest([nativeSessionId, 1, callId]),
+          session: f.a,
+          instanceId: f.initial.instanceId,
+          leaseEpoch: f.initial.leaseEpoch,
+          generation: f.initial.generation,
+          taskId: runId,
+          taskClaimId: armed.claimId,
+          loginSessionId: f.context.sessionId!,
+          witnessId,
+          skillPins: [{ id: pinned.source.id, revision: pinned.revision }],
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        };
+        const create = (argumentsInput: unknown) =>
+          db.begin((transaction) =>
+            createDEntryCloudOperation(
               {
-                path: 'answer.txt',
-                contentBase64: Buffer.from('42').toString('base64'),
+                transaction,
+                runId,
+                workerId,
+                claim,
+                requestId: randomUUID(),
+                arguments: argumentsInput,
+                signal,
               },
-            ],
-          };
+              db,
+            ),
+          );
+        await expect(create({ ...args, script: '42' })).rejects.toThrow(
+          'cloud_input_changed',
+        );
+        const created = await create(args);
+        expect(created.snapshot.status).toBe('ready');
+        const { operationId } = created.snapshot.binding.attempt;
+        expect(
+          await db`select id from allrice_jobs where run_id=${runId}`,
+        ).toHaveLength(0);
+        const [registered] =
+          await db`select job_id,a5_call_id from allrice_cloud_execution_inputs where operation_id=${operationId}`;
+        expect(registered).toMatchObject({
+          job_id: null,
+          a5_call_id: created.snapshot.binding.policy.snapshotId,
+        });
+        const started = deferred();
+        const closed = deferred();
+        class IsolatedBackend extends CloudRunnerBackend {
+          override async execute(
+            ...[payload, inputs, options]: Parameters<
+              CloudRunnerBackend['execute']
+            >
+          ) {
+            expect(inputs).toEqual([]);
+            await options.observe?.({
+              stage: 'queued',
+              reason: 'sandbox_capacity',
+            });
+            expect(await options.isTurn?.()).toBe(true);
+            expect(await options.maintainLease()).toBe(true);
+            await options.observe?.({ stage: 'executing' });
+            const containerId = createHash('sha256')
+              .update(options.attemptId)
+              .digest('hex');
+            await options.onCreated?.(containerId);
+            if (outcome === 'revoked') {
+              const lifetime = options.signal!;
+              const stopped = lifetime.aborted
+                ? Promise.resolve()
+                : new Promise<void>((resolve) => {
+                    lifetime.addEventListener('abort', () => resolve(), {
+                      once: true,
+                    });
+                  });
+              started.resolve();
+              await stopped;
+              await closed.promise;
+              await options.observe?.({ stage: 'canceled' });
+              return {
+                stopped: true,
+                reason: 'canceled' as const,
+                containerId,
+                exitCode: 137,
+                output: '',
+                elapsedMs: 1,
+                imageDigest: payload.imageDigest,
+                artifacts: [],
+              };
+            }
+            await options.observe?.({ stage: 'completed' });
+            return {
+              stopped: true,
+              reason: 'completed' as const,
+              containerId,
+              exitCode: 0,
+              output: '',
+              elapsedMs: 1,
+              imageDigest: payload.imageDigest,
+              artifacts: [
+                {
+                  path: 'answer.txt',
+                  contentBase64: Buffer.from('42').toString('base64'),
+                },
+              ],
+            };
+          }
+          override async cleanup() {}
         }
-        override async cleanup() {}
+        const backend = new IsolatedBackend();
+        const execute = vi.spyOn(backend, 'execute');
+        const cleanup = vi.spyOn(backend, 'cleanup');
+        const options = {
+          storage: runtimeFixtureStorage(db),
+          backend,
+          database: db,
+          signal,
+        };
+        if (outcome === 'revoked') {
+          const dispatched = runCloudCommandOperation(created, options);
+          try {
+            await Promise.race([
+              started.promise,
+              dispatched.then(() => {
+                throw Error(
+                  'Cloud runner finished before recording the attempt',
+                );
+              }),
+            ]);
+            await revokeSession(f.login.token);
+            expect(cleanup).not.toHaveBeenCalled();
+          } finally {
+            closed.resolve();
+            await dispatched;
+          }
+          expect(await dispatched).toMatchObject({
+            status: 'canceled',
+            stopped: true,
+            cleanupConfirmed: true,
+            artifacts: [],
+          });
+          expect(execute).toHaveBeenCalledOnce();
+          expect(cleanup).toHaveBeenCalledOnce();
+          expect(
+            await db`select version_id from allrice_workbench_artifacts where run_id=${runId}`,
+          ).toHaveLength(0);
+          expect(
+            await db`select state from allrice_task_resource_waits where operation_id=${operationId}`,
+          ).toEqual([{ state: 'canceled' }]);
+          return;
+        }
+        const result = await runCloudCommandOperation(created, options);
+        expect(result.status).toBe('succeeded');
+        expect(result.artifacts).toHaveLength(1);
+        const [artifact] =
+          await db`select run_id,provenance from allrice_workbench_artifacts where version_id=${result.artifacts[0]!.versionId}`;
+        expect(artifact).toMatchObject({
+          run_id: runId,
+          provenance: { operationId, runId },
+        });
+        const [wait] =
+          await db`select job_id,a5_call_id,state from allrice_task_resource_waits where operation_id=${operationId}`;
+        expect(wait).toEqual({
+          job_id: null,
+          a5_call_id: created.snapshot.binding.policy.snapshotId,
+          state: 'completed',
+        });
+        const replay = await runCloudCommandOperation(created, options);
+        expect(replay).toEqual(result);
+        expect(execute).toHaveBeenCalledOnce();
+        expect(cleanup).toHaveBeenCalledOnce();
+        await revokeSession(f.login.token);
+        await expect(
+          runCloudCommandOperation(created, options),
+        ).rejects.toThrow('d_entry_tool_authority_unavailable');
+        expect(execute).toHaveBeenCalledOnce();
+      } finally {
+        await closeDEntryAuthorityFeeds();
+        for (const [key, value] of previous) vi.stubEnv(key, value);
       }
-      const backend = new IsolatedBackend();
-      const execute = vi.spyOn(backend, 'execute');
-      const cleanup = vi.spyOn(backend, 'cleanup');
-      const options = {
-        storage: runtimeFixtureStorage(db),
-        backend,
-        database: db,
-        signal,
-      };
-      const result = await runCloudCommandOperation(created, options);
-      expect(result.status).toBe('succeeded');
-      expect(result.artifacts).toHaveLength(1);
-      const [artifact] =
-        await db`select run_id,provenance from allrice_workbench_artifacts where version_id=${result.artifacts[0]!.versionId}`;
-      expect(artifact).toMatchObject({
-        run_id: runId,
-        provenance: { operationId, runId },
-      });
-      const [wait] =
-        await db`select job_id,a5_call_id,state from allrice_task_resource_waits where operation_id=${operationId}`;
-      expect(wait).toEqual({
-        job_id: null,
-        a5_call_id: created.snapshot.binding.policy.snapshotId,
-        state: 'completed',
-      });
-      const replay = await runCloudCommandOperation(created, options);
-      expect(replay).toEqual(result);
-      expect(execute).toHaveBeenCalledOnce();
-      expect(cleanup).toHaveBeenCalledOnce();
-      await revokeSession(f.login.token);
-      await expect(runCloudCommandOperation(created, options)).rejects.toThrow(
-        'd_entry_tool_authority_unavailable',
-      );
-      expect(execute).toHaveBeenCalledOnce();
-    } finally {
-      await closeDEntryAuthorityFeeds();
-      for (const [key, value] of previous) vi.stubEnv(key, value);
-    }
-  });
+    },
+  );
 
   it.each(['schedule', 'mixed'] as const)(
     'admits every accepted schedule contributor on one A4 slot for a %s turn',
