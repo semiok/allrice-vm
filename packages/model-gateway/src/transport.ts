@@ -201,10 +201,22 @@ export function createMeteredTransport(options: {
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  withGoalFirstWrite?(
+    signal: AbortSignal,
+    dispatch: (
+      signal: AbortSignal,
+      transaction: Sql,
+      assertLoginCurrent: () => void,
+    ) => Promise<void>,
+  ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: (transaction?: Sql) => Promise<void>,
+    dispatch: (
+      transaction?: Sql,
+      assertLoginCurrent?: () => void,
+    ) => Promise<void>,
+    transaction?: Sql,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
@@ -292,7 +304,27 @@ export function createMeteredTransport(options: {
         ...classification,
       };
       const observer = new WireUsageObserver(classification.protocol);
-      const nativeClose = observeNativeClose();
+      const modelWrite = classification.kind === 'model';
+      const goalWrite = modelWrite && options.binding.native.goal !== undefined;
+      const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+      let assertFirstPayload: (() => void) | undefined;
+      let wireProofPending = false;
+      const observeWire = () =>
+        observeNativeClose(
+          modelWrite && contextStop
+            ? () => {
+                requestSignal.throwIfAborted();
+                if (options.canDispatchModel?.() === false) {
+                  wireProofPending = true;
+                  throw proofPending;
+                }
+                if (!assertFirstPayload)
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                assertFirstPayload();
+              }
+            : undefined,
+        );
+      let nativeClose = observeWire();
       const confirmedClose = async () =>
         (await nativeClose.confirmed()) ||
         (!refreshing &&
@@ -434,11 +466,10 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
-        // Preparation and intent are complete. Observe revocation during a
-        // slow connect, while the first write still has a separate grant check.
+        // Preparation and intent are complete. Observe revocation while connecting.
         if (!refreshing) await options.observeModelDelivery?.(requestSignal);
-        const scheduled =
-          classification.kind === 'model' &&
+        const scheduledWrite =
+          modelWrite &&
           options.binding.native.scheduledMessageIds !== undefined;
         const send = (init: RequestInit) =>
           // Disable redirects and hidden 421 replay. Each later SDK fetch
@@ -450,7 +481,7 @@ export function createMeteredTransport(options: {
           );
         let response: Response;
         if (contextStop && options.withContextCurrent) {
-          // Memory dispatch requires the dedicated HTTP/1 Undici dispatcher.
+          // Authority held through the first write requires the owned HTTP/1 dispatcher.
           // Node's implicit dispatcher does not provide first-chunk proof.
           if (!options.provider.fetchOwned || !request.body)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
@@ -472,131 +503,197 @@ export function createMeteredTransport(options: {
             throw error;
           }
           const first = head.value;
-          let releaseBody!: () => void;
-          const readyBody = new Promise<void>((resolve) => {
-            releaseBody = resolve;
-          });
-          let bodyController!: ReadableStreamDefaultController<Uint8Array>;
-          const body = new ReadableStream(
-            {
-              start(controller) {
-                bodyController = controller;
-              },
-              async pull(controller) {
-                await readyBody;
-                requestSignal.throwIfAborted();
-                const chunk = await source.read();
-                requestSignal.throwIfAborted();
-                if (chunk.done) {
-                  source.releaseLock();
-                  controller.close();
-                } else {
-                  controller.enqueue(chunk.value);
-                }
-              },
-              async cancel(reason) {
-                try {
-                  await source.cancel(reason);
-                } finally {
-                  source.releaseLock();
-                }
-              },
-            },
-            { highWaterMark: 0 },
-          );
-          let authorized = false;
-          const sending = send({ ...dispatchInit, body });
-          void sending.then(
-            () => {
-              if (!authorized)
-                contextStop.abort(
-                  new ModelGatewayError('UNSUPPORTED_UPSTREAM'),
-                );
-            },
-            (error: unknown) => {
-              if (!authorized) contextStop.abort(error);
-            },
-          );
-          try {
-            // The pinned HTTP/1 driver transitions into its body iterator
-            // after obtaining the socket. It writes neither headers nor body
-            // while the first nonempty chunk is withheld.
-            await waitForWire(nativeClose.headersReady, requestSignal, sending);
-            const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
-            const writeFirst = async (active: AbortSignal) => {
-              active.throwIfAborted();
-              if (options.canDispatchModel?.() === false) throw proofPending;
-              authority?.assertCurrent();
-              if (authorized)
-                throw new ModelGatewayError('AUTHORIZATION_DENIED');
-              authorized = true;
-              // Stage the already decoded first block in the same turn as
-              // the grant check, with no source read between them.
-              bodyController.enqueue(first);
-              releaseBody();
-              try {
-                await waitForWire(
-                  nativeClose.bodyWritten,
-                  AbortSignal.any([active, AbortSignal.timeout(3000)]),
-                  sending,
-                );
-              } catch (error) {
-                // Stop the wire before unwinding the SQL locks.
-                contextStop.abort(error);
-                throw error;
-              }
-            };
-            for (let retried = false; ; retried = true) {
-              const observed = options.observeModelDelivery?.(requestSignal);
-              // The single sending observer above already aborts requestSignal
-              // before dispatch. Each retry attaches only to its own proof.
-              if (observed) await waitForWire(observed, requestSignal);
-              try {
-                await options.withContextCurrent(
-                  requestSignal,
-                  authority,
-                  (transaction) => {
-                    if (!scheduled) return writeFirst(requestSignal);
-                    if (!options.withScheduledDispatch)
-                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                    return options.withScheduledDispatch(
-                      requestSignal,
-                      writeFirst,
-                      transaction,
-                    );
-                  },
-                );
-                break;
-              } catch (error) {
-                // Join a fresh proof after the locked grant rolls back. Once
-                // body release begins, never retry this request.
-                if (
-                  (error !== proofPending &&
-                    !options.retryModelDelivery?.(error)) ||
-                  authorized ||
-                  nativeClose.wroteBody ||
-                  (retried && !options.waitForModelDelivery)
-                )
-                  throw error;
-                if (options.waitForModelDelivery)
-                  await delay(100, undefined, { signal: requestSignal });
-              }
-            }
-            if (!nativeClose.wroteBody)
-              throw new ModelGatewayError('AUTHORIZATION_DENIED');
-            dispatched = true;
-          } catch (error) {
-            contextStop.abort(error);
-            releaseBody();
-            dispatched = nativeClose.wroteBody;
-            await sending
-              .then((value) => value.body?.cancel(error))
-              .catch(() => {});
-            throw error;
+          let sourceReleased = false;
+          function releaseSource() {
+            if (sourceReleased) return;
+            source.releaseLock();
+            sourceReleased = true;
           }
-          response = await sending;
+          async function cancelSource(reason: unknown) {
+            if (sourceReleased) return;
+            try {
+              await source.cancel(reason);
+            } finally {
+              releaseSource();
+            }
+          }
+          for (let retriedWire = false; ; retriedWire = true) {
+            const wire = nativeClose;
+            const stopWire = new AbortController();
+            const wireSignal = AbortSignal.any([
+              requestSignal,
+              stopWire.signal,
+            ]);
+            let releaseBody!: () => void;
+            const readyBody = new Promise<void>((resolve) => {
+              releaseBody = resolve;
+            });
+            let bodyController!: ReadableStreamDefaultController<Uint8Array>;
+            const body = new ReadableStream(
+              {
+                start(controller) {
+                  bodyController = controller;
+                },
+                async pull(controller) {
+                  await readyBody;
+                  // Before the first native write joins, only `first` may
+                  // leave the source. A proven zero-byte retry needs no tee.
+                  await waitForWire(wire.bodyWritten, wireSignal);
+                  const chunk = await source.read();
+                  wireSignal.throwIfAborted();
+                  if (chunk.done) {
+                    releaseSource();
+                    controller.close();
+                  } else {
+                    controller.enqueue(chunk.value);
+                  }
+                },
+                async cancel(reason) {
+                  if (wire.wroteBody) await cancelSource(reason);
+                },
+              },
+              { highWaterMark: 0 },
+            );
+            let authorized = false;
+            const sending = send({ ...dispatchInit, signal: wireSignal, body });
+            void sending.then(
+              () => {
+                if (!authorized)
+                  stopWire.abort(new ModelGatewayError('UNSUPPORTED_UPSTREAM'));
+              },
+              (error: unknown) => {
+                if (!authorized) stopWire.abort(error);
+              },
+            );
+            try {
+              await waitForWire(wire.headersReady, wireSignal, sending);
+              const writeFirst = async (
+                active: AbortSignal,
+                assertLoginCurrent?: () => void,
+              ) => {
+                active.throwIfAborted();
+                if (options.canDispatchModel?.() === false) throw proofPending;
+                authority?.assertCurrent();
+                if (authorized)
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                assertLoginCurrent?.();
+                assertFirstPayload = () => {
+                  active.throwIfAborted();
+                  assertLoginCurrent?.();
+                };
+                authorized = true;
+                bodyController.enqueue(first);
+                releaseBody();
+                try {
+                  await waitForWire(
+                    wire.bodyWritten,
+                    AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                    sending,
+                  );
+                } catch (error) {
+                  // Normalize only the denial from this guarded socket.
+                  // The outer transaction can still report a failed rollback.
+                  const denial =
+                    wireProofPending && wire.rejectedBeforeFlush
+                      ? proofPending
+                      : error;
+                  stopWire.abort(denial);
+                  throw denial;
+                }
+              };
+              for (let retried = false; ; retried = true) {
+                const observed = options.observeModelDelivery?.(wireSignal);
+                // The single sending observer above already aborts wireSignal
+                // before dispatch. Each retry attaches only to its own proof.
+                if (observed) await waitForWire(observed, wireSignal);
+                try {
+                  const withContext = options.withContextCurrent;
+                  if (goalWrite) {
+                    if (!options.withGoalFirstWrite)
+                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                    // Acquire A3/A4 before route and reference policy locks.
+                    await options.withGoalFirstWrite(
+                      wireSignal,
+                      (active, tx, assertLoginCurrent) =>
+                        withContext(
+                          active,
+                          authority,
+                          (_transaction, assertAccountLogin) =>
+                            writeFirst(active, () => {
+                              assertLoginCurrent();
+                              assertAccountLogin?.();
+                            }),
+                          tx,
+                        ),
+                    );
+                  } else {
+                    await withContext(
+                      wireSignal,
+                      authority,
+                      (transaction, assertLoginCurrent) => {
+                        if (!scheduledWrite)
+                          return writeFirst(wireSignal, assertLoginCurrent);
+                        if (!options.withScheduledDispatch)
+                          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                        return options.withScheduledDispatch(
+                          wireSignal,
+                          (active) => writeFirst(active, assertLoginCurrent),
+                          transaction,
+                        );
+                      },
+                    );
+                  }
+                  break;
+                } catch (error) {
+                  // Join a fresh proof after the locked grant rolls back. Once
+                  // a block is enqueued, this socket is never reused for retry.
+                  if (
+                    (error !== proofPending &&
+                      !options.retryModelDelivery?.(error)) ||
+                    authorized ||
+                    wire.wroteBody ||
+                    (retried && !options.waitForModelDelivery)
+                  )
+                    throw error;
+                  if (options.waitForModelDelivery)
+                    await delay(100, undefined, { signal: wireSignal });
+                }
+              }
+              if (!wire.wroteBody)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              dispatched = true;
+            } catch (error) {
+              stopWire.abort(error);
+              releaseBody();
+              dispatched = wire.wroteBody;
+              await sending
+                .then((value) => value.body?.cancel(error))
+                .catch(() => {});
+              if (
+                !retriedWire &&
+                !requestSignal.aborted &&
+                error === proofPending &&
+                wireProofPending &&
+                wire.rejectedBeforeFlush &&
+                (await wire.waitForSettlement(AbortSignal.timeout(3_000), true))
+              ) {
+                // The original socket is gone and no HTTP bytes were flushed.
+                // Read a fresh proof outside the rolled-back SQL transaction.
+                wire.dispose();
+                assertFirstPayload = undefined;
+                wireProofPending = false;
+                nativeClose = observeWire();
+                continue;
+              }
+              await cancelSource(error);
+              throw error;
+            }
+            response = await sending;
+            break;
+          }
         } else {
-          if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          if (goalWrite || scheduledWrite)
+            throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
           if (!refreshing && options.canDispatchModel?.() === false)
             throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');

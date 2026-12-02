@@ -3,7 +3,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
-import { withDEntryAccountFirstModelDispatch } from './d-entry-account-model-selection.ts';
+import {
+  readDEntryLoginDispatchDeadline,
+  withDEntryAccountFirstModelDispatch,
+} from './d-entry-account-model-selection.ts';
 import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
@@ -157,6 +160,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ),
         ).rejects.toMatchObject({ code: 'authorization_denied' });
       }
+      await db.begin(async (tx) => {
+        expect(await readDEntryLoginDispatchDeadline(tx, one)).toBeGreaterThan(
+          performance.now(),
+        );
+        await tx`update allrice_sessions set expires_at=clock_timestamp()+interval '2 seconds'
+          where id=${one.sessionId}`;
+        await withDEntryAccountFirstModelDispatch(
+          one,
+          target,
+          signal,
+          async (assertLoginCurrent) => {
+            if (!assertLoginCurrent) throw Error('missing login guard');
+            expect(assertLoginCurrent).not.toThrow();
+            await delay(2050);
+            expect(assertLoginCurrent).toThrow('authorization_denied');
+          },
+          tx,
+        );
+        await expect(readDEntryLoginDispatchDeadline(tx, one)).rejects.toThrow(
+          'authorization_denied',
+        );
+      });
       await revokeSession(logins[0]!.token);
       await expect(
         withDEntryAccountFirstModelDispatch(one, target, signal, firstWrite),

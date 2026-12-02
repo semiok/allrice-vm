@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DEntryGoalMutationSchema,
   accountAntCollabEndpointSchema,
   accountAntCollabStateSchema,
   DEntryPageRpcRequestSchema,
@@ -28,6 +29,8 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE as JOB_REMOTE } from '@deepseek-ai/dsh-api-job-controller/remote';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { TYPERT_REMOTE as TYPERT_COMMANDS } from '@deepseek-ai/dsh-commands/remote';
+import { TYPERT_REMOTE as TYPERT_GOAL } from '@deepseek-ai/dsh-goal/remote';
 import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
@@ -116,6 +119,24 @@ const localeMutationArgs = z.strictObject({
   ]),
   expectedRevision: z.int().nonnegative().optional(),
 });
+const goalCommandPlan = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('mutation'),
+    mutation: DEntryGoalMutationSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('pause'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
+    kind: z.literal('clear'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
+    kind: z.literal('native-result'),
+    value: z.json().optional(),
+  }),
+]);
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -369,6 +390,7 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    let goalSelection = new AbortController();
     const selectionObservers = new Set<(catalogChanged: boolean) => void>();
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
@@ -923,6 +945,10 @@ export function createProductionAccountCarrier(
           native.adapter?.accountModelSelection &&
           selection.nativeSessionId !== next.nativeSessionId,
         );
+        if (selection.nativeSessionId !== next.nativeSessionId) {
+          goalSelection.abort(denied());
+          goalSelection = new AbortController();
+        }
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
@@ -991,6 +1017,192 @@ export function createProductionAccountCarrier(
               if (presentation) return presentation;
             }
             if (method !== request.endpoint) throw denied();
+            if (method === 'commands/execute') {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_COMMANDS.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const { agentId, line, submittedAttachments } = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const currentRoot = selection;
+                const selected = goalSelection.signal;
+                const target = await authorize(context, agentId, signal);
+                if (
+                  submittedAttachments.length > 0 ||
+                  line.length > 4_096 ||
+                  target.rootNativeSessionId !== agentId ||
+                  currentRoot.nativeSessionId !== agentId ||
+                  selected.aborted
+                )
+                  throw denied();
+                const plan = goalCommandPlan.parse(
+                  await goals.command(context, agentId, line, signal, 'plan'),
+                );
+                selected.throwIfAborted();
+                const approve = (value: JsonValue) => {
+                  selected.throwIfAborted();
+                  wire.result.create().parse(value);
+                };
+                const result =
+                  plan.kind === 'native-result'
+                    ? await goals.command(
+                        context,
+                        agentId,
+                        line,
+                        signal,
+                        'readonly',
+                      )
+                    : plan.kind === 'pause'
+                      ? await goals.pause(
+                          context,
+                          agentId,
+                          plan.expected,
+                          signal,
+                          line,
+                          selected,
+                        )
+                      : plan.kind === 'clear'
+                        ? await goals.clear(
+                            context,
+                            agentId,
+                            plan.expected,
+                            line,
+                            signal,
+                            selected,
+                          )
+                        : await goals.mutate(
+                            context,
+                            agentId,
+                            rpcId,
+                            plan.mutation,
+                            signal,
+                            line,
+                            approve,
+                          );
+                await native.assertCurrent(context, signal);
+                if (plan.kind === 'native-result') selected.throwIfAborted();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
+            if (
+              method === 'goals/get' ||
+              method === 'goals/create' ||
+              method === 'goals/resume' ||
+              method === 'goals/pause'
+            ) {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_GOAL.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const requested = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const id = requested.agentId;
+                const currentRoot = selection;
+                const selected = goalSelection.signal;
+                const target = await authorize(context, id, signal);
+                if (
+                  target.rootNativeSessionId !== id ||
+                  currentRoot.nativeSessionId !== id ||
+                  selected.aborted
+                )
+                  throw denied();
+                const approve = (value: unknown) => {
+                  selected.throwIfAborted();
+                  wire.result.create().parse(value);
+                };
+                const created = (value: unknown) => {
+                  const { id, revision } = z
+                    .object({ id: z.string(), revision: z.int().positive() })
+                    .parse(value);
+                  return { ref: { id, revision } };
+                };
+                let result: unknown;
+                if (method === 'goals/get') {
+                  result = (await goals.get(context, id, signal)) ?? undefined;
+                } else if (method === 'goals/create') {
+                  const { request } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  const goal = await goals.mutate(
+                    context,
+                    id,
+                    rpcId,
+                    DEntryGoalMutationSchema.parse({
+                      operation: 'create',
+                      ...request,
+                    }),
+                    signal,
+                    undefined,
+                    (value) => approve(created(value)),
+                  );
+                  result = created(goal);
+                } else {
+                  const { ref } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  result =
+                    method === 'goals/pause'
+                      ? await goals.pause(
+                          context,
+                          id,
+                          ref,
+                          signal,
+                          undefined,
+                          selected,
+                        )
+                      : await goals.mutate(
+                          context,
+                          id,
+                          rpcId,
+                          DEntryGoalMutationSchema.parse({
+                            operation: 'resume',
+                            goalId: ref.id,
+                            revision: ref.revision,
+                          }),
+                          signal,
+                          undefined,
+                          approve,
+                        );
+                }
+                await native.assertCurrent(context, signal);
+                if (method === 'goals/get') selected.throwIfAborted();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
             const antEndpoint =
               accountAntCollabEndpointSchema.safeParse(method);
             if (antEndpoint.success) {

@@ -109,6 +109,7 @@ const configSchema = z
       })
       .strict(),
     moduleBase: z.string().min(1),
+    goalCommandAvailable: z.literal(true).optional(),
   })
   .strict();
 type HostConfig = z.infer<typeof configSchema>;
@@ -1597,7 +1598,14 @@ class PrincipalService extends TypertRemoteService {
         const visible =
           endpoint === 'settings/describe'
             ? { ...object.parse(value), hasDocument: false }
-            : projectEmployeePageCatalog(endpoint, value);
+            : projectEmployeePageCatalog(
+                endpoint,
+                value,
+                Array.isArray(this.config.profile) &&
+                  this.config.goalCommandAvailable === true &&
+                  typeof args.agentId === 'string' &&
+                  args.agentId === scope.issue.root?.nativeSessionId,
+              );
         return {
           kind: 'page',
           endpoint,

@@ -61,6 +61,7 @@ export function createAccountTaskRuntime(input: {
   store: ReturnType<typeof createDEntryAccountHostStore>;
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
+  observeGoalWork?(signal: AbortSignal): Promise<void>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -155,6 +156,29 @@ export function createAccountTaskRuntime(input: {
   })();
   const joined = done.catch((error: unknown) => closing.abort(error));
 
+  const observeGoalWork = input.observeGoalWork;
+  const goalObservation = (async () => {
+    if (!observeGoalWork) return;
+    while (!lifetime.aborted) {
+      try {
+        await observeGoalWork(lifetime);
+      } catch (error) {
+        if (
+          !lifetime.aborted &&
+          !(error instanceof DEntryAccountHostFenceError)
+        )
+          throw error;
+      }
+      if (!lifetime.aborted)
+        await delay(1_000, undefined, { signal: lifetime, ref: false }).catch(
+          (error: unknown) => {
+            if (!lifetime.aborted) throw error;
+          },
+        );
+    }
+  })();
+  void goalObservation.catch((error: unknown) => closing.abort(error));
+
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
@@ -167,9 +191,8 @@ export function createAccountTaskRuntime(input: {
     finish: dispatcher.finish,
     async close() {
       closing.abort();
-      // The failed dispatcher stays revoked. Its outcome is not a pending
-      // operation, and the exact owner still joins its native resources.
-      await joined;
+      // Join the revoked dispatcher and the Goal observer before disposal.
+      await Promise.all([joined, goalObservation]);
     },
     enqueueSchedule(
       sessionId: string,

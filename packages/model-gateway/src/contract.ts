@@ -46,6 +46,8 @@ export type ModelCallBinding = ModelRouteKey &
       /** Host-attested native schedule message IDs for this root turn. */
       scheduledMessageIds?: readonly string[];
       scheduledOnly?: true;
+      /** Host-attested native Goal input for this exact model attempt. */
+      goal?: Readonly<{ messageId: string; receiptId: string }>;
     }>;
     executionGeneration: string;
     gatewayRelease: string;
@@ -79,6 +81,16 @@ export interface ModelGatewayAuthority {
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  /** Hold this Goal round's current authority until the first upstream write. */
+  withGoalDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    dispatch: (
+      signal: AbortSignal,
+      transaction: Sql,
+      assertLoginCurrent: () => void,
+    ) => Promise<void>,
+  ): Promise<void>;
   /** Holds live browser authority and applicable model-pool grants through the
    * first write, joining the trusted-context transaction if present. */
   withAccountModelDispatch?(
@@ -86,7 +98,10 @@ export interface ModelGatewayAuthority {
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
     reasoningEffort: GatewayModelInput['reasoningEffort'],
-    dispatch: (transaction?: Sql) => Promise<void>,
+    dispatch: (
+      transaction?: Sql,
+      assertLoginCurrent?: () => void,
+    ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.

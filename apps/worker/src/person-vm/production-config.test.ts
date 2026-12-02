@@ -109,6 +109,7 @@ function value() {
       publicOrigin: 'https://example.test',
       terminalEnabled: true,
       nativeMemoryEnabled: false,
+      nativeGoalEnabled: false,
     },
     lifecycle: {
       leaseTtlMs: 30000,
@@ -525,20 +526,30 @@ describe('private production Host configuration', () => {
     const disabled = await readProductionHostConfiguration(signal());
     expect(disabled.configuration.web.terminalEnabled).toBe(false);
   });
-  it('enables native employee memory only with the sealed web opt-in', async () => {
+  it('enables native Goal by default and honors sealed overrides', async () => {
     const config = value();
     await seal({
       ...config,
-      web: { ...config.web, nativeMemoryEnabled: undefined },
+      web: {
+        ...config.web,
+        nativeMemoryEnabled: undefined,
+        nativeGoalEnabled: undefined,
+      },
     });
     const defaults = await readProductionHostConfiguration(signal());
     expect(defaults.configuration.web.nativeMemoryEnabled).toBe(false);
+    expect(defaults.configuration.web.nativeGoalEnabled).toBe(true);
     await seal({
       ...config,
-      web: { ...config.web, nativeMemoryEnabled: true },
+      web: {
+        ...config.web,
+        nativeMemoryEnabled: true,
+        nativeGoalEnabled: false,
+      },
     });
     const enabled = await readProductionHostConfiguration(signal());
     expect(enabled.configuration.web.nativeMemoryEnabled).toBe(true);
+    expect(enabled.configuration.web.nativeGoalEnabled).toBe(false);
   });
   it.each([
     { label: 'missing', patch: null },

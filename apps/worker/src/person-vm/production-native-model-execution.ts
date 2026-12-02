@@ -20,12 +20,14 @@ import { z } from 'zod';
 import {
   memoryIndexPolicy,
   sameDEntryIdentity,
+  type DEntryGoalModelReceipt,
   type DEntryIdentity,
   type RequestContext,
   type StoragePort,
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  dEntryGoalRoundFromModelReceipt,
   IdentityError,
   type DEntryTaskScheduleTurn,
   getDEntryNativeRootPin,
@@ -37,6 +39,7 @@ import {
   requireCurrentPlatformAdmin,
   requireDEntryNativeIdentity,
   readDEntryNativeExecution,
+  readDEntryLoginDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
@@ -92,6 +95,7 @@ import {
 import {
   reconcileNativeDeliveries,
   reconcileNativeRunTerminals,
+  reconcileRetiredNativeGoalRuns,
 } from './production-native-run-reconciliation.js';
 import {
   matchNativeToolObservation,
@@ -201,6 +205,7 @@ async function persistExecution(
     recoveredOriginalRequestId?: string;
     accountDelegated?: true;
     accountSchedule?: DEntryTaskScheduleTurn;
+    accountGoal?: DEntryGoalModelReceipt;
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,
@@ -224,6 +229,9 @@ async function persistExecution(
     return reject();
   const scheduled = prompt.scheduled || native.scheduledOnly;
   const accountSchedule = provenance.accountSchedule;
+  const accountGoal =
+    provenance.accountGoal &&
+    dEntryGoalRoundFromModelReceipt(provenance.accountGoal);
   if (
     accountSchedule &&
     !isDeepStrictEqual(
@@ -234,11 +242,13 @@ async function persistExecution(
     return reject();
   const runSource = {
     generation: '4.0',
-    source: scheduled
-      ? 'dsh-native-schedule'
-      : delegated
-        ? 'dsh-native-delegation'
-        : 'dsh-native-prompt',
+    source: accountGoal
+      ? 'dsh-native-goal'
+      : scheduled
+        ? 'dsh-native-schedule'
+        : delegated
+          ? 'dsh-native-delegation'
+          : 'dsh-native-prompt',
     threadId: call.allriceThreadRef,
     employeeInstanceId: call.employeeInstanceId,
     employeeRelease: call.employeeRelease,
@@ -256,6 +266,7 @@ async function persistExecution(
         }
       : { loginSessionId: context.sessionId }),
     nativeRequestId: provenance.recoveredOriginalRequestId ?? prompt.requestId,
+    ...(accountGoal && { accountGoal }),
     ...(pin.forkedFromNativeSessionId && {
       forkedFromNativeSessionId: pin.forkedFromNativeSessionId,
     }),
@@ -282,6 +293,7 @@ async function persistExecution(
       accountScheduleTurn: accountSchedule.turn,
       accountScheduleContributors: accountSchedule.messages,
     }),
+    ...(accountGoal && { goalReceiptId: accountGoal.receiptId }),
     ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
   };
   signal.throwIfAborted();
@@ -344,6 +356,7 @@ async function persistExecution(
         ? config
         : null;
     const evidence =
+      !accountGoal &&
       !scheduled &&
       !delegated &&
       native.attemptKind === 'assistant' &&
@@ -400,6 +413,7 @@ async function assertPersistedExecution(
   scheduled?: NativeModelSelection['scheduled'],
   business?: NativeModelBusinessAdmission,
   accountSchedule?: DEntryTaskScheduleTurn,
+  accountGoal?: DEntryGoalModelReceipt,
 ) {
   const { state, prompt, attempt } = await readDEntryNativeExecution(
     call.context,
@@ -409,6 +423,16 @@ async function assertPersistedExecution(
     business?.assertCurrent,
   );
   if (
+    (accountGoal
+      ? prompt.source !== 'dsh-native-goal' ||
+        !isDeepStrictEqual(
+          prompt.accountGoal,
+          dEntryGoalRoundFromModelReceipt(accountGoal),
+        ) ||
+        attempt.goalReceiptId !== accountGoal.receiptId ||
+        attempt.turn !== accountGoal.nativeTurn ||
+        attempt.cursor !== accountGoal.nativeAttemptCursor
+      : prompt.source === 'dsh-native-goal') ||
     (scheduled || call.native.scheduledOnly
       ? !isDeepStrictEqual(
           prompt.scheduledMessageIds,
@@ -500,6 +524,7 @@ type Installed = Awaited<
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
+  withGoalDispatch: NonNullable<ModelGatewayAuthority['withGoalDispatch']>;
   deliverySignal(call: ModelCallBinding): AbortSignal;
   openDelivery: NonNullable<ModelGatewayAuthority['openDelivery']>;
   assertDeliveryObserved(
@@ -612,6 +637,10 @@ export function createProductionNativeModelExecution(
           dispatch,
           transaction,
         );
+      },
+      async withGoalDispatch(call, signal, dispatch) {
+        if (!installed) return reject();
+        await installed.withGoalDispatch(call, signal, dispatch);
       },
       deliverySignal(call) {
         if (!installed) return reject();
@@ -2068,6 +2097,7 @@ export function createProductionNativeModelExecution(
               owned.scope.scheduled,
               owned.business,
               owned.account?.scheduleTurn,
+              owned.account?.goal,
             );
           const { resource, profile, attempt } = owned.account
             ? {
@@ -2110,11 +2140,14 @@ export function createProductionNativeModelExecution(
             attempt.kind !== call.native.attemptKind ||
             attempt.id !== call.native.attemptId ||
             (owned.account &&
-              attempt.recipient !== owned.account.attempt.recipient) ||
+              (attempt.recipient !== owned.account.attempt.recipient ||
+                attempt.managedAttemptId !==
+                  owned.account.attempt.managedAttemptId)) ||
             attempt.turn !== call.native.attemptTurn ||
             attempt.cursor !== call.native.attemptCursor ||
             attempt.rootSessionId !== call.native.rootSessionId ||
             attempt.delegated !== owned.delegated ||
+            !isDeepStrictEqual(attempt.goal, owned.account?.attempt.goal) ||
             JSON.stringify(attempt.scheduled) !==
               JSON.stringify(owned.scheduled) ||
             JSON.stringify(attempt.prompts) !== JSON.stringify(owned.prompts) ||
@@ -2157,6 +2190,41 @@ export function createProductionNativeModelExecution(
           await awaitAccountAuthorityRead(signal, read);
         else await read();
       }
+
+      const withGoalDispatch: Installed['withGoalDispatch'] = (
+        call,
+        signal,
+        dispatch,
+      ) =>
+        run(signal, async (active) => {
+          const { profile, owned, route } = await readAuthorizedCall(
+            call,
+            active,
+          );
+          if (!owned.account?.goal || !owned.business || !owned.delivery)
+            return reject();
+          const locked = AbortSignal.any([
+            active,
+            route,
+            profile.revoked,
+            owned.delivery,
+          ]);
+          await owned.business.withDispatch(locked, async (tx, current) => {
+            if (calls.get(call.native.callId) !== owned) return reject();
+            const deadline = await readDEntryLoginDispatchDeadline(
+              tx,
+              call.context,
+            );
+            current.throwIfAborted();
+            await dispatch(
+              current,
+              tx as unknown as ReturnType<typeof getDatabase>,
+              () => {
+                if (performance.now() >= deadline) return reject();
+              },
+            );
+          });
+        });
 
       const withScheduledDispatch: Installed['withScheduledDispatch'] = (
         call,
@@ -2454,6 +2522,7 @@ export function createProductionNativeModelExecution(
                 attempt,
                 messages,
                 scheduledOnly,
+                goal,
                 identity,
                 execution,
                 address,
@@ -2470,6 +2539,12 @@ export function createProductionNativeModelExecution(
                 attemptId: attempt.id,
                 attemptTurn: attempt.turn,
                 attemptCursor: attempt.cursor,
+                ...(goal && {
+                  goal: {
+                    messageId: goal.messageId,
+                    receiptId: goal.receiptId,
+                  },
+                }),
                 ...(messages && {
                   scheduledMessageIds: messages.map(
                     ({ messageId }) => messageId,
@@ -2944,13 +3019,15 @@ export function createProductionNativeModelExecution(
                         const evidence = await persistExecution(
                           call,
                           scope,
-                          scope.scheduled || call.native.scheduledOnly
-                            ? scheduled!.map(({ messageId }) => messageId)
-                            : accountChild
-                              ? [...accountChild.inheritedRequestIds].sort()
-                              : prompts
-                                  .map((member) => member.requestId)
-                                  .sort(),
+                          accountAdmission?.goal
+                            ? [accountAdmission.goal.messageId]
+                            : scope.scheduled || call.native.scheduledOnly
+                              ? scheduled!.map(({ messageId }) => messageId)
+                              : accountChild
+                                ? [...accountChild.inheritedRequestIds].sort()
+                                : prompts
+                                    .map((member) => member.requestId)
+                                    .sort(),
                           direct.map((member) => member.requestId).sort(),
                           delegated,
                           {
@@ -2965,6 +3042,7 @@ export function createProductionNativeModelExecution(
                                 : undefined,
                             recoveredOriginalRequestId,
                             accountSchedule: accountAdmission?.scheduleTurn,
+                            accountGoal: accountAdmission?.goal,
                             ...((accountChild ||
                               (accountAdmission &&
                                 delegated &&
@@ -2982,6 +3060,7 @@ export function createProductionNativeModelExecution(
                           scope.scheduled,
                           entry.business,
                           accountAdmission?.scheduleTurn,
+                          accountAdmission?.goal,
                         );
                         if (
                           recoveredOriginalRequestId &&
@@ -3085,6 +3164,10 @@ export function createProductionNativeModelExecution(
         },
       ) {
         const entry = calls.get(call.native.callId);
+        if (entry?.account?.goal) {
+          if (dispatch) return reject();
+          return undefined;
+        }
         if (memory && entry?.business && !entry.memoryEvidence) {
           if (!entry.delivery) return reject();
           const active = AbortSignal.any([signal, entry.delivery, entry.route]);
@@ -3213,6 +3296,7 @@ export function createProductionNativeModelExecution(
         },
         assertCall,
         withScheduledDispatch,
+        withGoalDispatch,
         confirmStopped: input.confirmTransportStopped,
         deliverySignal(call) {
           const entry = calls.get(call.native.callId);
@@ -3363,7 +3447,7 @@ export function createProductionNativeModelExecution(
               {
                 sessionId: call.native.sessionId,
                 kind: attempt.kind,
-                id: attempt.id,
+                id: attempt.managedAttemptId ?? attempt.id,
               },
               ref,
               target,
@@ -3465,6 +3549,12 @@ export function createProductionNativeModelExecution(
       void run(live, (active) =>
         reconcileNativeRunTerminals(journal, active),
       ).catch(() => {});
+      if (host.account) {
+        const account = host.account;
+        void run(live, (active) =>
+          reconcileRetiredNativeGoalRuns(account, active),
+        ).catch(() => {});
+      }
       if (deliveryStorage)
         void run(live, (active) =>
           reconcileNativeDeliveries(journal, deliveryStorage, active),

@@ -168,6 +168,8 @@ export async function setupNativeWebFixture(
   ) => void,
   isolated?: {
     accountHost?: true;
+    accountGoalEnabled?: boolean;
+    startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
@@ -260,7 +262,7 @@ export async function setupNativeWebFixture(
     agentsHome: join(root, 'agents'),
     workdir: root,
     cliPath,
-    startupTimeoutMs: 10000,
+    startupTimeoutMs: isolated?.startupTimeoutMs ?? 10_000,
     nativeMemoryEnabled: isolated?.nativeMemoryEnabled,
     principalProfile,
     employeeInstructions: isolated?.employeeInstructions,
@@ -271,6 +273,7 @@ export async function setupNativeWebFixture(
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
         secret: '3'.repeat(64),
+        ...(isolated.accountGoalEnabled && { goalEnabled: true as const }),
       },
     }),
   };
@@ -374,6 +377,17 @@ export async function setupNativeWebFixture(
           const entries: Entry[] = patch.flatMap(
             ({ insert }: { insert?: Entry[] }) => insert ?? [],
           );
+          const goal = entries.find(
+            ({ id }) => id === 'allrice-account-goal-service',
+          );
+          if (isolated.accountGoalEnabled) {
+            expect(goal?.name).toBe(moduleUrl('account-goal-service.js'));
+            expect(ownerLaunch.files).toContainEqual(
+              expect.objectContaining({
+                path: join(moduleDirectory, 'account-goal-service.js'),
+              }),
+            );
+          } else expect(goal).toBeUndefined();
           const control = entries.find(
             ({ id }) => id === 'allrice-account-guest-control',
           );
@@ -811,8 +825,12 @@ export async function setupNativeWebFixture(
       () => true,
       () => false,
     );
+    const checkpoints = await observeNativeStartup(child).then(
+      ({ events }) => events.join(', '),
+      () => 'unavailable',
+    );
     throw new Error(
-      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, signals: ${[...diagnostics].join(', ')})`,
+      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})`,
       { cause: error },
     );
   });

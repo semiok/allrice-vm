@@ -682,13 +682,22 @@ export function createModelGateway(options: {
                         transaction,
                       )
                   : undefined,
+                withGoalFirstWrite: options.authority.withGoalDispatch
+                  ? (active, dispatch) =>
+                      options.authority.withGoalDispatch!(
+                        binding,
+                        active,
+                        dispatch,
+                      )
+                  : undefined,
                 withContextCurrent:
                   trustedContext === undefined &&
                   !references &&
                   !binding.native.scheduledMessageIds &&
+                  !binding.native.goal &&
                   !accountDispatch
                     ? undefined
-                    : async (active, authority, dispatch) => {
+                    : async (active, authority, dispatch, locked) => {
                         const wire = (transaction?: Sql) =>
                           accountDispatch
                             ? accountDispatch(
@@ -709,8 +718,8 @@ export function createModelGateway(options: {
                                 transaction,
                               )
                             : wire(transaction);
-                        if (trustedContext === undefined) return send();
-                        if (!options.withTrustedContext)
+                        if (trustedContext === undefined) return send(locked);
+                        if (locked || !options.withTrustedContext)
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');
                         await options.withTrustedContext(
                           binding,

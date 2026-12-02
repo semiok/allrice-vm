@@ -10,6 +10,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler"
   },
+  "exclude": ["host/readonly-goal.mjs"],
   "include": [
     "build.mjs",
     "index.mjs",
