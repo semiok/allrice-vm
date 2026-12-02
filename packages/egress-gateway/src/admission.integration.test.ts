@@ -1,5 +1,5 @@
 /** Real PG admission and HTTP egress. Native VM/disk/readiness and upstream are
- * explicit fixtures; no real VM/model or private VM store SQL. */
+ * explicit fixtures; a separate connection can witness conflicting locks. */
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -500,5 +500,28 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
       active: 0,
       deferred: 0,
     });
+  });
+  it('qualifies managed HTTP ingress while a model transaction shares the physical VM row', async () => {
+    const f = await setup();
+    await f.vm.assertAdmissionBinding(f.rc, f.binding, caller.signal);
+    const pinned = latch();
+    const release = latch();
+    const db = open();
+    const pin = db.begin(async (tx) => {
+      await tx`select person_id from person_virtual_machines
+        where person_id=${f.binding.personId} for share`;
+      pinned.resolve();
+      await release.promise;
+    });
+    try {
+      await Promise.race([pinned.promise, pin]);
+      await expect(
+        f.request('/managed', AbortSignal.timeout(3_000)),
+      ).resolves.toMatchObject({ status: 200, body: 'managed' });
+      expect(f.permits).toEqual([]);
+    } finally {
+      release.resolve();
+      await pin;
+    }
   });
 });
