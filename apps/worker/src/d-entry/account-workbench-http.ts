@@ -68,7 +68,10 @@ const inputs = {
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
-  rpc: accountRpcSchema.safeExtend({ organizationId }),
+  rpc: accountRpcSchema.safeExtend({
+    organizationId,
+    workspaceId: UuidSchema.optional(),
+  }),
   'session-change': accountSessionChangeSchema,
   bundle: accountBundleSchema.extend({ organizationId }),
 };
@@ -608,6 +611,12 @@ export function createDEntryAccountWorkbenchHandlers(
 
       const { organizationId, accountId } = inputs[operation].parse(body);
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
+      if (
+        rpc &&
+        clientRequestSchema.parse(JSON.parse(rpc.envelope)).method !==
+          rpc.endpoint
+      )
+        throw denied();
       // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
         operation === 'session-change' ||
@@ -620,7 +629,7 @@ export function createDEntryAccountWorkbenchHandlers(
           ? inputs.status.parse(body).workspaceId
           : operation === 'select'
             ? inputs.select.parse(body).selection.workspaceId
-            : undefined;
+            : rpc?.workspaceId;
       const { document, current, active, renew } = await enter(
         owner,
         token,
@@ -638,6 +647,11 @@ export function createDEntryAccountWorkbenchHandlers(
       );
       if (renewable) loss = { revoked: document.revoked, renew };
       const login = await current(active);
+      if (
+        requestedWorkspace &&
+        requestedWorkspace !== document.scope.workspaceId
+      )
+        throw denied();
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
         assertDirectory(result, document.scope, login.actor.id, document.vmId);
@@ -694,8 +708,6 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (rpc) {
         const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
-        const message = clientRequestSchema.parse(JSON.parse(input.envelope));
-        if (message.method !== input.endpoint) throw denied();
         const reply = await document.rpc(login, input, active);
         const guard = previewRelease.get(reply);
         let writing = false;
@@ -747,8 +759,8 @@ export function createDEntryAccountWorkbenchHandlers(
         !response.destroyed &&
         !response.headersSent &&
         loss?.revoked.aborted &&
-        accountCarrierLost(loss.revoked.reason) &&
-        dEntryHttpProblem(error).status === 503
+        error === loss.revoked.reason &&
+        accountCarrierLost(error)
       ) {
         // Recheck cutoff and original login before distinguishing retirement
         // from an unauthorized document. No admitted write is replayed.

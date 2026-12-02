@@ -137,6 +137,10 @@ export function requestAccountWorkbench(
     body: JSON.stringify({
       ...fields,
       organizationId: input.context.organizationId,
+      ...(operation === 'rpc' &&
+        input.context.workspaceId && {
+          workspaceId: input.context.workspaceId,
+        }),
     }),
   };
   if (preparation) {

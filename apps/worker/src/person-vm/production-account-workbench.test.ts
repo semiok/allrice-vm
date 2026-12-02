@@ -66,7 +66,7 @@ function startVm(
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
   const { startVm: start } = fixture.owner.mock.calls[0]![0];
-  return () => start(context, identity, lifetime.signal);
+  return (signal = lifetime.signal) => start(context, identity, signal);
 }
 
 describe('production account workbench physical startup', () => {
@@ -170,6 +170,9 @@ describe('production account workbench physical startup', () => {
       expected: 'LEASE_CONFLICT',
     },
     { cause: 'supervisor-poll-deadline', expected: 'LEASE_CONFLICT' },
+    { cause: 'pre-proof-lease-lost', expected: 'LEASE_CONFLICT' },
+    { cause: 'post-proof-lease-lost', expected: 'LEASE_CONFLICT' },
+    { cause: 'caller-cancelled', expected: undefined },
     {
       cause: new PersonVmError('AUTHORIZATION_DENIED'),
       expected: 'AUTHORIZATION_DENIED',
@@ -201,7 +204,23 @@ describe('production account workbench physical startup', () => {
         phase: 'running',
         jobId: 'exact-job',
       });
-      if (cause === 'supervisor-poll-deadline')
+      const caller = new AbortController();
+      const callerReason = Error('Browser preparation ended');
+      if (cause === 'caller-cancelled')
+        fixture.activate.mockImplementationOnce(() => {
+          caller.abort(callerReason);
+          throw new DOMException('Native proof deadline', 'TimeoutError');
+        });
+      else if (
+        cause === 'pre-proof-lease-lost' ||
+        cause === 'post-proof-lease-lost'
+      ) {
+        if (cause === 'post-proof-lease-lost')
+          fixture.assertCurrentBinding.mockResolvedValueOnce(undefined);
+        fixture.assertCurrentBinding.mockRejectedValueOnce(
+          new PersonVmError('LEASE_LOST'),
+        );
+      } else if (cause === 'supervisor-poll-deadline')
         fixture.activate.mockImplementation(() =>
           delay(1000, undefined, {
             signal: AbortSignal.abort(
@@ -213,17 +232,24 @@ describe('production account workbench physical startup', () => {
       else fixture.activate.mockResolvedValue(undefined);
       vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
       const restore = vi.fn(async () => {});
-      const opening = startVm(undefined, restore)();
-      if (expected)
+      const opening = startVm(undefined, restore)(caller.signal);
+      if (cause === 'caller-cancelled')
+        await expect(opening).rejects.toBe(callerReason);
+      else if (expected)
         await expect(opening).rejects.toMatchObject({ code: expected });
       else await opening;
-      expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining(binding),
-        expect.any(Function),
-        expect.any(AbortSignal),
-        context,
+      if (cause === 'pre-proof-lease-lost')
+        expect(fixture.activate).not.toHaveBeenCalled();
+      else
+        expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining(binding),
+          expect.any(Function),
+          expect.any(AbortSignal),
+          context,
+        );
+      expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(
+        !cause || cause === 'post-proof-lease-lost' ? 2 : 1,
       );
-      expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(cause ? 1 : 2);
       expect(fixture.start).not.toHaveBeenCalled();
       expect(fixture.create).not.toHaveBeenCalled();
     },

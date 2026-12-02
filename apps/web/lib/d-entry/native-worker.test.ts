@@ -129,6 +129,10 @@ describe('Web original-cookie to fixed Worker adapters', () => {
         {},
       );
       expect(result).toBe(renewal);
+      const body = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+      expect(body.workspaceId).toBe(
+        operation === 'rpc' ? context.workspaceId : undefined,
+      );
       fetch.mockResolvedValueOnce(
         Response.json({ state: 'renew' }, { status: 409 }),
       );

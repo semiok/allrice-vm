@@ -424,6 +424,24 @@ it('only renews recently lost documents for the original authenticated login', a
   });
   expect(settings.status).toBe(409);
   expect(settings.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(
+    (
+      await f.post('rpc', {
+        workspaceId: randomUUID(),
+        endpoint: 'settings/describe',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/describe',
+          rpcId: 'test',
+          payload: { args: {} },
+        }),
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (await f.post('rpc', { endpoint: 'settings/describe', envelope: '{' }))
+      .status,
+  ).toBe(400);
   expect(f.rpc).not.toHaveBeenCalled();
   expect(
     (await f.post('status', request, 'Bearer another-web-session')).status,
@@ -438,14 +456,19 @@ it('only renews recently lost documents for the original authenticated login', a
   expect((await f.post('status', request)).status).toBe(404);
 });
 
-it.for([false, true])(
-  'rechecks cutover on an in-flight settings write after Host loss (frozen=%s)',
-  async (frozen, t) => {
+it.for([
+  { frozen: false, separateFailure: false, status: 409 },
+  { frozen: true, separateFailure: false, status: 404 },
+  { frozen: false, separateFailure: true, status: 503 },
+])(
+  'rechecks cutover and the exact failure on an in-flight settings write (HTTP $status)',
+  async ({ frozen, separateFailure, status }, t) => {
     const f = await fixture(t);
     const admitted = deferred();
     f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
       admitted.resolve();
       await once(signal, 'abort');
+      if (separateFailure) throw new PersonVmError('CLEANUP_INCOMPLETE');
       signal.throwIfAborted();
       return Response.json({ ok: true });
     });
@@ -467,7 +490,7 @@ it.for([false, true])(
     if (frozen) f.freeze();
     f.revoke.abort(new PersonVmError('PROVIDER_FAILED'));
     const response = await writing;
-    expect(response.status).toBe(frozen ? 404 : 409);
+    expect(response.status).toBe(status);
     expect(response.headers.get('x-allrice-account-renew')).toBe(
       frozen ? null : '1',
     );
