@@ -682,64 +682,124 @@ function VocationalView({
     </div>
   );
 
+  function officialCards(tab: 'skills' | 'workflows'): CardDetail[] {
+    return (catalog?.official ?? [])
+      .filter(
+        // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
+        ({ category }) => (category === '工作流程') === (tab === 'workflows'),
+      )
+      .map((item) => ({
+        id: 'official:' + item.id,
+        title: item.title,
+        description: item.shortDescription,
+        source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
+        status: item.state === 'builtin' ? '内置' : skillStatus(item),
+        ...(item.state === 'builtin'
+          ? { builtinName: item.name }
+          : { installationId: item.id }),
+        version: item.version,
+        official: item,
+      }));
+  }
+
+  function capabilityFeedback(expected: 'workflows' | 'plugins') {
+    if (capability?.section !== expected)
+      return (
+        <p role="status" className={css.empty}>
+          {expected === 'workflows' ? '正在读取已发布的工作流程…' : '正在读取…'}
+        </p>
+      );
+    if ('error' in capability)
+      return (
+        <div className={css.empty}>
+          <p role="alert">
+            {expected === 'workflows'
+              ? '暂时无法读取已发布的工作流程。'
+              : '暂时无法读取这一页。'}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setCapability(undefined);
+              refresh();
+            }}
+          >
+            重试
+          </Button>
+        </div>
+      );
+  }
+
+  function catalogFeedback() {
+    return loadFailed ? (
+      <div className={css.empty}>
+        <p role="alert">暂时无法读取职业技能。</p>
+        <Button type="button" size="sm" variant="outline" onClick={refresh}>
+          重试
+        </Button>
+      </div>
+    ) : (
+      <p role="status" className={css.empty}>
+        正在读取职业技能…
+      </p>
+    );
+  }
+
   function tabContent() {
     if (section === 'solutions')
       return <p className={css.empty}>行业解决方案将随 4.2 行业包开放。</p>;
-    if (!scope.threadId && section === 'plugins') return pluginGrid();
-    if (!scope.threadId && section === 'workflows')
-      return <p className={css.empty}>打开员工对话后可查看这一页。</p>;
-    if (section === 'workflows' || section === 'plugins') {
-      if (capability?.section !== section) {
-        const loading = (
-          <p role="status" className={css.empty}>
-            正在读取…
-          </p>
+    if (section === 'workflows') {
+      const items = officialCards('workflows');
+      if (
+        scope.threadId &&
+        capability?.section === 'workflows' &&
+        !('error' in capability)
+      )
+        items.push(
+          ...capability.items.map((item) => ({
+            id: item.id,
+            title: item.name,
+            description: item.description,
+            version: item.version,
+            source: '已发布',
+            workflow: item.ref,
+          })),
         );
-        return section === 'plugins' ? pluginGrid(loading) : loading;
-      }
-      if ('error' in capability) {
-        const error = (
-          <div className={css.empty}>
-            <p role="alert">暂时无法读取这一页。</p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setCapability(undefined);
-                refresh();
-              }}
-            >
-              重试
-            </Button>
-          </div>
-        );
-        return section === 'plugins' ? pluginGrid(error) : error;
-      }
-      if (capability.section === 'workflows')
-        return capability.items.length ? (
-          cards(
-            capability.items.map((item) => ({
-              id: item.id,
-              title: item.name,
-              description: item.description,
-              version: item.version,
-              source: '已发布',
-              workflow: item.ref,
-            })),
-          )
-        ) : (
-          <p className={css.empty}>当前员工暂无已发布的工作流程。</p>
-        );
+      const publishedFeedback = scope.threadId
+        ? capabilityFeedback('workflows')
+        : undefined;
+      return (
+        <>
+          {items.length > 0 && cards(items)}
+          {!catalog && catalogFeedback()}
+          {publishedFeedback}
+          {catalog && !publishedFeedback && items.length === 0 && (
+            <p className={css.empty}>
+              {scope.threadId
+                ? '当前员工暂无已发布的工作流程。'
+                : '打开员工对话后可查看这一页。'}
+            </p>
+          )}
+        </>
+      );
+    }
+    if (section === 'plugins') {
+      if (!scope.threadId) return pluginGrid();
+      const feedback = capabilityFeedback('plugins');
+      if (feedback) return pluginGrid(feedback);
       return pluginGrid(
-        capability.brandAvailable ? (
+        capability?.section === 'plugins' &&
+          !('error' in capability) &&
+          capability.brandAvailable ? (
           <article className={css.card}>
             <h2>品牌自媒体</h2>
             <p>集中管理品牌内容的选题、稿件和发布排期。</p>
             <Button
               type="button"
-              variant="outline"
               size="sm"
+              variant="outline"
               disabled={pending}
               onClick={() => void openBrandMedia()}
             >
@@ -749,34 +809,10 @@ function VocationalView({
         ) : undefined,
       );
     }
-    if (!catalog)
-      return loadFailed ? (
-        <div className={css.empty}>
-          <p role="alert">暂时无法读取职业技能。</p>
-          <Button type="button" size="sm" variant="outline" onClick={refresh}>
-            重试
-          </Button>
-        </div>
-      ) : (
-        <p role="status" className={css.empty}>
-          正在读取职业技能…
-        </p>
-      );
+    if (!catalog) return catalogFeedback();
     if (section === 'skills') {
       const items: CardDetail[] = [
-        ...catalog.official.map((item) => ({
-          id: 'official:' + item.id,
-          title: item.title,
-          description: item.shortDescription,
-          source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
-          status:
-            item.state === 'builtin' ? ('内置' as const) : skillStatus(item),
-          ...(item.state === 'builtin'
-            ? { builtinName: item.name }
-            : { installationId: item.id }),
-          version: item.version,
-          official: item,
-        })),
+        ...officialCards('skills'),
         ...catalog.platform.map((item) => ({
           id: 'platform:' + item.id,
           title: item.displayName,
