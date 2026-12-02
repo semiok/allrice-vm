@@ -122,8 +122,16 @@
   font-weight: 600;
 }
 /* Keep archive-list titles readable and retain the native timestamp and actions. */
-.conversations [data-row-key^='session:'] {
+.conversations [role='treeitem'][data-row-key^='session:'] {
   --dsw-alias-label-caption: var(--ar-text-secondary);
+  height: auto;
+  min-height: 32px;
+  padding-block: 2px;
+}
+/* A long title stays readable without hovering, including before restoration. */
+.conversations [role='treeitem'][data-row-key^='session:'] > span:nth-child(2) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .conversations[data-archived-only] [data-row-key^='session:'] {
   --dsw-alias-label-caption: var(--dsw-alias-label-primary);
