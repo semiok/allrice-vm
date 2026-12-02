@@ -1,0 +1,90 @@
+import {
+  accountAntCollabStateSchema,
+  type DEntryAccountHostKey,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryA2WriteOpen,
+  assertDEntryCutoverAdmission,
+  DataAccessError,
+  type DEntryAccountHostStore,
+  withDEntryBusinessAuthority,
+} from '@allrice/database';
+import {
+  readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
+} from '@allrice/database/team-task-plugin';
+import type { z } from 'zod';
+
+type AccountTeamTaskState = z.infer<typeof accountAntCollabStateSchema>;
+
+export async function runAccountTeamTaskControl(input: {
+  host: DEntryAccountHostKey;
+  store: Pick<DEntryAccountHostStore, 'withWriter'>;
+  context: RequestContext;
+  rootSessionId: string;
+  state: AccountTeamTaskState | undefined;
+  signal: AbortSignal;
+  assertCurrent(): Promise<void>;
+  invoke(
+    command: 'read-ant-collab' | 'set-ant-collab',
+    args: {
+      id: string;
+      grantEpoch: string;
+      state?: Omit<AccountTeamTaskState, 'grantEpoch'>;
+    },
+  ): Promise<unknown>;
+}) {
+  const { host, store, context, rootSessionId, state, signal } = input;
+  const denied = () => new DataAccessError('authorization_denied');
+  await input.assertCurrent();
+  const verify = () =>
+    withDEntryBusinessAuthority(
+      {
+        address: {
+          organizationId: host.organizationId,
+          personId: host.personId,
+          vmId: host.vmId,
+          nativeSessionId: rootSessionId,
+        },
+        host,
+        source: { kind: 'human', context },
+      },
+      signal,
+      async ({ origin }, tx) => {
+        if (!state) await assertDEntryCutoverAdmission(tx, 'account');
+        if (origin.session.parentNativeSessionId !== null) throw denied();
+        await assertDEntryA2WriteOpen(tx, origin.session);
+        const grant = await readTeamTaskPluginGrant(
+          tx,
+          origin.session,
+          !!state,
+        );
+        if (!grant) throw denied();
+        return grant;
+      },
+      // The model holds a shared Host pin through its first provider write.
+      // A status read needs the current carrier and grant on both sides of the
+      // Guest call. Only a toggle needs the exclusive Host writer.
+      state ? (run) => store.withWriter(host, ({ tx }) => run(tx)) : undefined,
+    );
+  const epoch = await verify();
+  if (state && state.grantEpoch !== epoch) throw denied();
+  const invoke = () =>
+    input.invoke(state ? 'set-ant-collab' : 'read-ant-collab', {
+      id: rootSessionId,
+      grantEpoch: epoch,
+      ...(state && {
+        state: { enabled: state.enabled, revision: state.revision },
+      }),
+    });
+  const reply = state
+    ? await withTeamTaskSessionMutation(host, rootSessionId, signal, invoke)
+    : await invoke();
+  if ((await verify()) !== epoch) throw denied();
+  await input.assertCurrent();
+  return accountAntCollabStateSchema.parse({
+    ...(reply as object),
+    grantEpoch: epoch,
+  });
+}
