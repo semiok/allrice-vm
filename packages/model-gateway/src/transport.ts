@@ -432,17 +432,20 @@ export function createMeteredTransport(options: {
           classification.protocol === 'openai-responses';
         const requireCloseProof =
           publicResponses || options.provider.requireTransportProof;
-        const hostedSearch =
+        const managedHostedSearch =
           publicResponses &&
-          options.binding.native.attemptKind === 'assistant' &&
           approved?.provider === options.binding.provider &&
           approved.model === options.binding.model;
+        const hostedSearch =
+          managedHostedSearch &&
+          options.binding.native.attemptKind === 'assistant';
         if (publicResponses)
           request = await prepareOpenAiResponsesRequest(
             request,
             options.binding.model,
             hostedSearch,
             options.binding.provider === 'deepseek',
+            managedHostedSearch,
           );
         else if (
           options.binding.provider === 'deepseek' &&

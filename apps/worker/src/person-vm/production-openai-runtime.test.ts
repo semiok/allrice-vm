@@ -246,6 +246,30 @@ it.each(['compaction', 'session-title'] as const)(
   },
 );
 
+it.each(['compaction', 'session-title'] as const)(
+  'omits both search tools when official Sol %s receives previous tool definitions',
+  async (purpose) => {
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-6.2-sol');
+    const { f, requests } = await fixture(purpose);
+    const input = f.input();
+    await f.collect({
+      ...input,
+      purpose,
+      tools: [
+        ...(input.tools ?? []),
+        {
+          name: 'web_search',
+          description: 'Previous turn account search tool.',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+    });
+    expect(requests[0]?.body.tools).toEqual([
+      expect.objectContaining({ type: 'function', name: 'lookup' }),
+    ]);
+  },
+);
+
 it('leaves native requests unmodified when the host has not approved search for this model', async () => {
   vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', undefined);
   const { f, requests } = await fixture();

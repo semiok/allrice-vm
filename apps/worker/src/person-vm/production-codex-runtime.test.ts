@@ -200,7 +200,9 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
   const denyConfig = async (candidate: object) => {
     vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(candidate));
     await expect(
-      createProductionModelRouting(signal, 'invalid-route', vi.fn(), true),
+      createProductionModelRouting(signal, 'invalid-route', vi.fn(), {
+        accountHost: true,
+      }),
     ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
   };
   await denyConfig({ ...config, openAiSolHigh: undefined });
@@ -218,15 +220,26 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     async () => {
       throw Error('Unexpected fixture image read');
     },
-    true,
+    { accountHost: true, accountCodexSearch: true },
   );
-  const codex = await responsesFixture({ codex: true });
+  const codex = await responsesFixture({
+    codex: true,
+    onRequestBody(body, encoding) {
+      const payload = JSON.parse(
+        (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
+      );
+      expect(payload.tools).toMatchObject([
+        { type: 'function', name: 'lookup' },
+        { type: 'function', name: 'web_search' },
+      ]);
+    },
+  });
   const openai = await responsesFixture({
     onRequestBody(bytes) {
       expect(JSON.parse(bytes.toString())).toMatchObject({
         model: api.model,
         reasoning: { effort: 'high' },
-        tools: [{ type: 'function' }, { type: 'web_search' }],
+        tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
       });
     },
   });
@@ -291,6 +304,7 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     },
   });
   try {
+    expect(routing.readAccountSearchSlot).toBeTypeOf('function');
     expect(routing.rootRoute(base.vm)).toMatchObject({
       provider: 'openai-codex',
       model: api.model,
@@ -320,9 +334,18 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       }),
     ).toBe(false);
     for (let i = 0; i < bindings.length; i++) {
+      const input = gateway.input();
       const chunks = await gateway.collect({
-        ...gateway.input(),
+        ...input,
         reasoningEffort: ReasoningEffortId('high'),
+        tools: [
+          ...(input.tools ?? []),
+          {
+            name: 'web_search',
+            description: 'Search via the account Host.',
+            parameters: { type: 'object', properties: {} },
+          },
+        ],
       });
       expect(chunks.at(-1)).toMatchObject({
         type: 'finish',
@@ -467,12 +490,20 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     ).toEqual({ kind: 'auth-refresh', protocol: 'opaque' });
     expect(host.route.classify(model, { method: 'GET' })).toBeNull();
     expect(
+      host.route.classify(
+        'https://chatgpt.com/backend-api/codex/alpha/search',
+        { method: 'POST' },
+      ),
+    ).toBeNull();
+    expect(
       host.route.classify(model + '?different=1', { method: 'POST' }),
     ).toBeNull();
     expect(
       host.route.classify(model.replace('https:', 'http:'), { method: 'POST' }),
     ).toBeNull();
     const old = await host.assertCurrent();
+    const slot = await host.readSearchSlot(controller().signal);
+    expect(slot).toMatchObject({ slot: 1, model: 'gpt-6.2-sol', revoked: old });
     state.subscription.mockResolvedValue([{ slot: 2, revision: '3' }]);
     await expect(host.assertCurrent()).rejects.toMatchObject({
       code: 'AUTHORIZATION_DENIED',
@@ -482,6 +513,11 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     const current = await host.assertCurrent();
     expect(current).not.toBe(old);
     expect(current.aborted).toBe(false);
+    await expect(slot.assertCurrent(controller().signal)).rejects.toMatchObject(
+      {
+        code: 'AUTHORIZATION_DENIED',
+      },
+    );
     state.subscription.mockRejectedValueOnce(Error('synthetic SQL failure'));
     await expect(host.assertCurrent()).rejects.toThrow('synthetic SQL failure');
     expect(current.aborted).toBe(true);

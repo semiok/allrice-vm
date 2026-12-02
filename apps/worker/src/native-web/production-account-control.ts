@@ -113,7 +113,10 @@ import {
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
-import { accountEmployeeToolPromptProof } from './account-employee-tool-guard.js';
+import {
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
+} from './account-employee-tool-guard.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -142,12 +145,17 @@ export async function requireAccountGuestProviders(
   stopExactJob: () => Promise<unknown>,
   active: AbortSignal,
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
+  webSearchEnabled?: boolean,
 ) {
+  const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
     (requiredToolPrompt === undefined ||
-      ('toolPrompt' in evidence && evidence.toolPrompt === requiredToolPrompt))
+      ('toolPrompt' in evidence &&
+        evidence.toolPrompt === requiredToolPrompt)) &&
+    (webSearchEnabled === undefined ||
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -317,6 +325,7 @@ export function createProductionStageAAccountControl(input: {
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<NativeWebModelAdapter>;
+  accountWebSearchEnabled?(): boolean;
 }) {
   const entries = new Map<string, Entry>();
   const uploads = new Map<
@@ -826,6 +835,9 @@ export function createProductionStageAAccountControl(input: {
         () => job.cancelAndWait(active),
         active,
         accountEmployeeToolPromptProof,
+        input.accountWebSearchEnabled?.() ??
+          entry.adapter?.webSearchEnabled ??
+          false,
       );
       const goalAvailable = z
         .object({ goalEnabled: z.literal(true) })
@@ -1497,6 +1509,13 @@ export function createProductionStageAAccountControl(input: {
           try {
             const scope = await instance.run(signal);
             const memory = input.configuration.nativeMemoryEnabled;
+            // An accepted inbox splice can precede the actual native claim.
+            // Search needs the same source observer even with memory disabled.
+            const retainPrompt =
+              memory ||
+              (input.accountWebSearchEnabled?.() ??
+                entry.adapter?.webSearchEnabled ??
+                false);
             const observer = owner.observeAccountPrompt(
               {
                 adapterId: owner.modelAdapterId,
@@ -1504,7 +1523,7 @@ export function createProductionStageAAccountControl(input: {
                 requestId: task.requestId,
                 sessionId: binding.nativeSessionId,
               },
-              memory ? owner.revoked : signal,
+              retainPrompt ? owner.revoked : signal,
               memory,
             );
             try {
@@ -1549,7 +1568,7 @@ export function createProductionStageAAccountControl(input: {
               };
               return receipt;
             } finally {
-              if (!receipt || !memory) await observer.close();
+              if (!receipt || !retainPrompt) await observer.close();
             }
           } finally {
             await instance.close();
