@@ -717,6 +717,11 @@ export async function createDEntryBrowserAction(
     requestId: input.requestId,
   };
   const ledger = createBrowserOperationLedger(ctx, db);
+  // The renderer heartbeat takes the operation root before it reads the
+  // Run. Use that order for a continuation on the already-open workspace.
+  const tx = input.transaction;
+  await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
+    and organization_id=${organizationId} and workspace_id=${workspaceId} for update`;
   return withDEntryDataAction(
     input.transaction,
     input,
@@ -831,6 +836,7 @@ export async function createDEntryBrowserAction(
         observation,
       };
     },
+    true,
   );
 }
 
@@ -1009,11 +1015,17 @@ export async function requestDEntryBrowserClose(
   db: Database = getDatabase(),
 ) {
   const args = workspaceClose.parse(input.arguments);
-  return db.begin((tx) =>
-    withDEntryDataAction(tx, input, 'browser.workspace', async () => {
-      const { organizationId, workspaceId, personId, threadId } =
-        input.claim.session;
-      const [owned] = await tx<{ state: string; control_fence: number }[]>`
+  const { organizationId, workspaceId, personId, threadId } =
+    input.claim.session;
+  return db.begin(async (tx) => {
+    await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
+      and organization_id=${organizationId} and workspace_id=${workspaceId} for update`;
+    return withDEntryDataAction(
+      tx,
+      input,
+      'browser.workspace',
+      async () => {
+        const [owned] = await tx<{ state: string; control_fence: number }[]>`
       select w.state,w.control_fence from allrice_browser_workspaces w
       join allrice_run_events c on c.id=w.a5_call_id and c.run_id=w.run_id
         and c.organization_id=w.organization_id and c.workspace_id=w.workspace_id
@@ -1024,30 +1036,32 @@ export async function requestDEntryBrowserClose(
         and c.payload->>'loginSessionId'=${input.claim.loginSessionId}
         and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       for update of w`;
-      if (!owned) throw denied();
-      const requestId = cloudStableId(
-        `a5-browser-close:${input.runId}:${input.claim.callKey}`,
-      );
-      const [previous] = await tx<{ request: unknown }[]>`
+        if (!owned) throw denied();
+        const requestId = cloudStableId(
+          `a5-browser-close:${input.runId}:${input.claim.callKey}`,
+        );
+        const [previous] = await tx<{ request: unknown }[]>`
       select request from allrice_browser_control_requests
       where workspace_id=${args.workspaceId} and request_id=${requestId}`;
-      if (previous) {
-        if (!runtimeContractEqual(previous.request, args)) throw denied();
-        return {
-          workspaceId: args.workspaceId,
-          stopped: owned.state === 'closed',
-        };
-      }
-      if (owned.control_fence !== args.fence || owned.state !== 'agent')
-        throw denied();
-      await tx`insert into allrice_browser_control_requests(workspace_id,request_id,request,resulting_fence)
+        if (previous) {
+          if (!runtimeContractEqual(previous.request, args)) throw denied();
+          return {
+            workspaceId: args.workspaceId,
+            stopped: owned.state === 'closed',
+          };
+        }
+        if (owned.control_fence !== args.fence || owned.state !== 'agent')
+          throw denied();
+        await tx`insert into allrice_browser_control_requests(workspace_id,request_id,request,resulting_fence)
       values(${args.workspaceId},${requestId},${tx.json(args)},${args.fence + 1})`;
-      await tx`update allrice_browser_workspaces
+        await tx`update allrice_browser_workspaces
       set desired_control='closed',state='close_pending',control_fence=control_fence+1
       where id=${args.workspaceId}`;
-      return { workspaceId: args.workspaceId, stopped: false };
-    }),
-  );
+        return { workspaceId: args.workspaceId, stopped: false };
+      },
+      true,
+    );
+  });
 }
 
 export function reserveDEntryBrowserRun(

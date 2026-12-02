@@ -24,6 +24,7 @@ export async function withDEntryDataAction<T>(
   input: DEntryDataAction,
   tool: DEntryDataTool,
   execute: (task: ReturnType<typeof RuntimeTaskRefSchema.parse>) => Promise<T>,
+  waitForRun = false,
 ) {
   const { runId, claim, signal } = input;
   const { organizationId, workspaceId, personId, threadId } = claim.session;
@@ -41,7 +42,7 @@ export async function withDEntryDataAction<T>(
       and owner_id=${personId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0'
       and ${claim.expiresAt}::timestamptz>clock_timestamp()
-    for no key update nowait`;
+    for no key update ${waitForRun ? tx`` : tx`nowait`}`;
   if (!run) throw denied();
   const task = RuntimeTaskRefSchema.parse({
     scope: { organizationId, workspaceId, projectId: null },

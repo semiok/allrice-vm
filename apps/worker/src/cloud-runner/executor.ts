@@ -21,6 +21,7 @@ import {
   runtimePolicyDigest,
   taskDeadlineOpen,
   readProjectService,
+  currentProjectService,
   projectServiceUserAction,
   resolvePlatformRepositoryExecutionProof,
 } from '@allrice/database';
@@ -375,6 +376,18 @@ export async function runCloudCommandOperation(
         if (!current || current.canceled) {
           stop();
           return;
+        }
+        if (
+          'kind' in created.payload &&
+          created.payload.arguments.background?.projectService
+        ) {
+          const [service] =
+            await transaction`select operation_id from allrice_cloud_execution_attempts
+            where operation_id=${id} and service_ready and cleanup_confirmed_at is null`;
+          if (service) {
+            await currentProjectService(transaction, id);
+            return;
+          }
         }
         await admit({ transaction, binding, phase: 'replay', now: new Date() });
       });
@@ -1246,44 +1259,50 @@ export async function startCloudProjectService(
     },
     cloudServiceAdmissionTimeout(created.payload, created.deadlineAt),
   );
-  const task = (async () => {
-    const connection = await db.reserve();
-    let locked = false;
-    try {
-      const [owner] = await connection<
-        { locked: boolean }[]
-      >`select pg_try_advisory_lock(15,hashtext(${id})) as locked`;
-      if (!owner?.locked) throw Error('CLOUD_SERVICE_RECONCILE_REQUIRED');
-      locked = true;
-      if (options.signal?.aborted) abort.abort();
-      return await runCloudCommandOperation(created, {
-        ...options,
-        signal: abort.signal,
-        onServiceReady: async () => {
-          const scope = created.snapshot.binding.task.scope;
-          const view = await readProjectService(
-            {
-              organizationId: scope.organizationId,
-              workspaceId: scope.workspaceId,
-              actor: created.snapshot.binding.requestedBy,
-            },
-            id,
-            db,
-          );
-          if (view.state !== 'ready' || view.stopRequested)
-            throw Error('CLOUD_SERVICE_NOT_READY');
-          ready = true;
-          clearTimeout(timeout);
-          options.signal?.removeEventListener('abort', abortAdmission);
-          resolveReady(view);
-        },
-      });
-    } finally {
-      if (locked)
-        await connection`select pg_advisory_unlock(15,hashtext(${id}))`;
-      connection.release();
-    }
-  })();
+  const run = () => {
+    if (options.signal?.aborted) abort.abort();
+    return runCloudCommandOperation(created, {
+      ...options,
+      signal: abort.signal,
+      onServiceReady: async () => {
+        const scope = created.snapshot.binding.task.scope;
+        const view = await readProjectService(
+          {
+            organizationId: scope.organizationId,
+            workspaceId: scope.workspaceId,
+            actor: created.snapshot.binding.requestedBy,
+          },
+          id,
+          db,
+        );
+        if (view.state !== 'ready' || view.stopRequested)
+          throw Error('CLOUD_SERVICE_NOT_READY');
+        ready = true;
+        clearTimeout(timeout);
+        options.signal?.removeEventListener('abort', abortAdmission);
+        resolveReady(view);
+      },
+    });
+  };
+  const task =
+    'source' in created
+      ? run()
+      : (async () => {
+          const connection = await db.reserve();
+          let locked = false;
+          try {
+            const [owner] = await connection<
+              { locked: boolean }[]
+            >`select pg_try_advisory_lock(15,hashtext(${id})) as locked`;
+            if (!owner?.locked) throw Error('CLOUD_SERVICE_RECONCILE_REQUIRED');
+            locked = true;
+            return await run();
+          } finally {
+            if (locked)
+              await connection`select pg_advisory_unlock(15,hashtext(${id}))`;
+            connection.release();
+          }
+        })();
   activeCloudProjectServices.set(id, { ready: result, task, abort });
   void task
     .then(
