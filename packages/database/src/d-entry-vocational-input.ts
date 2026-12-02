@@ -18,6 +18,11 @@ import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 
 export const vocationalInputSource = 'dsh-native-vocational-attachment-v1';
+const nativeTextMediaTypes = new Map([
+  ['tsv', 'text/tab-separated-values'],
+  ['yaml', 'text/yaml'],
+  ['yml', 'text/yaml'],
+]);
 const unavailable = () =>
   new RuntimePolicyError('d_entry_vocational_input_unavailable');
 type Authority = Pick<
@@ -121,9 +126,9 @@ export async function publishDEntryVocationalInputs(
         category: 'uploads',
         objectId: id,
       }),
-      mediaType: name.toLowerCase().endsWith('.tsv')
-        ? 'text/tab-separated-values'
-        : localFileMediaType(name),
+      mediaType:
+        nativeTextMediaTypes.get(name.toLowerCase().split('.').at(-1) ?? '') ??
+        localFileMediaType(name),
       immutable: true,
       deletedAt: null,
       retentionUntil: null,
