@@ -168,6 +168,7 @@ export async function setupNativeWebFixture(
   isolated?: {
     accountHost?: true;
     accountGoalEnabled?: boolean;
+    startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
@@ -260,7 +261,7 @@ export async function setupNativeWebFixture(
     agentsHome: join(root, 'agents'),
     workdir: root,
     cliPath,
-    startupTimeoutMs: 10000,
+    startupTimeoutMs: isolated?.startupTimeoutMs ?? 10_000,
     nativeMemoryEnabled: isolated?.nativeMemoryEnabled,
     principalProfile,
     employeeInstructions: isolated?.employeeInstructions,
@@ -807,8 +808,12 @@ export async function setupNativeWebFixture(
       () => true,
       () => false,
     );
+    const checkpoints = await observeNativeStartup(child).then(
+      ({ events }) => events.join(', '),
+      () => 'unavailable',
+    );
     throw new Error(
-      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, signals: ${[...diagnostics].join(', ')})`,
+      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})`,
       { cause: error },
     );
   });

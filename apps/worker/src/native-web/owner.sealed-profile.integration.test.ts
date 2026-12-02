@@ -48,6 +48,10 @@ function releasedCli() {
   );
 }
 
+// This suite starts the full CLI with a test gate that deliberately holds
+// appReady until another process has attempted the first artifact read.
+const sealedStartupTimeoutMs = 20_000;
+
 function assertOneNativeLogin(startup: {
   reads: number;
   receipts: number;
@@ -82,6 +86,7 @@ it.each([false, true])(
       {
         accountHost: true,
         accountGoalEnabled,
+        startupTimeoutMs: sealedStartupTimeoutMs,
       },
     );
     const signal = AbortSignal.timeout(15_000);
@@ -184,7 +189,7 @@ it(
       roots,
       cleanup,
       undefined,
-      {},
+      { startupTimeoutMs: sealedStartupTimeoutMs },
     );
     const active = new AbortController().signal;
     const command = f.launch.command;
@@ -434,6 +439,7 @@ it(
       cleanup,
       undefined,
       {
+        startupTimeoutMs: sealedStartupTimeoutMs,
         nativeToolEvidenceProbe: `
           import { randomUUID } from 'node:crypto';
           import { mkdir, writeFile } from 'node:fs/promises';
@@ -598,6 +604,7 @@ it(
     const diagnostics: string[] = [];
     await expect(
       setupNativeWebFixture(releasedCli(), roots, cleanup, undefined, {
+        startupTimeoutMs: sealedStartupTimeoutMs,
         resetProbe: true,
         onPublicationDiagnostic: (message) => diagnostics.push(message),
       }),
