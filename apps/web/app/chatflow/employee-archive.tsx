@@ -294,13 +294,11 @@ export function EmployeeArchiveDialog({
                             >
                               {Array.from(name)[0] || '员'}
                             </span>
-                            <div className={css.identity}>
-                              <h3>{name}</h3>
-                              <span>已归档</span>
-                            </div>
-                            <div className={css.actions}>
+                            <h3 className={css.identity}>{name}</h3>
+                            <div className={css.employeeActions}>
                               <Button
-                                variant="outline"
+                                variant="ghost"
+                                size="sm"
                                 disabled={busy}
                                 onClick={() => {
                                   setEmployeeId(instance.id);
@@ -311,7 +309,8 @@ export function EmployeeArchiveDialog({
                                 查看对话
                               </Button>
                               <Button
-                                variant="primary"
+                                variant="outline"
+                                size="sm"
                                 disabled={busy}
                                 onClick={() => void archive.restore(instance)}
                               >
@@ -356,16 +355,18 @@ export function EmployeeArchiveDialog({
                     正在读取…
                   </p>
                 ) : sessions.length || employeeId ? (
-                  <Sidebar
-                    workspace={workspace}
-                    sessions={sessions}
-                    archive={sessionArchive}
-                    activeId={activeId}
-                    collapsed={false}
-                    onlyEmployeeInstanceId={employeeId}
-                    onSelectSession={onSelectSession}
-                    onPrepareSession={onPrepareSession}
-                  />
+                  <div className={css.conversations}>
+                    <Sidebar
+                      workspace={workspace}
+                      sessions={sessions}
+                      archive={sessionArchive}
+                      activeId={activeId}
+                      collapsed={false}
+                      onlyEmployeeInstanceId={employeeId}
+                      onSelectSession={onSelectSession}
+                      onPrepareSession={onPrepareSession}
+                    />
+                  </div>
                 ) : sessionArchive.error || sessionArchive.loadError ? null : (
                   <div className={css.empty}>
                     <IconArchiveOutlineRegular size={28} />
