@@ -31,11 +31,13 @@ export function EmployeeTeamTaskPlugin({
   scope,
   scopeSignal,
   employees,
+  pendingChanges,
   back,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
+  pendingChanges: Map<string, TeamTaskPluginChange>;
   back(): void;
 }) {
   const [view, setView] = useState<TeamTaskPluginView>();
@@ -47,7 +49,6 @@ export function EmployeeTeamTaskPlugin({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
   const latest = useRef<TeamTaskPluginView | undefined>(undefined);
-  const unconfirmed = useRef<TeamTaskPluginChange | undefined>(undefined);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
 
   const observe = useCallback(
@@ -56,9 +57,9 @@ export function EmployeeTeamTaskPlugin({
         return latest.current;
       latest.current = next;
       setView(next);
-      const change = unconfirmed.current;
+      const change = pendingChanges.get(workspaceId);
       if (change && next.revision > change.revision) {
-        unconfirmed.current = undefined;
+        pendingChanges.delete(workspaceId);
         const applied =
           change.operation === 'configure'
             ? next.installed &&
@@ -75,7 +76,7 @@ export function EmployeeTeamTaskPlugin({
       }
       return next;
     },
-    [organizationId, personId, workspaceId, employeeInstanceId],
+    [pendingChanges, organizationId, personId, workspaceId, employeeInstanceId],
   );
 
   useLayoutEffect(() => {
@@ -156,7 +157,7 @@ export function EmployeeTeamTaskPlugin({
         !(error instanceof VocationalSkillRequestError) ||
         error.status >= 500
       )
-        unconfirmed.current = change;
+        pendingChanges.set(workspaceId, change);
       setLoadAttempt((attempt) => attempt + 1);
     } finally {
       if (!scopeSignal.aborted) setSaving(false);

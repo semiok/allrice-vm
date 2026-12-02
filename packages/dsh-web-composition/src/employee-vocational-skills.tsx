@@ -48,6 +48,7 @@ import {
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
 import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
+import type { TeamTaskPluginChange } from '@allrice/contracts/team-task-plugin';
 import { EmployeeTeamTaskPlugin } from './employee-team-task-plugin';
 import css from './employee-vocational-skills.module.css';
 
@@ -75,6 +76,7 @@ export function bindEmployeeVocationalSkills(
   selection: EmployeeAccountSelection,
 ) {
   const writes: EmployeeSkillWriteStore = new Map();
+  const pendingTeamChanges = new Map<string, TeamTaskPluginChange>();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -170,6 +172,7 @@ export function bindEmployeeVocationalSkills(
         scopeSignal={owned?.signal ?? workbench.signal}
         employees={employees}
         writes={writes}
+        pendingTeamChanges={pendingTeamChanges}
         back={back}
         openPlugin={async (moduleId, signal) => {
           const carrier = ctx.get('allriceEmployeePluginCarrier');
@@ -277,6 +280,7 @@ function VocationalView({
   scopeSignal,
   employees,
   writes,
+  pendingTeamChanges,
   back,
   openPlugin,
   createSkillDraft,
@@ -286,6 +290,7 @@ function VocationalView({
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
   writes: EmployeeSkillWriteStore;
+  pendingTeamChanges: Map<string, TeamTaskPluginChange>;
   back(): void;
   openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
   createSkillDraft?: () => boolean;
@@ -658,6 +663,7 @@ function VocationalView({
         scope={scope}
         scopeSignal={scopeSignal}
         employees={employees}
+        pendingChanges={pendingTeamChanges}
         back={back}
       />
     </div>

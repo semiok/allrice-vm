@@ -2711,15 +2711,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .count(),
             ).toBe(0);
             await teamDialog
-              .getByRole('button', { name: '重试', exact: true })
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await vocational
+              .getByRole('tab', { name: '行业解决方案', exact: true })
+              .click();
+            await teamCard.waitFor({ state: 'hidden' });
+            await vocational
+              .getByRole('tab', { name: '应用插件', exact: true })
               .click();
             await teamCard.getByText('未安装', { exact: true }).waitFor();
             await page
               .locator('body[data-team-uninstall-notified="true"]')
               .waitFor();
-            await teamDialog
-              .getByRole('button', { name: '关闭', exact: true })
-              .click();
             await vocational
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
