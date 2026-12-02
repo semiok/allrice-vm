@@ -852,6 +852,8 @@ suite('U1 employee archive lifecycle', () => {
     [1440, true],
     [390, false],
     [390, true],
+    [360, false],
+    [320, true],
   ] as const)(
     'keeps both archive tabs compact and their actions inline (%i, dark=%s)',
     async (width, dark) => {
@@ -939,38 +941,38 @@ suite('U1 employee archive lifecycle', () => {
             const scrollArea = panel.parentElement!;
             return scrollArea.scrollWidth <= scrollArea.clientWidth;
           });
-        const conversationLayout = await conversation.evaluate((row) => {
-          const bounds = row.getBoundingClientRect();
-          const title = row.children[1]!.getBoundingClientRect();
-          const time = row.children[2]!.getBoundingClientRect();
-          const action = row.querySelector('button')!.getBoundingClientRect();
-          return {
-            height: bounds.height,
-            inline:
-              action.width > 0 &&
-              title.right <= time.left &&
-              time.right <= action.left &&
-              action.right <= bounds.right &&
-              action.top >= bounds.top &&
-              action.bottom <= bounds.bottom,
-          };
-        });
-        const longConversation = dialog
-          .locator(`[data-row-key="session:${id(42)}"]`)
-          .getByText('跨部门例会待办与跨项目依赖关系的汇总和确认记录', {
-            exact: true,
+        const measureConversation = (locator: Locator) =>
+          locator.evaluate((row) => {
+            const bounds = row.getBoundingClientRect();
+            const titleNode = row.children[1]!;
+            const title = titleNode.getBoundingClientRect();
+            const time = row.children[2]!.getBoundingClientRect();
+            const action = row.querySelector('button')!.getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(titleNode);
+            return {
+              height: bounds.height,
+              inline:
+                action.width > 0 &&
+                title.right <= time.left &&
+                time.right <= action.left &&
+                action.right <= bounds.right &&
+                action.top >= bounds.top &&
+                action.bottom <= bounds.bottom,
+              titleFits: [...range.getClientRects()].every(
+                (line) =>
+                  line.left >= title.left - 0.5 &&
+                  line.right <= title.right + 0.5 &&
+                  line.top >= bounds.top &&
+                  line.bottom <= bounds.bottom,
+              ),
+              titleLines: range.getClientRects().length,
+            };
           });
-        const longTitle = await longConversation.evaluate((title) => {
-          const range = document.createRange();
-          range.selectNodeContents(title);
-          const lineCount = range.getClientRects().length;
-          return {
-            fits:
-              title.scrollWidth <= title.clientWidth &&
-              title.scrollHeight <= title.clientHeight,
-            lineCount,
-          };
-        });
+        const conversationLayout = await measureConversation(conversation);
+        const longConversationLayout = await measureConversation(
+          dialog.locator(`[data-row-key="session:${id(42)}"]`),
+        );
         console.info(
           'archive compact geometry',
           JSON.stringify({
@@ -989,8 +991,10 @@ suite('U1 employee archive lifecycle', () => {
         expect(conversationLayout.inline).toBe(true);
         expect(conversationLayout.height).toBeLessThanOrEqual(36);
         expect(contentFits).toBe(true);
-        expect(longTitle.fits).toBe(true);
-        if (width === 390) expect(longTitle.lineCount).toBeGreaterThan(1);
+        expect(longConversationLayout.titleFits).toBe(true);
+        expect(longConversationLayout.inline).toBe(true);
+        if (width <= 390)
+          expect(longConversationLayout.titleLines).toBeGreaterThan(1);
         const neighboringConversation = dialog.locator(
           `[data-row-key="session:${id(40)}"]`,
         );

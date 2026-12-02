@@ -296,9 +296,7 @@
 }
 @media (max-width: 360px) {
   .employee {
-    grid-template-columns: 28px minmax(0, 1fr);
-  }
-  .employeeActions {
-    grid-column: 1 / -1;
+    gap: var(--ar-space-1);
+    padding-inline: var(--ar-space-2);
   }
 }
