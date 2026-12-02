@@ -271,7 +271,7 @@ export async function setupNativeWebFixture(
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
         secret: '3'.repeat(64),
-        goalEnabled: isolated.accountGoalEnabled,
+        ...(isolated.accountGoalEnabled && { goalEnabled: true as const }),
       },
     }),
   };
