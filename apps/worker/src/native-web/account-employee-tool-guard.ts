@@ -24,15 +24,20 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v1';
+
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const scheduleTools = [
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+] as const;
 const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
-  [
-    '@deepseek-ai/dsh-tool-schedule',
-    ['schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete'],
-  ],
+  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];
 
@@ -41,14 +46,17 @@ export function accountEmployeePresetTools(
 ) {
   // The account composition mounts this audited subset once. A preset may
   // still provide context and other capabilities, but cannot shadow this set.
-  const approved = plugins.filter(
-    ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
-  );
+
   type Group = PresetDefinition['plugins'][number];
   function hostControls(rows: readonly Group[]): Group[] {
     return rows
       .filter(
         ({ name }) =>
+          !nativeTools.some(([pkg]) => name === pkg) &&
+          // The stock file tools use the preset filesystem, and read
+          // registration also directs the model away from managed Bash.
+          name !== '@deepseek-ai/dsh-tool-fs' &&
+          name !== '@deepseek-ai/dsh-tool-fs-search' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
       )
@@ -58,11 +66,12 @@ export function accountEmployeePresetTools(
           : row,
       );
   }
-  return hostControls(approved);
+  return hostControls(plugins);
 }
 
 export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
+  delegationDepthOf(agent: Agent): number;
   tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
 };
 
@@ -89,7 +98,16 @@ export async function loadAccountEmployeeToolModules(
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
-  return { shell, tools };
+  // The copied Guest control module has no DSH packages in its ancestors.
+  // Resolve the exact helper used by the sealed native schedule plugin.
+  const scheduleRequire = createRequire(
+    webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
+  );
+  const { delegationDepthOf } = (await import(
+    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
+  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
+  return { shell, tools, delegationDepthOf };
 }
 
 type ShellAuthority = {
@@ -382,17 +400,17 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'executeTool'
+      'definition' | 'definitions' | 'executeTool'
     >;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
   },
 ) {
-  function approved(exec: ToolExecution) {
-    const { agent, name } = exec;
+  function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
@@ -401,10 +419,46 @@ export function installAccountEmployeeToolGuard(
     if (options.antCollab?.definition(agent, name) !== definition) return null;
     return { agent, definition, ant: true };
   }
-  ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
+  ctx.tools.guard(({ agent, name }) =>
+    approved(agent, name) ? undefined : unavailable,
+  );
   if (!options) return;
+  // DSH publishes registered schemas before it runs execution guards. Keep
+  // model-facing tools aligned with the definitions this account can execute.
+  ctx.on(
+    'system-prompt/assemble',
+    async (_assembly, { agent }, next) => {
+      const prompt = await next();
+      if (!agent) return { ...prompt, tools: [] };
+      const delegated = options.delegationDepthOf(agent) > 0;
+      const admitted = options.admitted();
+      const team = options.antCollab?.definitions(agent);
+      return {
+        ...prompt,
+        tools: prompt.tools.filter((schema) => {
+          if (delegated && scheduleTools.some((name) => name === schema.name))
+            return false;
+          const managed = admitted.get(schema.name);
+          const ant = team?.get(schema.name);
+          if (!managed && !ant) return false;
+          const definition = ctx.tools.get(schema.name, agent);
+          if (!definition || (definition !== managed && definition !== ant))
+            return false;
+          // The native prompt snapshots schemas before asynchronous listeners
+          // run. A removed shadow must not be published under a trusted name.
+          return (
+            schema.description === definition.description &&
+            (schema.deferLoading === true) ===
+              (definition.deferLoading === true) &&
+            isDeepStrictEqual(schema.parameters, definition.parameters)
+          );
+        }),
+      };
+    },
+    { global: true, prepend: true },
+  );
   ctx.on('tools/execute', async (exec, next) => {
-    const access = approved(exec);
+    const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
     const previous = exec.signal;
     const retiring = new AbortController();
@@ -414,7 +468,7 @@ export function installAccountEmployeeToolGuard(
       options.lifetime,
     ]);
     const unwatch = ctx.on('tools/change', () => {
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         retiring.abort(Error(unavailable));
     });
     try {
@@ -431,7 +485,7 @@ export function installAccountEmployeeToolGuard(
       read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
       active.throwIfAborted();
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         throw Error(unavailable);
       const assertCurrent = async (readSignal: AbortSignal) => {
         const fresh = await options.readCurrent(access.agent, readSignal);
@@ -499,7 +553,7 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'executeTool'
+      'definition' | 'definitions' | 'executeTool'
     >;
   },
 ) {
@@ -507,6 +561,7 @@ export async function installAccountEmployeeTools(
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,
