@@ -659,9 +659,7 @@ async function syncProjectService(
     { action: 'service_sync' }
   >,
   authorize: (tx: TransactionSql) => Promise<unknown>,
-  source: (
-    tx: TransactionSql,
-  ) => Promise<{
+  source: (tx: TransactionSql) => Promise<{
     document: ReturnType<
       typeof ProjectServiceSourceUpdateSchema.parse
     >['snapshot'];
