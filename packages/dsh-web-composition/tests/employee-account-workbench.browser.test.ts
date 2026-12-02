@@ -9,7 +9,12 @@ import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Page, type APIResponse } from 'playwright-core';
+import {
+  chromium,
+  type Page,
+  type Locator,
+  type APIResponse,
+} from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
@@ -80,8 +85,40 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { requireEmployeePanelsAccess } from '@allrice/database';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
+
+async function selectDraftRange(editor: Locator, start: number, end: number) {
+  await editor.focus();
+  await editor.evaluate(
+    async (element, { start, end }) => {
+      const text = document
+        .createTreeWalker(element, NodeFilter.SHOW_TEXT)
+        .nextNode();
+      const selection = window.getSelection();
+      if (!text || !selection) throw Error('Missing native draft text node');
+      selection.setBaseAndExtent(text, start, text, end);
+      // The browser dispatches selectionchange on a subsequent frame.
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      if (
+        selection.anchorNode !== text ||
+        selection.anchorOffset !== start ||
+        selection.focusNode !== text ||
+        selection.focusOffset !== end
+      )
+        throw Error('Native draft range did not settle');
+    },
+    { start, end },
+  );
+}
 
 // Substitute only Next's request-local Cookie transport. The Web routes use
 // the real authentication adapter, opaque session token and PostgreSQL rows.
@@ -125,9 +162,18 @@ declare global {
       openFiles(): void;
       openTerminal(): void;
       cancelNavigation(): void;
+      nextSelectionRpc(): Promise<{
+        threadId: string;
+        nativeSessionId: string;
+        urlThreadId: string | null;
+        outcome: string;
+      }>;
       inspect(): unknown;
       generation(): number | null;
     };
+    __a6SelectionRpc?: ReturnType<
+      NonNullable<Window['__a6Observed']>['nextSelectionRpc']
+    >;
   }
 }
 
@@ -1459,7 +1505,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             string,
             { enabled: boolean; revision: number }
           >();
+          const antEpochs = new Map<string, string>();
           let failTeamRead = true;
+          let failTeamWrite = false;
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1480,35 +1528,54 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   async antCollab(
                     _login: typeof context,
                     id: string,
-                    state: { enabled: boolean; revision: number } | undefined,
+                    state:
+                      | {
+                          enabled: boolean;
+                          revision: number;
+                          grantEpoch: string;
+                        }
+                      | undefined,
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (
-                      !directory.roots.some(
-                        (root) => root.nativeSessionId === id,
-                      )
-                    )
-                      throw Error('Unexpected collaboration root');
-                    const current = antPreferences.get(id) ?? {
-                      enabled: false,
-                      revision: 0,
+                    const root = directory.roots.find(
+                      (root) => root.nativeSessionId === id,
+                    );
+                    if (!root) throw Error('Unexpected collaboration root');
+                    const epoch = await db.begin((tx) =>
+                      readTeamTaskPluginGrant(tx, {
+                        organizationId,
+                        personId: viewerId,
+                        workspaceId: root.workspaceId,
+                        employeeInstanceId: root.employeeInstanceId,
+                      }),
+                    );
+                    if (!epoch) throw Error('Team Task is unavailable');
+                    const stored = antPreferences.get(id);
+                    const current = {
+                      enabled:
+                        stored?.enabled === true && antEpochs.get(id) === epoch,
+                      revision: stored?.revision ?? 0,
                     };
                     if (!state) {
-                      if (failTeamRead) {
-                        failTeamRead = false;
+                      if (failTeamRead)
                         throw Error('Team preference read failed');
-                      }
-                      return current;
+                      return { ...current, grantEpoch: epoch };
                     }
-                    if (current.revision !== state.revision)
+                    if (failTeamWrite)
+                      throw Error('Team preference write failed');
+                    if (
+                      current.revision !== state.revision ||
+                      state.grantEpoch !== epoch
+                    )
                       throw Error('Stale collaboration option');
                     const next = {
                       enabled: state.enabled,
                       revision: state.revision + 1,
                     };
                     antPreferences.set(id, next);
-                    return next;
+                    antEpochs.set(id, epoch);
+                    return { ...next, grantEpoch: epoch };
                   },
                   async listWorkspaceDirectory(
                     _login: typeof context,
@@ -2332,7 +2399,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
-          const antToggle = page.getByRole('switch', {
+          const quickDock = page.getByRole('region', {
+            name: '应用插件快捷区',
+          });
+          const teamShortcut = quickDock.getByRole('button', {
+            name: '团队任务',
+            exact: true,
+          });
+          const teamGuide = page.getByRole('dialog', {
+            name: '团队任务',
+            exact: true,
+          });
+          const composerTeam = page.getByRole('switch', {
+            name: '当前对话的团队任务',
+            exact: true,
+          });
+          async function openTeamGuide() {
+            await teamShortcut.click();
+            await teamGuide.waitFor();
+          }
+          async function toggleTeamFromGuide() {
+            await openTeamGuide();
+            await antToggle.and(page.locator(':enabled')).click();
+            await teamGuide
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+          }
+          const dockEvidence =
+            process.env.ALLRICE_RUN_PLUGIN_QUICK_DOCK_SCREENSHOTS === '1'
+              ? await createBrowserArtifacts()
+              : undefined;
+          if (dockEvidence)
+            console.info(
+              'Plugin quick dock Chromium evidence:',
+              dockEvidence,
+              browser.version(),
+            );
+          const antToggle = teamGuide.getByRole('switch', {
             name: '团队任务',
             exact: true,
           });
@@ -2342,51 +2445,152 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const cornerTeam = page
             .locator('[data-conversation-header-corner]')
             .getByRole('button', { name: /智能体团队|Agent Team/ });
+          const vocational = page.getByRole('region', { name: '职业技能' });
+          const teamCard = vocational.locator('article').filter({
+            has: page.getByRole('button', { name: '团队任务', exact: true }),
+          });
+          async function openTeamCatalog() {
+            await page
+              .getByRole('button', { name: '职业技能', exact: true })
+              .click();
+            await vocational
+              .getByRole('tab', { name: '应用插件', exact: true })
+              .click();
+            await teamCard.waitFor();
+          }
+          const teamDialog = page.getByRole('dialog');
           try {
-            const retry = page.getByRole('button', {
+            // The real Web route persists this in PostgreSQL. The managed
+            // Chromium profile never gets a Team toggle just by booting.
+            expect(await antToggle.count()).toBe(0);
+            expect(await composerTeam.count()).toBe(0);
+            expect(await quickDock.count()).toBe(0);
+            await openTeamCatalog();
+            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await teamCard
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '仅安装', exact: true })
+              .click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            expect(antPreferences.size).toBe(0);
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await page.setViewportSize({ width: 390, height: 280 });
+            const saveTeamEmployees = teamDialog.getByRole('button', {
+              name: '保存',
+              exact: true,
+            });
+            await expect
+              .poll(async () => {
+                const footerButton = await saveTeamEmployees.boundingBox();
+                return (
+                  !!footerButton &&
+                  footerButton.y >= 0 &&
+                  footerButton.y + footerButton.height <= 280
+                );
+              })
+              .toBe(true);
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await saveTeamEmployees.click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await page.setViewportSize({ width: 1440, height: 900 });
+            const teamArtifacts =
+              process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
+              (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
+                ? await createBrowserArtifacts()
+                : undefined);
+            if (teamArtifacts) {
+              console.info('Team Task screenshots: ' + teamArtifacts);
+              await mkdir(teamArtifacts, { recursive: true });
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.emulateMedia({ colorScheme: theme });
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
+                  );
+                  expect(
+                    await page.evaluate(
+                      () => document.documentElement.scrollWidth,
+                    ),
+                  ).toBe(width);
+                  await page.screenshot({
+                    path: join(
+                      teamArtifacts,
+                      `team-task-${width}-${theme}.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.emulateMedia({ colorScheme: 'light' });
+            }
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await openTeamGuide();
+            const retry = teamGuide.getByRole('button', {
               name: '重新读取团队任务',
             });
             await retry.waitFor();
-            expect(await antToggle.count()).toBe(0);
-            await retry.click();
-            await page
-              .getByRole('switch', { name: '团队任务', checked: false })
-              .and(page.locator(':enabled'))
-              .waitFor();
-            const toggleLabel = page
-              .locator('label')
-              .filter({ has: antToggle });
-            await antToggle.hover();
             expect(
-              await toggleLabel.evaluate((label) => {
-                const style = getComputedStyle(label);
-                return [
-                  style.fontSize,
-                  style.fontWeight,
-                  style.backgroundColor,
-                ];
-              }),
-            ).toEqual(['13px', '500', 'rgba(38, 49, 72, 0.06)']);
+              calls.some(
+                ({ phase, method, status }) =>
+                  phase === 'first' &&
+                  method === 'allrice-ant-collab/read' &&
+                  status === 503,
+              ),
+            ).toBe(true);
+            expect(await composerTeam.count()).toBe(0);
+            failTeamRead = false;
+            await retry.click();
+            await antToggle.and(page.locator(':enabled')).waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await nativeTeam.count()).toBe(0);
             await vi.waitFor(() => expect(antPreferences.size).toBe(0));
+            await teamGuide
+              .getByRole('button', { name: '开启并填入示例' })
+              .waitFor();
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-off.png'),
+                animations: 'disabled',
+              });
             await antToggle.click();
-            await cornerTeam.waitFor();
+            await teamGuide
+              .getByRole('button', { name: '填入示例到对话' })
+              .waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('true');
-            await editor(roots[0]!).fill('待发送草稿');
-            const send = page.getByRole('button', {
-              name: /^(发送|发送消息|Send)$/,
-            });
-            expect(
-              await antToggle.evaluate(
-                (toggle) => getComputedStyle(toggle).backgroundColor,
-              ),
-            ).toBe(
-              await send.evaluate(
-                (button) => getComputedStyle(button).backgroundColor,
-              ),
-            );
-            await editor(roots[0]!).fill('');
+            await composerTeam.waitFor();
+            expect(await teamShortcut.getAttribute('data-active')).toBe('true');
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-on.png'),
+                animations: 'disabled',
+              });
+            await page.keyboard.press('Escape');
+            await teamGuide.waitFor({ state: 'hidden' });
+            await expect
+              .poll(() =>
+                teamShortcut.evaluate(
+                  (button) => button === document.activeElement,
+                ),
+              )
+              .toBe(true);
+            await cornerTeam.waitFor();
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-composer-on.png'),
+                animations: 'disabled',
+              });
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
@@ -2400,16 +2604,320 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await panel.getByText(/^(当前会话|Current chat)$/).count(),
             ).toBe(1);
+            const other = await requireEmployeePanelsAccess(
+              context,
+              {
+                workspaceId,
+                employeeInstanceId: pendingB.employeeInstanceId,
+              },
+              db,
+            );
+            const plugin = await readTeamTaskPlugin(context, other, db);
+            await changeTeamTaskPlugin(
+              context,
+              other,
+              {
+                operation: 'configure',
+                revision: plugin.revision,
+                employeeChanges: [
+                  { employeeId: other.employeeInstanceId, enabled: true },
+                ],
+              },
+              active,
+              db,
+            );
+            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
+            const rereadForOtherEmployee = await page.evaluate(
+              ({ topic, workspaceId, employeeId }) => {
+                const fetch = window.fetch;
+                let requested = false;
+                window.fetch = (input, init) => {
+                  if (String(input).includes('/team-task-plugin?'))
+                    requested = true;
+                  return fetch(input, init);
+                };
+                try {
+                  window.dispatchEvent(
+                    new CustomEvent(topic, {
+                      detail: { workspaceId, employees: [employeeId] },
+                    }),
+                  );
+                  return requested;
+                } finally {
+                  window.fetch = fetch;
+                }
+              },
+              {
+                topic: teamPluginTopic,
+                workspaceId,
+                employeeId: other.employeeInstanceId,
+              },
+            );
+            expect(rereadForOtherEmployee).toBe(false);
+            expect(await panel.isVisible()).toBe(true);
+
+            try {
+              await page.evaluate((topic) => {
+                const testWindow = window as Window & {
+                  releaseTeamCheck?: () => void;
+                };
+                const previous = window.fetch;
+                const held = Promise.withResolvers<void>();
+                testWindow.releaseTeamCheck = () => {
+                  window.fetch = previous;
+                  held.resolve();
+                };
+                window.fetch = async (input, init) => {
+                  if (String(input).includes('/team-task-plugin?')) {
+                    document.body.dataset.teamCheckPending = 'true';
+                    await held.promise;
+                  }
+                  return previous(input, init);
+                };
+                const channel = new BroadcastChannel(topic);
+                channel.postMessage(null);
+                channel.close();
+              }, teamPluginTopic);
+              await page
+                .locator('body[data-team-check-pending="true"]')
+                .waitFor();
+              await panel.waitFor({ state: 'hidden', timeout: 2_000 });
+              expect(await antToggle.count()).toBe(0);
+            } finally {
+              await page.evaluate(() => {
+                const testWindow = window as Window & {
+                  releaseTeamCheck?: () => void;
+                };
+                testWindow.releaseTeamCheck?.();
+                delete testWindow.releaseTeamCheck;
+                delete document.body.dataset.teamCheckPending;
+              });
+            }
+            await nativeTeam.waitFor();
+            await nativeTeam.click();
+            await panel.waitFor();
             await page.keyboard.press('Escape');
             await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-            await antToggle.click();
+            phase = 'team-composer-write-failed';
+            failTeamWrite = true;
+            await composerTeam.click();
+            await page
+              .getByText('暂时无法确认团队任务已关闭，请重试。')
+              .waitFor();
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              true,
+            );
+            failTeamWrite = false;
+            phase = 'first';
+            await composerTeam.click();
             await nativeTeam.waitFor({ state: 'hidden' });
+            await composerTeam.waitFor({ state: 'hidden' });
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-composer-off.png'),
+                animations: 'disabled',
+              });
+            await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
+            expect(await teamShortcut.getAttribute('data-active')).toBeNull();
+            await teamGuide
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: false,
               revision: 2,
             });
+            for (const action of ['switch', 'example'] as const) {
+              const grantRequested = Promise.withResolvers<void>();
+              const releaseGrant = Promise.withResolvers<void>();
+              await page.route(
+                /\/team-task-plugin\?/,
+                async (route) => {
+                  grantRequested.resolve();
+                  await releaseGrant.promise;
+                  await route.continue();
+                },
+                { times: 1 },
+              );
+              try {
+                await openTeamGuide();
+                await (
+                  action === 'switch'
+                    ? antToggle
+                    : teamGuide.getByRole('button', { name: '开启并填入示例' })
+                ).click();
+                await grantRequested.promise;
+                await page.keyboard.press('Escape');
+                await teamGuide.waitFor({ state: 'hidden' });
+              } finally {
+                releaseGrant.resolve();
+              }
+              await openTeamGuide();
+              await antToggle.and(page.locator(':enabled')).waitFor();
+              expect(await antToggle.getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              expect(await composerTeam.count()).toBe(0);
+              expect(
+                antPreferences.get(roots[0]!.nativeSessionId)?.revision,
+              ).toBe(2);
+              await page.keyboard.press('Escape');
+            }
+
+            // Start the example at the caret and keep the rest of the draft.
+            const draft = editor(roots[0]!);
+            await draft.fill('前后');
+            await selectDraftRange(draft, 1, 1);
+            // Another editable can receive focus before a sidebar action.
+            const otherEditor = page.getByRole('textbox', {
+              name: '其他编辑区',
+            });
+            await page.evaluate(() => {
+              const element = document.createElement('div');
+              element.contentEditable = 'true';
+              element.setAttribute('role', 'textbox');
+              element.setAttribute('aria-label', '其他编辑区');
+              element.textContent = '另一处编辑内容';
+              document.body.append(element);
+            });
+            try {
+              await selectDraftRange(otherEditor, 1, 1);
+              await openTeamGuide();
+            } finally {
+              await otherEditor.evaluate((element) => element.remove());
+            }
+            const sends = calls.filter(
+              ({ method }) => method === 'session/prompt',
+            ).length;
+            await teamGuide
+              .getByRole('button', { name: '开启并填入示例' })
+              .click();
+            await teamGuide.waitFor({ state: 'hidden' });
+            await expect
+              .poll(() => draft.innerText())
+              .toMatch(/^前\s*请组建一个 3 人协作小组[\s\S]*后$/);
+            expect(
+              calls.filter(({ method }) => method === 'session/prompt'),
+            ).toHaveLength(sends);
+            await expect
+              .poll(() =>
+                draft.evaluate((element) => element === document.activeElement),
+              )
+              .toBe(true);
+            await draft.fill('');
+            await nativeTeam.waitFor();
+            await openTeamCatalog();
+            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await teamDialog
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await vocational
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await teamShortcut.waitFor({ state: 'hidden' });
+            expect(await composerTeam.count()).toBe(0);
+            expect(await nativeTeam.count()).toBe(0);
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              true,
+            );
+
+            await openTeamCatalog();
+            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await openTeamGuide();
+            await antToggle.and(page.locator(':enabled')).waitFor();
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
+            await antToggle.click();
+            await teamGuide
+              .getByRole('button', { name: '填入示例到对话' })
+              .waitFor();
+            await teamGuide
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await nativeTeam.waitFor();
+            await openTeamCatalog();
+            await teamCard
+              .getByRole('button', { name: '团队任务', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '卸载', exact: true })
+              .click();
+            await page.evaluate((topic) => {
+              const previous = window.fetch;
+              const channel = new BroadcastChannel(topic);
+              channel.onmessage = () => {
+                document.body.dataset.teamUninstallNotified = 'true';
+                channel.close();
+              };
+              let lost = false;
+              window.fetch = async (input, init) => {
+                if (!String(input).includes('/team-task-plugin?'))
+                  return previous(input, init);
+                if (init?.method === 'POST') {
+                  const result = await previous(input, init);
+                  if (!result.ok) return result;
+                  lost = true;
+                  throw Error('Fixture lost the uninstall reply');
+                }
+                if (lost) {
+                  window.fetch = previous;
+                  document.body.dataset.teamReconciliationFailed = 'true';
+                  throw Error('Fixture briefly lost the network');
+                }
+                return previous(input, init);
+              };
+            }, teamPluginTopic);
+            await teamDialog
+              .getByRole('button', { name: '确认卸载', exact: true })
+              .click();
+            await page
+              .locator('body[data-team-reconciliation-failed="true"]')
+              .waitFor();
+            await teamDialog
+              .getByRole('alert')
+              .getByText('暂时无法确认操作结果，请重新读取。')
+              .waitFor();
+            expect(
+              await page
+                .locator('body[data-team-uninstall-notified="true"]')
+                .count(),
+            ).toBe(0);
+            await teamDialog
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await vocational
+              .getByRole('tab', { name: '行业解决方案', exact: true })
+              .click();
+            await teamCard.waitFor({ state: 'hidden' });
+            await vocational
+              .getByRole('tab', { name: '应用插件', exact: true })
+              .click();
+            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await page
+              .locator('body[data-team-uninstall-notified="true"]')
+              .waitFor();
+            await vocational
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await teamShortcut.waitFor({ state: 'hidden' });
+            expect(await composerTeam.count()).toBe(0);
+            expect(await nativeTeam.count()).toBe(0);
           } catch (cause) {
             throw Error(
               JSON.stringify({
@@ -2910,12 +3418,260 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 '品牌账号工作台验收',${sourceRun})`;
           });
           await page.setViewportSize({ width: 1440, height: 900 });
+          const staleBrandRead = Promise.withResolvers<void>();
+          const releaseBrandRead = Promise.withResolvers<void>();
+          const heldDirectory = new RegExp(
+            '/api/v1/d-entry/panels/' +
+              pendingB.employeeInstanceId +
+              '/modules\\?',
+          );
+          await page.route(
+            heldDirectory,
+            async (route) => {
+              const prior = await route.fetch();
+              staleBrandRead.resolve();
+              await releaseBrandRead.promise;
+              await route.fulfill({ response: prior }).catch(() => {});
+            },
+            { times: 1 },
+          );
+          await page.evaluate(() =>
+            window.dispatchEvent(
+              new Event('allrice.employee-plugin-directory-changed'),
+            ),
+          );
+          await staleBrandRead.promise;
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
             async openFromCatalog(captureVocationalCatalog) {
+              await page
+                .getByRole('button', { name: '收起右侧边栏', exact: true })
+                .click();
+              const expandSidebar = page.getByRole('button', {
+                name: '展开侧边栏',
+                exact: true,
+              });
+              const brandShortcut = quickDock.getByRole('button', {
+                name: '品牌自媒体',
+                exact: true,
+              });
+              await brandShortcut.waitFor();
+              releaseBrandRead.resolve();
+              // Both real plugin grants can coexist in the two-column row.
+              const dockEmployee = await requireEmployeePanelsAccess(
+                context,
+                {
+                  workspaceId,
+                  employeeInstanceId: pendingB.employeeInstanceId,
+                },
+                db,
+              );
+              const teamForDock = await readTeamTaskPlugin(
+                context,
+                dockEmployee,
+                db,
+              );
+              const installedForDock = await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                {
+                  operation: 'install',
+                  revision: teamForDock.revision,
+                  employeeIds: [dockEmployee.employeeInstanceId],
+                },
+                active,
+                db,
+              );
+              const reloadTeamDock = () =>
+                page.evaluate((topic) => {
+                  window.dispatchEvent(new CustomEvent(topic));
+                }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
+              await reloadTeamDock();
+              await teamShortcut.waitFor();
+              await brandShortcut.waitFor();
+              expect(
+                await quickDock.evaluate((section) => {
+                  const skills = section.previousElementSibling;
+                  return [
+                    skills?.previousElementSibling?.getAttribute('aria-label'),
+                    skills?.getAttribute('aria-label'),
+                  ];
+                }),
+              ).toEqual(['自动化任务', '职业技能']);
+
+              expect(
+                await quickDock.getByRole('button').allTextContents(),
+              ).toEqual(['品牌自媒体', '团队任务']);
+              const brandGuide = page.getByRole('dialog', {
+                name: '品牌自媒体（BrandMedia）',
+                exact: true,
+              });
+              if (dockEvidence) {
+                for (const width of [1440, 390]) {
+                  await page.setViewportSize({ width, height: 900 });
+                  if (width === 390) await expandSidebar.click();
+                  for (const theme of ['light', 'dark'] as const) {
+                    await page.emulateMedia({ colorScheme: theme });
+                    await page.evaluate(
+                      (value) => window.__a6Observed!.setTheme(value),
+                      theme,
+                    );
+                    if (await expandSidebar.isVisible())
+                      await expandSidebar.click();
+                    await brandShortcut.waitFor();
+                    expect(
+                      await page.evaluate(
+                        () => document.documentElement.scrollWidth,
+                      ),
+                    ).toBe(width);
+                    await page.screenshot({
+                      path: join(
+                        dockEvidence,
+                        `workbench-${width}-${theme}.png`,
+                      ),
+                      animations: 'disabled',
+                    });
+                    await brandShortcut.click();
+                    await brandGuide
+                      .getByText('数据分析', { exact: true })
+                      .waitFor();
+                    expect(
+                      await brandGuide.evaluate(
+                        (dialog) => dialog.scrollWidth <= dialog.clientWidth,
+                      ),
+                    ).toBe(true);
+                    await page.screenshot({
+                      path: join(
+                        dockEvidence,
+                        `brand-guide-${width}-${theme}.png`,
+                      ),
+                      animations: 'disabled',
+                    });
+                    await brandGuide
+                      .getByRole('button', { name: '关闭', exact: true })
+                      .click();
+                    await brandGuide.waitFor({ state: 'hidden' });
+                  }
+                }
+                await page.setViewportSize({ width: 1440, height: 900 });
+                await page.emulateMedia({ colorScheme: 'light' });
+                await page.evaluate(() =>
+                  window.__a6Observed!.setTheme('light'),
+                );
+              }
+              await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                { operation: 'uninstall', revision: installedForDock.revision },
+                active,
+                db,
+              );
+              await reloadTeamDock();
+              await teamShortcut.waitFor({ state: 'hidden' });
+              const draft = editor(roots[1]!);
+              const original = await draft.innerText();
+              await draft.fill('甲乙');
+              await selectDraftRange(draft, 0, 1);
+              await brandShortcut.click();
+              await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              const guideText = [
+                brandGuide.getByText('当前协作员工', { exact: true }),
+                brandGuide.getByText('试试这样说', { exact: true }),
+                brandGuide.getByRole('button', { name: '填示例到对话' }),
+                brandGuide.getByRole('button', { name: '打开品牌自媒体' }),
+              ];
+              expect(
+                await Promise.all(
+                  guideText.map((item) =>
+                    item.evaluate(
+                      (element) => getComputedStyle(element).fontSize,
+                    ),
+                  ),
+                ),
+              ).toEqual(['14px', '14px', '14px', '14px']);
+              const refreshedGrant = page.waitForResponse(
+                (reply) =>
+                  heldDirectory.test(reply.url()) &&
+                  reply.request().method() === 'GET' &&
+                  reply.ok(),
+              );
+              await page.evaluate(() =>
+                window.dispatchEvent(
+                  new Event('allrice.employee-plugin-directory-changed'),
+                ),
+              );
+              await refreshedGrant;
+              expect(await brandGuide.isVisible()).toBe(true);
+
+              const sends = calls.filter(
+                ({ method }) => method === 'session/prompt',
+              ).length;
+              await brandGuide
+                .getByRole('button', { name: '填示例到对话' })
+                .click();
+              await brandGuide.waitFor({ state: 'hidden' });
+              await expect
+                .poll(() => draft.innerText())
+                .toMatch(/^甲\s*帮我基于本月热点[\s\S]*乙$/);
+              expect(
+                calls.filter(({ method }) => method === 'session/prompt'),
+              ).toHaveLength(sends);
+              await draft.fill(original);
+              await brandShortcut.click();
+              await brandGuide
+                .getByRole('button', { name: '打开品牌自媒体' })
+                .click();
+              const brandWorkspace = page.getByRole('main', {
+                name: '品牌自媒体工作区',
+              });
+              await brandWorkspace.waitFor();
+              await page
+                .getByRole('button', { name: '收起侧边栏', exact: true })
+                .click();
+              await page
+                .getByRole('button', { name: '展开侧边栏', exact: true })
+                .click();
+              await brandShortcut.waitFor();
+              await brandWorkspace
+                .getByRole('button', { name: '返回聊天' })
+                .click();
+              await brandWorkspace.waitFor({ state: 'hidden' });
+              expect(await draft.innerText()).toBe(original);
+              await expect
+                .poll(() =>
+                  brandShortcut.evaluate(
+                    (button) => button === document.activeElement,
+                  ),
+                )
+                .toBe(true);
+              await page.setViewportSize({ width: 390, height: 900 });
+              // The native frame closes its sidebar while crossing this
+              // breakpoint. Wait for that transition before opening the rail.
+              await expandSidebar.click();
+              await brandShortcut.click();
+              await brandGuide
+                .getByRole('button', { name: '打开品牌自媒体' })
+                .click();
+              await brandWorkspace.waitFor();
+              await brandShortcut.waitFor({ state: 'hidden' });
+              await brandWorkspace
+                .getByRole('button', { name: '返回聊天' })
+                .click();
+              await expect
+                .poll(() =>
+                  draft.evaluate(
+                    (element) => element === document.activeElement,
+                  ),
+                )
+                .toBe(true);
+              expect(await draft.innerText()).toBe(original);
+              await page.setViewportSize({ width: 1440, height: 900 });
+              // The open desktop preference returns after AppFrame measures.
+              await brandShortcut.waitFor();
+
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
               const navigation = page.getByRole('button', {
@@ -3058,7 +3814,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog
                 .getByRole('tab', { name: '应用插件', exact: true })
                 .click();
+              // The main-slot catalog has unmounted the composer. A shortcut
+              // still returns to the retained conversation and safely fills it.
+              if (await expandSidebar.isVisible()) await expandSidebar.click();
+              await brandShortcut.click();
+              await brandGuide
+                .getByRole('button', { name: '填示例到对话' })
+                .click();
+              await brandGuide.waitFor({ state: 'hidden' });
+              await catalog.waitFor({ state: 'hidden' });
+              expect(await draft.innerText()).toContain(original);
+              expect(await draft.innerText()).toContain('帮我基于本月热点');
+              await draft.fill(original);
+              await navigation.click();
               await catalog
+                .getByRole('tab', { name: '应用插件', exact: true })
+                .click();
+              await catalog
+                .getByRole('article')
+                .filter({
+                  has: page.getByRole('heading', {
+                    name: '品牌自媒体',
+                    exact: true,
+                  }),
+                })
                 .getByRole('button', { name: '打开', exact: true })
                 .click();
             },
@@ -3130,18 +3909,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 returning revision`,
               ).toEqual([{ revision: 2 }]);
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
-            );
-          });
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() => releaseBrandRead.resolve());
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
@@ -3219,21 +4000,96 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
           await expectRenamedAccountSession(page, renamedTitle);
-          await antToggle.click();
+          // The first employee proved uninstall. Prepare a fresh grant for
+          // the second employee before checking the reconnected header slot.
+          expect(await antToggle.count()).toBe(0);
+          await openTeamCatalog();
+          await teamCard
+            .getByRole('button', { name: '打开', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('switch', { name: '数据分析', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('button', { name: '安装并启用', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('button', { name: '打开', exact: true })
+            .click();
+          await toggleTeamFromGuide();
           await nativeTeam.waitFor();
           expect(await cornerTeam.count()).toBe(0);
           await nativeTeam.click();
-          await page
-            .getByRole('dialog', { name: /智能体团队|Agent Team/ })
-            .getByRole('button', { name: /数据分析/ })
-            .waitFor();
-          await page.keyboard.press('Escape');
-          await antToggle.click();
+          const teamPanel = page.getByRole('dialog', {
+            name: /智能体团队|Agent Team/,
+          });
+          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
+          antPreferences.set(pendingB.nativeSessionId, {
+            enabled: false,
+            revision: beforeClose.revision + 1,
+          });
           await nativeTeam.waitFor({ state: 'hidden' });
+          await teamPanel.waitFor({ state: 'hidden' });
+          antPreferences.set(pendingB.nativeSessionId, {
+            enabled: true,
+            revision: beforeClose.revision + 2,
+          });
+          await nativeTeam.waitFor();
+          await nativeTeam.click();
+          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          phase = 'team-plugin-revoked';
+          // Another client changes the grant without a local DOM event or
+          // BroadcastChannel notification.
+          const employeeB = await requireEmployeePanelsAccess(
+            context,
+            {
+              workspaceId,
+              employeeInstanceId: pendingB.employeeInstanceId,
+            },
+            db,
+          );
+          const plugin = await readTeamTaskPlugin(context, employeeB, db);
+          await changeTeamTaskPlugin(
+            context,
+            employeeB,
+            {
+              operation: 'configure',
+              revision: plugin.revision,
+              employeeChanges: [
+                { employeeId: employeeB.employeeInstanceId, enabled: false },
+              ],
+            },
+            active,
+            db,
+          );
+          await teamShortcut.waitFor({ state: 'hidden', timeout: 20_000 });
+          expect(await composerTeam.count()).toBe(0);
+          await nativeTeam.waitFor({ state: 'hidden' });
+          await teamPanel.waitFor({ state: 'hidden' });
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
+          const employeeA = await requireEmployeePanelsAccess(
+            context,
+            { workspaceId, employeeInstanceId },
+            db,
+          );
+          const team = await readTeamTaskPlugin(context, employeeA, db);
+          await changeTeamTaskPlugin(
+            context,
+            employeeA,
+            {
+              operation: 'configure',
+              revision: team.revision,
+              employeeChanges: [
+                { employeeId: employeeInstanceId, enabled: true },
+              ],
+            },
+            active,
+            db,
+          );
           // Exercise actual origin-storage denial in the top-level account
           // document. This does not model a particular browser extension.
           await page.addInitScript(() => {
@@ -3253,6 +4109,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
           phase = 'explicit-new';
+          const selections: {
+            selection: { threadId?: string };
+            operationId?: string;
+          }[] = [];
+          await page.evaluate(() => {
+            window.__a6SelectionRpc = window.__a6Observed!.nextSelectionRpc();
+          });
+          page.on('request', (request) => {
+            if (
+              new URL(request.url()).pathname ===
+                '/api/v1/d-entry/account/select' &&
+              phase === 'explicit-new'
+            )
+              selections.push(request.postDataJSON());
+          });
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
             .click();
@@ -3268,6 +4139,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
             )
             .waitFor();
+          await expect(
+            page.evaluate(() => window.__a6SelectionRpc),
+          ).resolves.toEqual({
+            threadId: created.threadId,
+            nativeSessionId: created.nativeSessionId,
+            urlThreadId: created.threadId,
+            outcome: 'ok',
+          });
+          expect(selections).toEqual([
+            expect.objectContaining({ operationId: expect.any(String) }),
+          ]);
           expect(await guestSessions()).toEqual(
             [...originalGuestSessions, created.nativeSessionId].sort(),
           );
@@ -3276,12 +4158,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           expect(
             calls.filter(
-              ({ status, wireOk }) => status !== 200 || wireOk !== true,
+              ({ status, wireOk, phase, method }) =>
+                (status !== 200 || wireOk !== true) &&
+                !(
+                  method === 'allrice-ant-collab/read' &&
+                  ((phase === 'first' && status === 503) ||
+                    (phase === 'team-plugin-revoked' &&
+                      (status === 403 || status === 503)))
+                ) &&
+                !(
+                  phase === 'team-composer-write-failed' &&
+                  method === 'allrice-ant-collab/set' &&
+                  status === 503
+                ) &&
+                // The account queue already proved that the submission
+                // queued and cancelled. The concurrent native reply can
+                // report temporary unavailability in HTTP or its RPC body.
+                !(
+                  phase === 'switch' &&
+                  method === 'session/prompt' &&
+                  status === 503
+                ),
             ),
             JSON.stringify({ calls, consoleErrors }),
-          ).toEqual([
-            { phase: 'first', method: 'allrice-ant-collab/read', status: 503 },
-          ]);
+          ).toEqual([]);
           expect(
             calls.some(({ method }) =>
               method.startsWith('dynamicCordisRunner/'),
@@ -3294,6 +4194,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*GPT-6\.1 Sol/,
           });
           await selectedModel.waitFor();
+          phase = 'committed-history-switch';
+          const socketCount = sockets.length;
+          await page.evaluate(() => history.back());
+          await editor(roots[1]!).waitFor();
+          await page.evaluate(() => {
+            window.__a6SelectionRpc = window.__a6Observed!.nextSelectionRpc();
+            history.forward();
+          });
+          await expect(
+            page.evaluate(() => window.__a6SelectionRpc),
+          ).resolves.toEqual({
+            threadId: created.threadId,
+            nativeSessionId: created.nativeSessionId,
+            urlThreadId: created.threadId,
+            outcome: 'ok',
+          });
+          await createdEditor.waitFor();
+          expect(sockets).toHaveLength(socketCount);
+          expect(explicitCreates).toHaveLength(1);
           phase = 'model-refresh';
           expect((await page.reload())?.status()).toBe(200);
           await createdEditor.waitFor();

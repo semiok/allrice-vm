@@ -23,6 +23,10 @@ import {
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
 import {
+  lockTeamTaskSession,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
+import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
@@ -60,6 +64,7 @@ export type AccountNativeModelGuest = Pick<
 > & {
   readonly revoked: AbortSignal;
   accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
+  observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];
   readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
 };
 
@@ -124,7 +129,12 @@ export function createProductionAccountModel(
 
   return async function authorize(
     binding: PersonVmBinding,
-    wanted: { sessionId: string; adapterId: string; recipient: string },
+    wanted: {
+      sessionId: string;
+      adapterId: string;
+      recipient: string;
+      teamGrantEpoch?: string;
+    },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
   ) {
@@ -192,24 +202,31 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
 
-    function readAttempt(context: RequestContext, signal: AbortSignal) {
+    function readAttempt(
+      context: RequestContext,
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
       return guest.readNativeAttemptFor(
         context,
         address,
         signal,
         kind,
-        assertHostCurrent,
+        (active) => assertHostCurrent(active, tx),
       );
     }
     const attempt = await readAttempt(selector, active);
     const teamRelay =
       attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
+    const teamChild =
+      attempt && 'teamChild' in attempt && attempt.teamChild === true;
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
       (attempt.delegated !== Boolean(parent) && !teamRelay) ||
+      ((teamRelay || teamChild) && !wanted.teamGrantEpoch) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -483,6 +500,43 @@ export function createProductionAccountModel(
         return denied();
       signal.throwIfAborted();
     }
+    const teamEmployee = root.binding;
+    async function assertTeamGrant(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (!wanted.teamGrantEpoch) return;
+      const grant = tx
+        ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
+        : await getDatabase().begin((read) =>
+            readTeamTaskPluginGrant(read, teamEmployee),
+          );
+      if (grant !== wanted.teamGrantEpoch) return denied();
+      if (tx) {
+        if (
+          !(await lockTeamTaskSession(
+            tx,
+            teamEmployee,
+            teamEmployee.nativeSessionId,
+          ))
+        )
+          return denied();
+        // The toggle holds the exclusive side through the native shutdown.
+        // Revalidate the exact recipient after taking the shared side.
+        const current = await readAttempt(
+          context,
+          AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
+          tx,
+        );
+        if (
+          current?.id !== attempt?.id ||
+          current?.recipient !== wanted.recipient
+        )
+          return denied();
+      }
+      signal.throwIfAborted();
+    }
+    await assertTeamGrant(active);
     async function assertAdmission(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -498,6 +552,7 @@ export function createProductionAccountModel(
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
+      await assertTeamGrant(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,
@@ -556,6 +611,9 @@ export function createProductionAccountModel(
       assertHostCurrent,
       assertAdmission,
       lockAdmission,
+      lockTeamModelDispatch: wanted.teamGrantEpoch
+        ? assertTeamGrant
+        : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

@@ -22,6 +22,8 @@ import {
   type ProductionModelRouting,
 } from './production-model-routing.js';
 import { createHostSearchProvider } from './production-web-search.js';
+import { searchCodexHostedWeb } from '../codex-search-broker.js';
+import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import type { ProductionPersonVmHostSources } from './production-host.js';
 import { createProductionScheduledWakeSource } from './production-scheduled-wake.js';
 import {
@@ -52,6 +54,16 @@ async function closeSources(
 export interface ProductionNativeModelExecution {
   authority: ModelGatewayAuthority & {
     hasAccountAttribution?(binding: ModelCallBinding): boolean;
+    teamModelDispatchGuard?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+    ):
+      | ((
+          tx: NonNullable<
+            Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+          >,
+        ) => Promise<void>)
+      | undefined;
     lockAccountExecution?(
       binding: ModelCallBinding,
       signal: AbortSignal,
@@ -120,6 +132,7 @@ export function createProductionPersonVmSources(
       let native:
         | Awaited<ReturnType<ProductionNativeModelExecution['attach']>>
         | undefined;
+      const deepSeek = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
       const routing = await createProductionModelRouting(
         lifetime,
         host.modelOwnerId,
@@ -128,7 +141,10 @@ export function createProductionPersonVmSources(
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           return native.readModelImage(...args);
         },
-        host.account !== undefined,
+        {
+          accountHost: host.account !== undefined,
+          accountCodexSearch: host.account !== undefined && !deepSeek,
+        },
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
@@ -163,6 +179,7 @@ export function createProductionPersonVmSources(
                   employeeInstanceId: call.employeeInstanceId,
                   codex,
                 };
+
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
@@ -175,17 +192,24 @@ export function createProductionPersonVmSources(
                     (assertLoginCurrent) =>
                       send(transaction, assertLoginCurrent),
                     tx,
-                    transaction || call.native.scheduledMessageIds
+                    call.native.scheduledMessageIds
                       ? undefined
-                      : (locked) => {
-                          if (!execution.authority.lockAccountExecution)
-                            throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                          return execution.authority.lockAccountExecution(
+                      : transaction
+                        ? execution.authority.teamModelDispatchGuard?.(
                             call,
                             signal,
-                            locked,
-                          );
-                        },
+                          )
+                        : (locked) => {
+                            if (!execution.authority.lockAccountExecution)
+                              throw new ModelGatewayError(
+                                'AUTHORIZATION_DENIED',
+                              );
+                            return execution.authority.lockAccountExecution(
+                              call,
+                              signal,
+                              locked,
+                            );
+                          },
                   );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
@@ -218,7 +242,13 @@ export function createProductionPersonVmSources(
           modelRoute: routing.matches,
           lifetime,
         });
-        const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
+        const provider = host.account
+          ? selectAccountSearchProvider(
+              deepSeek,
+              routing.readAccountSearchSlot,
+              searchCodexHostedWeb,
+            )
+          : deepSeek;
         native = await execution.attach(host, {
           route: modelRuntime.route,
           routeRevoked: modelLifetime,

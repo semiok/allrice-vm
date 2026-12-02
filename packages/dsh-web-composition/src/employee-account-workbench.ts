@@ -1,3 +1,4 @@
+import { bindEmployeePluginQuickDock } from './employee-plugin-quick-dock';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement } from 'react';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -66,9 +67,12 @@ export interface EmployeeAccountWorkbenchPort {
   ): Promise<string>;
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
-    wanted: { enabled: boolean; revision: number } | undefined,
+    wanted:
+      { enabled: boolean; revision: number; grantEpoch: string } | undefined,
     signal: AbortSignal,
-  ): Promise<{ enabled: boolean; revision: number }>;
+    /** Stop waiting to send without cancelling a write already on the wire. */
+    beforeDispatch?: AbortSignal,
+  ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,
@@ -121,6 +125,7 @@ export function bindEmployeeAccountWorkbench(
       let error: string | undefined;
       let withdrawn = false;
       let clearSelected: (() => void) | undefined;
+      let committingSelection = false;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
           port.principal,
@@ -150,7 +155,10 @@ export function bindEmployeeAccountWorkbench(
         listeners.add(listener);
         return () => listeners.delete(listener);
       };
-      const notify = () => listeners.forEach((listener) => listener());
+      function notify() {
+        if (!committingSelection || active.aborted)
+          listeners.forEach((listener) => listener());
+      }
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
@@ -277,30 +285,42 @@ export function bindEmployeeAccountWorkbench(
           withdrawCurrent();
         };
         signal.addEventListener('abort', cleared, { once: true });
-        clearSelected = () => {
+        const clearNext = () => {
           signal.removeEventListener('abort', cleared);
           controller.abort();
         };
+        clearSelected = clearNext;
         selected = { root, signal };
         withdrawn = false;
+        // Native retain and mount can notify synchronously inside openSession.
+        // Publish only after browser navigation knows the same root.
+        committingSelection = true;
         try {
-          if (source === 'initial') native.layout.beginNavigation();
-          native.uiWorkspace.openSession(id);
-        } catch (reason) {
-          clearSelected();
-          ({ selected, clearSelected, withdrawn } = previous);
-          throw reason;
+          try {
+            if (source === 'initial') native.layout.beginNavigation();
+            native.uiWorkspace.openSession(id);
+          } catch (reason) {
+            clearNext();
+            ({ selected, clearSelected, withdrawn } = previous);
+            throw reason;
+          }
+          try {
+            if (!signal.aborted)
+              port.onSelectionCommitted?.(
+                {
+                  workspaceId: root.target.workspaceId,
+                  employeeInstanceId: root.target.employeeInstanceId,
+                  threadId: root.target.threadId,
+                },
+                source !== 'user',
+              );
+          } finally {
+            previous.clearSelected?.();
+          }
+        } finally {
+          committingSelection = false;
         }
-        previous.clearSelected?.();
         publish();
-        port.onSelectionCommitted?.(
-          {
-            workspaceId: root.target.workspaceId,
-            employeeInstanceId: root.target.employeeInstanceId,
-            threadId: root.target.threadId,
-          },
-          source !== 'user',
-        );
         return true;
       }
 
@@ -431,12 +451,6 @@ export function bindEmployeeAccountWorkbench(
         )
           native.layout.selectPanel(unavailable);
       });
-      bindEmployeeSidebar(native, {
-        ...port.sidebar,
-        getSnapshot: () => sidebarSnapshot,
-        subscribe,
-        ...(port.loginSessionId && { vocationalSkillsPanel }),
-      });
       bindEmployeePluginCarrier(native, {
         signal: active,
         subscribe,
@@ -451,33 +465,47 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
-      if (port.antCollab)
-        bindEmployeeAntCollab(
-          native,
-          port.antCollab,
-          {
-            subscribe,
-            getSnapshot() {
-              const root = activeRoot();
-              const id = nativeSelection.selected();
-              if (!root || !id) return null;
-              if (id === root.target.nativeSessionId) return selected;
-              const child = native.sessions.binding(id)?.session.getSnapshot()
-                .subagent?.address;
-              return child?.parentSessionId === root.target.nativeSessionId &&
-                child.childSessionId === id
-                ? selected
-                : null;
+      const employeeFor = (id: string) => {
+        const workspace = port.getDirectory()?.workspace;
+        return workspace ? employeeChoice(workspace, id) : undefined;
+      };
+      const teamDock = port.antCollab
+        ? bindEmployeeAntCollab(
+            native,
+            port.antCollab,
+            {
+              subscribe,
+              getSnapshot() {
+                const root = activeRoot();
+                const id = nativeSelection.selected();
+                if (!root || !id) return null;
+                if (id === root.target.nativeSessionId) return selected;
+                const child = native.sessions.binding(id)?.session.getSnapshot()
+                  .subagent?.address;
+                return child?.parentSessionId === root.target.nativeSessionId &&
+                  child.childSessionId === id
+                  ? selected
+                  : null;
+              },
             },
-          },
-          (employeeId) => {
-            const workspace = port.getDirectory()?.workspace;
-            return workspace
-              ? employeeChoice(workspace, employeeId)?.currentVersion.manifest
-                  .name
-              : undefined;
-          },
-        );
+            (employeeId) =>
+              employeeFor(employeeId)?.currentVersion.manifest.name,
+          )
+        : undefined;
+      bindEmployeeSidebar(native, {
+        ...port.sidebar,
+        getSnapshot: () => sidebarSnapshot,
+        subscribe,
+        ...(port.loginSessionId && {
+          vocationalSkillsPanel,
+          PluginShortcuts: bindEmployeePluginQuickDock(
+            native,
+            selection,
+            employeeFor,
+            teamDock,
+          ),
+        }),
+      });
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),

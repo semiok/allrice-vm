@@ -41,6 +41,7 @@ import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import { readGuestSearch } from '../person-vm/production-web-search.js';
 import * as SkillSource from './skill-source.js';
 import {
   waitForPromptFact,
@@ -211,6 +212,226 @@ function observeSinglePrompt(signal: AbortSignal) {
   };
   return { beforePrompt, observed: observed.promise };
 }
+
+it.skipIf(!cli)(
+  'runs the managed web_search definition in a genuine rc.2 account Host',
+  { tags: [tag], timeout: 45_000 },
+  async () => {
+    const signal = AbortSignal.timeout(40_000);
+    const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    const firstModelStarted = deferred();
+    const releaseFirstModel = deferred();
+    const completed = deferred();
+    void completed.promise.catch(() => {});
+    const capability = randomBytes(32).toString('base64url');
+    const requestId = randomUUID();
+    const callId = randomUUID();
+    const query = 'IANA reserved example domains';
+    const url = 'https://www.iana.org/domains/reserved';
+    const references = new Map<string, number>();
+    let attempts = 0;
+    const observed = vi.fn();
+    const server = createServer((request, response) => {
+      void (async () => {
+        const f = await ready.promise;
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url === '/v1/web/search') {
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(query);
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof).toMatchObject({
+              callId,
+              sessionId: wanted.sessionId,
+              rootSessionId: wanted.sessionId,
+              claims: [{ requestId, sessionId: wanted.sessionId }],
+              cursor: expect.any(Number),
+            });
+            expect(watch.proof.cursor).toBeGreaterThan(0);
+            await expect(
+              f.owner.observeNativeSearchCallFor(f.context, wanted, signal),
+            ).rejects.toBeDefined();
+            observed();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(
+              JSON.stringify({
+                sources: [{ url, title: 'IANA domains' }],
+                truncated: false,
+              }),
+            );
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          references.set(
+            reference,
+            request.url === '/v1/reference' ? ++attempts : 0,
+          );
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const step = references.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        expect(step).toBeDefined();
+        if (step === 1) {
+          firstModelStarted.resolve();
+          await waitForPromptFact(releaseFirstModel.promise, signal);
+        }
+        if (step === 2) {
+          const payload = Buffer.concat(bytes).toString('utf8');
+          expect(payload).toContain('"name":"web_search"');
+          expect(payload).not.toContain('"name":"web_fetch"');
+        }
+        if (step === 3) {
+          expect(Buffer.concat(bytes).toString('utf8')).toContain(url);
+          completed.resolve();
+        }
+        const chunk =
+          step === 2
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: callId,
+                name: 'web_search',
+                argumentsDelta: JSON.stringify({ queries: [query] }),
+              }
+            : { type: 'text-delta', index: 0, text: 'IANA citation checked.' };
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            chunk,
+            {
+              type: 'finish',
+              reason: { kind: step === 2 ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((value) => JSON.stringify(value) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        completed.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(async () => {
+      releaseFirstModel.resolve();
+      await closeServer(server);
+    });
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        webSearchEnabled: true,
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    async function enqueue(
+      principal: Awaited<ReturnType<typeof openPromptScope>>,
+      id: string,
+      content: string,
+    ) {
+      expect(
+        await principal.scope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: principal.issue.scopeId,
+            args: NATIVE_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  requestId: id,
+                  content: [{ type: 'text', text: content }],
+                  mode: 'queue',
+                },
+              }),
+          },
+          signal,
+        ),
+      ).toMatchObject({ value: { accepted: true } });
+    }
+    const first = await openPromptScope(f, sessionId, signal);
+    await enqueue(
+      first,
+      randomUUID(),
+      'Keep this turn active until I queue another prompt.',
+    ).catch((error: unknown) => {
+      throw Error('Search fixture could not send the initial turn', {
+        cause: error,
+      });
+    });
+    await waitForPromptFact(firstModelStarted.promise, signal);
+    await first.activity.close();
+    const second = await openPromptScope(f, sessionId, signal);
+    // Match the accepted A4 task lifetime. Memory is disabled in this Host.
+    const proof = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: second.issue.scopeId,
+      },
+      f.owner.revoked,
+    );
+    let phase = 'start accepted prompt observation';
+    try {
+      await waitForPromptFact(proof.ready, signal);
+      phase = 'queue the search prompt';
+      await enqueue(
+        second,
+        requestId,
+        'Search the web to confirm the IANA reserved example domains.',
+      );
+      phase = 'read accepted inbox insertion';
+      expect(await proof.readInsertedMessageId(signal)).toBeTruthy();
+      phase = 'close the accepted prompt scope';
+      await second.activity.close();
+      // The queued prompt cannot be claimed until this prior turn ends.
+      releaseFirstModel.resolve();
+      phase = 'read the search citation in the next model request';
+      await waitForPromptFact(completed.promise, signal);
+      expect(observed).toHaveBeenCalledOnce();
+      phase = 'join the native prompt observation';
+      await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
+        'ended',
+      );
+    } catch (error) {
+      throw Error('Search fixture failed to ' + phase, { cause: error });
+    } finally {
+      releaseFirstModel.resolve();
+      await proof.close();
+    }
+  },
+);
 
 it.skipIf(!cli)(
   'reattaches a lost account connection to the same native Host and original session',

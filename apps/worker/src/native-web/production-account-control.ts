@@ -1,4 +1,8 @@
 import {
+  readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
+} from '@allrice/database/team-task-plugin';
+import {
   createHash,
   createHmac,
   randomBytes,
@@ -108,7 +112,10 @@ import {
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
-import { accountEmployeeToolPromptProof } from './account-employee-tool-guard.js';
+import {
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
+} from './account-employee-tool-guard.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -137,12 +144,17 @@ export async function requireAccountGuestProviders(
   stopExactJob: () => Promise<unknown>,
   active: AbortSignal,
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
+  webSearchEnabled?: boolean,
 ) {
+  const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
     (requiredToolPrompt === undefined ||
-      ('toolPrompt' in evidence && evidence.toolPrompt === requiredToolPrompt))
+      ('toolPrompt' in evidence &&
+        evidence.toolPrompt === requiredToolPrompt)) &&
+    (webSearchEnabled === undefined ||
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -199,10 +211,16 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ id: nativeId }),
   }),
   z.strictObject({
+    command: z.literal('read-ant-collab-grant'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('admit-ant-collab'),
     generation: z.uuid(),
     args: reverseWriteArgs.extend({
       lead: nativeId,
+      grantEpoch: z.uuid(),
       requestId: nativeId,
       messageId: nativeId,
       cursor: z.int().nonnegative(),
@@ -306,6 +324,7 @@ export function createProductionStageAAccountControl(input: {
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<NativeWebModelAdapter>;
+  accountWebSearchEnabled?(): boolean;
 }) {
   const entries = new Map<string, Entry>();
   const uploads = new Map<
@@ -815,6 +834,9 @@ export function createProductionStageAAccountControl(input: {
         () => job.cancelAndWait(active),
         active,
         accountEmployeeToolPromptProof,
+        input.accountWebSearchEnabled?.() ??
+          entry.adapter?.webSearchEnabled ??
+          false,
       );
       const goalAvailable = z
         .object({ goalEnabled: z.literal(true) })
@@ -1482,6 +1504,13 @@ export function createProductionStageAAccountControl(input: {
           try {
             const scope = await instance.run(signal);
             const memory = input.configuration.nativeMemoryEnabled;
+            // An accepted inbox splice can precede the actual native claim.
+            // Search needs the same source observer even with memory disabled.
+            const retainPrompt =
+              memory ||
+              (input.accountWebSearchEnabled?.() ??
+                entry.adapter?.webSearchEnabled ??
+                false);
             const observer = owner.observeAccountPrompt(
               {
                 adapterId: owner.modelAdapterId,
@@ -1489,7 +1518,7 @@ export function createProductionStageAAccountControl(input: {
                 requestId: task.requestId,
                 sessionId: binding.nativeSessionId,
               },
-              memory ? owner.revoked : signal,
+              retainPrompt ? owner.revoked : signal,
               memory,
             );
             try {
@@ -1534,7 +1563,7 @@ export function createProductionStageAAccountControl(input: {
               };
               return receipt;
             } finally {
-              if (!receipt || !memory) await observer.close();
+              if (!receipt || !retainPrompt) await observer.close();
             }
           } finally {
             await instance.close();
@@ -1859,6 +1888,21 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'read-ant-collab-grant') {
+            if (!origin || origin.binding.parentNativeSessionId !== null)
+              throw denied();
+            const epoch = await getDatabase().begin(async (tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.binding);
+              return readTeamTaskPluginGrant(tx, origin.binding);
+            });
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify({ epoch }));
+            return;
+          }
           if (
             body.command === 'authorize-goal' ||
             body.command === 'authorize-goal-round' ||
@@ -1933,6 +1977,11 @@ export function createProductionStageAAccountControl(input: {
                 },
                 active,
                 async (_scope, _tx, checked) => {
+                  if (
+                    (await readTeamTaskPluginGrant(tx, root.binding, true)) !==
+                    wanted.grantEpoch
+                  )
+                    throw denied();
                   checked.throwIfAborted();
                   await recordDEntryA2Write(
                     tx,
@@ -2594,19 +2643,45 @@ export function createProductionStageAAccountControl(input: {
                 if (origin.session.parentNativeSessionId !== null)
                   throw denied();
                 await assertDEntryA2WriteOpen(tx, origin.session);
+                const grant = await readTeamTaskPluginGrant(
+                  tx,
+                  origin.session,
+                  true,
+                );
+                if (!grant) throw denied();
+                return grant;
               },
             );
-          await verify();
-          const reply = await call(
-            entry,
-            state ? 'set-ant-collab' : 'read-ant-collab',
-            { id: rootSessionId, ...(state && { state }) },
-            signal,
-            owner,
-          );
-          await verify();
+          const epoch = await verify();
+          if (state && state.grantEpoch !== epoch) throw denied();
+          const invoke = () =>
+            call(
+              entry,
+              state ? 'set-ant-collab' : 'read-ant-collab',
+              {
+                id: rootSessionId,
+                grantEpoch: epoch,
+                ...(state && {
+                  state: { enabled: state.enabled, revision: state.revision },
+                }),
+              },
+              signal,
+              owner,
+            );
+          const reply = state
+            ? await withTeamTaskSessionMutation(
+                entry.host,
+                rootSessionId,
+                signal,
+                invoke,
+              )
+            : await invoke();
+          if ((await verify()) !== epoch) throw denied();
           await assertCurrent(context, signal);
-          return accountAntCollabStateSchema.parse(reply);
+          return accountAntCollabStateSchema.parse({
+            ...(reply as object),
+            grantEpoch: epoch,
+          });
         },
         async listWorkspaceDirectory(
           context: RequestContext,

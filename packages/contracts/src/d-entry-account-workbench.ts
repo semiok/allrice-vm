@@ -155,6 +155,7 @@ const inlineImagePrompt = z
 export const accountAntCollabStateSchema = z.strictObject({
   enabled: z.boolean(),
   revision: z.int().nonnegative(),
+  grantEpoch: z.uuid(),
 });
 
 export const accountAntCollabEndpointSchema = z.enum([

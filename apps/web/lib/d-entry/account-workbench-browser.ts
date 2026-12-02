@@ -44,6 +44,14 @@ type ReleasedAssets = {
   bundles: z.infer<typeof publicProfileBundles>;
 };
 
+function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
+  return (
+    a.workspaceId === b.workspaceId &&
+    a.employeeInstanceId === b.employeeInstanceId &&
+    a.threadId === b.threadId
+  );
+}
+
 export function createAccountWorkbenchBrowser(
   bootstrap: AccountBootstrap,
   loginSessionId: string,
@@ -70,7 +78,13 @@ export function createAccountWorkbenchBrowser(
   let serverThread: string | undefined = bootstrap.initial.threadId;
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let catalogFocus:
-    { stop: AbortController; acknowledged: Promise<void> } | undefined;
+    | {
+        selection: DEntrySelectionInput;
+        stop: AbortController;
+        acknowledged: Promise<void>;
+        waiters: number;
+      }
+    | undefined;
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
@@ -211,9 +225,16 @@ export function createAccountWorkbenchBrowser(
     return selectThread(selection, options);
   };
   function syncCatalogSelection() {
+    const selection = catalogSelection;
+    if (
+      catalogFocus &&
+      !catalogFocus.stop.signal.aborted &&
+      sameSelection(catalogFocus.selection, selection)
+    )
+      return catalogFocus;
     catalogFocus?.stop.abort();
     const stop = new AbortController();
-    const acknowledged = selectThread(catalogSelection, {
+    const acknowledged = selectThread(selection, {
       create: false,
       signal: stop.signal,
     })
@@ -227,9 +248,32 @@ export function createAccountWorkbenchBrowser(
       .finally(() => {
         if (catalogFocus?.stop === stop) catalogFocus = undefined;
       });
-    catalogFocus = { stop, acknowledged };
+    catalogFocus = { selection, stop, acknowledged, waiters: 0 };
     void acknowledged.catch(() => {});
-    return acknowledged;
+    return catalogFocus;
+  }
+
+  async function waitForCatalogFocus(
+    focus: NonNullable<typeof catalogFocus>,
+    caller?: AbortSignal | null,
+  ) {
+    caller?.throwIfAborted();
+    focus.waiters++;
+    let stopWaiting: (() => void) | undefined;
+    const cancelled =
+      caller &&
+      new Promise<never>((_resolve, reject) => {
+        stopWaiting = () => reject(caller.reason);
+        caller.addEventListener('abort', stopWaiting, { once: true });
+      });
+    try {
+      await (cancelled
+        ? Promise.race([focus.acknowledged, cancelled])
+        : focus.acknowledged);
+    } finally {
+      if (stopWaiting) caller?.removeEventListener('abort', stopWaiting);
+      focus.waiters--;
+    }
   }
 
   const workbench: EmployeeAccountWorkbenchPort = {
@@ -262,11 +306,37 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
-    async antCollab(root, state, caller) {
-      if (catalogFocus || catalogSelection.threadId !== serverThread)
-        await (catalogFocus?.acknowledged ?? syncCatalogSelection());
-      caller.throwIfAborted();
-      if (root.threadId !== serverThread) throw Error('Session unavailable');
+    async antCollab(root, state, caller, beforeDispatch) {
+      const admission = beforeDispatch
+        ? AbortSignal.any([caller, beforeDispatch])
+        : caller;
+      admission.throwIfAborted();
+      if (!sameSelection(root, catalogSelection))
+        throw Error('Session unavailable');
+      if (catalogFocus || root.threadId !== serverThread) {
+        const focus = syncCatalogSelection();
+        try {
+          await waitForCatalogFocus(focus, admission);
+        } catch (error) {
+          // A caller timeout can retire a stalled confirmation only once
+          // there is nobody else still waiting for it.
+          if (
+            focus.waiters === 0 &&
+            catalogFocus === focus &&
+            caller.aborted &&
+            error instanceof DOMException &&
+            error.name === 'TimeoutError'
+          )
+            focus.stop.abort();
+          throw error;
+        }
+      }
+      admission.throwIfAborted();
+      if (
+        root.threadId !== serverThread ||
+        !sameSelection(root, catalogSelection)
+      )
+        throw Error('Session unavailable');
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
@@ -444,9 +514,12 @@ export function createAccountWorkbenchBrowser(
           endpoint.data === 'session/modelCatalog' &&
           (catalogFocus || catalogSelection.threadId !== serverThread)
         )
-          return (catalogFocus?.acknowledged ?? syncCatalogSelection()).then(
+          return waitForCatalogFocus(syncCatalogSelection(), init.signal).then(
             () => request('rpc', fields, init.signal),
-            () => new Response(null, { status: 503 }),
+            () => {
+              init.signal?.throwIfAborted();
+              return new Response(null, { status: 503 });
+            },
           );
         return request('rpc', fields, init.signal);
       },

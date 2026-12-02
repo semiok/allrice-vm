@@ -49,6 +49,8 @@ import {
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
 import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
+import type { TeamTaskPluginChange } from '@allrice/contracts/team-task-plugin';
+import { EmployeeTeamTaskPlugin } from './employee-team-task-plugin';
 import css from './employee-vocational-skills.module.css';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
@@ -75,6 +77,7 @@ export function bindEmployeeVocationalSkills(
   selection: EmployeeAccountSelection,
 ) {
   const writes: EmployeeSkillWriteStore = new Map();
+  const pendingTeamChanges = new Map<string, TeamTaskPluginChange>();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -170,6 +173,7 @@ export function bindEmployeeVocationalSkills(
         scopeSignal={owned?.signal ?? workbench.signal}
         employees={employees}
         writes={writes}
+        pendingTeamChanges={pendingTeamChanges}
         back={back}
         openPlugin={async (moduleId, signal) => {
           const carrier = ctx.get('allriceEmployeePluginCarrier');
@@ -280,6 +284,7 @@ function VocationalView({
   scopeSignal,
   employees,
   writes,
+  pendingTeamChanges,
   back,
   openPlugin,
   createSkillDraft,
@@ -289,6 +294,7 @@ function VocationalView({
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
   writes: EmployeeSkillWriteStore;
+  pendingTeamChanges: Map<string, TeamTaskPluginChange>;
   back(): void;
   openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
   createSkillDraft?: () => boolean;
@@ -663,20 +669,36 @@ function VocationalView({
     </div>
   );
 
+  const pluginGrid = (brandMedia?: ReactNode) => (
+    <div className={css.grid}>
+      {brandMedia}
+      <EmployeeTeamTaskPlugin
+        scope={scope}
+        scopeSignal={scopeSignal}
+        employees={employees}
+        pendingChanges={pendingTeamChanges}
+        back={back}
+      />
+    </div>
+  );
+
   function tabContent() {
     if (section === 'solutions')
       return <p className={css.empty}>行业解决方案将随 4.2 行业包开放。</p>;
-    if (!scope.threadId && (section === 'workflows' || section === 'plugins'))
+    if (!scope.threadId && section === 'plugins') return pluginGrid();
+    if (!scope.threadId && section === 'workflows')
       return <p className={css.empty}>打开员工对话后可查看这一页。</p>;
     if (section === 'workflows' || section === 'plugins') {
-      if (capability?.section !== section)
-        return (
+      if (capability?.section !== section) {
+        const loading = (
           <p role="status" className={css.empty}>
             正在读取…
           </p>
         );
-      if ('error' in capability)
-        return (
+        return section === 'plugins' ? pluginGrid(loading) : loading;
+      }
+      if ('error' in capability) {
+        const error = (
           <div className={css.empty}>
             <p role="alert">暂时无法读取这一页。</p>
             <Button
@@ -692,6 +714,8 @@ function VocationalView({
             </Button>
           </div>
         );
+        return section === 'plugins' ? pluginGrid(error) : error;
+      }
       if (capability.section === 'workflows')
         return capability.items.length ? (
           cards(
@@ -707,8 +731,8 @@ function VocationalView({
         ) : (
           <p className={css.empty}>当前员工暂无已发布的工作流程。</p>
         );
-      return capability.brandAvailable ? (
-        <div className={css.grid}>
+      return pluginGrid(
+        capability.brandAvailable ? (
           <article className={css.card}>
             <h2>品牌自媒体</h2>
             <p>集中管理品牌内容的选题、稿件和发布排期。</p>
@@ -722,9 +746,7 @@ function VocationalView({
               打开
             </Button>
           </article>
-        </div>
-      ) : (
-        <p className={css.empty}>当前员工暂无已启用的应用插件。</p>
+        ) : undefined,
       );
     }
     if (!catalog)

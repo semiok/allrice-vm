@@ -1,3 +1,8 @@
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
+} from '@allrice/database/team-task-plugin';
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
@@ -16,6 +21,7 @@ import {
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
+  requireEmployeePanelsAccess,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
@@ -2618,11 +2624,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nativeInstanceId: randomUUID(),
       revoked: signal,
       readNativeAttemptFor: vi.fn<
-        () => Promise<
-          NonNullable<
-            Awaited<ReturnType<AccountNativeModelGuest['readNativeAttemptFor']>>
-          >
-        >
+        AccountNativeModelGuest['readNativeAttemptFor']
       >(async () => ({
         kind: 'assistant' as const,
         id: randomUUID(),
@@ -2674,8 +2676,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    const native = await guest.readNativeAttemptFor();
-    if (!native.recipient || !native.prompts[0])
+    const native = await guest.readNativeAttemptFor(
+      login,
+      { kind: 'session', sessionId: SessionId(f.a.nativeSessionId) },
+      signal,
+    );
+    if (!native?.recipient || !native.prompts[0])
       throw Error('Missing original fixture prompt');
     const occurrence = { ...native.prompts[0]!, requestId: 'model-source' };
     guest.readNativeAttemptFor.mockResolvedValue({
@@ -2712,28 +2718,118 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    guest.readNativeAttemptFor.mockResolvedValue({
+    const activeRelay = {
       ...wake,
-      teamRootRelay: true,
+      teamRootRelay: true as const,
       observation: adoptedObservation,
-    });
-    const teamWake = await authorize(f.initial, selector, 'assistant', signal);
+    };
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+    // A native relay already adopted by the inbox cannot start another
+    // billable model call after its Team permission disappears.
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const teamEmployee = await requireEmployeePanelsAccess(
+      login,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      isolated.db,
+    );
+    const plugin = await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      isolated.db,
+    );
+    const teamGrantEpoch = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    if (!teamGrantEpoch) throw Error('Missing Team grant after installation');
+    const teamSelector = { ...selector, teamGrantEpoch };
+    const teamWake = await authorize(
+      f.initial,
+      teamSelector,
+      'assistant',
+      signal,
+    );
     expect(teamWake.execution.runId).not.toBe(task.id);
     expect(teamWake.context.sessionId).toBe(login.sessionId);
     expect(teamWake.memoryPrompt).toBeUndefined();
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
     const writeTeamFrame = vi.fn(async () => {});
-    const dispatchTeamFrame = (tx: TransactionSql) =>
+    const dispatchTeamFrame = (tx: TransactionSql, wake = teamWake) =>
       withDEntryAccountFirstModelDispatch(
-        teamWake.context,
+        wake.context,
         f.a,
         signal,
         writeTeamFrame,
         tx,
-        () => teamWake.lockAdmission(signal, tx),
+        () => wake.lockAdmission(signal, tx),
       );
+    guest.readNativeAttemptFor.mockImplementationOnce(
+      async (_context, _address, active, _kind, assertCurrent) => {
+        if (!assertCurrent) throw Error('Missing locked Guest guard');
+        await assertCurrent(active);
+        return activeRelay;
+      },
+    );
+    const ownerReadsBeforeWire = currentModel.mock.calls.length;
     await isolated.db.begin(dispatchTeamFrame);
+    expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
+
+    const toggleLocked = deferred();
+    const allowToggleClose = deferred();
+    const toggle = withTeamTaskSessionMutation(
+      f.initial,
+      f.a.nativeSessionId,
+      signal,
+      async () => {
+        toggleLocked.resolve();
+        await allowToggleClose.promise;
+        guest.readNativeAttemptFor.mockResolvedValue({
+          ...activeRelay,
+          recipient: 'f'.repeat(43),
+        });
+      },
+    );
+    await Promise.race([toggleLocked.promise, toggle]);
+    try {
+      await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+    } finally {
+      allowToggleClose.resolve();
+      await toggle;
+    }
+    // An ordinary memory receipt can settle after its model recipient closes.
+    await expect(
+      isolated.db.begin((tx) => teamWake.assertAdmission(signal, tx)),
+    ).resolves.toBeUndefined();
+    // Session switch is closed but the installed employee grant still exists.
+    expect(
+      await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
+    ).toBe(teamGrantEpoch);
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...activeRelay,
+      kind: 'compaction',
+    });
+    await expect(
+      authorize(f.initial, teamSelector, 'compaction', signal),
+    ).resolves.toMatchObject({ teamRootRelay: true });
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+
     const rollbackTeamClaim = Error('restore original Team task claim');
     await expect(
       isolated.db.begin(async (tx) => {
@@ -2745,6 +2841,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         throw rollbackTeamClaim;
       }),
     ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    const disabledTeam = await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'configure',
+        revision: plugin.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: false },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    await expect(
+      authorize(f.initial, teamSelector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
     expect(writeTeamFrame).toHaveBeenCalledOnce();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
@@ -2834,11 +2950,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     await binding.assertCanIssue(signal);
+    await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'configure',
+        revision: disabledTeam.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: true },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    const freshGrant = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    expect(freshGrant).not.toBe(teamGrantEpoch);
+    if (!freshGrant) throw Error('Missing reinstalled Team grant');
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+      observation: adoptedObservation,
+    });
+    const freshWake = await authorize(
+      f.initial,
+      { ...selector, teamGrantEpoch: freshGrant },
+      'assistant',
+      signal,
+    );
     await revokeSession(f.login.token);
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
-    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+    await expect(
+      isolated.db.begin((tx) => dispatchTeamFrame(tx, freshWake)),
+    ).rejects.toMatchObject({
       code: 'authorization_denied',
     });
     expect(writeTeamFrame).toHaveBeenCalledOnce();
@@ -2851,6 +2998,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await openModelGate();
       const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
       await queue.configureAccount(f.initial.personId, 1);
+      let teamGrantEpoch: string | undefined;
+      if (mode === 'schedule') {
+        const employee = await requireEmployeePanelsAccess(
+          f.context,
+          {
+            workspaceId: f.a.workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+          },
+          isolated.db,
+        );
+        await changeTeamTaskPlugin(
+          f.context,
+          employee,
+          {
+            operation: 'install',
+            revision: 0,
+            employeeIds: [f.a.employeeInstanceId],
+          },
+          signal,
+          isolated.db,
+        );
+        teamGrantEpoch =
+          (await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a))) ??
+          undefined;
+        if (!teamGrantEpoch) throw Error('Missing scheduled Team grant');
+      }
       const requestId = 'mixed-source';
       const human =
         mode === 'mixed'
@@ -2912,10 +3085,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const scopeId = randomUUID();
       let nativeTurn = 1;
       let attemptId = randomUUID();
+      const closeSearchProof = vi.fn(async () => {});
       const guest = {
         modelAdapterId: 'd'.repeat(64),
         nativeInstanceId: randomUUID(),
         revoked: lifetime.signal,
+        async observeNativeSearchCallFor() {
+          if (!promptMessage) throw Error('Missing real prompt receipt');
+          return {
+            proof: {
+              sessionId: f.a.nativeSessionId,
+              rootSessionId: f.a.nativeSessionId,
+              callId: 'native-search-call',
+              cursor: 44,
+              turn: 1,
+              claims: [
+                {
+                  messageId: promptMessage.messageId,
+                  sessionId: f.a.nativeSessionId,
+                  requestId,
+                  scopeId,
+                  turn: 1,
+                },
+              ],
+            },
+            signal: lifetime.signal,
+            close: closeSearchProof,
+          };
+        },
         readNativeAttemptFor: vi.fn(async () => ({
           kind: 'assistant' as const,
           id: attemptId,
@@ -2972,6 +3169,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return issue(active);
       };
       const issueCall = vi.fn(async () => 'fixture-reference');
+      const bindSearch =
+        vi.fn<NonNullable<Parameters<Attach>[1]['webSearch']>['bind']>();
       const fallback = { provider: 'deepseek' as const, model: 'fixture' };
       const connectionId = human
         ? (await readPlatformModelSettings(isolated.db)).configuration
@@ -3024,6 +3223,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           issueCall,
           confirmTransportStopped: vi.fn(),
           readModelMetadata: vi.fn(),
+          ...(human && {
+            webSearch: { provider: { search: vi.fn() }, bind: bindSearch },
+          }),
           ...(connectionId && {
             scoped: {
               accountModelSelection: { connectionId, reasoningEffort: 'high' },
@@ -3039,6 +3241,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       );
 
+      async function verifySearch(nativeSessionId = f.a.nativeSessionId) {
+        const service = attached.references?.find(
+          ({ path }) => path === '/v1/web/search',
+        );
+        if (!service?.resolve) throw Error('Missing account search ingress');
+        const bytes = Buffer.from(
+          JSON.stringify({
+            adapterId: guest.modelAdapterId,
+            sessionId: nativeSessionId,
+            ticket: randomUUID(),
+            query: 'Find an IANA reserved domain',
+            maxResults: 2,
+          }),
+        );
+        const request = Object.assign(Readable.from([bytes]), {
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(bytes.length),
+          },
+        }) as IncomingMessage;
+        const resolved = await service.resolve(
+          request,
+          f.initial,
+          signal,
+          () => {},
+        );
+        try {
+          const bound = bindSearch.mock.lastCall!;
+          expect(bound[0]).toBe(resolved.context);
+          expect(bound[0].sessionId).toBe(f.context.sessionId);
+          await bound[3](signal);
+        } finally {
+          await resolved.close?.();
+        }
+      }
+
       async function issue(
         route: { provider: string; model: string } = selection,
       ) {
@@ -3047,6 +3285,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             sessionId: f.a.nativeSessionId,
             adapterId: guest.modelAdapterId,
             recipient: 'e'.repeat(43),
+            ...(teamGrantEpoch && { teamGrantEpoch }),
             provider: route.provider,
             model: route.model,
           }),
@@ -3071,6 +3310,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       try {
         // The first native receipt alone must not open a paid call.
+        if (human) await expect(verifySearch()).rejects.toBeDefined();
         await expect(issue()).rejects.toMatchObject({
           code: 'AUTHORIZATION_DENIED',
         });
@@ -3099,6 +3339,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const modelCall = reserveNativeModelCall.mock.calls[0]![0];
         const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        if (human) {
+          await expect(verifySearch()).resolves.toBeUndefined();
+          await expect(verifySearch(f.b.nativeSessionId)).rejects.toMatchObject(
+            { code: 'DENIED' },
+          );
+          expect(closeSearchProof).toHaveBeenCalledTimes(3);
+        }
         const redeemed = new AbortController();
         attached.redeem!(modelCall, redeemed.signal);
         try {
@@ -3119,6 +3366,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           await isolated.db.begin(grant);
           expect(write).toHaveBeenCalledOnce();
+          if (teamGrantEpoch) {
+            const firstWire = vi.fn(async () => {
+              const key = JSON.stringify([
+                'team-task-session',
+                f.a.organizationId,
+                f.a.personId,
+                f.a.nativeSessionId,
+              ]);
+              const [probe] = await isolated.db<{ acquired: boolean }[]>`
+                select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`;
+              expect(probe?.acquired).toBe(false);
+            });
+            await execution.authority.withScheduledDispatch!(
+              modelCall,
+              redeemed.signal,
+              firstWire,
+            );
+            expect(firstWire).toHaveBeenCalledOnce();
+          }
           const rollback = Error('restore the exact fixture fence');
           await expect(
             isolated.db.begin(async (tx) => {

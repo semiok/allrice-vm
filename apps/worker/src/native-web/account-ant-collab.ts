@@ -13,6 +13,10 @@ export type AntCollabPreference = Readonly<{
   revision: number;
 }>;
 
+type StoredAntCollabPreference = AntCollabPreference & {
+  grantEpoch?: string;
+};
+
 export function openAccountAntCollabPreferences(
   ctx: Pick<Context, 'storageDomain'>,
   z: typeof Zod,
@@ -25,6 +29,7 @@ export function openAccountAntCollabPreferences(
         valueSchema: z.strictObject({
           enabled: z.boolean(),
           revision: z.int().nonnegative(),
+          grantEpoch: z.uuid().optional(),
         }),
       },
     },
@@ -32,11 +37,14 @@ export function openAccountAntCollabPreferences(
 }
 
 type ToolAuthority = Readonly<{
+  readGrant(rootId: string, signal: AbortSignal): Promise<string | null>;
+  waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
   assertExecution(
     member: Agent,
     lead: Agent,
     signal: AbortSignal,
     name: string,
+    grantEpoch: string,
   ): Promise<{ signal: AbortSignal; finish(): Promise<void> }>;
   signal: AbortSignal;
 }>;
@@ -73,13 +81,17 @@ function unavailable() {
   return Error('D_ENTRY_ACCOUNT_ANT_COLLAB_UNAVAILABLE');
 }
 
+export function isAccountAntCollabTool(name: string) {
+  return toolNames.some((tool) => tool === name);
+}
+
 export type AntCollabStore = {
-  get(id: string): AntCollabPreference | undefined;
+  get(id: string): StoredAntCollabPreference | undefined;
   reconcile(id: string): Promise<void>;
   compareAndSet(
     id: string,
     expectedRevision: number,
-    preference: AntCollabPreference,
+    preference: StoredAntCollabPreference,
   ): Promise<void>;
 };
 
@@ -92,6 +104,7 @@ function attachAntTools(
   ctx: Context,
   plugin: CordisPlugin,
   rootId: string,
+  grantEpoch: string,
   authority: ToolAuthority,
   relay: AsyncLocalStorage<TeamRelay>,
   isEnabled: () => boolean,
@@ -124,7 +137,13 @@ function attachAntTools(
   }
   const access = {
     tryMembership: observeInstall,
-    membership: requireMember,
+    // The native required context asks for identity while a fiber is mounting
+    // or retiring. The model boundary checks whether to disclose it.
+    membership(agent: Agent) {
+      const found = team.tryMembership(agent);
+      if (found?.root.id !== rootId) throw unavailable();
+      return found;
+    },
     ...Object.fromEntries(
       operationNames.map((name) => [
         name,
@@ -217,9 +236,11 @@ function attachAntTools(
   const ready = Promise.resolve(fiber).then(() => {
     for (const agent of ctx.agents.list()) recordInstalled(agent);
   });
-  let joined: Promise<void> | undefined;
+  let retirement:
+    { removed: Promise<unknown>; joined: Promise<void> } | undefined;
   return {
     ready,
+    signal: scopeSignal,
     definitions(agent: Agent): ReadonlyMap<string, ToolDefinition> | undefined {
       // The synchronous caller selected this mount from native membership.
       return !scopeSignal.aborted && isEnabled()
@@ -240,6 +261,7 @@ function attachAntTools(
           root,
           verified,
           name,
+          grantEpoch,
         );
         try {
           lease.signal.throwIfAborted();
@@ -251,12 +273,16 @@ function attachAntTools(
       });
     },
     close() {
+      if (retirement) return retirement;
       closing.abort();
-      return (joined ??= (async () => {
+      // The stock plugin owns both tool definitions and required prompt
+      // context. Remove these registrations before waiting for tool receipts.
+      const removed = Promise.resolve(fiber.dispose());
+      const joined = removed.then(async () => {
         await Promise.allSettled(work);
-        await fiber.dispose();
         await unprovide();
-      })());
+      });
+      return (retirement = { removed, joined });
     },
   };
 }
@@ -273,12 +299,27 @@ export function createAccountAntCollab(
     signal: AbortSignal.any([authority.signal, closing.signal]),
   };
   const relay = new AsyncLocalStorage<TeamRelay>();
-  const mounted = new Map<string, ReturnType<typeof attachAntTools>>();
+  type Mount = { epoch: string; scope: ReturnType<typeof attachAntTools> };
+  const mounted = new Map<string, Mount>();
+  const draining = new Map<string, ReturnType<Mount['scope']['close']>>();
   const pending = new Map<string, Promise<unknown>>();
   const unknown = new Set<string>();
-  function read(rootId: string) {
+  const retries = new Set<string>();
+  function preference(rootId: string): StoredAntCollabPreference {
     if (unknown.has(rootId)) throw unavailable();
     return store.get(rootId) ?? defaultPreference;
+  }
+
+  function read(rootId: string, requiredEpoch?: string): AntCollabPreference {
+    const stored = preference(rootId);
+    return {
+      enabled:
+        stored.enabled &&
+        stored.grantEpoch !== undefined &&
+        (requiredEpoch === undefined || stored.grantEpoch === requiredEpoch) &&
+        mounted.get(rootId)?.epoch === stored.grantEpoch,
+      revision: stored.revision,
+    };
   }
 
   async function serialize<T>(rootId: string, apply: () => Promise<T>) {
@@ -294,87 +335,201 @@ export function createAccountAntCollab(
     }
   }
 
-  async function mount(rootId: string) {
-    active.signal.throwIfAborted();
+  function retire(rootId: string, owner: Mount) {
+    if (mounted.get(rootId) !== owner) return;
+    mounted.delete(rootId);
+    // Stop authorizing immediately, including when a running tool notices the
+    // revocation itself. Wait for native disposal before any later mount.
+    const retirement = owner.scope.close();
+    draining.set(rootId, retirement);
+    void retirement.joined.then(
+      () => {
+        if (draining.get(rootId) === retirement) draining.delete(rootId);
+      },
+      () => {},
+    );
+    return retirement;
+  }
+
+  async function mount(rootId: string, epoch: string, signal: AbortSignal) {
+    await draining.get(rootId)?.joined;
+    await active.waitForPreviousGrant?.(rootId, epoch);
+    signal.throwIfAborted();
+    if ((await active.readGrant(rootId, signal)) !== epoch) throw unavailable();
+    signal.throwIfAborted();
     const scope = attachAntTools(
       ctx,
       plugin,
       rootId,
+      epoch,
       active,
       relay,
       () => !unknown.has(rootId) && read(rootId).enabled,
     );
     try {
       await scope.ready;
-      active.signal.throwIfAborted();
-      mounted.set(rootId, scope);
+      signal.throwIfAborted();
+      const owner = { scope, epoch };
+      mounted.set(rootId, owner);
+      return owner;
     } catch (error) {
-      await scope.close();
+      await scope.close().joined;
       throw error;
     }
-    return scope;
   }
 
-  async function restore(rootId: string) {
+  async function presentGrant(rootId: string, signal: AbortSignal) {
+    try {
+      return await active.readGrant(rootId, signal);
+    } catch {
+      // An unavailable read grants nothing. Keep its distinction from a
+      // confirmed deletion so the next request can recheck the same opt-in.
+      return undefined;
+    }
+  }
+
+  async function restore(rootId: string, caller = active.signal) {
     return serialize(rootId, async () => {
+      const signal = AbortSignal.any([active.signal, caller]);
+      signal.throwIfAborted();
       if (unknown.has(rootId)) {
         await store.reconcile(rootId);
-        active.signal.throwIfAborted();
+        signal.throwIfAborted();
         unknown.delete(rootId);
       }
-      if (read(rootId).enabled && !mounted.has(rootId)) await mount(rootId);
+      const stored = preference(rootId);
+      if (!stored.enabled || !stored.grantEpoch) {
+        retries.delete(rootId);
+        return;
+      }
+      const grant = await presentGrant(rootId, signal);
+      signal.throwIfAborted();
+      const owner = mounted.get(rootId);
+      if (grant === undefined) {
+        if (!owner) retries.add(rootId);
+        return;
+      }
+      retries.delete(rootId);
+      if (grant !== stored.grantEpoch) {
+        if (owner) await retire(rootId, owner)?.removed;
+      } else if (!owner) {
+        retries.add(rootId);
+        await mount(rootId, grant, signal);
+        retries.delete(rootId);
+      }
     });
   }
 
   async function set(
     rootId: string,
     wanted: AntCollabPreference,
+    permittedEpoch: string,
     caller: AbortSignal = active.signal,
   ) {
     return serialize(rootId, async () => {
-      active.signal.throwIfAborted();
-      caller.throwIfAborted();
-      const current = read(rootId);
+      const signal = AbortSignal.any([active.signal, caller]);
+      signal.throwIfAborted();
+      const current = preference(rootId);
       if (current.revision !== wanted.revision) throw unavailable();
-      if (current.enabled === wanted.enabled) return current;
-      const next = { enabled: wanted.enabled, revision: current.revision + 1 };
-      const scope = wanted.enabled ? await mount(rootId) : mounted.get(rootId);
-      if (caller.aborted) {
-        if (wanted.enabled && scope) {
-          mounted.delete(rootId);
-          await scope.close();
-        }
-        caller.throwIfAborted();
+      const grant = await presentGrant(rootId, signal);
+      signal.throwIfAborted();
+      let owner = mounted.get(rootId);
+      if (owner && grant !== undefined && owner.epoch !== grant) {
+        retire(rootId, owner);
+        owner = undefined;
       }
+      if (!grant || grant !== permittedEpoch) throw unavailable();
+      const enabled = current.enabled && current.grantEpoch === grant;
+      if (enabled === wanted.enabled) {
+        if (wanted.enabled && !owner) await mount(rootId, grant, signal);
+        retries.delete(rootId);
+        return read(rootId);
+      }
+
+      const next = {
+        enabled: wanted.enabled,
+        revision: current.revision + 1,
+        ...(wanted.enabled && { grantEpoch: grant }),
+      };
       try {
+        signal.throwIfAborted();
         await store.compareAndSet(rootId, current.revision, next);
       } catch (error) {
         // A backend can fail after replacing the record. Fence both directions
         // until a fresh native-domain read and durable acknowledgement.
         unknown.add(rootId);
-        mounted.delete(rootId);
-        await scope?.close();
+        if (owner) await retire(rootId, owner)?.joined;
         throw error;
       }
-      if (!next.enabled && scope) {
-        mounted.delete(rootId);
-        await scope.close();
-      }
-      active.signal.throwIfAborted();
-      return next;
+      if (next.enabled && !owner) await mount(rootId, grant, signal);
+      if (!next.enabled && owner) await retire(rootId, owner)?.joined;
+      signal.throwIfAborted();
+      retries.delete(rootId);
+      return read(rootId);
     });
   }
 
-  function definitions(agent: Agent) {
+  function mountedFor(agent: Agent) {
     if (!mounted.size) return;
-    const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
-    return rootId ? mounted.get(rootId)?.definitions(agent) : undefined;
+    const root = ctx.agentTeams.tryMembership(agent)?.root;
+    return root && mounted.get(root.id);
+  }
+
+  function mountGrant(agent: Agent) {
+    const owner = mountedFor(agent);
+    const definitions = owner?.scope.definitions(agent);
+    return owner && definitions?.size
+      ? { epoch: owner.epoch, signal: owner.scope.signal, definitions }
+      : undefined;
+  }
+  function definitions(agent: Agent) {
+    return mountedFor(agent)?.scope.definitions(agent);
+  }
+
+  async function liveGrant(agent: Agent, caller: AbortSignal) {
+    if (!mounted.size && !draining.size) return;
+    const root = ctx.agentTeams.tryMembership(agent)?.root;
+    if (!root) return;
+    const owner = mounted.get(root.id);
+    if (owner) {
+      const signal = AbortSignal.any([caller, active.signal]);
+      const grant = await presentGrant(root.id, signal);
+      signal.throwIfAborted();
+      if (grant === undefined) return;
+      if (grant !== owner.epoch) retire(root.id, owner);
+      else if (mounted.get(root.id) === owner) {
+        const definitions = owner.scope.definitions(agent);
+        if (definitions?.size)
+          return { epoch: grant, definitions, signal: owner.scope.signal };
+      }
+    }
+    await draining.get(root.id)?.removed;
   }
 
   return {
     read,
     set,
     restore,
+    liveGrant,
+    async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
+      if (!retries.size) return false;
+      const root = ctx.agentTeams.tryMembership(agent)?.root;
+      if (!root || !retries.has(root.id)) return false;
+      if (mounted.has(root.id)) {
+        retries.delete(root.id);
+        return false;
+      }
+      try {
+        await restore(root.id, signal);
+        return definitions(agent) !== undefined;
+      } catch {
+        signal.throwIfAborted();
+        return false;
+      }
+    },
+    async liveDefinitions(agent: Agent, caller: AbortSignal) {
+      return (await liveGrant(agent, caller))?.definitions;
+    },
     isRelay(sender: string, recipient: string) {
       const proof = relay.getStore();
       return (
@@ -384,9 +539,13 @@ export function createAccountAntCollab(
         !proof.signal.aborted
       );
     },
+    mountGrant,
+    mountSignal(agent: Agent) {
+      return mountedFor(agent)?.scope.signal;
+    },
     definitions,
     definition(agent: Agent, name: string) {
-      return toolNames.some((tool) => tool === name)
+      return isAccountAntCollabTool(name)
         ? definitions(agent)?.get(name)
         : undefined;
     },
@@ -397,7 +556,7 @@ export function createAccountAntCollab(
       run: (active: AbortSignal) => Promise<T>,
     ) {
       const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
-      const scope = rootId ? mounted.get(rootId) : undefined;
+      const scope = rootId ? mounted.get(rootId)?.scope : undefined;
       const definition = scope?.definitions(agent)?.get(name);
       if (!scope || !definition || ctx.tools.get(name, agent) !== definition)
         throw unavailable();
@@ -415,7 +574,10 @@ export function createAccountAntCollab(
       await Promise.allSettled([...pending.values()]);
       const owned = [...mounted.values()];
       mounted.clear();
-      await Promise.all(owned.map((scope) => scope.close()));
+      await Promise.all([
+        ...owned.map(({ scope }) => scope.close().joined),
+        ...[...draining.values()].map(({ joined }) => joined),
+      ]);
     },
   };
 }

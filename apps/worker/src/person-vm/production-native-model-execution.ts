@@ -8,6 +8,7 @@ import type {
   NativeModelBusinessAdmission,
 } from './production-dentry-business.js';
 import { createProductionAccountModel } from './production-account-model.js';
+import { createProductionAccountSearchAuthority } from './production-account-search-authority.js';
 import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
@@ -472,6 +473,7 @@ const wireSelection = z
     model: z.string().min(1).max(128),
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    teamGrantEpoch: z.uuid().optional(),
   })
   .strict();
 
@@ -516,8 +518,12 @@ async function readSelection(request: IncomingMessage, signal: AbortSignal) {
 type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
+  accountWebSearchEnabled: boolean;
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
+  teamModelDispatchGuard: NonNullable<
+    ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
+  >;
   lockAccountExecution: NonNullable<
     ProductionNativeModelExecution['authority']['lockAccountExecution']
   >;
@@ -601,6 +607,7 @@ export function createProductionNativeModelExecution(
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<NativeWebModelAdapter>;
+  accountWebSearchEnabled(): boolean;
 } {
   let guestModelAdapter:
     | ((
@@ -613,6 +620,7 @@ export function createProductionNativeModelExecution(
   const scheduledRoot = account?.scheduledRoot ?? getDEntryScheduledRootPin;
 
   return {
+    accountWebSearchEnabled: () => installed?.accountWebSearchEnabled ?? false,
     prepareGuestModelAdapter(binding, signal) {
       if (!installed || !guestModelAdapter) return reject();
       return guestModelAdapter(binding, signal);
@@ -624,6 +632,10 @@ export function createProductionNativeModelExecution(
       lockAccountExecution(call, signal, transaction) {
         if (!installed) return reject();
         return installed.lockAccountExecution(call, signal, transaction);
+      },
+      teamModelDispatchGuard(call, signal) {
+        if (!installed) return reject();
+        return installed.teamModelDispatchGuard(call, signal);
       },
       async assertCall(call, signal) {
         if (!installed) return reject();
@@ -680,6 +692,10 @@ export function createProductionNativeModelExecution(
       if (installed) return reject();
       const authorizeAccount =
         host.account && createProductionAccountModel(host.account);
+      const authorizeAccountSearch =
+        input.webSearch &&
+        host.account &&
+        createProductionAccountSearchAuthority(host.account);
       const stopped = new AbortController();
       const live = AbortSignal.any([
         host.lifetime,
@@ -1056,7 +1072,8 @@ export function createProductionNativeModelExecution(
           model: input.route.model,
           ...modelMetadata,
           webSearchEnabled:
-            !authorizeAccount && !scoped && input.webSearch !== undefined,
+            input.webSearch !== undefined &&
+            (authorizeAccount !== undefined || !scoped),
         };
       };
       const uninstall = authorizeAccount
@@ -2080,6 +2097,7 @@ export function createProductionNativeModelExecution(
         call: ModelCallBinding,
         signal: AbortSignal,
         checkpoint?: 'before-wire',
+        transaction?: BusinessTransaction,
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -2114,7 +2132,11 @@ export function createProductionNativeModelExecution(
                   revoked: owned.account.guest.revoked,
                   endpoint: undefined,
                 },
-                attempt: await owned.account.readAttempt(call.context, active),
+                attempt: await owned.account.readAttempt(
+                  call.context,
+                  active,
+                  owned.account.lockTeamModelDispatch ? transaction : undefined,
+                ),
               }
             : owned.scope.scheduled
               ? await readScheduledAttempt(
@@ -2233,11 +2255,18 @@ export function createProductionNativeModelExecution(
         transaction,
       ) =>
         run(signal, async (active) => {
+          const tx =
+            transaction &&
+            'savepoint' in transaction &&
+            typeof transaction.savepoint === 'function'
+              ? (transaction as unknown as BusinessTransaction)
+              : undefined;
           const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
             reading,
             'before-wire',
+            tx,
           );
           if (!owned.scheduled || !owned.delivery) return reject();
           const locked = AbortSignal.any([
@@ -2279,14 +2308,19 @@ export function createProductionNativeModelExecution(
               current,
             );
             await observe(current);
+            const lockTeam = owned.account?.lockTeamModelDispatch;
+            if (lockTeam) {
+              if (!tx) return reject();
+              await lockTeam(current, tx);
+            }
             await dispatch(current);
           };
           if (owned.business) {
-            if (transaction && !('savepoint' in transaction)) return reject();
+            if (transaction && !tx) return reject();
             await owned.business.withDispatch(
               locked,
               (tx, current) => verifyAndDispatch(current, tx),
-              transaction as BusinessTransaction | undefined,
+              tx,
             );
             return;
           }
@@ -2317,7 +2351,7 @@ export function createProductionNativeModelExecution(
 
       const webSearch = input.webSearch;
       function searchService(): ManagedHostService[] {
-        if (!webSearch || authorizeAccount) return [];
+        if (!webSearch) return [];
         const { provider, bind } = webSearch;
         const dispatchSearch = createHostSearch({
           provider,
@@ -2333,7 +2367,7 @@ export function createProductionNativeModelExecution(
             timeoutMs: webSearchTimeoutMs,
             admissionOwner: 'service',
             async resolve(request, binding, signal, assertNoCapability) {
-              if (input.scoped?.applies(binding))
+              if (!authorizeAccountSearch && input.scoped?.applies(binding))
                 throw new EgressError('DENIED');
               return run(signal, async (active) => {
                 const reading = AbortSignal.any([
@@ -2343,6 +2377,30 @@ export function createProductionNativeModelExecution(
                 const wanted = await readGuestSearch(request, reading);
                 if (!assertNoCapability) throw new EgressError('DENIED');
                 assertNoCapability(wanted.query);
+                if (authorizeAccountSearch) {
+                  const authority = await authorizeAccountSearch(
+                    binding,
+                    wanted,
+                    active,
+                  );
+                  try {
+                    bind(
+                      authority.context,
+                      binding,
+                      signal,
+                      authority.assertCurrent,
+                    );
+                    return {
+                      context: authority.context,
+                      close: authority.closeProof,
+                      dispatch: (response, caller) =>
+                        dispatchSearch(authority, wanted, response, caller),
+                    };
+                  } catch (error) {
+                    await authority.closeProof();
+                    throw error;
+                  }
+                }
                 const checked = new Set<string>();
                 for (const { scope: probe, observation } of selected.values()) {
                   if (
@@ -2462,6 +2520,11 @@ export function createProductionNativeModelExecution(
         async resolve(request, binding, signal) {
           return run(signal, async (active) => {
             const wanted = await readSelection(request, active);
+            if (
+              wanted.teamGrantEpoch &&
+              (!authorizeAccount || kind === 'session-title')
+            )
+              return reject();
             if (
               !(authorizeAccount && input.scoped?.accountModelSelection) &&
               !input.scoped?.applies(binding) &&
@@ -3271,6 +3334,24 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        teamModelDispatchGuard(call, signal) {
+          const entry = calls.get(call.native.callId);
+          const lock = entry?.account?.lockTeamModelDispatch;
+          if (!lock) return;
+          return async (tx) => {
+            if (
+              calls.get(call.native.callId) !== entry ||
+              !entry.delivery ||
+              !entry.persisted ||
+              JSON.stringify(call) !== JSON.stringify(entry.call)
+            )
+              return reject();
+            await lock(
+              AbortSignal.any([signal, entry.delivery]),
+              tx as BusinessTransaction,
+            );
+          };
+        },
         async lockAccountExecution(call, signal, transaction) {
           const entry = calls.get(call.native.callId);
           if (
@@ -3459,6 +3540,7 @@ export function createProductionNativeModelExecution(
           });
         },
         references: [...references, ...searchService()],
+        accountWebSearchEnabled: authorizeAccountSearch !== undefined,
         readMemoryIndex,
         async prepareReferences(call, messages, signal) {
           const entry = calls.get(call.native.callId);

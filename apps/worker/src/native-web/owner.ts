@@ -188,6 +188,7 @@ const searchCallProof = z
     rootSessionId: z.string().min(1).max(256),
     claims: nativePrompts.refine((claims) => claims.length > 0),
     turn: z.number().int().positive(),
+    cursor: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -2072,6 +2073,7 @@ export async function openNativeWebOwner(input: {
               delegated?: unknown;
               inheritedPromptIndexes?: unknown;
               teamRootRelay?: unknown;
+              teamChild?: unknown;
               observation?: unknown;
             };
             const id = UuidSchema.safeParse(value?.id);
@@ -2092,6 +2094,7 @@ export async function openNativeWebOwner(input: {
                 (Object.hasOwn(value, 'observation') ? 8 : 7) +
                   (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
                   (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
+                  (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
                   (Object.hasOwn(value, 'goal') ? 1 : 0) ||
               !Number.isSafeInteger(value.sourceTurn) ||
               (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
@@ -2124,6 +2127,10 @@ export async function openNativeWebOwner(input: {
                   kind === 'session-title' ||
                   scheduled.data !== undefined ||
                   inherited.data.length === 0)) ||
+              (value.teamChild !== undefined &&
+                (value.teamChild !== true ||
+                  address.kind !== 'subagent' ||
+                  !value.delegated)) ||
               (value.delegated &&
                 address.kind === 'session' &&
                 !inherited.data.length)
@@ -2165,6 +2172,7 @@ export async function openNativeWebOwner(input: {
               delegated: value.delegated,
               inheritedPromptIndexes: inherited.data,
               ...(value.teamRootRelay === true && { teamRootRelay: true }),
+              ...(value.teamChild === true && { teamChild: true }),
               observation: observation.success ? observation.data : null,
               promptIds: prompts.data.map(({ requestId }) => requestId),
               prompts: prompts.data,
