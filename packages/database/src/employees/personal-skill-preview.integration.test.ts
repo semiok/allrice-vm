@@ -681,7 +681,10 @@ suite('browser Skill source preview and confirmation', () => {
           )
         ).status,
       ).toBe(404);
-      expect(find('browser-research')).toBeUndefined();
+      expect(find('browser-research').state).toBe('installed');
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain('browser-research');
       // A preserved Workflow with bundled resources is not a competing native
       // candidate, but the owner can still maintain its original scene.
       await expect(
