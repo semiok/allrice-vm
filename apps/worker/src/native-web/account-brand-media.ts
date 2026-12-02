@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
@@ -241,26 +242,22 @@ export function projectAccountBrandMediaRequest(
             },
           ];
       }
-      if (
-        message.role === 'user' &&
-        message.id !== undefined &&
-        source?.kind === 'runtime-context' &&
-        source.form === 'snapshot' &&
-        !allowed
-      ) {
-        const sections = source.sections.filter(
-          ({ name }) => name !== contextName,
-        );
-        if (sections.length === source.sections.length) return [message];
-        return sections.length
-          ? [
-              {
-                ...message,
-                source: { ...source, sections },
-                content: [{ type: 'text', text: join(sections) }],
-              },
-            ]
-          : [];
+      if (!allowed && message.role === 'user' && message.id !== undefined) {
+        const snapshot = readRuntimeContextSnapshot(source);
+        if (snapshot) {
+          const sections = snapshot.filter(({ name }) => name !== contextName);
+          if (sections.length === snapshot.length) return [message];
+          const projection = { ...message.source, sections };
+          return sections.length
+            ? [
+                {
+                  ...message,
+                  source: projection,
+                  content: [{ type: 'text', text: join(sections) }],
+                },
+              ]
+            : [];
+        }
       }
       if (
         message.role !== 'developer' ||
@@ -293,6 +290,32 @@ export function projectAccountBrandMediaRequest(
       },
     }),
   };
+}
+
+function readRuntimeContextSnapshot(
+  source: unknown,
+): readonly ContextSnapshotSection[] | undefined {
+  if (
+    !source ||
+    typeof source !== 'object' ||
+    !('kind' in source) ||
+    source.kind !== 'runtime-context' ||
+    !('form' in source) ||
+    source.form !== 'snapshot' ||
+    !('sections' in source) ||
+    !Array.isArray(source.sections) ||
+    !source.sections.every(
+      (section: unknown): section is ContextSnapshotSection =>
+        !!section &&
+        typeof section === 'object' &&
+        'name' in section &&
+        typeof section.name === 'string' &&
+        'text' in section &&
+        typeof section.text === 'string',
+    )
+  )
+    return;
+  return source.sections;
 }
 
 function hasSkillName(args: unknown, skillName: string) {

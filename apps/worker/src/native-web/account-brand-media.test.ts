@@ -112,6 +112,17 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
     messages: [
       createUserMessage({ content, source: { kind: 'user' } }),
       createUserMessage({
+        content: [{ type: 'text', text: 'old BrandMedia runtime context' }],
+        source: {
+          kind: 'runtime-context',
+          form: 'snapshot',
+          sections: [
+            { name: 'allrice:brand-media', text: 'private BrandMedia context' },
+            { name: 'ordinary', text: 'ordinary runtime context' },
+          ],
+        },
+      }),
+      createUserMessage({
         content: [{ type: 'text', text: 'old BrandMedia catalog' }],
         source: {
           kind: 'skill-catalog',
@@ -148,7 +159,12 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
   );
   expect(output.tools).toEqual([tools[0]]);
   expect(output.messages[0]?.content).toEqual(content);
-  expect(output.messages).toHaveLength(2);
+  expect(output.messages).toHaveLength(3);
+  expect(output.messages[1]?.source).toEqual({
+    kind: 'runtime-context',
+    form: 'snapshot',
+    sections: [{ name: 'ordinary', text: 'ordinary runtime context' }],
+  });
   expect(JSON.stringify(output)).toContain('ordinary: retain');
   expect(JSON.stringify(output)).not.toContain('BrandMedia');
 });

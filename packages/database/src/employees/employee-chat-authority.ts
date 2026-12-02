@@ -146,7 +146,7 @@ export async function assertEmployeeChatToolExecution(
     fail();
   const capability = operation.capability;
   const toolNames =
-    tool === 'image.generate'
+    tool === 'image.generate' || tool === 'image.edit'
       ? withPlatformImageTools(
           frozen.capabilitySnapshot.bindings.toolNames,
           frozen.capabilitySnapshot.grantedCapabilities,
