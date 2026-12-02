@@ -94,6 +94,7 @@ export async function claimConversationSteer(input: {
   turnId: string;
   runId?: string;
   drain?: boolean;
+  onlyQuestionAnswer?: boolean;
 }): Promise<ClaimedSteerCommand | null> {
   const values = {
     organizationId: UuidSchema.parse(input.organizationId),
@@ -142,6 +143,7 @@ export async function claimConversationSteer(input: {
       from allrice_conversation_commands c
       where organization_id = ${values.organizationId}
         and command_type = 'steer'
+        and (${input.onlyQuestionAnswer !== true} or input_kind = 'ask_user')
         and workspace_id = ${values.workspaceId}
         and session_id = ${values.sessionId}
         and expected_generation = ${values.generation}

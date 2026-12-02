@@ -1452,6 +1452,7 @@ export async function executeEmployeeRun({
             ...ownership,
             generation: runtime.generation,
             turnId: checkpoint.turnId,
+            onlyQuestionAnswer: true,
           })
         : null;
       if (checkpoint && (!command || command.inputKind !== 'ask_user'))

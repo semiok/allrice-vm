@@ -667,7 +667,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
   return {
     nativeKey: module
       ? `brand-media-${runtimePolicyDigest(module).slice('sha256:'.length)}`
-      : prior.length
+      : prior.some((row) => row.legacy_taint)
         ? 'brand-media-off'
         : undefined,
     legacyHistoryMatches: prior.every((row) => !row.legacy_taint),

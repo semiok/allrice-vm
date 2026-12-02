@@ -2711,6 +2711,17 @@ suite(
       await execution(b, uninstalled);
       await finish(uninstalled.run.id);
       await install(b);
+      const laterWithBrandMedia = await ordinary(
+        b,
+        bSession.id,
+        '先了解品牌工作台的用法。',
+      );
+      await includesModule(laterWithBrandMedia, true);
+      expect(
+        await readBrandMediaConversationHistory(scope(uninstalled)),
+      ).toMatchObject({ nativeKey: undefined, legacyHistoryMatches: true });
+      await execution(b, laterWithBrandMedia);
+      await finish(laterWithBrandMedia.run.id);
 
       const aSession = await session(a);
       const injected = await generate(

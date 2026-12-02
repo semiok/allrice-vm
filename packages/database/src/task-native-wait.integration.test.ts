@@ -756,12 +756,19 @@ suite('MET153 durable native waits and queue authority', () => {
   });
   it('MET-210: a skipped item from the chat answers a parked question and wakes the original Run', async () => {
     const { f, checkpoint, owner } = await setup();
-    await parkNativeQuestion({ ...owner, checkpoint });
     const context = await authenticateSession(
       (await createSession(f.user)).token,
       { organizationId: f.org, workspaceId: f.workspace },
     );
     if (!context) throw Error('fixture_login');
+    await sendChatMessage(context, f.workspace, f.session, {
+      clientMessageId: randomUUID(),
+      text: '另外保留这一条普通补充。',
+      deliveryMode: 'steer',
+      expectedTurnId: checkpoint.turnId,
+      expectedGeneration: owner.generation,
+    });
+    await parkNativeQuestion({ ...owner, checkpoint });
     // The chat page sends "跳过本题" as DSH's skipped item: { id, selected: [] }.
     await sendChatMessage(context, f.workspace, f.session, {
       clientMessageId: randomUUID(),
@@ -777,8 +784,11 @@ suite('MET153 durable native waits and queue authority', () => {
     await maintainQueue();
     await maintainQueue();
     expect(
-      await f.db`select state,input_kind from allrice_conversation_commands where session_id=${f.session}`,
-    ).toEqual([{ state: 'pending', input_kind: 'ask_user' }]);
+      await f.db`select state,input_kind from allrice_conversation_commands where session_id=${f.session} order by created_at,id`,
+    ).toEqual([
+      { state: 'pending', input_kind: 'steer_current' },
+      { state: 'pending', input_kind: 'ask_user' },
+    ]);
     const replacement = randomUUID(),
       claimed = await claimNextJob(replacement, 30000);
     expect(claimed?.id).toBe(f.worker.jobId);
@@ -817,6 +827,7 @@ suite('MET153 durable native waits and queue authority', () => {
       workerId: replacement,
       generation: owner.generation,
       turnId: checkpoint.turnId,
+      onlyQuestionAnswer: true,
     });
     expect(command).toMatchObject({ inputKind: 'ask_user' });
     expect(JSON.parse(command!.message.split(':v1:')[1]!)).toEqual({
@@ -843,8 +854,11 @@ suite('MET153 durable native waits and queue authority', () => {
       questionId: checkpoint.questionId,
     });
     expect(
-      await f.db`select state from allrice_conversation_commands where session_id=${f.session}`,
-    ).toEqual([{ state: 'consumed' }]);
+      await f.db`select state,input_kind from allrice_conversation_commands where session_id=${f.session} order by created_at,id`,
+    ).toEqual([
+      { state: 'pending', input_kind: 'steer_current' },
+      { state: 'consumed', input_kind: 'ask_user' },
+    ]);
     expect(
       await f.db`select pending from allrice_task_questions where run_id=${f.rootRunId} and question_id=${checkpoint.questionId}`,
     ).toEqual([{ pending: false }]);
