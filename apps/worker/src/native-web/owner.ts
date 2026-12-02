@@ -1603,6 +1603,7 @@ export async function openNativeWebOwner(input: {
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
         taskRoot?: string,
+        purpose?: 'task-settlement',
       ) {
         const current = AbortSignal.any([
           caller,
@@ -1695,6 +1696,7 @@ export async function openNativeWebOwner(input: {
             },
             active,
             taskRoot === undefined ? undefined : SessionId(taskRoot),
+            purpose,
           ),
         );
       },

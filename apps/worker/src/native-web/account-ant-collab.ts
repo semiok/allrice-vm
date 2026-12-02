@@ -110,7 +110,6 @@ function attachAntTools(
   isEnabled: () => boolean,
 ) {
   const team = ctx.agentTeams;
-  const local = ctx.isolate('agentTeams');
   const closing = new AbortController();
   const scopeSignal = AbortSignal.any([closing.signal, authority.signal]);
   function member(agent: Agent): TeamMember | undefined {
@@ -231,9 +230,23 @@ function attachAntTools(
     }
     return found;
   }
-  const unprovide = local.provide('agentTeams', access);
-  const fiber = local.plugin(plugin, {});
-  const ready = Promise.resolve(fiber).then(() => {
+  // isolate() changes service visibility but shares the caller's fiber store.
+  // Give the scoped provider its own lifecycle before mounting its consumer.
+  let local: Context | undefined;
+  const provider = ctx.isolate('agentTeams').plugin({
+    name: 'allrice-account-team-scope',
+    apply(scope) {
+      scope.provide('agentTeams', access);
+      local = scope;
+    },
+  });
+  let tools: ReturnType<Context['plugin']> | undefined;
+  const ready = Promise.resolve(provider).then(async () => {
+    scopeSignal.throwIfAborted();
+    if (!local) throw unavailable();
+    tools = local.plugin(plugin, {});
+    await tools;
+    scopeSignal.throwIfAborted();
     for (const agent of ctx.agents.list()) recordInstalled(agent);
   });
   let retirement:
@@ -277,10 +290,10 @@ function attachAntTools(
       closing.abort();
       // The stock plugin owns both tool definitions and required prompt
       // context. Remove these registrations before waiting for tool receipts.
-      const removed = Promise.resolve(fiber.dispose());
+      const removed = Promise.resolve(tools?.dispose());
       const joined = removed.then(async () => {
         await Promise.allSettled(work);
-        await unprovide();
+        await provider.dispose();
       });
       return (retirement = { removed, joined });
     },

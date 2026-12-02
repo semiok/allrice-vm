@@ -19,6 +19,7 @@ import {
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   openDEntryAccountThread,
+  pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
@@ -45,14 +46,24 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
+import {
+  createToolResultMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createEveryScheduleRecord,
   renderRecurringReminderBatchFraming,
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+} from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -63,7 +74,10 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { nativeInboxFacts } from './account-guest-control.js';
+import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { readNativeProfileActivity } from './activity.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -128,7 +142,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 30_000);
 
-  async function setup() {
+  async function setup({ productionFence = false } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
     selections.push({ organizationId: f.org, personId: f.user });
@@ -233,10 +247,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
+    const jobId = randomUUID();
     await db`insert into allrice_d_entry_account_hosts
       (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
       values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
-        ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+        ${host.generation},'running',${jobId},clock_timestamp())`;
     const hostStore = createDEntryAccountHostStore(db);
     const journal =
       vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
@@ -255,7 +270,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       },
     };
-    const queue = createDEntryTaskQueue(db, fence);
+    const queue = createDEntryTaskQueue(
+      db,
+      productionFence ? hostStore : fence,
+    );
     const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) =>
       acceptance(task),
     );
@@ -344,6 +362,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       sessionNative,
       context,
       initial,
+      jobId,
       login,
       a,
       b,
@@ -1120,6 +1139,246 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
+
+  it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
+    const f = await setup({ productionFence: true });
+    const { db } = isolated;
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const worker = f.worker();
+    const root = SessionId(f.a.nativeSessionId);
+    const events: SessionEvent[] = [];
+    const cursor = () => ({
+      seq: SessionSeq(events.length),
+      time: events.length,
+    });
+    const nextTurn = ['memory', 'skill', 'memory', 'workspace', 'memory'];
+    const tickets = [];
+    for (const tool of nextTurn.slice(0, 4))
+      tickets.push(await f.prompt(f.a, randomUUID(), tool));
+
+    const pageTerminal = randomUUID();
+    const childWrite = randomUUID();
+    const childSessionId = await f.hostStore.withWriter(
+      f.initial,
+      async ({ tx }) => {
+        const child = await pinDEntryEmployeeSession(tx, {
+          ...f.a,
+          parentNativeSessionId: f.a.nativeSessionId,
+          nativeSessionId: randomUUID(),
+        });
+        await recordDEntryA2Write(
+          tx,
+          f.initial,
+          f.jobId,
+          f.a,
+          pageTerminal,
+          'page-terminal',
+        );
+        await recordDEntryA2Write(tx, f.initial, f.jobId, child, childWrite);
+        return child.nativeSessionId;
+      },
+    );
+    let pageHeld = true;
+    const reads: Parameters<typeof readNativeProfileActivity>[0] = {
+      holdsTerminal: (sessions) =>
+        pageHeld && (sessions === undefined || sessions.has(root)),
+      sessions: async () => [
+        {
+          sessionId: root,
+          agentAvailable: true,
+          updatedAt: events.length,
+          running: false,
+          blank: false,
+        },
+      ],
+      jobs: async () => ({ type: 'rows', jobs: [] }),
+      projections: async () => ({
+        kind: 'sequenced',
+        asOfSeq: events.length,
+        values: { inbox: { 'next-turn': [], 'next-step': [] } },
+      }),
+      goal: async () => undefined,
+    };
+    f.send.mockImplementation(async (task) => {
+      const turn = f.send.mock.calls.length;
+      const message = createUserMessage({
+        content: [{ type: 'text', text: nextTurn[turn - 1]! }],
+        source: { kind: 'user', rpcId: task.requestId as SessionRequestId },
+      });
+      const accepted = cursor();
+      events.push({
+        ...accepted,
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: [message] },
+      });
+      events.push({ ...cursor(), type: 'turn/start', data: { turn } });
+      events.push({
+        ...cursor(),
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: message,
+      });
+      const callId = ToolCallId(randomUUID());
+      const name = nextTurn[turn - 1]!;
+      events.push({
+        ...cursor(),
+        type: 'tool/call',
+        data: { turn, step: 1, callId, name, arguments: '{}' },
+      });
+      events.push({
+        ...cursor(),
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: {
+          turn,
+          step: 1,
+          message: createToolResultMessage({
+            callId,
+            isError: false,
+            content: [{ type: 'text', text: 'fixture tool result' }],
+          }),
+        },
+      });
+      return {
+        ...acceptance(task),
+        messageId: message.id,
+        cursor: accepted.seq,
+      };
+    });
+    const readActivity = vi.fn(
+      (root: string, active: AbortSignal, purpose?: 'task-settlement') =>
+        readNativeProfileActivity(reads, active, SessionId(root), purpose),
+    );
+    function observer(host: typeof f.initial) {
+      return createAccountTaskObserver({
+        host,
+        readInbox: async (_root, wanted) =>
+          nativeInboxFacts(
+            { events, inheritedEventCount: SessionLogOffset(0) },
+            wanted,
+          ),
+        readCheckpoint: async () => null,
+        readTeam: async () => ({ busy: false, revision: 0 }),
+        readActivity,
+      });
+    }
+    f.observe.mockImplementation(observer(f.initial));
+
+    function closeTurn(turn: number) {
+      events.push({
+        ...cursor(),
+        type: 'turn/end',
+        data: { turn, reason: { kind: 'completed' } },
+      });
+    }
+    function joinWrite(nativeSessionId: string, operationId: string) {
+      return db.begin((tx) =>
+        finishDEntryA2Write(
+          tx,
+          f.initial,
+          f.jobId,
+          nativeSessionId,
+          operationId,
+        ),
+      );
+    }
+
+    for (const [index, ticket] of tickets.entries()) {
+      expect(await worker.dispatchOne(signal)).toBe(true);
+      expect(f.send.mock.lastCall![0].id).toBe(ticket.id);
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('running');
+      expect(await worker.dispatchOne(signal)).toBe(false);
+
+      closeTurn(index + 1);
+      if (index === 0) {
+        // Even a completed native turn cannot release an unjoined delegated write.
+        await worker.observeRunning(signal);
+        expect(await f.state(ticket.id)).toBe('running');
+        expect(await worker.dispatchOne(signal)).toBe(false);
+        await joinWrite(childSessionId, childWrite);
+      }
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('succeeded');
+    }
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(await readNativeProfileActivity(reads, signal, root)).toEqual({
+      complete: false,
+      work: new Set(['job']),
+    });
+
+    const prior = await f.prompt(f.a, randomUUID(), nextTurn[4]);
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    closeTurn(5);
+    const nextHost = await f.takeover(true);
+    const [candidate] = await f.hostStore.readRecoveryCandidates(nextHost);
+    expect(candidate?.executionId).toBe(prior.id);
+    await f.hostStore.recordRecovery(nextHost, candidate!, {
+      state: 'needs-reconciliation',
+    });
+    f.observe.mockImplementation(observer(nextHost));
+    readActivity.mockClear();
+    const next = f.worker(nextHost);
+    expect(await next.recoverOne(signal)).toBe(true);
+    expect(await f.state(prior.id)).toBe('uncertain');
+    expect(readActivity).toHaveBeenLastCalledWith(
+      root,
+      expect.any(AbortSignal),
+      undefined,
+    );
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('uncertain');
+
+    // Adoption must keep both the page guard and its durable old write.
+    pageHeld = false;
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('uncertain');
+    await joinWrite(root, pageTerminal);
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('succeeded');
+    expect(await f.queue.readHostActivity(nextHost)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+  }, 30_000);
+
+  it('settles a witnessed prompt rejection before acceptance while its page terminal stays open', async () => {
+    const f = await setup({ productionFence: true });
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const pageTerminal = randomUUID();
+    await f.hostStore.withWriter(f.initial, ({ tx }) =>
+      recordDEntryA2Write(
+        tx,
+        f.initial,
+        f.jobId,
+        f.a,
+        pageTerminal,
+        'page-terminal',
+      ),
+    );
+    const rejected = await f.prompt(f.a);
+    const other = await f.prompt(f.b);
+    f.send.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: false,
+    }));
+    const worker = f.worker();
+
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await f.state(rejected.id)).toBe('failed');
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send.mock.lastCall![0].id).toBe(other.id);
+    expect(await f.state(other.id)).toBe('running');
+    const [open] = await isolated.db`select finished_at
+      from allrice_d_entry_a2_write_operations where operation_id=${pageTerminal}`;
+    expect(open?.finished_at).toBeNull();
+  });
 
   it('accepts only login-bound Goal source records and keeps them out of legacy dispatch', async () => {
     const f = await setup();
