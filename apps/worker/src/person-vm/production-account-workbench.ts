@@ -176,14 +176,20 @@ export function createProductionAccountWorkbench(input: {
               active,
             );
           };
-          await check(signal);
           try {
+            await check(signal);
             await activate(binding, check, signal, context);
+            await check(signal);
           } catch (error) {
             signal.throwIfAborted();
+            // Node's timer wait wraps the recovery attempt's deadline.
+            const deadline =
+              error instanceof Error && error.name === 'AbortError'
+                ? error.cause
+                : error;
             if (
-              (error instanceof DOMException &&
-                error.name === 'TimeoutError') ||
+              (deadline instanceof DOMException &&
+                deadline.name === 'TimeoutError') ||
               (error instanceof PersonVmError &&
                 (error.code === 'LEASE_LOST' ||
                   error.code === 'RUNTIME_NOT_READY' ||
@@ -192,7 +198,6 @@ export function createProductionAccountWorkbench(input: {
               throw new PersonVmError('LEASE_CONFLICT', { cause: error });
             throw error;
           }
-          await check(signal);
           return;
         }
       }

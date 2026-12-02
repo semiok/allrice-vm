@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { PersonVmDiskPool, PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { requireDEntryNativeIdentity } from '@allrice/database';
@@ -168,6 +169,7 @@ describe('production account workbench physical startup', () => {
       cause: new DOMException('Native proof deadline', 'TimeoutError'),
       expected: 'LEASE_CONFLICT',
     },
+    { cause: 'supervisor-poll-deadline', expected: 'LEASE_CONFLICT' },
     {
       cause: new PersonVmError('AUTHORIZATION_DENIED'),
       expected: 'AUTHORIZATION_DENIED',
@@ -199,7 +201,15 @@ describe('production account workbench physical startup', () => {
         phase: 'running',
         jobId: 'exact-job',
       });
-      if (cause) fixture.activate.mockRejectedValue(cause);
+      if (cause === 'supervisor-poll-deadline')
+        fixture.activate.mockImplementation(() =>
+          delay(1000, undefined, {
+            signal: AbortSignal.abort(
+              new DOMException('Native proof deadline', 'TimeoutError'),
+            ),
+          }),
+        );
+      else if (cause) fixture.activate.mockRejectedValue(cause);
       else fixture.activate.mockResolvedValue(undefined);
       vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
       const restore = vi.fn(async () => {});
