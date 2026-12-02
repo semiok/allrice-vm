@@ -3465,6 +3465,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (dockEvidence) {
                 for (const width of [1440, 390]) {
                   await page.setViewportSize({ width, height: 900 });
+                  if (width === 390) await expandSidebar.click();
                   for (const theme of ['light', 'dark'] as const) {
                     await page.emulateMedia({ colorScheme: theme });
                     await page.evaluate(
