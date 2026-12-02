@@ -13,8 +13,10 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
+import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
 } from '@allrice/contracts';
@@ -1476,6 +1478,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           >();
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
+          let offerOfficialApi = true;
+          const modelSelection = {
+            connectionId,
+            openAiSolHigh: () => offerOfficialApi,
+          };
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1484,7 +1491,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   adapter: {
                     provider: 'openai-codex',
                     model: 'gpt-6.2-sol',
-                    accountModelSelection: { connectionId },
+                    accountModelSelection: modelSelection,
                   },
                   jobId,
                   revoked: revoked.signal,
@@ -2872,6 +2879,133 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const initialGeneration = await generation.jsonValue();
           expect(browserEventFrames).toHaveLength(1);
           await chooseAccountLightAppearance(page);
+          const channelPicker = page.getByRole('button', {
+            name: /请选择模型|选择模型，当前/,
+          });
+          const codexChoice = page.getByRole('menuitemradio', {
+            name: 'GPT-6.2 Sol · Codex OAuth',
+          });
+          const officialChoice = page.getByRole('menuitemradio', {
+            name: ACCOUNT_OPENAI_SOL_HIGH.label,
+          });
+          async function openChannelPicker() {
+            await channelPicker.click();
+            const stage = page.getByRole('menuitem', { name: /^模型/ });
+            await stage.or(codexChoice).first().waitFor();
+            if (await stage.isVisible()) await stage.click();
+            await codexChoice.waitFor();
+            await officialChoice.waitFor();
+          }
+          await openChannelPicker();
+          await officialChoice.click();
+          await expect
+            .poll(() => readDEntryAccountModelSelection(directory.roots[0]!))
+            .toMatchObject({
+              connectionId: ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+              selected: {
+                provider: 'openai',
+                model: 'gpt-6.2-sol',
+                reasoningEffort: 'high',
+              },
+            });
+          await page
+            .getByRole('button', { name: /选择模型，当前.*OpenAI API/ })
+            .waitFor();
+          const requestModel = (endpoint: string, args: object) =>
+            modelCarrier!.rpc(
+              context,
+              {
+                accountId: state.bootstrap.accountId,
+                endpoint,
+                envelope: JSON.stringify({
+                  type: 'client-request',
+                  rpcId: randomUUID(),
+                  method: endpoint,
+                  payload: { args },
+                }),
+              },
+              active,
+            );
+          const apiDispatch = vi.fn(async () => {});
+          await withDEntryAccountModelPoolDispatch(
+            directory.roots[0]!,
+            ACCOUNT_OPENAI_SOL_HIGH,
+            active,
+            apiDispatch,
+          );
+          expect(apiDispatch).toHaveBeenCalledOnce();
+
+          offerOfficialApi = false;
+          const refreshedCatalog = await requestModel(
+            'session/modelCatalog',
+            {},
+          );
+          const catalog = await refreshedCatalog.json();
+          expect(catalog).toMatchObject({ result: { ok: true } });
+          expect(JSON.stringify(catalog)).not.toContain(
+            ACCOUNT_OPENAI_SOL_HIGH.label,
+          );
+          const withdrawn = await requestModel('session/selectModel', {
+            request: {
+              sessionId: roots[0]!.nativeSessionId,
+              provider: ACCOUNT_OPENAI_SOL_HIGH.provider,
+              model: ACCOUNT_OPENAI_SOL_HIGH.model,
+              reasoningEffort: ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort,
+            },
+          });
+          expect(await withdrawn.json()).toMatchObject({
+            result: { ok: false },
+          });
+          await expect(
+            resolveAccountModelRoute(directory.roots[0]!, modelSelection, {
+              provider: 'openai-codex',
+              model: 'gpt-6.2-sol',
+            }),
+          ).resolves.toMatchObject({
+            connectionId,
+            selected: { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+          });
+          offerOfficialApi = true;
+          await expect(
+            resolveAccountModelRoute(
+              directory.roots[0]!,
+              modelSelection,
+              ACCOUNT_OPENAI_SOL_HIGH,
+              true,
+            ),
+          ).resolves.toMatchObject({
+            connectionId: ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+            selected: { provider: 'openai', reasoningEffort: 'high' },
+          });
+
+          await openChannelPicker();
+          await codexChoice.click();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*Codex OAuth/ })
+            .waitFor();
+          await expect(
+            readDEntryAccountModelSelection(directory.roots[0]!),
+          ).resolves.toMatchObject({
+            connectionId,
+            selected: { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+          });
+          await expect(
+            withDEntryAccountModelPoolDispatch(
+              directory.roots[0]!,
+              ACCOUNT_OPENAI_SOL_HIGH,
+              active,
+              apiDispatch,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(apiDispatch).toHaveBeenCalledOnce();
+          await expect(
+            resolveAccountModelRoute(
+              directory.roots[0]!,
+              modelSelection,
+              ACCOUNT_OPENAI_SOL_HIGH,
+              true,
+            ),
+          ).resolves.toBeNull();
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
@@ -2880,7 +3014,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             const stages = page.getByRole('menuitem', { name: /^模型/ });
             const models = page.getByRole('menuitemradio', {
-              name: 'GPT-6.2 Sol',
+              name: 'GPT-6.2 Sol · Codex OAuth',
             });
             await stages.or(models).first().waitFor();
             if (await stages.isVisible()) await stages.click();
@@ -2931,21 +3065,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 Object.keys(call.args).length === 0,
             ),
           ).toBe(true);
-          const requestModel = (endpoint: string, args: object) =>
-            modelCarrier!.rpc(
-              context,
-              {
-                accountId: state.bootstrap.accountId,
-                endpoint,
-                envelope: JSON.stringify({
-                  type: 'client-request',
-                  rpcId: randomUUID(),
-                  method: endpoint,
-                  payload: { args },
-                }),
-              },
-              active,
-            );
           // Browser traffic shares the same owner. Only count guest calls
           // originating from the direct negative probes below.
           const rejectedNativeCalls: DEntryPageNativeCall[] = [];
@@ -2966,6 +3085,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await rejected.json()).toMatchObject({
             result: { ok: false },
           });
+          for (const [sessionId, reasoningEffort] of [
+            [roots[0]!.nativeSessionId, 'low'],
+            [roots[1]!.nativeSessionId, 'high'],
+          ] as const) {
+            const denial = await requestRejectedRpc('session/selectModel', {
+              request: {
+                sessionId,
+                provider: 'openai',
+                model: 'gpt-6.2-sol',
+                reasoningEffort,
+              },
+            });
+            expect(await denial.json()).toMatchObject({
+              result: { ok: false },
+            });
+          }
           const liveCatalogCalls: DEntryPageNativeCall[] = [];
           const [foreignModel, liveCatalog] = await Promise.all([
             requestRejectedRpc('session/selectModel', {

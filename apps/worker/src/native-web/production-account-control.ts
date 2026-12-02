@@ -10,6 +10,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import {
+  accountModelAdapterForGuest,
   accountModelSelectionEnabled,
   resolveAccountModelRoute,
 } from './account-model-selection.js';
@@ -831,6 +832,7 @@ export function createProductionStageAAccountControl(input: {
         .safeParse(evidence).success;
       if (entry.goalExpected === true && !goalAvailable) throw unavailable();
       entry.goalAvailable = goalAvailable;
+      entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
       throw error;
@@ -846,6 +848,7 @@ export function createProductionStageAAccountControl(input: {
       key: host,
       guest: owner,
       sessions: entry.guest.sessions,
+      openAiSolHigh: entry.adapter?.accountModelSelection?.openAiSolHigh,
       ...(entry.goalAvailable &&
         input.configuration.nativeGoalEnabled && {
           async readGoalAttempt(id, fact, signal) {
@@ -1378,11 +1381,13 @@ export function createProductionStageAAccountControl(input: {
       option &&
       binding.parentNativeSessionId === null &&
       accountModelSelectionEnabled(adapter, binding.nativeSessionId)
-      ? resolveAccountModelRoute(binding, option.connectionId, {
-          provider: adapter.provider,
-          model: adapter.model,
-          reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
-        })
+      ? ((
+          await resolveAccountModelRoute(binding, option, {
+            provider: adapter.provider,
+            model: adapter.model,
+            reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+          })
+        )?.selected ?? null)
       : null;
   }
 

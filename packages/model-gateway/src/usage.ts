@@ -68,10 +68,35 @@ export class WireUsageObserver {
   private afterCR = false;
   private chatFinish = false;
   private done = false;
+  private completeHostedSearchOutput = false;
+  private readonly hostedSearchIds = new Set<string>();
   terminal: ModelAttemptReceipt['terminal'] = null;
   terminalReason: ModelAttemptReceipt['terminalReason'] = null;
   usage: ModelUsage = unknownUsage();
-  constructor(private protocol: GatewayFetchClassification['protocol']) {}
+  constructor(
+    private protocol: GatewayFetchClassification['protocol'],
+    private observeHostedSearch = false,
+  ) {}
+
+  get hostedWebSearchCallsObserved() {
+    return this.hostedSearchIds.size || this.completeHostedSearchOutput
+      ? this.hostedSearchIds.size
+      : undefined;
+  }
+
+  private observeSearch(value: unknown) {
+    const item = record(value);
+    if (
+      item.type === 'web_search_call' &&
+      item.status === 'completed' &&
+      record(item.action).type === 'search' &&
+      typeof item.id === 'string' &&
+      item.id.length > 0 &&
+      item.id.length <= 256 &&
+      this.hostedSearchIds.size < 256
+    )
+      this.hostedSearchIds.add(item.id);
+  }
   push(bytes: Uint8Array): void {
     // Iterate fragments rather than buffering the body; limits apply only to metadata capture.
     let decoded = this.decoder.decode(bytes, { stream: true });
@@ -133,6 +158,15 @@ export class WireUsageObserver {
       if (this.protocol === 'openai-responses') {
         const response = record(value.response);
         this.observeTerminal(String(value.type), response);
+        if (this.observeHostedSearch) {
+          if (value.type === 'response.output_item.done')
+            this.observeSearch(value.item);
+          if (Array.isArray(response.output)) {
+            if (value.type === 'response.completed')
+              this.completeHostedSearchOutput = true;
+            for (const item of response.output) this.observeSearch(item);
+          }
+        }
         if (response.usage !== undefined)
           this.usage = usageFromWire(response.usage, true);
       } else {

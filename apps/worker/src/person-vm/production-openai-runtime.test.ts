@@ -151,9 +151,20 @@ async function fixture(
       throw new Error('Unexpected non-fixture destination');
     return fetch(input, init);
   });
+  const selected = process.env.ALLRICE_DSH_OPENAI_MODEL;
   const host = await createProductionOpenAiRuntime(
     new AbortController().signal,
     'openai-fixture',
+    undefined,
+    selected === 'gpt-6.2-sol'
+      ? {
+          provider: 'openai',
+          model: selected,
+          protocol: 'responses',
+          search: true,
+          accountSolHigh: true,
+        }
+      : undefined,
   );
   cleanups.push(() => host.close());
   const base = modelBinding();
@@ -176,43 +187,51 @@ async function fixture(
   return { f, host, requests, opened, closed, releaseEmpty };
 }
 
-it('uses the native public API adapter, meters the exact host call, and delivers actual citations without a guest key or search tool call', async () => {
-  const { f, requests } = await fixture();
-  const chunks = await f.collect();
-  expect(chunks).toEqual(
-    expect.arrayContaining([
-      {
-        type: 'block-end',
-        index: 0,
-        block: {
-          type: 'text',
-          text: '🙂天气 [来源](https://weather.example/)。',
+it.each([model, 'gpt-6.2-sol'])(
+  'uses the native public API adapter for %s, meters the exact host call, and delivers citations',
+  async (selected) => {
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', selected);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', selected);
+    const { f, requests } = await fixture();
+    const chunks = await f.collect();
+    expect(chunks).toEqual(
+      expect.arrayContaining([
+        {
+          type: 'block-end',
+          index: 0,
+          block: {
+            type: 'text',
+            text: '🙂天气 [来源](https://weather.example/)。',
+          },
         },
+        expect.objectContaining({ type: 'finish', reason: { kind: 'stop' } }),
+      ]),
+    );
+    expect(chunks.some((chunk) => chunk.type === 'tool-call-delta')).toBe(
+      false,
+    );
+    expect(JSON.stringify(chunks)).not.toMatch(
+      /uncited\.example|synthetic-api-fixture/,
+    );
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.authorization).toBe('Bearer ' + key);
+    expect(requests[0]?.body).toMatchObject({
+      model: selected,
+      store: false,
+      tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
+    });
+    expect([...f.store.rows.values()]).toMatchObject([
+      {
+        kind: 'model',
+        protocol: 'openai-responses',
+        httpStatus: 200,
+        outcome: 'closed',
+        hostedWebSearchCallsObserved: 1,
+        usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
       },
-      expect.objectContaining({ type: 'finish', reason: { kind: 'stop' } }),
-    ]),
-  );
-  expect(chunks.some((chunk) => chunk.type === 'tool-call-delta')).toBe(false);
-  expect(JSON.stringify(chunks)).not.toMatch(
-    /uncited\.example|synthetic-api-fixture/,
-  );
-  expect(requests).toHaveLength(1);
-  expect(requests[0]?.authorization).toBe('Bearer ' + key);
-  expect(requests[0]?.body).toMatchObject({
-    model,
-    store: false,
-    tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
-  });
-  expect([...f.store.rows.values()]).toMatchObject([
-    {
-      kind: 'model',
-      protocol: 'openai-responses',
-      httpStatus: 200,
-      outcome: 'closed',
-      usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
-    },
-  ]);
-});
+    ]);
+  },
+);
 
 it.each(['compaction', 'session-title'] as const)(
   'does not add hosted tools or citations to a %s attempt',
@@ -372,6 +391,12 @@ it('refuses another approved model or a missing host credential and revokes a ch
   await expect(
     createProductionOpenAiRuntime(signal, 'fixture'),
   ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-6.2-sol');
+  vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', 'gpt-6.2-sol');
+  await expect(
+    createProductionOpenAiRuntime(signal, 'fixture'),
+  ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', model);
   vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', model);
   vi.stubEnv('ALLRICE_OPENAI_API_KEY', undefined);
   await expect(

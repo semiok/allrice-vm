@@ -1,3 +1,4 @@
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
@@ -8,6 +9,8 @@ import {
   nativeInboxFacts,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
+import { accountModelAdapterForGuest } from './account-model-selection.js';
+import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 
 it.each([
@@ -69,6 +72,31 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
     ),
   ).rejects.toBe(reason);
   expect(stop).toHaveBeenCalledOnce();
+});
+
+it('offers Sol High only to a current Guest that proves the staged model contract', () => {
+  let current = true;
+  const adapter = {
+    accountModelSelection: {
+      connectionId: 'codex-connection',
+      openAiSolHigh: () => current,
+    },
+  } as NativeWebModelAdapter;
+  const { provider, model, reasoningEffort } = ACCOUNT_OPENAI_SOL_HIGH;
+  for (const evidence of [
+    {},
+    { openAiSolHigh: { provider, model, reasoningEffort: 'low' } },
+  ]) {
+    expect(
+      accountModelAdapterForGuest(adapter, evidence)?.accountModelSelection,
+    ).toEqual({ connectionId: 'codex-connection' });
+  }
+  const installed = accountModelAdapterForGuest(adapter, {
+    openAiSolHigh: { provider, model, reasoningEffort },
+  });
+  expect(installed?.accountModelSelection?.openAiSolHigh?.()).toBe(true);
+  current = false;
+  expect(installed?.accountModelSelection?.openAiSolHigh?.()).toBe(false);
 });
 
 const prompt = createUserMessage({

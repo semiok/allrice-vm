@@ -1,6 +1,16 @@
 import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 
+/** Dedicated account-workbench connection. The Worker still grants each account. */
+export const ACCOUNT_OPENAI_SOL_HIGH = {
+  connectionId: '52000000-0000-4000-8000-000000000006',
+  providerKey: 'openai-account-responses',
+  provider: 'openai',
+  model: 'gpt-6.2-sol',
+  reasoningEffort: 'high',
+  label: 'GPT-6.2 Sol · OpenAI API',
+} as const;
+
 // New selections use the current catalog. Read schemas also accept retired IDs
 // because existing Run snapshots must retain the model that actually ran.
 export const PLATFORM_WORK_MODELS = [

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   DEntryGoalMutationSchema,
   accountAntCollabEndpointSchema,
   accountAntCollabStateSchema,
@@ -15,7 +16,6 @@ import type {
 } from '@allrice/d-entry-principal/types';
 import {
   DataAccessError,
-  readDEntryAccountModelPool,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
@@ -63,6 +63,7 @@ import {
   accountModelSelectionEnabled,
   pinnedAccountModelRoute,
   readAccountModelSelection,
+  readAccountModelChoices,
 } from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
@@ -541,8 +542,8 @@ export function createProductionAccountCarrier(
         TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
       const catalog = codec.parse(value);
       const adapter = native.adapter;
-      if (!adapter?.accountModelSelection) return catalog;
-      const modelConnectionId = adapter.accountModelSelection.connectionId;
+      const option = adapter?.accountModelSelection;
+      if (!option) return catalog;
       const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
       const defaultRoute = pin ?? {
         provider: adapter.provider,
@@ -550,11 +551,11 @@ export function createProductionAccountCarrier(
       };
       const canChoose = !pin;
       const choices = canChoose
-        ? (await readDEntryAccountModelPool(target)).filter(
-            ({ connectionId, efforts }) =>
-              efforts.length > 0 && connectionId === modelConnectionId,
-          )
+        ? await readAccountModelChoices(target, option)
         : [];
+      const hasApi = choices.some(
+        ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
+      );
       const groups = catalog.groups.flatMap((group) => {
         const models = group.models.flatMap((model) => {
           const key = { provider: group.id, model: model.id };
@@ -567,6 +568,13 @@ export function createProductionAccountCarrier(
           return [
             {
               ...model,
+              ...(hasApi &&
+                model.id === ACCOUNT_OPENAI_SOL_HIGH.model && {
+                  name:
+                    group.id === ACCOUNT_OPENAI_SOL_HIGH.provider
+                      ? ACCOUNT_OPENAI_SOL_HIGH.label
+                      : 'GPT-6.2 Sol · Codex OAuth',
+                }),
               ...(model.reasoning && {
                 reasoning: {
                   efforts: model.reasoning.efforts.filter(({ id }) =>
@@ -582,7 +590,7 @@ export function createProductionAccountCarrier(
       });
       const allowedDefault =
         choices.find((choice) => sameModelRoute(choice, defaultRoute)) ??
-        choices[0];
+        choices.find(({ provider }) => provider === 'openai-codex');
       return codec.parse({
         ...catalog,
         default: allowedDefault
@@ -1265,6 +1273,7 @@ export function createProductionAccountCarrier(
                   option.connectionId,
                   requested,
                   signal,
+                  option.openAiSolHigh,
                 );
                 publishModelChange(target.nativeSessionId, true);
                 signal.throwIfAborted();
@@ -2007,7 +2016,7 @@ export function createProductionAccountCarrier(
                             continue;
                           const chosen = await readAccountModelSelection(
                             root,
-                            option.connectionId,
+                            option,
                           );
                           if (!chosen) continue;
                           await pin(context, root, active);

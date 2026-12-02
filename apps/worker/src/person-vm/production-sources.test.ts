@@ -108,6 +108,7 @@ function fixture(useOpenAi = false) {
   const codexClose = vi.fn(async () => {});
   const runtime = {
     revoked: codex.signal,
+    credentialCurrent: () => true,
     route,
     readModelMetadata: vi.fn(async () => ({
       modelInfo: {

@@ -303,7 +303,15 @@ export function createMeteredTransport(options: {
         personId: options.binding.vm.personId,
         ...classification,
       };
-      const observer = new WireUsageObserver(classification.protocol);
+      const observer = new WireUsageObserver(
+        classification.protocol,
+        classification.kind === 'model' &&
+          options.binding.provider === 'openai' &&
+          options.binding.native.attemptKind === 'assistant' &&
+          options.provider.hostedWebSearch?.provider ===
+            options.binding.provider &&
+          options.provider.hostedWebSearch.model === options.binding.model,
+      );
       const modelWrite = classification.kind === 'model';
       const goalWrite = modelWrite && options.binding.native.goal !== undefined;
       const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
@@ -344,6 +352,10 @@ export function createMeteredTransport(options: {
                 httpStatus: status,
                 terminal: observer.terminal,
                 terminalReason: observer.terminalReason,
+                ...(observer.hostedWebSearchCallsObserved !== undefined && {
+                  hostedWebSearchCallsObserved:
+                    observer.hostedWebSearchCallsObserved,
+                }),
                 outcome,
                 usage:
                   classification.kind === 'model'

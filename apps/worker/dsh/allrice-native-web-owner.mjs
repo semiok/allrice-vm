@@ -2606,6 +2606,15 @@ export function applyNativeWebOwner(
             models.push(definition);
             groups.set(definition.provider, models);
           }
+          const history = new Map();
+          for (const info of historicalModels ?? []) {
+            const models = history.get(info.provider) ?? [];
+            models.push(info);
+            history.set(info.provider, models);
+            // An adapter with no selectable models can resolve persisted
+            // metadata. Its stream boundary still rejects every request.
+            if (!groups.has(info.provider)) groups.set(info.provider, []);
+          }
           const disposers = [];
           registeredModel = {
             dispose: () => {
@@ -2615,18 +2624,19 @@ export function applyNativeWebOwner(
             id,
           };
           for (const [provider, models] of groups) {
+            const retained = history.get(provider);
+            const metadata = models[0]?.modelInfo ?? retained?.[0];
+            if (!metadata) throw Error('Native managed model metadata missing');
             disposers.push(
               registerManagedGatewayAdapter(scope.llm, {
                 origin,
                 capability,
                 route: {
                   provider,
-                  model: models[0].model,
-                  modelInfo: models[0].modelInfo,
-                  ...(scoped ? { models } : {}),
-                  ...(provider === modelAdapter.provider
-                    ? { historicalModels }
-                    : {}),
+                  model: models[0]?.model ?? metadata.id,
+                  modelInfo: metadata,
+                  ...(scoped || !models.length ? { models } : {}),
+                  ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
                   prepareTeamModelRequest: account?.prepareTeamModelRequest

@@ -44,6 +44,8 @@ export function modelProviderRuntimeSupported(input: {
   key: string;
   authMode: ModelProviderAuthMode;
 }) {
+  // This connection requires the account Host's separate managed grants.
+  if (input.key === 'openai-account-responses') return false;
   if (input.key === 'codex' || input.key === 'openai-codex')
     return input.authMode === 'chatgpt_subscription';
   return input.authMode === 'api_key';
