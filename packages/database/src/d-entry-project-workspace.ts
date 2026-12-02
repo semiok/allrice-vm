@@ -12,12 +12,18 @@ import type { TransactionSql } from 'postgres';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { getDatabase } from './core/client.ts';
+import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   withDEntryDataAction,
   type DEntryDataAction,
 } from './d-entry-data-action.ts';
 import { publishDEntryNativeData } from './d-entry-data-publication.ts';
 import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import {
+  projectExecutionReport,
+  projectSourceArchive,
+  projectSourceDiff,
+} from './project-delivery.ts';
 import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
 import {
@@ -185,7 +191,144 @@ export async function executeDEntryProjectWorkspace(
         };
       });
     }
-    if (args.action === 'deliver') fail('source_unavailable');
+    if (args.action === 'deliver') {
+      // Keep the same quota-before-Run lock order as the data publisher.
+      await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+      return withDEntryDataAction(tx, authority, tool, async () => {
+        const { document } = await readProject(args.project);
+        const baseline = args.baseline
+          ? (await readProject(args.baseline)).document
+          : null;
+        if (baseline && baseline.projectId !== document.projectId)
+          fail('project_mismatch');
+        const changeSummary = `项目版本 ${args.project.snapshot.id}；源码 ${document.sourceDigest}`;
+        const archive = await publishDEntryNativeData(
+          tx,
+          authority,
+          tool,
+          storage,
+          async () => {
+            if (args.parentObjectId) {
+              const [parent] = await tx`
+              select event.resource_id
+              from allrice_audit_events event
+              join allrice_deliverable_versions v on v.id=event.resource_id
+                and v.organization_id=event.organization_id and v.workspace_id=event.workspace_id
+                and v.owner_id=event.actor_id
+              where v.session_id=${authority.claim.session.threadId} and v.object_id=${args.parentObjectId}
+                and event.organization_id=${organizationId} and event.workspace_id=${workspaceId}
+                and event.actor_id=${personId} and event.action='project.a5.delivered'
+                and event.metadata->>'projectId'=${document.projectId}
+              for share of event`;
+              if (!parent) fail('output_parent_unavailable');
+            }
+            return {
+              bytes: projectSourceArchive(document),
+              fileName: 'project-source.zip',
+              format: 'zip',
+              mediaType: 'application/zip',
+              changeSummary,
+              ...(args.parentObjectId
+                ? { parentObjectId: args.parentObjectId }
+                : {}),
+            };
+          },
+          async (version) => {
+            await tx`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,
+              resource_type,resource_id,decision,reason,request_id,metadata)
+              values(${organizationId},${workspaceId},${personId},'project.a5.delivered',
+                'deliverable_version',${version.id},'recorded','exact_native_project_source',${authority.requestId},
+                ${tx.json({
+                  projectId: document.projectId,
+                  sourceVersionId: args.project.snapshot.id,
+                  checksum: version.checksum,
+                  runId,
+                  witnessId: authority.claim.witnessId,
+                })})`;
+          },
+          'source',
+        );
+        const reportArtifact = await publishDEntryNativeData(
+          tx,
+          authority,
+          tool,
+          storage,
+          async () => {
+            const report = await projectExecutionReport(
+              {
+                organizationId,
+                workspaceId,
+                runId,
+                policySnapshot: { subjectId: personId },
+              },
+              args.project,
+              tx,
+            );
+            return {
+              bytes: Buffer.from(
+                JSON.stringify(
+                  {
+                    ...report,
+                    executions: report.executions.filter(
+                      ({ sourceDigest }) =>
+                        sourceDigest === document.sourceDigest,
+                    ),
+                  },
+                  null,
+                  2,
+                ),
+              ),
+              fileName: 'project-test-report.json',
+              format: 'json',
+              mediaType: 'application/json',
+              changeSummary,
+            };
+          },
+          undefined,
+          'report',
+        );
+        const files = [archive, reportArtifact];
+        const diff = baseline && projectSourceDiff(baseline, document);
+        if (diff)
+          files.push(
+            await publishDEntryNativeData(
+              tx,
+              authority,
+              tool,
+              storage,
+              async () => ({
+                bytes: Buffer.from(diff),
+                fileName: 'project-changes.diff',
+                format: 'text',
+                mediaType: 'text/plain',
+                changeSummary,
+              }),
+              undefined,
+              'diff',
+            ),
+          );
+        const report = JSON.parse(
+          (
+            await readArtifactBytes(storage, reportArtifact.object, 8_000_000)
+          ).toString('utf8'),
+        ) as Awaited<ReturnType<typeof projectExecutionReport>>;
+        return {
+          project: args.project,
+          sourceDigest: document.sourceDigest,
+          artifacts: files.map(({ id, object, version }) => ({
+            artifactId: id,
+            versionId: id,
+            objectId: object.id,
+            fileName: version.fileName,
+            checksum: object.checksum,
+            downloadUrl: `/api/v1/files/${object.id}/download?workspaceId=${workspaceId}&name=${encodeURIComponent(version.fileName)}`,
+          })),
+          executed: false,
+          saved: true,
+          report,
+        };
+      });
+    }
     let prepared: ProjectSnapshot | undefined;
     const artifact = await publishDEntryNativeData(
       tx,

@@ -37,6 +37,7 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -665,37 +666,41 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 pids: 64,
               },
             };
-            const nextCall = randomUUID();
-            const nextWitness = randomUUID();
-            const nextObserved = {
-              ...observed,
-              callId: nextCall,
-              callSequence: observed.callSequence + 1,
-              argumentsDigest: runtimePolicyDigest(executeArgs),
+            let nextSequence = observed.callSequence;
+            const witness = async (parameters: unknown) => {
+              const callId = randomUUID();
+              const witnessId = randomUUID();
+              const nextObserved = {
+                ...observed,
+                callId,
+                callSequence: ++nextSequence,
+                argumentsDigest: runtimePolicyDigest(parameters),
+              };
+              await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+                select ${witnessId},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
+                  ${db.json({ ...nextObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
+                from allrice_run_events where run_id=${runId}`;
+              return {
+                ...authority,
+                arguments: parameters,
+                claim: {
+                  ...claim,
+                  callId,
+                  callSequence: nextObserved.callSequence,
+                  argumentsDigest: nextObserved.argumentsDigest,
+                  witnessId,
+                  callKey: runtimePolicyDigest([nativeSessionId, 1, callId]),
+                },
+              };
             };
-            await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-              select ${nextWitness},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
-                ${db.json({ ...nextObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
-              from allrice_run_events where run_id=${runId}`;
-            const executeClaim = {
-              ...claim,
-              callId: nextCall,
-              callSequence: nextObserved.callSequence,
-              argumentsDigest: nextObserved.argumentsDigest,
-              witnessId: nextWitness,
-              callKey: runtimePolicyDigest([nativeSessionId, 1, nextCall]),
-            };
+            const executeAuthority = await witness(executeArgs);
             const operation = await db.begin((transaction) =>
               createDEntryCloudOperation(
                 {
+                  ...executeAuthority,
                   transaction,
-                  runId,
                   workerId,
-                  claim: executeClaim,
-                  requestId: randomUUID(),
-                  arguments: executeArgs,
                   storage,
-                  signal,
                 },
                 db,
               ),
@@ -778,6 +783,63 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               output: 'verified project',
               cleanupConfirmed: true,
             });
+            const deliverArgs = { action: 'deliver', project: stored.project };
+            const deliver = await witness(deliverArgs);
+            const delivery = await executeDEntryProjectWorkspace(
+              deliver,
+              storage,
+              db,
+            );
+            if (!('artifacts' in delivery))
+              throw Error('Missing project delivery');
+            expect(delivery.report.executions).toMatchObject([
+              {
+                operationId: operation.snapshot.binding.attempt.operationId,
+                status: 'succeeded',
+                result: { exitCode: 0, stopped: true, trusted: false },
+              },
+            ]);
+            const [archive, report] = delivery.artifacts;
+            expect(delivery.artifacts.map(({ fileName }) => fileName)).toEqual([
+              'project-source.zip',
+              'project-test-report.json',
+            ]);
+            const [object] =
+              await db`select key from allrice_storage_objects where id=${archive!.objectId}`;
+            const sourceZip = unzipSync(
+              await readFile(join(isolated.storageRoot, object!.key)),
+            );
+            expect(Buffer.from(sourceZip['src/main.mjs']!).toString()).toBe(
+              'export const ready = true;\n',
+            );
+            expect(
+              await executeDEntryProjectWorkspace(deliver, storage, db),
+            ).toEqual(delivery);
+            const badParent = await witness({
+              ...deliverArgs,
+              parentObjectId: report!.objectId,
+            });
+            await expect(
+              executeDEntryProjectWorkspace(badParent, storage, db),
+            ).rejects.toThrow('output_parent_unavailable');
+            const revise = await witness({
+              ...deliverArgs,
+              parentObjectId: archive!.objectId,
+            });
+            const revision = await executeDEntryProjectWorkspace(
+              revise,
+              storage,
+              db,
+            );
+            if (!('artifacts' in revision))
+              throw Error('Missing project revision');
+            const versions =
+              await db`select version,series_id from allrice_deliverable_versions
+              where id in (${archive!.versionId},${revision.artifacts[0]!.versionId}) order by version`;
+            expect(versions).toEqual([
+              { version: 1, series_id: versions[0]!.series_id },
+              { version: 2, series_id: versions[0]!.series_id },
+            ]);
           } else {
             const dispatch = await db.begin((transaction) =>
               prepareDEntryVocationalBackend(
