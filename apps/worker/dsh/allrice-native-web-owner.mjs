@@ -482,7 +482,7 @@ async function observePromptOrigins(
       observed.cursor < cursor
     )
       return null;
-    const origin = readPromptOrigins(
+    let origin = readPromptOrigins(
       observed.events,
       cursor,
       turn,
@@ -495,6 +495,22 @@ async function observePromptOrigins(
       (event, sourceTurn) =>
         delegations.isTeamRelay(live, event.data, sourceTurn),
     );
+    if (
+      purpose === 'compaction' &&
+      origin &&
+      !origin.prompts.length &&
+      isNativeOrdinaryRoot(header)
+    ) {
+      const waiting = delegations.pendingTeamPrompts(live, turn);
+      if (waiting?.length)
+        origin = {
+          ...origin,
+          prompts: waiting,
+          inherited: waiting,
+          delegated: true,
+          teamRelay: true,
+        };
+    }
     return origin &&
       (origin.scheduled || origin.goal
         ? isNativeOrdinaryRoot(header) &&
@@ -1476,6 +1492,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const record = state?.turn === turn && state.claimed.get(message.id);
     const { source } = message;
     return record &&
+      !record.teamLifetime?.aborted &&
       record.source.kind === source.kind &&
       record.source.form === source.form &&
       record.source.senderSessionId === source.senderSessionId &&
@@ -1491,6 +1508,33 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
 
   function isTeamRelay(session, message, turn) {
     return claimedRecord(session, message, turn)?.teamRelay === true;
+  }
+
+  function pendingTeamPrompts(session, turn) {
+    const state = turns.get(original(session));
+    if (
+      state?.turn !== turn ||
+      state.firstInput !== 'delegated' ||
+      state.unprovenClaim ||
+      state.inputs.length ||
+      state.directClaims.size
+    )
+      return null;
+    const claims = [...state.claimed.values()];
+    if (
+      !claims.length ||
+      !claims.every(
+        (record) =>
+          record.teamRelay &&
+          record.teamLifetime &&
+          !record.teamLifetime.aborted,
+      )
+    )
+      return null;
+    return collect(
+      session,
+      claims.map(({ origin }) => origin),
+    )?.prompts;
   }
 
   function rootWake(sessionId) {
@@ -1534,6 +1578,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         child,
         inputs: [],
         team: teamMember,
+        ...(teamMember && {
+          teamLifetime: scope
+            .get?.('allriceAccountGuestReady')
+            ?.teamMountSignal?.(child),
+        }),
       });
     },
     global,
@@ -1558,6 +1607,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (notice && liveAgent(parent.id) === parent) {
         notice.origin = collect(parent.session, activation.inputs);
         notice.teamRelay = activation.team;
+        notice.teamLifetime = activation.teamLifetime;
       }
       activations.delete(id);
       if (activation.team) {
@@ -1565,19 +1615,18 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         // rc.2 also removes the Agent on failed teardown. Its infrastructure
         // failure edge always carries an empty output, so keep that error
         // shape outstanding unless the exact native drain confirmed release.
-        if (
-          !activation.disposed ||
-          liveAgent(id) === child ||
-          (stopReason === 'error' && !lastAssistantMessage?.length)
-        )
+        activation.confirmedTeamEnd =
+          activation.disposed &&
+          liveAgent(id) !== child &&
+          !(stopReason === 'error' && !lastAssistantMessage?.length);
+        if (!activation.confirmedTeamEnd)
           unconfirmedAntRuns.set(runId, parent.id);
       }
     },
     global,
   );
   function sameNativeTeam(sender, receiver, from, to) {
-    if (from?.child !== sender) return false;
-    const lead = from.parent;
+    const lead = from?.child === sender ? from.parent : sender;
     if (
       (lead !== receiver && (to?.child !== receiver || to.parent !== lead)) ||
       root(sender.session) !== original(lead.session) ||
@@ -1588,7 +1637,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const first = teams?.tryMembership(sender);
     const second = teams?.tryMembership(receiver);
     return (
-      first?.role === 'teammate' &&
+      first?.role === (sender === lead ? 'lead' : 'teammate') &&
       second?.role === (receiver === lead ? 'lead' : 'teammate') &&
       original(first.root) === lead &&
       original(second.root) === lead
@@ -1606,18 +1655,21 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const record = { source, origin: null, teamRelay: false };
       if (recipient?.child === agent && !recipient.receivedInput) {
         recipient.receivedInput = true;
-        if (source?.kind === 'user' && source.rpcId === undefined)
+        if (source?.kind === 'user' && source.rpcId === undefined) {
+          record.teamLifetime = recipient.teamLifetime;
           recipient.initial = record;
+        }
       }
       if (source?.kind === 'agent-message' && source.form === 'relay') {
         const sender = liveAgent(source.senderSessionId);
         const senderActivation = activations.get(source.senderSessionId);
         if (sender) {
+          const account = scope.get?.('allriceAccountGuestReady');
           record.teamRelay =
             sameNativeTeam(sender, agent, senderActivation, recipient) &&
-            scope
-              .get?.('allriceAccountGuestReady')
-              ?.isAntRelay?.(sender.id, agent.id) === true;
+            account?.isAntRelay?.(sender.id, agent.id) === true;
+          if (record.teamRelay)
+            record.teamLifetime = account.teamMountSignal?.(sender);
           if (
             record.teamRelay ||
             (recipient?.child === agent && recipient.parent === sender) ||
@@ -1816,7 +1868,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           unconfirmedAntRuns.delete(activation.runId);
       }
     } catch (error) {
-      for (const { runId } of exact) unconfirmedAntRuns.set(runId, lead);
+      for (const activation of exact) {
+        // A multi-child drain can fail while a different child is confirmed.
+        if (!activation.confirmedTeamEnd)
+          unconfirmedAntRuns.set(activation.runId, lead);
+      }
       throw error;
     } finally {
       antDrainingOwners.delete(lead);
@@ -1846,6 +1902,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     root,
     claimed,
     isTeamRelay,
+    pendingTeamPrompts,
+    turn: (session) => turns.get(original(session))?.turn ?? null,
+    isTeamChild: (id) => activations.get(id)?.team === true,
     rootWake,
     searchOrigin,
     antOrigin,
@@ -2438,6 +2497,11 @@ export function applyNativeWebOwner(
                       origin.rootSessionId === found.session.id && {
                         teamRootRelay: true,
                       }),
+                    ...(origin.rootSessionId !== found.session.id &&
+                      (origin.teamRelay ||
+                        delegations.isTeamChild(found.session.id)) && {
+                        teamChild: true,
+                      }),
                     observation: origin.request && {
                       request: origin.request.request,
                       ...promptFacts.attest(
@@ -2566,6 +2630,30 @@ export function applyNativeWebOwner(
                     : {}),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareTeamModelRequest: account?.prepareTeamModelRequest
+                    ? (request) =>
+                        account.prepareTeamModelRequest(
+                          request,
+                          async (sessionId, proofSignal) => {
+                            if (delegations.isTeamChild(sessionId)) return true;
+                            const session = scope.sessions.get(sessionId);
+                            const turn = session
+                              ? delegations.turn(session)
+                              : null;
+                            if (!session || turn === null) return false;
+                            const origin = await observePromptOrigins(
+                              scope,
+                              session,
+                              session.seq - 1,
+                              turn,
+                              'compaction',
+                              delegations,
+                              proofSignal,
+                            );
+                            return origin?.teamRelay === true;
+                          },
+                        )
+                    : undefined,
                 },
               }),
             );

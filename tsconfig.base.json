@@ -23,7 +23,13 @@
       "@allrice/contracts/native-runtime": [
         "packages/contracts/src/native-runtime.ts"
       ],
+      "@allrice/contracts/team-task-plugin": [
+        "packages/contracts/src/team-task-plugin.ts"
+      ],
       "@allrice/database": ["packages/database/src/index.ts"],
+      "@allrice/database/team-task-plugin": [
+        "packages/database/src/team-task-plugin.ts"
+      ],
       "@allrice/storage": ["packages/storage/src/index.ts"],
       "@allrice/office-runtime": ["packages/office-runtime/src/index.ts"],
       "@allrice/office-runtime/preview": [

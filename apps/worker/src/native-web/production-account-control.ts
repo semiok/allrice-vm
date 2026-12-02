@@ -1,4 +1,8 @@
 import {
+  readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
+} from '@allrice/database/team-task-plugin';
+import {
   createHash,
   createHmac,
   randomBytes,
@@ -207,10 +211,16 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ id: nativeId }),
   }),
   z.strictObject({
+    command: z.literal('read-ant-collab-grant'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('admit-ant-collab'),
     generation: z.uuid(),
     args: reverseWriteArgs.extend({
       lead: nativeId,
+      grantEpoch: z.uuid(),
       requestId: nativeId,
       messageId: nativeId,
       cursor: z.int().nonnegative(),
@@ -1878,6 +1888,21 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'read-ant-collab-grant') {
+            if (!origin || origin.binding.parentNativeSessionId !== null)
+              throw denied();
+            const epoch = await getDatabase().begin(async (tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.binding);
+              return readTeamTaskPluginGrant(tx, origin.binding);
+            });
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify({ epoch }));
+            return;
+          }
           if (
             body.command === 'authorize-goal' ||
             body.command === 'authorize-goal-round' ||
@@ -1952,6 +1977,11 @@ export function createProductionStageAAccountControl(input: {
                 },
                 active,
                 async (_scope, _tx, checked) => {
+                  if (
+                    (await readTeamTaskPluginGrant(tx, root.binding, true)) !==
+                    wanted.grantEpoch
+                  )
+                    throw denied();
                   checked.throwIfAborted();
                   await recordDEntryA2Write(
                     tx,
@@ -2613,19 +2643,45 @@ export function createProductionStageAAccountControl(input: {
                 if (origin.session.parentNativeSessionId !== null)
                   throw denied();
                 await assertDEntryA2WriteOpen(tx, origin.session);
+                const grant = await readTeamTaskPluginGrant(
+                  tx,
+                  origin.session,
+                  true,
+                );
+                if (!grant) throw denied();
+                return grant;
               },
             );
-          await verify();
-          const reply = await call(
-            entry,
-            state ? 'set-ant-collab' : 'read-ant-collab',
-            { id: rootSessionId, ...(state && { state }) },
-            signal,
-            owner,
-          );
-          await verify();
+          const epoch = await verify();
+          if (state && state.grantEpoch !== epoch) throw denied();
+          const invoke = () =>
+            call(
+              entry,
+              state ? 'set-ant-collab' : 'read-ant-collab',
+              {
+                id: rootSessionId,
+                grantEpoch: epoch,
+                ...(state && {
+                  state: { enabled: state.enabled, revision: state.revision },
+                }),
+              },
+              signal,
+              owner,
+            );
+          const reply = state
+            ? await withTeamTaskSessionMutation(
+                entry.host,
+                rootSessionId,
+                signal,
+                invoke,
+              )
+            : await invoke();
+          if ((await verify()) !== epoch) throw denied();
           await assertCurrent(context, signal);
-          return accountAntCollabStateSchema.parse(reply);
+          return accountAntCollabStateSchema.parse({
+            ...(reply as object),
+            grantEpoch: epoch,
+          });
         },
         async listWorkspaceDirectory(
           context: RequestContext,

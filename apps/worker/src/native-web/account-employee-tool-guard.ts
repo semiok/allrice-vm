@@ -1,6 +1,9 @@
-import type { createAccountAntCollab } from './account-ant-collab.js';
+import {
+  isAccountAntCollabTool,
+  type createAccountAntCollab,
+} from './account-ant-collab.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -18,13 +21,28 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
+import type {
+  ContentBlock,
+  ContextFormed,
+  GenerateOptions,
+  ToolSchema,
+} from '@deepseek-ai/dsh-llm';
+import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
+
+// The rc.2 loop publishes this source in the journal. Its entrypoint does
+// not include the declaration for the runtime-context contribution.
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'runtime-context': { kind: 'runtime-context' } & ContextFormed;
+  }
+}
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v2';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v5';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -402,6 +420,125 @@ export async function superviseToolAuthority(
 /** Only the sealed account plugin can admit definitions. Check object identity
  * at both native guard and dispatch, and abort a call if a layer shadows its
  * definition while an around-dispatch policy is yielding. */
+function matchesSchema(schema: ToolSchema, definition: ToolDefinition) {
+  return (
+    schema.description === definition.description &&
+    (schema.deferLoading === true) === (definition.deferLoading === true) &&
+    isDeepStrictEqual(schema.parameters, definition.parameters)
+  );
+}
+
+// rc.2 system messages retain whole rendered prompts without section names.
+// Match the complete stock Team policy (with and without interrupt) only in
+// model system input. The journal and user-authored messages are untouched.
+const teamPolicyDigests = new Set([
+  '037bf24c517d841f5f0b8d33498a88b20486e112c635f1fbb58ec02daa62c756',
+  '5bd4afc3ff159a0c3ea7b39e800215b5f3f1be3d5151e19f9729aad363b78580',
+]);
+
+function withoutTeamPolicy(text: string) {
+  const start = 'Agent Teams is available in this session';
+  if (!text.includes(start)) return text;
+  const sections = text.split('\n\n');
+  for (let i = sections.length - 4; i >= 0; i--) {
+    if (sections[i] !== start) continue;
+    const candidate = sections.slice(i, i + 4).join('\n\n');
+    if (
+      teamPolicyDigests.has(
+        createHash('sha256').update(candidate).digest('hex'),
+      )
+    )
+      sections.splice(i, 4);
+  }
+  return sections.join('\n\n');
+}
+
+function projectTeamModelRequest(
+  request: GenerateOptions,
+  active: readonly ToolSchema[],
+  join: typeof joinContextSections,
+) {
+  const keep = ({ name }: ToolSchema) => !isAccountAntCollabTool(name);
+  const latestContext = active.length
+    ? request.messages.findLast(
+        (message) =>
+          message.role === 'user' &&
+          message.source?.kind === 'runtime-context' &&
+          message.source.form === 'snapshot' &&
+          message.source.sections.some(({ name }) => name === 'team:identity'),
+      )
+    : undefined;
+  const removedUpdates = new Set<string>();
+  const messages = request.messages.flatMap(
+    (message): GenerateOptions['messages'] => {
+      if (
+        message.role === 'user' &&
+        message.id !== undefined &&
+        message.source?.kind === 'runtime-context' &&
+        message.source.form === 'snapshot'
+      ) {
+        const source = message.source;
+        if (
+          message === latestContext ||
+          !source.sections.some(({ name }) => name === 'team:identity')
+        )
+          return [message];
+        const sections = source.sections.filter(
+          ({ name }) => name !== 'team:identity',
+        );
+        return sections.length
+          ? [
+              {
+                ...message,
+                source: { ...source, sections },
+                content: [{ type: 'text', text: join(sections) }],
+              },
+            ]
+          : [];
+      }
+      if (message.role === 'system' && !active.length) {
+        const content = message.content.flatMap<ContentBlock>((block) => {
+          if (block.type !== 'text') return [block];
+          const text = withoutTeamPolicy(block.text);
+          return text ? [{ ...block, text }] : [];
+        });
+        return content.length ? [{ ...message, content }] : [];
+      }
+      if (
+        message.role !== 'developer' ||
+        message.source.kind !== 'tool-registry'
+      )
+        return [message];
+      const content = message.content.filter(
+        (block) =>
+          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+          !isAccountAntCollabTool(block.toolName),
+      );
+      if (!content.length) removedUpdates.add(message.id);
+      return content.length ? [{ ...message, content }] : [];
+    },
+  );
+  const history = request.toolHistory;
+  return {
+    ...request,
+    messages,
+    ...(request.system &&
+      !active.length && { system: withoutTeamPolicy(request.system) }),
+    ...(request.tools && { tools: [...request.tools.filter(keep), ...active] }),
+    ...(history && {
+      toolHistory: {
+        tools: [...history.tools.filter(keep), ...active],
+        updates: history.updates
+          .filter(({ messageId }) => !removedUpdates.has(messageId))
+          .map((update) => ({
+            ...update,
+            additions: update.additions.filter(keep),
+          })),
+      },
+    }),
+  };
+}
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
@@ -410,13 +547,25 @@ export function installAccountEmployeeToolGuard(
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'definitions' | 'executeTool'
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'mountGrant'
+      | 'restoreAfterReadFailure'
+      | 'executeTool'
     >;
+    joinContextSections?: typeof joinContextSections;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
   },
 ) {
+  // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
+  // A generated Goal round has no human Team prompt receipt.
+  function goalRound(agent: Agent) {
+    return options?.goalDefinition?.(agent, 'get_goal') !== undefined;
+  }
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
     if (name === 'web_search' && options.delegationDepthOf(agent) > 0)
@@ -428,25 +577,77 @@ export function installAccountEmployeeToolGuard(
       options.goalDefinition?.(agent, name) === definition
     )
       return { agent, definition, ant: false };
-    if (options.antCollab?.definition(agent, name) !== definition) return null;
+    if (
+      goalRound(agent) ||
+      options.antCollab?.definition(agent, name) !== definition
+    )
+      return null;
     return { agent, definition, ant: true };
   }
   ctx.tools.guard(({ agent, name }) =>
     approved(agent, name) ? undefined : unavailable,
   );
   if (!options) return;
+  const assemblies = new WeakMap<
+    AbortSignal,
+    {
+      agent: Agent;
+      epoch: string;
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
+  const dispatches = new WeakMap<
+    AbortSignal,
+    {
+      epoch: string;
+      agent: Agent;
+      tools: ToolSchema[];
+      revoked: AbortSignal;
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
   // DSH publishes registered schemas before it runs execution guards. Keep
   // model-facing tools aligned with the definitions this account can execute.
   ctx.on(
     'system-prompt/assemble',
-    async (_assembly, { agent, scope }, next) => {
+    async (_assembly, context, next) => {
+      const { agent, scope, signal } = context;
+      const before = agent && options.antCollab?.definitions(agent);
+      // A failed cold restore may recover while the native prompt already
+      // holds a tool snapshot. Reassemble once after the mount is published.
+      if (
+        agent &&
+        !goalRound(agent) &&
+        (await options.antCollab?.restoreAfterReadFailure(
+          agent,
+          signal ?? options.lifetime,
+        ))
+      )
+        return ctx.systemPrompt.assemble(context);
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
       const admitted = options.admitted();
-      const team = options.antCollab?.definitions(agent);
+      const live = goalRound(agent)
+        ? undefined
+        : await options.antCollab?.liveGrant(agent, signal ?? options.lifetime);
+      const grant = before === live?.definitions ? live : undefined;
+      const team = grant?.definitions;
+      if (signal) {
+        if (grant) assemblies.set(signal, { agent, ...grant });
+        else assemblies.delete(signal);
+      }
       return {
         ...prompt,
+        ...(options.antCollab &&
+          !team?.size && {
+            sections: prompt.sections.filter(
+              ({ name }) => name !== 'team:policy',
+            ),
+            contexts: prompt.contexts.filter(
+              ({ name }) => name !== 'team:identity',
+            ),
+          }),
         tools: prompt.tools.filter((schema) => {
           if (
             delegated &&
@@ -471,21 +672,86 @@ export function installAccountEmployeeToolGuard(
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
-          return (
-            schema.description === definition.description &&
-            (schema.deferLoading === true) ===
-              (definition.deferLoading === true) &&
-            isDeepStrictEqual(schema.parameters, definition.parameters)
-          );
+          return matchesSchema(schema, definition);
         }),
       };
     },
     { global: true, prepend: true },
   );
+  if (options.antCollab) {
+    const team = options.antCollab;
+    // A request can be delayed or retried after assembly. DSH's logged
+    // request is frozen. Refuse a stale team request before model dispatch.
+    ctx.on(
+      'llm/stream',
+      async function* (request, next) {
+        const candidates = request.tools?.filter((schema) => {
+          if (!isAccountAntCollabTool(schema.name)) return false;
+          const ordinary = options.admitted().get(schema.name);
+          return !ordinary || !matchesSchema(schema, ordinary);
+        });
+        // Native maintenance deliberately replays the last request header.
+        // The managed adapter removes Team from that immutable input.
+        if (
+          !candidates?.length ||
+          (request.purpose && options.joinContextSections)
+        ) {
+          yield* next();
+          return;
+        }
+        if (!request.signal || request.purpose) throw Error(unavailable);
+        const proof = assemblies.get(request.signal);
+        if (
+          !proof ||
+          proof.agent.id !== request.sessionId ||
+          dispatches.has(request.signal)
+        )
+          throw Error(unavailable);
+        const grant = await team.liveGrant(proof.agent, request.signal);
+        if (
+          grant?.epoch !== proof.epoch ||
+          grant.definitions !== proof.definitions
+        )
+          throw Error(unavailable);
+        for (const schema of candidates) {
+          const definition = grant.definitions.get(schema.name);
+          if (
+            !definition ||
+            ctx.tools.get(schema.name, proof.agent) !== definition ||
+            !matchesSchema(schema, definition)
+          )
+            throw Error(unavailable);
+        }
+        dispatches.set(request.signal, {
+          epoch: proof.epoch,
+          agent: proof.agent,
+          tools: candidates,
+          revoked: grant.signal,
+          definitions: proof.definitions,
+        });
+        try {
+          yield* next();
+        } finally {
+          dispatches.delete(request.signal);
+        }
+      },
+      { prepend: true },
+    );
+  }
   ctx.on('tools/execute', async (exec, next) => {
     const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
     const previous = exec.signal;
+    if (access.ant) {
+      // The rc.2 loop hands this step's signal to its queued tool calls.
+      // A later explicit opt-in must not authorize a prior model's tools.
+      const assembled = assemblies.get(previous);
+      if (
+        assembled?.agent !== access.agent ||
+        assembled.definitions.get(exec.name) !== access.definition
+      )
+        throw Error(unavailable);
+    }
     const retiring = new AbortController();
     const signal = AbortSignal.any([
       previous,
@@ -518,6 +784,14 @@ export function installAccountEmployeeToolGuard(
         fresh.revoked.throwIfAborted();
         if (!isDeepStrictEqual(fresh.binding, binding))
           throw Error(unavailable);
+        if (access.ant) {
+          const live = await options.antCollab!.liveDefinitions(
+            access.agent,
+            readSignal,
+          );
+          if (live?.get(exec.name) !== access.definition)
+            throw Error(unavailable);
+        }
       };
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
@@ -565,6 +839,60 @@ export function installAccountEmployeeToolGuard(
       unwatch();
     }
   });
+
+  return async function prepareTeamModelRequest(
+    request: GenerateOptions,
+    isTeamCompaction?: (
+      sessionId: string,
+      signal: AbortSignal,
+    ) => Promise<boolean>,
+  ) {
+    if (!options.joinContextSections || !options.antCollab) return;
+    const active =
+      !request.purpose && request.signal && dispatches.get(request.signal);
+    const agent =
+      request.purpose === 'compaction' && request.sessionId
+        ? ctx.agents.get(request.sessionId)
+        : undefined;
+    const grant = agent && options.antCollab.mountGrant(agent);
+    const proof =
+      active ||
+      (agent &&
+        grant &&
+        (await isTeamCompaction?.(
+          agent.id,
+          request.signal ?? options.lifetime,
+        )) && {
+          agent,
+          epoch: grant.epoch,
+          definitions: grant.definitions,
+          revoked: grant.signal,
+        });
+    if (proof && proof.agent.id !== request.sessionId) throw Error(unavailable);
+    const projected = projectTeamModelRequest(
+      request,
+      active ? active.tools : [],
+      options.joinContextSections,
+    );
+    return {
+      request: projected,
+      ...(proof && {
+        grantEpoch: proof.epoch,
+        revoked: proof.revoked,
+        async assertCurrent(signal: AbortSignal) {
+          const current = await options.antCollab!.liveGrant(
+            proof.agent,
+            signal,
+          );
+          if (
+            current?.epoch !== proof.epoch ||
+            current.definitions !== proof.definitions
+          )
+            throw Error(unavailable);
+        },
+      }),
+    };
+  };
 }
 
 export async function installAccountEmployeeTools(
@@ -572,6 +900,7 @@ export async function installAccountEmployeeTools(
   input: {
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
+    joinContextSections?: typeof joinContextSections;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
@@ -580,14 +909,21 @@ export async function installAccountEmployeeTools(
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'definitions' | 'executeTool'
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'mountGrant'
+      | 'restoreAfterReadFailure'
+      | 'executeTool'
     >;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const admitted = new Map<string, ToolDefinition>();
-  installAccountEmployeeToolGuard(ctx, {
+  const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
@@ -661,12 +997,14 @@ export async function installAccountEmployeeTools(
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
   }
-  return Object.assign(admitMemoryTools, {
+  return {
+    admitMemoryTools,
+    prepareTeamModelRequest,
     hasManagedWebSearch() {
       const definition = admitted.get('web_search');
       return (
         definition !== undefined && ctx.tools.get('web_search') === definition
       );
     },
-  });
+  };
 }

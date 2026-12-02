@@ -473,6 +473,7 @@ const wireSelection = z
     model: z.string().min(1).max(128),
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    teamGrantEpoch: z.uuid().optional(),
   })
   .strict();
 
@@ -520,6 +521,9 @@ type Installed = Awaited<
   accountWebSearchEnabled: boolean;
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
+  teamModelDispatchGuard: NonNullable<
+    ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
+  >;
   lockAccountExecution: NonNullable<
     ProductionNativeModelExecution['authority']['lockAccountExecution']
   >;
@@ -628,6 +632,10 @@ export function createProductionNativeModelExecution(
       lockAccountExecution(call, signal, transaction) {
         if (!installed) return reject();
         return installed.lockAccountExecution(call, signal, transaction);
+      },
+      teamModelDispatchGuard(call, signal) {
+        if (!installed) return reject();
+        return installed.teamModelDispatchGuard(call, signal);
       },
       async assertCall(call, signal) {
         if (!installed) return reject();
@@ -2089,6 +2097,7 @@ export function createProductionNativeModelExecution(
         call: ModelCallBinding,
         signal: AbortSignal,
         checkpoint?: 'before-wire',
+        transaction?: BusinessTransaction,
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -2123,7 +2132,11 @@ export function createProductionNativeModelExecution(
                   revoked: owned.account.guest.revoked,
                   endpoint: undefined,
                 },
-                attempt: await owned.account.readAttempt(call.context, active),
+                attempt: await owned.account.readAttempt(
+                  call.context,
+                  active,
+                  owned.account.lockTeamModelDispatch ? transaction : undefined,
+                ),
               }
             : owned.scope.scheduled
               ? await readScheduledAttempt(
@@ -2242,11 +2255,18 @@ export function createProductionNativeModelExecution(
         transaction,
       ) =>
         run(signal, async (active) => {
+          const tx =
+            transaction &&
+            'savepoint' in transaction &&
+            typeof transaction.savepoint === 'function'
+              ? (transaction as unknown as BusinessTransaction)
+              : undefined;
           const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
             reading,
             'before-wire',
+            tx,
           );
           if (!owned.scheduled || !owned.delivery) return reject();
           const locked = AbortSignal.any([
@@ -2288,14 +2308,19 @@ export function createProductionNativeModelExecution(
               current,
             );
             await observe(current);
+            const lockTeam = owned.account?.lockTeamModelDispatch;
+            if (lockTeam) {
+              if (!tx) return reject();
+              await lockTeam(current, tx);
+            }
             await dispatch(current);
           };
           if (owned.business) {
-            if (transaction && !('savepoint' in transaction)) return reject();
+            if (transaction && !tx) return reject();
             await owned.business.withDispatch(
               locked,
               (tx, current) => verifyAndDispatch(current, tx),
-              transaction as BusinessTransaction | undefined,
+              tx,
             );
             return;
           }
@@ -2495,6 +2520,11 @@ export function createProductionNativeModelExecution(
         async resolve(request, binding, signal) {
           return run(signal, async (active) => {
             const wanted = await readSelection(request, active);
+            if (
+              wanted.teamGrantEpoch &&
+              (!authorizeAccount || kind === 'session-title')
+            )
+              return reject();
             if (
               !(authorizeAccount && input.scoped?.accountModelSelection) &&
               !input.scoped?.applies(binding) &&
@@ -3304,6 +3334,24 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        teamModelDispatchGuard(call, signal) {
+          const entry = calls.get(call.native.callId);
+          const lock = entry?.account?.lockTeamModelDispatch;
+          if (!lock) return;
+          return async (tx) => {
+            if (
+              calls.get(call.native.callId) !== entry ||
+              !entry.delivery ||
+              !entry.persisted ||
+              JSON.stringify(call) !== JSON.stringify(entry.call)
+            )
+              return reject();
+            await lock(
+              AbortSignal.any([signal, entry.delivery]),
+              tx as BusinessTransaction,
+            );
+          };
+        },
         async lockAccountExecution(call, signal, transaction) {
           const entry = calls.get(call.native.callId);
           if (
