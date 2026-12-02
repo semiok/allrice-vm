@@ -3,7 +3,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { readPlatformModelSettings } from '@allrice/database';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
-import Llm from '@deepseek-ai/dsh-llm';
+import Llm, {
+  createAssistantMessage,
+  createToolResultMessage,
+} from '@deepseek-ai/dsh-llm';
 import {
   AttachmentId,
   ImageVariantId,
@@ -12,6 +15,7 @@ import {
 import {
   closeServer,
   deferred,
+  FixtureAdmission,
   gatewayFixture,
   listen,
   modelBinding,
@@ -22,7 +26,10 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
-import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
@@ -38,7 +45,8 @@ const state = vi.hoisted(() => ({
     >(),
   home: '',
 }));
-vi.mock('@allrice/database', () => ({
+vi.mock(import('@allrice/database'), async (importOriginal) => ({
+  ...(await importOriginal()),
   getDatabase: () => ({}),
   createDedicatedDatabase: () => ({
     end: state.endSlotRead,
@@ -302,6 +310,181 @@ it('does not enable the route without a grant from the managed store', async () 
     await host.close();
   }
 });
+
+it.each(['ECONNRESET', '57014'])(
+  'delivers successive tool turns when the settled model call loses a subscription read (%s)',
+  async (code) => {
+    const access = [
+      'fixture',
+      Buffer.from(
+        JSON.stringify({
+          'https://api.openai.com/auth': {
+            chatgpt_account_id: 'fixture-account',
+          },
+        }),
+      ).toString('base64url'),
+      'fixture-signature',
+    ].join('.');
+    await saveSyntheticGrant(4102444800000, access);
+    const toolOutputs: number[] = [];
+    const upstream = await responsesFixture({
+      codex: true,
+      tools: (callNumber) => callNumber < 3,
+      onRequestBody(body, encoding) {
+        const { input } = JSON.parse(
+          (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
+        ) as { input: { type: string }[] };
+        toolOutputs.push(
+          input.filter(({ type }) => type === 'function_call_output').length,
+        );
+      },
+    });
+    const nativeFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      input instanceof Request &&
+      input.url === 'https://chatgpt.com/backend-api/codex/responses'
+        ? nativeFetch(upstream.url, {
+            ...init,
+            method: input.method,
+            headers: input.headers,
+            signal: input.signal,
+          })
+        : nativeFetch(input, init),
+    );
+    const host = await createProductionCodexRuntime(
+      controller().signal,
+      'turns',
+    );
+    const route = await host.assertCurrent();
+    const call = modelBinding();
+    const assertCall = (_binding: typeof call, signal: AbortSignal) =>
+      awaitAccountAuthorityRead(signal, async () => {
+        await host.assertCurrent(signal);
+      });
+    state.subscribe.mockImplementation(async () => ({
+      close() {},
+      async throughCommit(signal: AbortSignal) {
+        signal.throwIfAborted();
+      },
+    }));
+    const admission = new FixtureAdmission();
+    const finish = admission.finish.bind(admission);
+    const failure = vi.fn(async () => {
+      throw Object.assign(Error('fixture subscription read failed'), { code });
+    });
+    vi.spyOn(admission, 'finish').mockImplementation(async (permit) => {
+      await finish(permit);
+      if (admission.finished.length === 2)
+        state.subscription.mockImplementationOnce(failure);
+    });
+    const warn = vi.spyOn(console, 'warn');
+    const gateway = await gatewayFixture({
+      binding: { ...call, ...host.route },
+      admission,
+      provider: createDshGatewayProvider(
+        host.llm,
+        host.route,
+        host.transport.fetchOwned,
+        host.transport.beforeDispatch,
+      ),
+      authority: {
+        assertCall,
+        openDelivery(binding) {
+          return {
+            signal: route,
+            async close() {},
+            async deliverTerminal(active, write) {
+              const proof = await openAccountStreamAuthority(
+                {
+                  organizationId: call.vm.organizationId,
+                  workspaceId: 'workspace-fixture',
+                  personId: call.vm.personId,
+                  employeeInstanceId: call.employeeInstanceId,
+                  employeeVersionId: call.employeeRelease,
+                  employeeRevision: 1,
+                  threadId: call.allriceThreadRef,
+                },
+                call.context.sessionId,
+                active,
+                (signal) => assertCall(binding, signal),
+                undefined,
+                { modelDelivery: true },
+              );
+              try {
+                await proof.deliver((guard) => write(guard, proof.signal));
+              } finally {
+                await proof.close();
+              }
+            },
+          };
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    try {
+      const input = gateway.input(AbortSignal.timeout(6_000));
+      for (const result of ['记忆工具已记录。', '搜索工具已返回。']) {
+        const received = await gateway.collect(input);
+        const terminal = received.at(-1);
+        expect(terminal).toMatchObject({
+          type: 'finish',
+          reason: { kind: 'tool-calls' },
+        });
+        const tool = received.find(
+          (frame) =>
+            frame.type === 'block-end' && frame.block.type === 'tool-call',
+        );
+        if (tool?.type !== 'block-end' || tool.block.type !== 'tool-call')
+          throw Error('missing tool call');
+        input.messages.push(
+          createAssistantMessage({
+            content: [tool.block],
+            source: { provider: host.route.provider, model: host.route.model },
+          }),
+          createToolResultMessage({
+            callId: tool.block.id,
+            content: [{ type: 'text', text: result }],
+            isError: false,
+          }),
+        );
+      }
+      expect((await gateway.collect(input)).at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+      expect(toolOutputs).toEqual([0, 1, 2]);
+      expect(failure).toHaveBeenCalledOnce();
+      expect(await host.assertCurrent()).toBe(route);
+      expect(upstream.requests).toHaveLength(3);
+      expect(admission.finished).toHaveLength(3);
+      expect([...gateway.store.rows.values()]).toEqual(
+        Array.from({ length: 3 }, () =>
+          expect.objectContaining({
+            outcome: 'closed',
+            httpStatus: 200,
+            terminal: 'completed',
+          }),
+        ),
+      );
+      expect(
+        warn.mock.calls.filter(
+          ([message]) =>
+            message === '[model-gateway] request checkpoint failed',
+        ),
+      ).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      state.subscribe.mockReset();
+      await Promise.all([gateway.close(), upstream.close(), host.close()]);
+    }
+  },
+  15_000,
+);
 
 it('proves both transports stopped while a timed database read is still settling', async () => {
   await saveSyntheticGrant();

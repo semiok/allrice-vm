@@ -183,7 +183,7 @@ export async function responsesFixture(
       | 'content_filter'
       | 'failed'
       | 'missing';
-    tools?: boolean;
+    tools?: boolean | ((requestCount: number) => boolean);
     holdFailedBody?: boolean;
     failuresBeforeSuccess?: number;
     onRequestBody?(body: Buffer, contentEncoding: string | undefined): void;
@@ -247,7 +247,11 @@ export async function responsesFixture(
         item: completedMessage,
       });
       const output: object[] = [completedMessage];
-      if (options.tools) {
+      if (
+        typeof options.tools === 'function'
+          ? options.tools(requests.length)
+          : options.tools
+      ) {
         const item = {
           type: 'function_call',
           id: 'fc-fixture',

@@ -20,6 +20,7 @@ import {
   type DshGatewayRoute,
   type GatewayFetchClassification,
 } from '@allrice/model-gateway';
+import { accountAuthorityTemporarilyUnavailable } from '../d-entry/account-stream-authority.js';
 import {
   createProductionModelImages,
   type ReadProductionModelImage,
@@ -291,8 +292,6 @@ export async function createProductionCodexRuntime(
       active.throwIfAborted();
       try {
         if (generation && !generation.revoked.aborted) {
-          // A failed read invalidates exactly the generation whose current
-          // authority could not be established. A later request may reopen.
           await generation.assertCurrent(active);
           return generation;
         }
@@ -310,7 +309,14 @@ export async function createProductionCodexRuntime(
         active.throwIfAborted();
         return generation;
       } catch (error) {
-        if (active.aborted && !revoked.aborted) throw error;
+        // A transient read failure still blocks this check. Retiring here
+        // would abort every admitted call using the same subscription before
+        // its delivery observer can obtain a fresh proof.
+        if (
+          !revoked.aborted &&
+          (active.aborted || accountAuthorityTemporarilyUnavailable(error))
+        )
+          throw error;
         if (generation) {
           // Revocation is synchronous. A stream in this very check may own
           // the old generation until its native HTTP/credential work joins.
