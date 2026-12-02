@@ -767,35 +767,8 @@ export function createProductionStageAAccountControl(input: {
     };
   }
 
-  async function joinForegroundReattachment<T>(
-    attempt: Promise<T>,
-    signal: AbortSignal,
-  ) {
-    try {
-      const result = await attempt;
-      signal.throwIfAborted();
-      return result;
-    } catch (error) {
-      signal.throwIfAborted();
-      if (
-        (error instanceof DOMException && error.name === 'TimeoutError') ||
-        (error instanceof PersonVmError &&
-          (error.code === 'LEASE_LOST' ||
-            error.code === 'RUNTIME_NOT_READY' ||
-            error.code === 'PROVIDER_FAILED'))
-      ) {
-        // The existing foreground lease wait will re-read the live job after
-        // the same backoff used by the supervisor. A failed transport probe
-        // did not settle the A3 owner or any dispatched work.
-        throw new PersonVmError('LEASE_CONFLICT', { cause: error });
-      }
-      throw error;
-    }
-  }
-
   function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
-    if (entry.reattaching) return entry.reattaching;
-    if (Date.now() < (entry.nextAttachAt ?? 0)) return;
+    if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
     const oldOwner = entry.owner;
     if (
       oldOwner &&
@@ -833,7 +806,6 @@ export function createProductionStageAAccountControl(input: {
       .finally(() => {
         if (entry.reattaching === attempt) entry.reattaching = undefined;
       });
-    return attempt;
   }
 
   async function retire(
@@ -1163,39 +1135,6 @@ export function createProductionStageAAccountControl(input: {
         if (previousOwners.get(host.personId) === previous)
           previousOwners.delete(host.personId);
       }
-    },
-    async reattachExisting(host, jobId, signal) {
-      // A retained Guest has a pending recovery before it has a local owner.
-      // Foreground startup must not lock the physical VM under that recovery.
-      const pending = previousOwners.get(host.personId);
-      if (pending) {
-        if (
-          !sameDEntryAccountHost(pending.host, host) ||
-          pending.jobId !== jobId
-        )
-          throw new PersonVmError('LEASE_CONFLICT');
-        if (await joinForegroundReattachment(pending.recovery, signal))
-          return false;
-      }
-      const entry = entries.get(host.personId);
-      if (
-        !entry?.job ||
-        entry.job.jobId !== jobId ||
-        !sameDEntryAccountHost(entry.host, host) ||
-        entry.owner?.jobExited.aborted ||
-        entry.stop.signal.aborted
-      )
-        return false;
-      await assertExact(entry, signal);
-      if (entry.failure) throw entry.failure;
-      if (entry.guest && !entry.guest.revoked?.aborted) return true;
-      const attempt = requestAttachment(entry, entry.job);
-      if (!attempt) throw new PersonVmError('LEASE_CONFLICT');
-      await joinForegroundReattachment(attempt, signal);
-      await assertExact(entry, signal);
-      if (!entry.guest || entry.guest.revoked?.aborted)
-        throw new PersonVmError('LEASE_CONFLICT');
-      return true;
     },
     async get(host, jobId, signal) {
       const entry = entries.get(host.personId);

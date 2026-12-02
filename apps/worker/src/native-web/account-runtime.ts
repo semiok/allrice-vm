@@ -121,12 +121,6 @@ export interface StageAAccountControlPort {
       job: PersonVmManagedJob;
     }>,
   ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
-  /** Join recovery of this exact live job, without acquiring a VM start lease. */
-  reattachExisting?(
-    host: DEntryAccountHostKey,
-    jobId: string,
-    signal: AbortSignal,
-  ): Promise<boolean>;
   get(
     host: DEntryAccountHostKey,
     jobId: string,

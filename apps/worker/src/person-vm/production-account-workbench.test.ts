@@ -10,13 +10,14 @@ const fixture = vi.hoisted(() => ({
   start: vi.fn(),
   owner: vi.fn(),
   readHost: vi.fn(),
-  attach: vi.fn(),
+  activate: vi.fn(),
   assertCurrentBinding: vi.fn(),
   withCurrentSelection: vi.fn(),
 }));
 
 vi.mock('../native-web/account-runtime.js', () => ({
   createStageAAccountPersonVm: () => ({
+    runtime: { afterAccountPhysicalStart: fixture.activate },
     service: {
       create: fixture.create,
       start: fixture.start,
@@ -60,7 +61,6 @@ function startVm(
     vm: { store: { read: fixture.read }, diskPool },
     restoreEgress,
     store: { read: fixture.readHost },
-    control: { reattachExisting: fixture.attach },
     authority: { withCurrentSelection: fixture.withCurrentSelection },
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
@@ -182,14 +182,15 @@ describe('production account workbench physical startup', () => {
       phase: 'running',
       jobId: 'exact-job',
     });
-    fixture.attach.mockResolvedValue(true);
+    fixture.activate.mockResolvedValue(undefined);
     vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
     const restore = vi.fn(async () => {});
     await startVm(undefined, restore)();
-    expect(fixture.attach).toHaveBeenCalledExactlyOnceWith(
-      host,
-      'exact-job',
+    expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(binding),
+      expect.any(Function),
       expect.any(AbortSignal),
+      context,
     );
     expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(2);
     expect(fixture.start).not.toHaveBeenCalled();

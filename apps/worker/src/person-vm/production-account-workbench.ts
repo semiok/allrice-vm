@@ -151,32 +151,49 @@ export function createProductionAccountWorkbench(input: {
       const restore = () => restoreEgress(binding, signal);
       if (input.vm.diskPool) await input.vm.diskPool.inForeground(restore);
       else await restore();
+      const activate = runtime.runtime.afterAccountPhysicalStart;
       if (
+        activate &&
         row.egressReceipt &&
-        input.control.reattachExisting &&
         row.nativeCreated &&
         row.diskRetained &&
         !row.leaseOwner
       ) {
         const host = await input.store.read(binding.personId);
         if (
-          host?.phase === 'running' &&
-          host.jobId &&
+          host?.jobId &&
+          (host.phase === 'running' || host.phase === 'starting') &&
           sameDEntryAccountVm(host.key, binding)
         ) {
-          await assertAuthority(signal);
-          await runtime.service.assertCurrentBinding(context, binding, signal);
-          if (
-            await input.control.reattachExisting(host.key, host.jobId, signal)
-          ) {
+          // A live physical VM with a recorded A3 job is already past the
+          // physical start boundary. Reuse the supervisor, including the
+          // period before retained adoption has registered a local carrier.
+          const check = async (active: AbortSignal) => {
+            await assertAuthority(active);
             await runtime.service.assertCurrentBinding(
               context,
               binding,
-              signal,
+              active,
             );
-            await assertAuthority(signal);
-            return;
+          };
+          await check(signal);
+          try {
+            await activate(binding, check, signal, context);
+          } catch (error) {
+            signal.throwIfAborted();
+            if (
+              (error instanceof DOMException &&
+                error.name === 'TimeoutError') ||
+              (error instanceof PersonVmError &&
+                (error.code === 'LEASE_LOST' ||
+                  error.code === 'RUNTIME_NOT_READY' ||
+                  error.code === 'PROVIDER_FAILED'))
+            )
+              throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+            throw error;
           }
+          await check(signal);
+          return;
         }
       }
     }
