@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
+import { ACCOUNT_OPENAI_SOL_HIGH, ACCOUNT_SOL_HIGH } from '@allrice/contracts';
 import {
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
@@ -11,6 +11,9 @@ const unpinned = { provider: '', model: '' };
 type SelectionOption = NonNullable<
   NativeWebModelAdapter['accountModelSelection']
 >;
+type AuthorizedModel = Awaited<
+  ReturnType<typeof readDEntryAccountModelPool>
+>[number];
 
 /** Older retained Guests can keep using Codex. Enable the additional choice
  * only when the current authenticated control proves its sealed capability. */
@@ -66,7 +69,8 @@ export async function readAccountModelSelection(
 ) {
   const value = await readDEntryAccountModelSelection(target);
   if (!value) return null;
-  return (await readAccountModelChoices(target, option)).some(
+  const { choices } = await readAccountModelChoices(target, option);
+  return choices.some(
     (model) =>
       model.connectionId === value.connectionId &&
       sameModelRoute(model, value.selected) &&
@@ -77,6 +81,60 @@ export async function readAccountModelSelection(
 }
 
 export async function readAccountModelChoices(
+  target: Parameters<typeof readDEntryAccountModelPool>[0],
+  option: SelectionOption,
+) {
+  const authorized = await readAuthorizedAccountModels(target, option);
+  const choices = selectableAccountModels(authorized);
+  return {
+    choices,
+    defaultModel: preferredCodexModel(ordinaryModels(authorized, choices)),
+  };
+}
+
+function selectableAccountModels(models: AuthorizedModel[]): AuthorizedModel[] {
+  const { model, reasoningEffort } = ACCOUNT_SOL_HIGH;
+  return models
+    .filter(
+      (row) => row.model === model && row.efforts.includes(reasoningEffort),
+    )
+    .map((row) => ({
+      ...row,
+      efforts: [reasoningEffort],
+      defaultEffort: reasoningEffort,
+    }));
+}
+
+// A legacy explicit employee grant still governs execution when the picker
+// has no option for it.
+function ordinaryModels(
+  authorized: AuthorizedModel[],
+  choices: AuthorizedModel[],
+) {
+  return choices.length
+    ? choices
+    : authorized.filter(({ explicitPolicy }) => explicitPolicy);
+}
+
+function preferredCodexModel(
+  models: AuthorizedModel[],
+  preferred?: { provider: string; model: string },
+  maintenance = false,
+) {
+  return (
+    models.find(
+      (row) =>
+        row.provider === 'openai-codex' &&
+        preferred &&
+        sameModelRoute(row, preferred),
+    ) ??
+    (maintenance
+      ? undefined
+      : models.find(({ provider }) => provider === 'openai-codex'))
+  );
+}
+
+async function readAuthorizedAccountModels(
   target: Parameters<typeof readDEntryAccountModelPool>[0],
   option: SelectionOption,
 ) {
@@ -103,12 +161,15 @@ export async function resolveAccountModelRoute(
   preferred: { provider: string; model: string; reasoningEffort?: string },
   maintenance = false,
 ) {
-  const [pool, saved] = await Promise.all([
-    readAccountModelChoices(target, option),
+  const [authorized, saved] = await Promise.all([
+    readAuthorizedAccountModels(target, option),
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
       : readDEntryAccountModelSelection(target),
   ]);
+  const pool = maintenance
+    ? authorized
+    : ordinaryModels(authorized, selectableAccountModels(authorized));
   if (
     saved &&
     (!maintenance || sameModelRoute(preferred, saved.selected)) &&
@@ -120,14 +181,7 @@ export async function resolveAccountModelRoute(
     )
   )
     return { selected: saved.selected, connectionId: saved.connectionId };
-  const chosen =
-    pool.find(
-      (row) =>
-        sameModelRoute(row, preferred) && row.provider === 'openai-codex',
-    ) ??
-    (maintenance
-      ? undefined
-      : pool.find(({ provider }) => provider === 'openai-codex'));
+  const chosen = preferredCodexModel(pool, preferred, maintenance);
   if (!chosen?.defaultEffort) return null;
   const reasoningEffort =
     chosen.efforts.find((effort) => effort === preferred.reasoningEffort) ??
