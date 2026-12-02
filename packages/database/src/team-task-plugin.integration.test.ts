@@ -118,7 +118,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           {
             operation: 'configure',
             revision: 1,
-            employeeIds: [randomUUID()],
+            employeeChanges: [{ employeeId: randomUUID(), enabled: true }],
           },
           signal,
         ),
@@ -129,7 +129,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           operation: 'configure',
           revision: 1,
-          employeeIds: [a.employeeInstanceId],
+          employeeChanges: [
+            { employeeId: a.employeeInstanceId.toUpperCase(), enabled: true },
+          ],
         },
         signal,
       );
@@ -146,18 +148,49 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           operation: 'configure',
           revision: 2,
-          employeeIds: [b.employeeInstanceId],
+          employeeChanges: [
+            { employeeId: b.employeeInstanceId, enabled: true },
+          ],
         },
         signal,
       );
+      expect(await grant(a)).toBe(original);
+      const bEpoch = await grant(b);
+      expect(bEpoch).toBeTruthy();
+      await changeTeamTaskPlugin(
+        context,
+        a,
+        {
+          operation: 'configure',
+          revision: 3,
+          employeeChanges: [
+            { employeeId: a.employeeInstanceId, enabled: false },
+          ],
+        },
+        signal,
+      );
+      await expect(
+        changeTeamTaskPlugin(
+          context,
+          a,
+          {
+            operation: 'configure',
+            revision: 3,
+            employeeChanges: [
+              { employeeId: a.employeeInstanceId, enabled: true },
+            ],
+          },
+          signal,
+        ),
+      ).rejects.toBeInstanceOf(TeamTaskPluginConflict);
       expect(await grant(a)).toBeNull();
-      expect(await grant(b)).toBeTruthy();
+      expect(await grant(b)).toBe(bEpoch);
       await changeTeamTaskPlugin(
         context,
         b,
         {
           operation: 'uninstall',
-          revision: 3,
+          revision: 4,
         },
         signal,
       );
@@ -167,12 +200,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         a,
         {
           operation: 'install',
-          revision: 4,
+          revision: 5,
           employeeIds: [a.employeeInstanceId],
         },
         signal,
       );
-      expect(await grant(a)).not.toEqual(original);
+      const reinstalled = await grant(a);
+      expect(reinstalled).toBeTruthy();
+      expect(reinstalled).not.toEqual(original);
       await revokeSession(token);
       await expect(
         changeTeamTaskPlugin(
@@ -180,7 +215,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           a,
           {
             operation: 'uninstall',
-            revision: 5,
+            revision: 6,
           },
           signal,
         ),

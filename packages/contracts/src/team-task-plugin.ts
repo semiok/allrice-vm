@@ -8,7 +8,16 @@ export const teamTaskPlugin = {
 } as const;
 
 const revision = z.number().int().nonnegative();
-const employeeIds = z.array(UuidSchema).max(100);
+const employeeId = UuidSchema.transform((id) => id.toLowerCase());
+const employeeIds = z.array(employeeId).max(100);
+const employeeChanges = z
+  .array(z.strictObject({ employeeId, enabled: z.boolean() }))
+  .max(100)
+  .refine(
+    (entries) =>
+      new Set(entries.map(({ employeeId }) => employeeId)).size ===
+      entries.length,
+  );
 export const TeamTaskPluginViewSchema = z.strictObject({
   revision,
   installed: z.boolean(),
@@ -18,7 +27,11 @@ export type TeamTaskPluginView = z.infer<typeof TeamTaskPluginViewSchema>;
 
 export const TeamTaskPluginChangeSchema = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.literal('install'), revision, employeeIds }),
-  z.strictObject({ operation: z.literal('configure'), revision, employeeIds }),
+  z.strictObject({
+    operation: z.literal('configure'),
+    revision,
+    employeeChanges,
+  }),
   z.strictObject({ operation: z.literal('uninstall'), revision }),
 ]);
 export type TeamTaskPluginChange = z.infer<typeof TeamTaskPluginChangeSchema>;

@@ -670,12 +670,14 @@ function VocationalView({
     if (!scope.threadId && section === 'workflows')
       return <p className={css.empty}>打开员工对话后可查看这一页。</p>;
     if (section === 'workflows' || section === 'plugins') {
-      if (capability?.section !== section)
-        return (
+      if (capability?.section !== section) {
+        const loading = (
           <p role="status" className={css.empty}>
             正在读取…
           </p>
         );
+        return section === 'plugins' ? pluginGrid(loading) : loading;
+      }
       if ('error' in capability) {
         const error = (
           <div className={css.empty}>

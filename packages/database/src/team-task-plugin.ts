@@ -47,7 +47,7 @@ const key = ({ organizationId }: Account) =>
 export class TeamTaskPluginConflict extends Error {}
 
 async function readSetting(
-  tx: TransactionSql,
+  tx: Store | TransactionSql,
   account: Account,
   lock: 'share' | 'update' | false = false,
 ): Promise<Setting> {
@@ -88,14 +88,14 @@ function view(state: Setting, workspaceId: string): TeamTaskPluginView {
 }
 
 async function authorize(
-  tx: TransactionSql,
   context: RequestContext,
   expected: DEntryIdentity,
-  lock: boolean,
+  db: Store,
+  tx?: TransactionSql,
 ) {
   if (
     !context.sessionId ||
-    !(await readContentPrincipal(context, tx, lock))?.writable
+    !(await readContentPrincipal(context, tx ?? db, tx !== undefined))?.writable
   )
     throw new DataAccessError('authorization_denied');
   const actual = await requireEmployeePanelsAccess(
@@ -110,15 +110,14 @@ async function authorize(
     throw new DataAccessError('authorization_denied');
 }
 
-export function readTeamTaskPlugin(
+export async function readTeamTaskPlugin(
   context: RequestContext,
   identity: DEntryIdentity,
   db: Store = getDatabase(),
 ) {
-  return db.begin(async (tx) => {
-    await authorize(tx, context, identity, false);
-    return view(await readSetting(tx, identity), identity.workspaceId);
-  });
+  // The GET path checks current ownership without taking employee row locks.
+  await authorize(context, identity, db);
+  return view(await readSetting(db, identity), identity.workspaceId);
 }
 
 export function changeTeamTaskPlugin(
@@ -131,16 +130,21 @@ export function changeTeamTaskPlugin(
   const change = TeamTaskPluginChangeSchema.parse(input);
   return db.begin(async (tx) => {
     signal.throwIfAborted();
-    await authorize(tx, context, identity, true);
-    const ids =
-      change.operation === 'uninstall'
-        ? []
-        : [...new Set(change.employeeIds)].sort();
-    for (const employeeInstanceId of ids) {
-      if (employeeInstanceId === identity.employeeInstanceId) continue;
+    await authorize(context, identity, db, tx);
+    const changes =
+      change.operation === 'install'
+        ? [...new Set(change.employeeIds)].map((employeeId) => ({
+            employeeId,
+            enabled: true,
+          }))
+        : change.operation === 'configure'
+          ? change.employeeChanges
+          : [];
+    for (const { employeeId } of changes) {
+      if (employeeId === identity.employeeInstanceId) continue;
       await requireEmployeePanelsAccess(
         context,
-        { workspaceId: identity.workspaceId, employeeInstanceId },
+        { workspaceId: identity.workspaceId, employeeInstanceId: employeeId },
         tx,
       );
     }
@@ -154,23 +158,23 @@ export function changeTeamTaskPlugin(
       throw new TeamTaskPluginConflict();
 
     const installed = change.operation !== 'uninstall';
-    const grants = installed
-      ? [
-          ...current.grants.filter(
-            (grant) => grant.workspaceId !== identity.workspaceId,
-          ),
-          ...ids.map((id) => ({
-            workspaceId: identity.workspaceId,
-            employeeInstanceId: id,
-            epoch:
-              current.grants.find(
-                (grant) =>
-                  grant.workspaceId === identity.workspaceId &&
-                  grant.employeeInstanceId === id,
-              )?.epoch ?? randomUUID(),
-          })),
-        ]
-      : [];
+    const grants = installed ? [...current.grants] : [];
+    for (const { employeeId, enabled } of changes) {
+      const existing = grants.findIndex(
+        (grant) =>
+          grant.workspaceId === identity.workspaceId &&
+          grant.employeeInstanceId === employeeId,
+      );
+      if (enabled && existing === -1) {
+        grants.push({
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: employeeId,
+          epoch: randomUUID(),
+        });
+      } else if (!enabled && existing !== -1) {
+        grants.splice(existing, 1);
+      }
+    }
     const next = {
       schemaVersion: 1 as const,
       revision: current.revision + 1,
@@ -188,7 +192,7 @@ export function changeTeamTaskPlugin(
       (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
       values(${identity.organizationId},${identity.workspaceId},${identity.personId},
         ${'vocational.plugin.' + change.operation},'setting',${setting!.id},'recorded','account_owner',
-        ${context.requestId},${tx.json({ plugin: teamTaskPlugin.id, revision: next.revision, employeeIds: ids })})`;
+        ${context.requestId},${tx.json({ plugin: teamTaskPlugin.id, revision: next.revision, employeeChanges: changes })})`;
     signal.throwIfAborted();
     return view(next, identity.workspaceId);
   });

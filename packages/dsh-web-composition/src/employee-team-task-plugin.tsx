@@ -29,6 +29,7 @@ export function EmployeeTeamTaskPlugin({
   const [view, setView] = useState<TeamTaskPluginView>();
   const [dialog, setDialog] = useState<Dialog>();
   const [selected, setSelected] = useState<readonly string[]>([]);
+  const [initial, setInitial] = useState<TeamTaskPluginView>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -51,14 +52,28 @@ export function EmployeeTeamTaskPlugin({
   }, [scope, scopeSignal, loadAttempt]);
 
   async function submit(operation: TeamTaskPluginChange['operation']) {
-    if (!view || saving) return;
+    if (!initial || saving) return;
     setSaving(true);
     setError('');
-    const revision = view.revision;
-    const change: TeamTaskPluginChange =
-      operation === 'uninstall'
-        ? { operation, revision }
-        : { operation, revision, employeeIds: [...selected] };
+    const { revision, enabledEmployeeIds } = initial;
+    let change: TeamTaskPluginChange;
+    if (operation === 'install') {
+      change = { operation, revision, employeeIds: [...selected] };
+    } else if (operation === 'configure') {
+      const changed = new Set([...enabledEmployeeIds, ...selected]);
+      change = {
+        operation,
+        revision,
+        employeeChanges: [...changed].flatMap((employeeId) => {
+          const enabled = selected.includes(employeeId);
+          return enabled !== enabledEmployeeIds.includes(employeeId)
+            ? [{ employeeId, enabled }]
+            : [];
+        }),
+      };
+    } else {
+      change = { operation, revision };
+    }
     try {
       const next = await requestTeamTaskPlugin(scope, scopeSignal, change);
       if (scopeSignal.aborted) return;
@@ -77,11 +92,9 @@ export function EmployeeTeamTaskPlugin({
   }
 
   function configure(operation: 'install' | 'configure') {
-    setSelected(
-      employees
-        .filter(({ id }) => view?.enabledEmployeeIds.includes(id))
-        .map(({ id }) => id),
-    );
+    if (!view) return;
+    setInitial(view);
+    setSelected(view.enabledEmployeeIds);
     setDialog(operation);
   }
 
@@ -90,8 +103,10 @@ export function EmployeeTeamTaskPlugin({
       configure('install');
     } else if (!view.enabledEmployeeIds.includes(scope.employeeInstanceId)) {
       configure('configure');
-    } else {
+    } else if (scope.threadId) {
       back();
+    } else {
+      setDialog('details');
     }
   }
 
@@ -193,7 +208,10 @@ export function EmployeeTeamTaskPlugin({
                     <Button
                       type="button"
                       variant="ghost"
-                      onClick={() => setDialog('uninstall')}
+                      onClick={() => {
+                        setInitial(view);
+                        setDialog('uninstall');
+                      }}
                     >
                       卸载
                     </Button>
@@ -206,7 +224,12 @@ export function EmployeeTeamTaskPlugin({
                     </Button>
                   </>
                 )}
-                <Button type="button" variant="primary" onClick={open}>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={currentEnabled && !scope.threadId}
+                  onClick={open}
+                >
                   {view.installed ? '打开' : '安装…'}
                 </Button>
               </>
@@ -245,6 +268,9 @@ export function EmployeeTeamTaskPlugin({
               <p>
                 为员工启用后，在该员工的会话输入框点亮「团队任务」，再发出任务。协作过程可以在顶部的「智能体团队」里查看。
               </p>
+              {currentEnabled && !scope.threadId && (
+                <p>请先从左侧打开该员工的主会话。</p>
+              )}
               <dl className={styles.features}>
                 <dt>任务看板</dt>
                 <dd>查看哪些任务待领取、正在进行或已完成。</dd>
