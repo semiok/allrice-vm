@@ -2671,7 +2671,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             phase = 'team-composer-write-failed';
             failTeamWrite = true;
             await composerTeam.click();
-            await page.getByText('暂时无法关闭团队任务，请重试。').waitFor();
+            await page
+              .getByText('暂时无法确认团队任务已关闭，请重试。')
+              .waitFor();
             expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
               true,
             );

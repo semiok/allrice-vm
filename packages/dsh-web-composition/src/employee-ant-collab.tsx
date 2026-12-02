@@ -128,7 +128,7 @@ export function bindEmployeeAntCollab(
       // A dismissed guide can cancel an unissued write. Once sent, still
       // reconcile with the server and publish the authoritative session state.
       if (wanted && caller?.aborted) return;
-      const response = await readOrWrite(target, wanted, request);
+      const response = await readOrWrite(target, wanted, request, caller);
       if (!signal.aborted) state = response;
     } catch {
       if (signal.aborted) return;
@@ -397,58 +397,45 @@ export function bindEmployeeAntCollab(
       unmask();
     };
   });
-  function TeamComposerSwitch({
-    owns,
-    busy,
-  }: {
-    owns: EmployeeAccountActiveRoot;
-    busy: boolean;
-  }) {
-    const [failed, setFailed] = useState(false);
-    async function dismiss() {
-      setFailed(false);
-      if (!(await setEnabled(owns, false)) && ownsCurrent(owns))
-        setFailed(true);
-    }
-    return (
-      <>
-        <label className={styles.toggle} aria-busy={busy}>
-          <span>团队任务</span>
-          <Switch
-            label="当前对话的团队任务"
-            checked
-            disabled={busy}
-            onChange={() => void dismiss()}
-          />
-        </label>
-        {failed && (
-          <Toast
-            text="暂时无法关闭团队任务，请重试。"
-            onDone={() => setFailed(false)}
-          />
-        )}
-      </>
-    );
-  }
   const stopInput = ctx.slots.inject(composer, () =>
     ctx.slots.register(
       { name: composer, id: 'allrice-ant-collab' },
       function TeamStatus({ sessionId }) {
         const active = useSyncExternalStore(subscribe, () => snapshot);
+        const [failed, setFailed] = useState<EmployeeAccountActiveRoot>();
+        const owns = active.root;
         if (
-          !active.granted ||
-          !active.enabled ||
-          !active.root ||
-          active.root.signal.aborted ||
-          active.root.root.target.nativeSessionId !== sessionId
+          !owns ||
+          owns.signal.aborted ||
+          owns.root.target.nativeSessionId !== sessionId
         )
           return null;
+        async function dismiss() {
+          if (!owns) return;
+          setFailed(undefined);
+          if (!(await setEnabled(owns, false)) && ownsCurrent(owns))
+            setFailed(owns);
+        }
         return (
-          <TeamComposerSwitch
-            key={sessionId}
-            owns={active.root}
-            busy={active.busy}
-          />
+          <>
+            {active.granted && active.enabled && (
+              <label className={styles.toggle} aria-busy={active.busy}>
+                <span>团队任务</span>
+                <Switch
+                  label="当前对话的团队任务"
+                  checked
+                  disabled={active.busy}
+                  onChange={() => void dismiss()}
+                />
+              </label>
+            )}
+            {failed === owns && (
+              <Toast
+                text="暂时无法确认团队任务已关闭，请重试。"
+                onDone={() => setFailed(undefined)}
+              />
+            )}
+          </>
         );
       },
     ),

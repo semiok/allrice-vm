@@ -194,9 +194,13 @@ export function bindEmployeePluginQuickDock(
       const signal = AbortSignal.any([owner.signal, root.signal]);
       let pending: AbortController | undefined;
       async function refresh(invalidate = false) {
-        if (signal.aborted || document.hidden || (pending && !invalidate))
-          return;
-        pending?.abort();
+        if (signal.aborted) return;
+        if (invalidate) {
+          pending?.abort();
+          pending = undefined;
+          setBrandRoot(undefined);
+        }
+        if (document.hidden || pending) return;
         const request = new AbortController();
         pending = request;
         const requestSignal = AbortSignal.any([signal, request.signal]);

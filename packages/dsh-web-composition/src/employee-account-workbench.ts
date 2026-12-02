@@ -70,6 +70,8 @@ export interface EmployeeAccountWorkbenchPort {
     wanted:
       { enabled: boolean; revision: number; grantEpoch: string } | undefined,
     signal: AbortSignal,
+    /** Stop waiting to send without cancelling a write already on the wire. */
+    beforeDispatch?: AbortSignal,
   ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
