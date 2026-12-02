@@ -76,9 +76,11 @@ function fixture() {
   );
   const spawnTeammate = vi.fn(async () => ({ member: 'spawned' }));
   const sendMessage = vi.fn(async () => ({ messageId: 'native-receipt' }));
+  const tryMembership = vi.fn((agent: Agent) =>
+    live.has(agent) ? { root: agent, role: 'lead' } : undefined,
+  );
   ctx.provide('agentTeams', {
-    tryMembership: (agent: Agent) =>
-      live.has(agent) ? { root: agent, role: 'lead' } : undefined,
+    tryMembership,
     spawnTeammate,
     sendMessage,
     listMembers: () => [{ id: 'child', name: 'child' }],
@@ -141,6 +143,7 @@ function fixture() {
     service,
     sendMessage,
     spawnTeammate,
+    tryMembership,
     views,
     signals,
     live,
@@ -263,6 +266,26 @@ describe('scoped native Ant Collaboration composition', () => {
       resolve({ messageId: 'same-native-receipt' });
       await inFlight;
       await expect(off).resolves.toEqual({ enabled: false, revision: 2 });
+    } finally {
+      await f.service.close();
+    }
+  });
+  it('reads native membership once to obtain the authoritatively mounted tool definitions', async () => {
+    const f = fixture();
+    try {
+      expect(f.service.definitions(f.a)).toBeUndefined();
+      expect(f.tryMembership).not.toHaveBeenCalled();
+      await f.service.set(f.a.id, { enabled: true, revision: 0 });
+      f.tryMembership.mockClear();
+      expect(f.service.definitions(f.a)?.get('spawn_teammate')).toBe(
+        f.byAgent.get(f.a),
+      );
+      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.a);
+      f.tryMembership.mockClear();
+      expect(f.service.definitions(f.b)).toBeUndefined();
+      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.b);
+      f.live.delete(f.a);
+      expect(f.service.definitions(f.a)).toBeUndefined();
     } finally {
       await f.service.close();
     }

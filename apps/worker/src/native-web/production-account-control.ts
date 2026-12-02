@@ -98,6 +98,7 @@ import {
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
+import { accountEmployeeToolPromptProof } from './account-employee-tool-guard.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
@@ -124,10 +125,13 @@ export async function requireAccountGuestProviders(
   evidence: object,
   stopExactJob: () => Promise<unknown>,
   active: AbortSignal,
+  requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
 ) {
   if (
     'providers' in evidence &&
-    evidence.providers === accountGuestProviderProof
+    evidence.providers === accountGuestProviderProof &&
+    (requiredToolPrompt === undefined ||
+      ('toolPrompt' in evidence && evidence.toolPrompt === requiredToolPrompt))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -762,6 +766,7 @@ export function createProductionStageAAccountControl(input: {
         evidence,
         () => job.cancelAndWait(active),
         active,
+        accountEmployeeToolPromptProof,
       );
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
