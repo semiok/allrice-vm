@@ -2403,9 +2403,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               for (const width of [1440, 390]) {
                 await page.setViewportSize({ width, height: 900 });
                 for (const theme of ['light', 'dark'] as const) {
-                  await page.evaluate(
-                    (value) => window.__a6Observed!.setTheme(value),
-                    theme,
+                  await page.emulateMedia({ colorScheme: theme });
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
                   );
                   expect(
                     await page.evaluate(
@@ -2422,7 +2424,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               }
               await page.setViewportSize({ width: 1440, height: 900 });
-              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+              await page.emulateMedia({ colorScheme: 'light' });
             }
             await teamDialog
               .getByRole('button', { name: '打开', exact: true })
