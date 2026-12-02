@@ -132,18 +132,17 @@ export async function openFollowAuthority(
         if (signal.aborted) return;
         if (dirty) scheduleCheck();
         else {
-          timer = setTimeout(
-            scheduleCheck,
-            lease
-              ? Math.max(
-                  0,
-                  validUntil -
-                    lease.expiresMs +
-                    lease.refreshMs -
-                    performance.now(),
-                )
-              : continuityIntervalMs,
-          );
+          const now = performance.now();
+          const due = lease && validUntil - lease.expiresMs + lease.refreshMs;
+          // A successful slow proof still has some lifetime. Let already
+          // queued consumers use it before the next ordinary refresh.
+          const delayMs =
+            due === undefined
+              ? continuityIntervalMs
+              : lease?.retryAgedProof && due <= now
+                ? Math.max(0, validUntil - now)
+                : Math.max(0, due - now);
+          timer = setTimeout(scheduleCheck, delayMs);
           timer.unref();
         }
       });

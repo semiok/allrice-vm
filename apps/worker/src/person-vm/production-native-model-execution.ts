@@ -2165,9 +2165,10 @@ export function createProductionNativeModelExecution(
         transaction,
       ) =>
         run(signal, async (active) => {
+          const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
-            active,
+            reading,
             'before-wire',
           );
           if (!owned.scheduled || !owned.delivery) return reject();

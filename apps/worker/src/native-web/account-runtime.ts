@@ -690,11 +690,12 @@ export function createStageAAccountRuntime(input: {
     if (
       expected &&
       (!row ||
-        row.phase !== 'running' ||
         !sameDEntryAccountHost(row.key, expected.host) ||
-        row.jobId !== expected.jobId)
+        row.jobId !== expected.jobId ||
+        (row.phase !== 'running' && !(busy && row.phase === 'stopping')))
     )
       throw new AccountWorkbenchHostLost();
+    if (busy && expected) throw busy;
     if (
       !row?.jobId ||
       row.phase !== 'running' ||

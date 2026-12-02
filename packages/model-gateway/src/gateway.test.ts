@@ -13,6 +13,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ModelGatewayError } from './contract.ts';
+import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
 import type { GatewayProvider } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
@@ -39,6 +40,26 @@ afterEach(async () => {
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('joins a completed model operation without returning success after external permit withdrawal', async () => {
+  const admission = new FixtureAdmission();
+  const stopped = Error('activation listener lost before release');
+  await expect(
+    runGatewayAdmission(
+      admission.injection,
+      modelBinding(),
+      randomUUID(),
+      new AbortController().signal,
+      async (_signal, activate) => {
+        await activate();
+        admission.records.values().next().value!.controller.abort(stopped);
+        return { ok: true, value: 'completed upstream' };
+      },
+    ),
+  ).rejects.toBe(stopped);
+  expect(admission.finished).toHaveLength(1);
+  expect(admission.records.size).toBe(0);
 });
 
 it.each([

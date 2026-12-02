@@ -49,7 +49,10 @@ import {
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
-import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import {
+  accountRpcFailures,
+  joinsAccountPresentationWrite,
+} from '../native-web/account-presentation-rpc.js';
 import {
   AccountAttachmentFailure,
   attachmentErrorType,
@@ -694,7 +697,7 @@ export function createDEntryAccountWorkbenchHandlers(
         )
           throw denied();
         const selected = directory(result.directory);
-        await current(active);
+        await awaitAccountAuthorityRead(active, () => current(active));
         json(response, { threadId: result.threadId, directory: selected });
       } else if (operation === 'session-change') {
         const input = inputs['session-change'].parse(body);
@@ -704,7 +707,7 @@ export function createDEntryAccountWorkbenchHandlers(
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
-        await current(active);
+        await awaitAccountAuthorityRead(active, () => current(active));
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
         const { accountId, endpoint, envelope } = rpc;
@@ -727,7 +730,7 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
-          await current(active);
+          await awaitAccountAuthorityRead(active, () => current(active));
           await guard?.verify(active);
           active.throwIfAborted();
           if (response.destroyed) return true;
@@ -739,6 +742,14 @@ export function createDEntryAccountWorkbenchHandlers(
             })
             .end(bytes, guard ? release : undefined);
           writing = Boolean(guard);
+        } catch (error) {
+          if (
+            active.aborted &&
+            error === active.reason &&
+            accountRpcFailures.has(reply)
+          )
+            throw accountRpcFailures.get(reply);
+          throw error;
         } finally {
           if (!writing) release();
         }

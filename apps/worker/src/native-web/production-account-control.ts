@@ -353,7 +353,9 @@ export function createProductionStageAAccountControl(input: {
       !row ||
       !sameDEntryAccountHost(entry.host, row.key) ||
       row.jobId !== entry.job.jobId ||
-      (row.phase !== 'running' && !(allowStarting && row.phase === 'starting'))
+      (row.phase !== 'running' &&
+        !(allowStarting && row.phase === 'starting') &&
+        !(busy && row.phase === 'stopping'))
     )
       throw unavailable();
     signal.throwIfAborted();

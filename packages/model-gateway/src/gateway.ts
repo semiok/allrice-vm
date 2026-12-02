@@ -507,6 +507,12 @@ export function createModelGateway(options: {
         controller.signal,
         ...(delivery ? [delivery] : []),
       ]);
+      let terminalWritten = false;
+      const sendTerminal = (reply: StreamChunk, guard?: () => void) =>
+        send(response, reply, signal, () => {
+          guard?.();
+          terminalWritten = true;
+        });
       const assertDelivery = async (
         active: AbortSignal,
         observingFrames = true,
@@ -939,7 +945,7 @@ export function createModelGateway(options: {
         if (ownedDelivery?.deliverTerminal) {
           try {
             await ownedDelivery.deliverTerminal(signal, (guard) =>
-              send(response, terminalReply, signal, guard),
+              sendTerminal(terminalReply, guard),
             );
           } catch (error) {
             reportFailure('delivery-authorization', error);
@@ -968,7 +974,7 @@ export function createModelGateway(options: {
         }
         // Once written, join the original transport's backpressure. An
         // authority deadline must not append a second terminal after a write.
-        await send(response, terminalReply, signal);
+        await sendTerminal(terminalReply);
         response.end();
       } catch (error) {
         reportFailure(requestStage, error);
@@ -979,6 +985,13 @@ export function createModelGateway(options: {
           error instanceof ModelGatewayError ? error.code : 'PROVIDER_FAILED';
         const rebind = code === 'EXECUTION_REBIND_REQUIRED';
         if (!response.destroyed) {
+          if (
+            terminalWritten ||
+            (ownedDelivery?.deliverTerminal && response.headersSent)
+          ) {
+            response.destroy();
+            return;
+          }
           if (!response.headersSent && code === 'INPUT_TOO_LARGE') {
             response.writeHead(413, { connection: 'close' }).end();
             return;
@@ -996,6 +1009,10 @@ export function createModelGateway(options: {
                       : 503,
               { 'content-type': 'application/x-ndjson' },
             );
+          if (ownedDelivery?.deliverTerminal) {
+            response.end();
+            return;
+          }
           response.end(
             JSON.stringify({
               type: 'finish',

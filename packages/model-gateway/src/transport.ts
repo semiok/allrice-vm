@@ -451,13 +451,33 @@ export function createMeteredTransport(options: {
           if (!options.provider.fetchOwned || !request.body)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           const source = request.body.getReader();
+          let head: ReadableStreamReadResult<Uint8Array>;
+          try {
+            do {
+              requestSignal.throwIfAborted();
+              head = await source.read();
+            } while (!head.done && head.value.byteLength === 0);
+            requestSignal.throwIfAborted();
+            if (head.done) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          } catch (error) {
+            try {
+              await source.cancel(error);
+            } finally {
+              source.releaseLock();
+            }
+            throw error;
+          }
+          const first = head.value;
           let releaseBody!: () => void;
           const readyBody = new Promise<void>((resolve) => {
             releaseBody = resolve;
           });
-          let receivedBody = false;
+          let bodyController!: ReadableStreamDefaultController<Uint8Array>;
           const body = new ReadableStream(
             {
+              start(controller) {
+                bodyController = controller;
+              },
               async pull(controller) {
                 await readyBody;
                 requestSignal.throwIfAborted();
@@ -465,11 +485,8 @@ export function createMeteredTransport(options: {
                 requestSignal.throwIfAborted();
                 if (chunk.done) {
                   source.releaseLock();
-                  if (!receivedBody)
-                    throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
                   controller.close();
                 } else {
-                  receivedBody ||= chunk.value.byteLength > 0;
                   controller.enqueue(chunk.value);
                 }
               },
@@ -483,9 +500,19 @@ export function createMeteredTransport(options: {
             },
             { highWaterMark: 0 },
           );
-          const sending = send({ ...dispatchInit, body });
-          void sending.catch(() => {});
           let authorized = false;
+          const sending = send({ ...dispatchInit, body });
+          void sending.then(
+            () => {
+              if (!authorized)
+                contextStop.abort(
+                  new ModelGatewayError('UNSUPPORTED_UPSTREAM'),
+                );
+            },
+            (error: unknown) => {
+              if (!authorized) contextStop.abort(error);
+            },
+          );
           try {
             // The pinned HTTP/1 driver transitions into its body iterator
             // after obtaining the socket. It writes neither headers nor body
@@ -499,6 +526,9 @@ export function createMeteredTransport(options: {
               if (authorized)
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
               authorized = true;
+              // Stage the already decoded first block in the same turn as
+              // the grant check, with no source read between them.
+              bodyController.enqueue(first);
               releaseBody();
               try {
                 await waitForWire(

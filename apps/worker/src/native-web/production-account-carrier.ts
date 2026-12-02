@@ -63,6 +63,7 @@ import {
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
+  accountRpcFailures,
   accountThemeInvalidationArgs,
   accountThemeMutationArgs,
   renameAccountSession,
@@ -84,6 +85,15 @@ import { previewRelease } from './account-preview-release.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
+function rpcFailure(rpcId: string, error: unknown) {
+  const result = Response.json({
+    type: 'server-response',
+    rpcId,
+    result: { ok: false, error: pageRemoteFailure(error) },
+  });
+  accountRpcFailures.set(result, error);
+  return result;
+}
 const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
@@ -1058,11 +1068,7 @@ export function createProductionAccountCarrier(
                 );
               } catch (error) {
                 if (signal.aborted) throw error;
-                return Response.json({
-                  type: 'server-response',
-                  rpcId,
-                  result: { ok: false, error: pageRemoteFailure(error) },
-                });
+                return rpcFailure(rpcId, error);
               }
             }
             if (method === 'session/create') {
@@ -1164,11 +1170,7 @@ export function createProductionAccountCarrier(
                 return await use(context, target.proof, signal, invoke);
               } catch (error) {
                 if (signal.aborted) throw error;
-                return Response.json({
-                  type: 'server-response',
-                  rpcId,
-                  result: { ok: false, error: pageRemoteFailure(error) },
-                });
+                return rpcFailure(rpcId, error);
               }
             }
             if (isAccountPreviewEndpoint(method)) {
@@ -1435,6 +1437,7 @@ export function createProductionAccountCarrier(
                         write,
                       );
                     } catch (error) {
+                      stream.reportLoss = true;
                       stream.stop.abort(error);
                     }
                   }

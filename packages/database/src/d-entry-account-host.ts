@@ -188,7 +188,8 @@ export async function assertDEntryAccountHostWriter(
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
-      and phase='running' and job_id is not null for share`;
+      and (phase='running' or (${Boolean(busy)} and phase='stopping'))
+      and job_id is not null for share`;
   if (!row) denied();
   if (busy) throw busy;
 }
