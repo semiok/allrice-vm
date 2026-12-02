@@ -3824,16 +3824,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await navigation.click();
               const catalog = page.getByRole('region', { name: '职业技能' });
               const cards = catalog.locator('article');
-              await expect.poll(() => cards.count()).toBe(24);
+              await expect.poll(() => cards.count()).toBe(31);
               expect(
                 await cards.getByText('内置', { exact: true }).count(),
               ).toBe(3);
               expect(
                 await cards.getByText('已安装', { exact: true }).count(),
-              ).toBe(2);
+              ).toBe(6);
               expect(
                 await cards.getByText('未安装', { exact: true }).count(),
-              ).toBe(19);
+              ).toBe(22);
               const alpha = cards.filter({
                 hasText: 'AlphaEar 股票基本面研究',
               });

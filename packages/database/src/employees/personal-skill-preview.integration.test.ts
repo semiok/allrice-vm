@@ -613,16 +613,32 @@ suite('browser Skill source preview and confirmation', () => {
       const items = (await response.json()).official.map((o: unknown) =>
         OfficialSkillViewSchema.parse(o),
       ) as ReturnType<typeof OfficialSkillViewSchema.parse>[];
-      expect(items).toHaveLength(24);
+      expect(items).toHaveLength(31);
       expect(items.filter(({ state }) => state === 'builtin')).toHaveLength(3);
       expect(items.filter(({ state }) => state === 'installed')).toHaveLength(
-        2,
+        6,
       );
       expect(items.filter(({ state }) => state === 'uninstalled')).toHaveLength(
-        19,
+        22,
       );
       const find = (name: string) =>
         items.find((skill) => skill.name === name)!;
+      for (const name of [
+        'wechat-research',
+        'browser-research',
+        'scientific-analysis',
+        'operations-review',
+      ])
+        expect(find(name)).toMatchObject({
+          state: 'installed',
+          canUninstall: true,
+        });
+      for (const name of [
+        'business-reconciliation',
+        'market-data',
+        'project-development',
+      ])
+        expect(find(name)).toMatchObject({ state: 'uninstalled' });
       expect(find('skill-creator')).toMatchObject({
         state: 'builtin',
         enabledEmployeeIds: [sibling.id],
