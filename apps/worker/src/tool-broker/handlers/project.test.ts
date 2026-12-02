@@ -128,9 +128,8 @@ const startFixture = () => {
   const operationId = '713d721f-f0bf-40dd-aa0b-65f6aa79e49c',
     runId = '713d721f-f0bf-40dd-aa0b-65f6aa79e49b',
     created = {
-      context: { runId },
       callId: 'owned-start',
-      snapshot: { binding: { attempt: { operationId } } },
+      snapshot: { binding: { attempt: { operationId }, task: { runId } } },
     },
     input = {
       sessionId: runId,
@@ -241,7 +240,16 @@ it.each([
     const created = {
       ...f.created,
       ...(kind === 'wrong-call' ? { callId: 'another-call' } : {}),
-      ...(kind === 'wrong-run' ? { context: { runId: 'another-run' } } : {}),
+      ...(kind === 'wrong-run'
+        ? {
+            snapshot: {
+              binding: {
+                ...f.created.snapshot.binding,
+                task: { runId: 'another-run' },
+              },
+            },
+          }
+        : {}),
     };
     ports.start.mockRejectedValue(
       kind === 'ordinary-error'
