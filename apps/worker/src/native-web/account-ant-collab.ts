@@ -220,9 +220,8 @@ function attachAntTools(
   let joined: Promise<void> | undefined;
   return {
     ready,
-    definition(agent: Agent, name: string) {
-      if (!member(agent) || !isEnabled()) return;
-      return definitions.get(agent)?.get(name);
+    definitions(agent: Agent): ReadonlyMap<string, ToolDefinition> | undefined {
+      return member(agent) && isEnabled() ? definitions.get(agent) : undefined;
     },
     execute<T>(
       agent: Agent,
@@ -363,6 +362,12 @@ export function createAccountAntCollab(
     });
   }
 
+  function definitions(agent: Agent) {
+    if (!mounted.size) return;
+    const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
+    return rootId ? mounted.get(rootId)?.definitions(agent) : undefined;
+  }
+
   return {
     read,
     set,
@@ -376,9 +381,11 @@ export function createAccountAntCollab(
         !proof.signal.aborted
       );
     },
+    definitions,
     definition(agent: Agent, name: string) {
-      const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
-      return rootId ? mounted.get(rootId)?.definition(agent, name) : undefined;
+      return toolNames.some((tool) => tool === name)
+        ? definitions(agent)?.get(name)
+        : undefined;
     },
     async executeTool<T>(
       agent: Agent,
@@ -388,12 +395,12 @@ export function createAccountAntCollab(
     ) {
       const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
       const scope = rootId ? mounted.get(rootId) : undefined;
-      const definition = scope?.definition(agent, name);
+      const definition = scope?.definitions(agent)?.get(name);
       if (!scope || !definition || ctx.tools.get(name, agent) !== definition)
         throw unavailable();
       return scope.execute(agent, name, signal, (active) => {
         if (
-          scope.definition(agent, name) !== definition ||
+          scope.definitions(agent)?.get(name) !== definition ||
           ctx.tools.get(name, agent) !== definition
         )
           throw unavailable();

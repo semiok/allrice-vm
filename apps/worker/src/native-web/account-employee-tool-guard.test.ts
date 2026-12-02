@@ -95,6 +95,7 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
 
 async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
+  antCollab?: Parameters<typeof installAccountEmployeeTools>[1]['antCollab'],
 ) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
@@ -242,6 +243,7 @@ async function managedFixture(
           { name: '@deepseek-ai/dsh-tool-schedule' },
         ],
         lifetime: lifetime.signal,
+        antCollab,
         readCurrent,
       }),
   });
@@ -648,6 +650,44 @@ it('uses the native Bash contract to run only the authenticated employee shell a
       reminder,
       expect.any(AbortSignal),
     );
+  } finally {
+    await h.close();
+  }
+});
+
+it('reads Team tool ownership once per prompt and omits unapproved tool definitions', async () => {
+  const antCollab = {
+    definitions: vi.fn(() => new Map()),
+    definition: vi.fn(() => undefined),
+    executeTool: vi.fn(),
+  };
+  const h = await managedFixture('read-only', antCollab);
+  try {
+    for (const name of ['read', 'unsupported_search']) {
+      h.ctx.tools.register(
+        defineTool({
+          name,
+          description: 'Unmanaged fixture tool.',
+          parameters: {},
+          output: {
+            schema: { type: 'string' },
+            render: (_args, text) => [{ type: 'text', text }],
+          },
+          execute: async () => 'unmanaged',
+        }),
+      );
+    }
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
+    expect(prompt.tools.map(({ name }) => name)).toContain('bash');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain('read');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain(
+      'unsupported_search',
+    );
+    expect(antCollab.definitions).toHaveBeenCalledExactlyOnceWith(h.agent);
+    expect(antCollab.definition).not.toHaveBeenCalled();
   } finally {
     await h.close();
   }

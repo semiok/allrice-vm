@@ -403,7 +403,7 @@ export function installAccountEmployeeToolGuard(
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'executeTool'
+      'definition' | 'definitions' | 'executeTool'
     >;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
@@ -431,16 +431,23 @@ export function installAccountEmployeeToolGuard(
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
+      const admitted = options.admitted();
+      const team = options.antCollab?.definitions(agent);
       return {
         ...prompt,
         tools: prompt.tools.filter((schema) => {
           if (delegated && scheduleTools.some((name) => name === schema.name))
             return false;
-          const definition = approved(agent, schema.name)?.definition;
+          const definition = ctx.tools.get(schema.name, agent);
+          if (
+            !definition ||
+            (admitted.get(schema.name) !== definition &&
+              team?.get(schema.name) !== definition)
+          )
+            return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
           return (
-            !!definition &&
             schema.description === definition.description &&
             (schema.deferLoading === true) ===
               (definition.deferLoading === true) &&
@@ -547,7 +554,7 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'executeTool'
+      'definition' | 'definitions' | 'executeTool'
     >;
   },
 ) {
