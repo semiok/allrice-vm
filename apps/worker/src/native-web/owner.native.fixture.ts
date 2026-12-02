@@ -683,6 +683,7 @@ export async function setupNativeWebFixture(
   const startup = new AbortController(),
     lifetime = new AbortController();
   const diagnostics = new Set<string>();
+  const vocationalStartup: string[] = [];
   const startupTraces = new Map<
     ReturnType<typeof spawn>,
     {
@@ -719,7 +720,11 @@ export async function setupNativeWebFixture(
             DO_NOT_TRACK: '1',
             NPM_CONFIG_OFFLINE: 'true',
           },
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: [
+            'ignore',
+            managedModel?.vocationalTools?.length ? 'pipe' : 'ignore',
+            'pipe',
+          ],
         },
       );
       if (child.stderr) {
@@ -727,6 +732,11 @@ export async function setupNativeWebFixture(
         const lines = createInterface({ input: child.stderr });
         lines.on('line', (line) => {
           const visible = stripVTControlCharacters(line);
+          if (
+            managedModel?.vocationalTools?.length &&
+            vocationalStartup.length < 20
+          )
+            vocationalStartup.push(visible.slice(0, 300));
           for (const code of visible.matchAll(/\bERR_[A-Z_]+\b/g))
             diagnostics.add(code[0]);
           for (const missing of visible.matchAll(
@@ -747,6 +757,14 @@ export async function setupNativeWebFixture(
               message,
             );
           report(safe ? message : '<invalid auth diagnostic>');
+        });
+      }
+      if (child.stdout && managedModel?.vocationalTools?.length) {
+        createInterface({ input: child.stdout }).on('line', (line) => {
+          if (vocationalStartup.length < 20)
+            vocationalStartup.push(
+              stripVTControlCharacters(line).slice(0, 300),
+            );
         });
       }
       exited = new Promise<{ exitCode: number; timedOut: boolean }>(
@@ -879,7 +897,7 @@ export async function setupNativeWebFixture(
       () => 'unavailable',
     );
     throw new Error(
-      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})`,
+      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})${vocationalStartup.length ? '\n' + vocationalStartup.join('\n') : ''}`,
       { cause: error },
     );
   });
