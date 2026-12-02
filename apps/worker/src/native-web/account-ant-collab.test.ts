@@ -537,8 +537,14 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
     });
-    const referenceStarted = Promise.withResolvers<void>();
-    const releaseReference = Promise.withResolvers<void>();
+    let startReference!: () => void;
+    const referenceStarted = new Promise<void>((resolve) => {
+      startReference = resolve;
+    });
+    let releaseReference!: () => void;
+    const heldReference = new Promise<void>((resolve) => {
+      releaseReference = resolve;
+    });
     let holdReference = false;
     const epochs: (string | undefined)[] = [];
     const calls: GatewayModelInput[] = [];
@@ -578,8 +584,8 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         async resolveCallReference(wanted) {
           epochs.push(wanted.teamGrantEpoch);
           if (holdReference) {
-            referenceStarted.resolve();
-            await releaseReference.promise;
+            startReference();
+            await heldReference;
           }
           return 'a'.repeat(43);
         },
@@ -638,10 +644,10 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
 
       holdReference = true;
       const pending = send('请继续同样的工作。');
-      await referenceStarted.promise;
+      await referenceStarted;
       grant = randomUUID();
       await team.set(memberId, { enabled: true, revision: 1 }, grant);
-      releaseReference.resolve();
+      releaseReference();
       await pending;
       expect(calls).toHaveLength(3);
       holdReference = false;
@@ -672,7 +678,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         'You are the Team Lead',
       );
     } finally {
-      releaseReference.resolve();
+      releaseReference();
       await team.close();
       await handle.dispose();
     }

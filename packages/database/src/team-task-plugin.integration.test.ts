@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import {
+  TeamTaskPluginChangeSchema,
+  TeamTaskPluginViewSchema,
+} from '@allrice/contracts/team-task-plugin';
 import * as database from './core/client.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
@@ -16,6 +20,19 @@ import {
   readTeamTaskPluginGrant,
   TeamTaskPluginConflict,
 } from './team-task-plugin.ts';
+
+it('decodes the complete Team Task roster after more than one grant batch', () => {
+  const enabledEmployeeIds = Array.from({ length: 101 }, () => randomUUID());
+  const view = { revision: 3, installed: true, enabledEmployeeIds };
+  expect(TeamTaskPluginViewSchema.parse(view)).toEqual(view);
+  expect(
+    TeamTaskPluginChangeSchema.safeParse({
+      revision: 0,
+      operation: 'install',
+      employeeIds: enabledEmployeeIds,
+    }).success,
+  ).toBe(false);
+});
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'installs Team Task once, isolates employee grants, and revokes them on disable or uninstall',

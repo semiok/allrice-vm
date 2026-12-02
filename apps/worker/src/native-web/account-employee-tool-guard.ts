@@ -12,7 +12,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type {} from '@deepseek-ai/dsh-agent-loop';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type {
@@ -22,9 +21,22 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
-import type { GenerateOptions, ToolSchema } from '@deepseek-ai/dsh-llm';
+import type {
+  ContentBlock,
+  ContextFormed,
+  GenerateOptions,
+  ToolSchema,
+} from '@deepseek-ai/dsh-llm';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
+
+// The rc.2 loop publishes this source in the journal. Its entrypoint does
+// not include the declaration for the runtime-context contribution.
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'runtime-context': { kind: 'runtime-context' } & ContextFormed;
+  }
+}
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
@@ -444,6 +456,7 @@ function projectTeamModelRequest(
   const latestContext = active.length
     ? request.messages.findLast(
         (message) =>
+          message.role === 'user' &&
           message.source?.kind === 'runtime-context' &&
           message.source.form === 'snapshot' &&
           message.source.sections.some(({ name }) => name === 'team:identity'),
@@ -453,6 +466,8 @@ function projectTeamModelRequest(
   const messages = request.messages.flatMap(
     (message): GenerateOptions['messages'] => {
       if (
+        message.role === 'user' &&
+        message.id !== undefined &&
         message.source?.kind === 'runtime-context' &&
         message.source.form === 'snapshot'
       ) {
@@ -476,7 +491,7 @@ function projectTeamModelRequest(
           : [];
       }
       if (message.role === 'system' && !active.length) {
-        const content = message.content.flatMap((block) => {
+        const content = message.content.flatMap<ContentBlock>((block) => {
           if (block.type !== 'text') return [block];
           const text = withoutTeamPolicy(block.text);
           return text ? [{ ...block, text }] : [];
@@ -780,7 +795,11 @@ export function installAccountEmployeeToolGuard(
             proof.agent,
             signal,
           );
-          if (current?.epoch !== proof.epoch) throw Error(unavailable);
+          if (
+            current?.epoch !== proof.epoch ||
+            current.definitions !== proof.definitions
+          )
+            throw Error(unavailable);
         },
       }),
     };

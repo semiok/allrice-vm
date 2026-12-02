@@ -13,6 +13,7 @@ import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
@@ -399,7 +400,7 @@ export async function apply(ctx: Context, config: Configuration) {
     pathToFileURL(
       createRequire(teamToolEntry).resolve('@deepseek-ai/dsh-system-prompt'),
     ).href
-  )) as typeof import('@deepseek-ai/dsh-system-prompt');
+  )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   async function readAntGrant(id: string, caller: AbortSignal) {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
