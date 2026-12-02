@@ -355,7 +355,12 @@ export function EmployeeArchiveDialog({
                     正在读取…
                   </p>
                 ) : sessions.length || employeeId ? (
-                  <div className={css.conversations}>
+                  <div
+                    className={css.conversations}
+                    data-archived-only={
+                      sessionArchive.filter === 'only' || undefined
+                    }
+                  >
                     <Sidebar
                       workspace={workspace}
                       sessions={sessions}

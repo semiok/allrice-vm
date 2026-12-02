@@ -878,11 +878,23 @@ suite('U1 employee archive lifecycle', () => {
         });
         const employeeRow = dialog.locator('article').filter({ has: name });
         await employeeRow.waitFor();
-        await dialog
-          .getByRole('heading', {
-            name: '负责跨团队交付跟进的项目进度与风险核对助理',
-          })
-          .waitFor();
+        const longName = page.getByRole('heading', {
+          name: '负责跨团队交付跟进的项目进度与风险核对助理',
+          exact: true,
+        });
+        const longRow = dialog.locator('article').filter({ has: longName });
+        await longRow.waitFor();
+        const longRowFits = await longRow.evaluate((row) => {
+          const name = row.querySelector('h3')!.getBoundingClientRect();
+          const actions = [...row.querySelectorAll('button')];
+          return actions.every((button) => {
+            const bounds = button.getBoundingClientRect();
+            return (
+              bounds.left >= name.right &&
+              bounds.right <= row.getBoundingClientRect().right
+            );
+          });
+        });
         const suffix = `${width}-${dark ? 'dark' : 'light'}`;
         await page.screenshot({
           path: resolve(evidence, `compact-employees-${suffix}.png`),
@@ -919,6 +931,14 @@ suite('U1 employee archive lifecycle', () => {
           path: resolve(evidence, `compact-conversations-${suffix}.png`),
           animations: 'disabled',
         });
+        const group = dialog.locator(`[data-row-key="workspace:${id(17)}"]`);
+        const groupHeight = (await group.boundingBox())!.height;
+        const contentFits = await dialog
+          .getByRole('tabpanel', { name: '对话' })
+          .evaluate((panel) => {
+            const scrollArea = panel.parentElement!;
+            return scrollArea.scrollWidth <= scrollArea.clientWidth;
+          });
         const conversationLayout = await conversation.evaluate((row) => {
           const bounds = row.getBoundingClientRect();
           const action = row.querySelector('button')!.getBoundingClientRect();
@@ -937,20 +957,35 @@ suite('U1 employee archive lifecycle', () => {
             width,
             dark,
             employeeLayout,
+            groupHeight,
             conversationLayout,
           }),
         );
         expect(employeeLayout.archiveLabels).toBe(0);
         expect(employeeLayout.inline).toBe(true);
         expect(employeeLayout.height).toBeLessThanOrEqual(48);
+        expect(longRowFits).toBe(true);
+        expect(groupHeight).toBeLessThanOrEqual(50);
         expect(conversationLayout.inline).toBe(true);
         expect(conversationLayout.height).toBeLessThanOrEqual(36);
-        expect(
-          await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
-        ).toBe(true);
+        expect(contentFits).toBe(true);
+        const neighboringConversation = dialog.locator(
+          `[data-row-key="session:${id(40)}"]`,
+        );
         await menu.click();
-        await page.getByRole('menuitem', { name: '恢复对话' }).click();
+        const [request] = await Promise.all([
+          page.waitForRequest(
+            (candidate) =>
+              candidate.method() === 'PATCH' &&
+              new URL(candidate.url()).pathname.startsWith('/api/v1/sessions/'),
+          ),
+          page.getByRole('menuitem', { name: '恢复对话' }).click(),
+        ]);
+        expect(new URL(request.url()).pathname).toBe(
+          `/api/v1/sessions/${id(1)}`,
+        );
         await conversation.waitFor({ state: 'detached' });
+        await neighboringConversation.waitFor();
         expect(state.sessionWrites).toEqual([{ archived: false }]);
         await dialog.getByRole('tab', { name: '员工' }).click();
         await employeeRow.getByRole('button', { name: '查看对话' }).click();
@@ -958,6 +993,19 @@ suite('U1 employee archive lifecycle', () => {
           .getByRole('tab', { name: '对话', selected: true })
           .waitFor();
         await conversation.waitFor();
+        await neighboringConversation.waitFor();
+        const activeTitle = conversation.getByText('保留的员工旧对话', {
+          exact: true,
+        });
+        const archivedTitle = neighboringConversation.getByText(
+          '新品上市计划核对',
+          { exact: true },
+        );
+        const titleColor = (title: Locator) =>
+          title.evaluate((node) => getComputedStyle(node).color);
+        expect(await titleColor(activeTitle)).not.toBe(
+          await titleColor(archivedTitle),
+        );
         await page.keyboard.press('Escape');
         await dialog.waitFor({ state: 'detached' });
         expect(

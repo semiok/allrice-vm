@@ -123,6 +123,9 @@
 }
 /* Keep archive-list titles readable and retain the native timestamp and actions. */
 .conversations [data-row-key^='session:'] {
+  --dsw-alias-label-caption: var(--ar-text-secondary);
+}
+.conversations[data-archived-only] [data-row-key^='session:'] {
   --dsw-alias-label-caption: var(--dsw-alias-label-primary);
 }
 .conversations
