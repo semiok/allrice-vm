@@ -276,7 +276,14 @@ export function createProductionStageAAccountControl(input: {
   >();
   const previousOwners = new Map<
     string,
-    Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>
+    {
+      host: DEntryAccountHostKey;
+      jobId: string;
+      recovery: Promise<Extract<
+        DEntryAccountHostStop,
+        { kind: 'job-joined' }
+      > | void>;
+    }
   >();
 
   const terminalRegistrationMs = 120_000;
@@ -991,7 +998,14 @@ export function createProductionStageAAccountControl(input: {
     async recoverRetained(host, jobId, signal, read) {
       if (entries.has(host.personId)) return;
       const pending = previousOwners.get(host.personId);
-      if (pending) return pending;
+      if (pending) {
+        if (
+          !sameDEntryAccountHost(pending.host, host) ||
+          pending.jobId !== jobId
+        )
+          throw unavailable();
+        return pending.recovery;
+      }
       const active = AbortSignal.any([
         signal,
         input.lifetime,
@@ -1115,35 +1129,46 @@ export function createProductionStageAAccountControl(input: {
           entry.opening = undefined;
         }
       })();
-      previousOwners.set(host.personId, recover);
+      const previous = { host, jobId, recovery: recover };
+      previousOwners.set(host.personId, previous);
       try {
         return await recover;
       } finally {
-        if (previousOwners.get(host.personId) === recover)
+        if (previousOwners.get(host.personId) === previous)
           previousOwners.delete(host.personId);
       }
     },
     async reattachExisting(host, jobId, signal) {
+      // A retained Guest has a pending recovery before it has a local owner.
+      // Foreground startup must not lock the physical VM under that recovery.
+      const pending = previousOwners.get(host.personId);
+      if (pending) {
+        if (
+          !sameDEntryAccountHost(pending.host, host) ||
+          pending.jobId !== jobId
+        )
+          throw new PersonVmError('LEASE_CONFLICT');
+        if (await pending.recovery) return false;
+        signal.throwIfAborted();
+      }
       const entry = entries.get(host.personId);
       if (
         !entry?.job ||
-        !entry.owner ||
         entry.job.jobId !== jobId ||
         !sameDEntryAccountHost(entry.host, host) ||
-        entry.owner.jobExited.aborted ||
+        entry.owner?.jobExited.aborted ||
         entry.stop.signal.aborted
       )
         return false;
       await assertExact(entry, signal);
-      if (!entry.guest?.revoked?.aborted) return Boolean(entry.guest);
       if (entry.failure) throw entry.failure;
-      // Foreground preparation and the supervisor share the same reopen.
-      // Acquiring a physical start lease here would invalidate that reopen.
+      if (entry.guest && !entry.guest.revoked?.aborted) return true;
       const attempt = requestAttachment(entry, entry.job);
-      if (!attempt) throw unavailable();
+      if (!attempt) throw new PersonVmError('LEASE_CONFLICT');
       await attempt;
       await assertExact(entry, signal);
-      return Boolean(entry.guest && !entry.guest.revoked?.aborted);
+      if (!entry.guest || entry.guest.revoked?.aborted) throw unavailable();
+      return true;
     },
     async get(host, jobId, signal) {
       const entry = entries.get(host.personId);
@@ -2204,7 +2229,9 @@ export function createProductionStageAAccountControl(input: {
     runJournalOwners,
     recover,
     async close() {
-      await Promise.allSettled([...previousOwners.values()]);
+      await Promise.allSettled(
+        [...previousOwners.values()].map(({ recovery }) => recovery),
+      );
       const cleanup = AbortSignal.timeout(input.configuration.cleanupTimeoutMs);
       const settled = await Promise.allSettled(
         [...entries.values()].map((entry) =>
