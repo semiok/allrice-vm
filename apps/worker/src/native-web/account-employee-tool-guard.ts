@@ -18,6 +18,7 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
@@ -25,14 +26,17 @@ type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const scheduleTools = [
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+] as const;
 const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
-  [
-    '@deepseek-ai/dsh-tool-schedule',
-    ['schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete'],
-  ],
+  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];
 
@@ -41,14 +45,16 @@ export function accountEmployeePresetTools(
 ) {
   // The account composition mounts this audited subset once. A preset may
   // still provide context and other capabilities, but cannot shadow this set.
-  const approved = plugins.filter(
-    ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
-  );
+
   type Group = PresetDefinition['plugins'][number];
   function hostControls(rows: readonly Group[]): Group[] {
     return rows
       .filter(
         ({ name }) =>
+          !nativeTools.some(([pkg]) => name === pkg) &&
+          // The stock file tools use the preset filesystem, and read
+          // registration also directs the model away from managed Bash.
+          name !== '@deepseek-ai/dsh-tool-fs' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control' &&
           name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
       )
@@ -58,7 +64,7 @@ export function accountEmployeePresetTools(
           : row,
       );
   }
-  return hostControls(approved);
+  return hostControls(plugins);
 }
 
 export type AccountEmployeeToolModules = {
@@ -410,9 +416,24 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, { agent }, next) => {
       const prompt = await next();
+      if (!agent) return { ...prompt, tools: [] };
+      const delegated = delegationDepthOf(agent) > 0;
       return {
         ...prompt,
-        tools: prompt.tools.filter(({ name }) => approved(agent, name)),
+        tools: prompt.tools.filter((schema) => {
+          if (delegated && scheduleTools.some((name) => name === schema.name))
+            return false;
+          const definition = approved(agent, schema.name)?.definition;
+          // The native prompt snapshots schemas before asynchronous listeners
+          // run. A removed shadow must not be published under a trusted name.
+          return (
+            !!definition &&
+            schema.description === definition.description &&
+            (schema.deferLoading === true) ===
+              (definition.deferLoading === true) &&
+            isDeepStrictEqual(schema.parameters, definition.parameters)
+          );
+        }),
       };
     },
     { global: true, prepend: true },

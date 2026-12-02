@@ -16,6 +16,7 @@ import ToolRuntime, {
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import {
+  accountEmployeePresetTools,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
@@ -288,6 +289,27 @@ async function managedFixture(
   };
 }
 
+it('keeps native file references without mounting preset filesystem tools or their prompt sections', () => {
+  const plugins = accountEmployeePresetTools([
+    { name: '@deepseek-ai/dsh-file-reference-local' },
+    {
+      name: 'cordis:group',
+      config: [
+        { name: '@deepseek-ai/dsh-tool-fs' },
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-working-directory' },
+      ],
+    },
+  ]);
+  expect(plugins).toEqual([
+    { name: '@deepseek-ai/dsh-file-reference-local' },
+    {
+      name: 'cordis:group',
+      config: [{ name: '@deepseek-ai/dsh-working-directory' }],
+    },
+  ]);
+});
+
 it('offers Bash for an account TXT attachment without offering a denied native read tool', async () => {
   const h = await managedFixture();
   try {
@@ -305,7 +327,10 @@ it('offers Bash for an account TXT attachment without offering a denied native r
         execute: read,
       }),
     );
-    const prompt = await h.ctx.systemPrompt.assemble({ agent: h.agent });
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
     expect(prompt.tools.map(({ name }) => name)).toContain('bash');
     expect(prompt.tools.map(({ name }) => name)).not.toContain('read');
     expect(await h.call('read', { file_path: path })).toMatchObject({
@@ -591,6 +616,28 @@ it('uses the native Bash contract to run only the authenticated employee shell a
   }
 });
 
+it('omits native scheduling schemas for a delegated employee', async () => {
+  const h = await managedFixture();
+  try {
+    h.publishSchedule();
+    await vi.waitFor(() =>
+      expect(h.ctx.tools.get('schedule_create')).toBeDefined(),
+    );
+    const child = { ...h.agent, options: { subagentDepth: 1 } } as Agent;
+    const schemas = async (agent: Agent) =>
+      (await h.ctx.systemPrompt.assemble({ scope: agent, agent })).tools.map(
+        ({ name }) => name,
+      );
+    expect(await schemas(h.agent)).toContain('schedule_create');
+    expect(await schemas(child)).toContain('bash');
+    expect(
+      (await schemas(child)).filter((name) => name.startsWith('schedule_')),
+    ).toEqual([]);
+  } finally {
+    await h.close();
+  }
+});
+
 it('denies a foreign cwd, forged calling agent, revoked worker, and scoped native-name shadow', async () => {
   const h = await managedFixture();
   try {
@@ -632,6 +679,23 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         isError: true,
       });
       expect(execute).not.toHaveBeenCalled();
+      const off = h.ctx.on(
+        'system-prompt/assemble',
+        async (_assembly, _context, next) => {
+          await shadowed.dispose();
+          return next();
+        },
+        { global: true, prepend: true },
+      );
+      try {
+        const raced = await h.ctx.systemPrompt.assemble({
+          scope: h.agent,
+          agent: h.agent,
+        });
+        expect(raced.tools.map(({ name }) => name)).not.toContain('bash');
+      } finally {
+        off();
+      }
     } finally {
       await shadowed.dispose();
     }
