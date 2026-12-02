@@ -89,16 +89,14 @@ import {
   createAccountTaskRuntime,
 } from './account-task-runtime.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
+import { withAccountPromptScope } from './account-prompt-scope.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
   readAccountRecoveryPrompt,
 } from './production-account-recovery.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
-import type {
-  DEntryTaskInboxReceipt,
-  DEntryTaskNativeInbox,
-} from './employee-task-queue.js';
+import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
@@ -1413,7 +1411,7 @@ export function createProductionStageAAccountControl(input: {
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
-      async send(task, signal) {
+      async send(task, signal, authority) {
         const { attempt } = task;
         if (task.source !== 'prompt' || !attempt) throw unavailable();
         const noAcceptance = (retryable: boolean) => ({
@@ -1425,9 +1423,8 @@ export function createProductionStageAAccountControl(input: {
         });
         let offered = false;
         let rejected = false;
-        let receipt: DEntryTaskInboxReceipt | undefined;
         try {
-          if (!owner.modelAdapterId) throw denied();
+          if (!owner.modelAdapterId || !authority) throw denied();
           const binding = await taskOrigin(entry, task);
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
@@ -1480,7 +1477,8 @@ export function createProductionStageAAccountControl(input: {
               owner,
             );
           const scopeId = randomUUID();
-          const instance = owner.acquirePrincipal(
+          return await withAccountPromptScope(
+            owner,
             {
               scopeId,
               access: 'execute',
@@ -1489,8 +1487,8 @@ export function createProductionStageAAccountControl(input: {
                 workspaceId: binding.workspaceId,
                 personId: binding.personId,
                 employeeInstanceId: binding.employeeInstanceId,
-                employeeRevision: binding.preset.employeeRevision,
-                employeeVersionId: binding.preset.employeeVersionId,
+                employeeRevision: authority.employeeRevision,
+                employeeVersionId: authority.employeeVersionId,
                 threadId: binding.threadId,
               },
               root: {
@@ -1499,31 +1497,11 @@ export function createProductionStageAAccountControl(input: {
                 rootBindingRef: binding.preset.agentPreset,
               },
             },
+            authority.context,
+            task.requestId,
+            input.configuration.nativeMemoryEnabled,
             signal,
-          );
-          try {
-            const scope = await instance.run(signal);
-            const memory = input.configuration.nativeMemoryEnabled;
-            // An accepted inbox splice can precede the actual native claim.
-            // Search needs the same source observer even with memory disabled.
-            const retainPrompt =
-              memory ||
-              (input.accountWebSearchEnabled?.() ??
-                entry.adapter?.webSearchEnabled ??
-                false);
-            const observer = owner.observeAccountPrompt(
-              {
-                adapterId: owner.modelAdapterId,
-                scopeId,
-                requestId: task.requestId,
-                sessionId: binding.nativeSessionId,
-              },
-              retainPrompt ? owner.revoked : signal,
-              memory,
-            );
-            try {
-              await waitForPromptFact(observer.ready, signal);
-              signal.throwIfAborted();
+            async (scope, observer) => {
               offered = true;
               const invocation = {
                 endpoint: 'session/prompt',
@@ -1553,7 +1531,7 @@ export function createProductionStageAAccountControl(input: {
                 owner,
               );
               if (!fact || fact.messageId !== messageId) throw unavailable();
-              receipt = {
+              return {
                 kind: 'accepted',
                 executionId: task.id,
                 attemptId: attempt.attemptId,
@@ -1561,25 +1539,9 @@ export function createProductionStageAAccountControl(input: {
                 messageId,
                 cursor: fact.cursor,
               };
-              return receipt;
-            } finally {
-              if (!receipt || !retainPrompt) await observer.close();
-            }
-          } finally {
-            await instance.close();
-          }
+            },
+          );
         } catch (error) {
-          if (receipt) {
-            console.warn(
-              '[person-vm] native prompt principal join unconfirmed',
-              {
-                executionId: task.id,
-              },
-            );
-            // The scope remains tracked by the owner. Its missing close ACK
-            // cannot invalidate the positively witnessed inbox write.
-            return receipt;
-          }
           if (offered && !rejected) throw error;
           const timedOut = [error, signal.reason].some(
             (reason) =>
