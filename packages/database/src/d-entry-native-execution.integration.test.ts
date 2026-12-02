@@ -13,6 +13,7 @@ import { withEmployeeFileMentions } from './employee-file-mention.ts';
 import { createDEntryAuthorityFeed } from './d-entry-authority.ts';
 import * as rootPin from './d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { pinDEntryToolOperationFixture } from './d-entry-tool-operation.fixture.ts';
 import {
   assertDEntryNativeDeliveryRun,
   isDEntryNativeRunJournalCurrent,
@@ -462,7 +463,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       ],
     });
     const digest = runtimeLedgerInputDigest({});
-    const creation = ledger.createOperation({
+    const input = {
       snapshot: {
         contractVersion: 1,
         binding: {
@@ -475,7 +476,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
             fence: 1,
           },
           requestedBy: { type: 'user', id: personId },
-          policy: { source: 'd-entry-a5', snapshotId: randomUUID(), digest },
+          policy: { snapshotId: randomUUID(), digest },
           execution: {
             targetId,
             targetKind: 'cloud_sandbox',
@@ -502,6 +503,14 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       reservations: [
         { metric: 'tool_calls', accountingId: randomUUID(), amount: 1 },
       ],
+    } satisfies Parameters<typeof ledger.createOperation>[0];
+    const claim = await pinDEntryToolOperationFixture(
+      db,
+      input.snapshot.binding,
+    );
+    const creation = ledger.createOperation({
+      ...input,
+      dEntrySource: { claim, async registerBackendInputs() {} },
     });
     const terminal = () =>
       publishDEntryNativeRunTerminal(

@@ -46,6 +46,14 @@ export const dEntryToolOperationClaim = z.strictObject({
 
 export type DEntryToolOperationClaim = z.infer<typeof dEntryToolOperationClaim>;
 
+const managedToolDeclarations = z.record(
+  z.string().min(1).max(160),
+  z.strictObject({
+    version: ChecksumSchema,
+    schemaDigest: ChecksumSchema,
+  }),
+);
+
 export async function assertDEntryToolClaimWitness(
   tx: TransactionSql,
   binding: RuntimeActionBinding,
@@ -81,8 +89,9 @@ export async function assertDEntryToolClaimWitness(
     toolSchemaDigest: proof.toolSchemaDigest,
     argumentsDigest: proof.argumentsDigest,
   };
-  const matches = await tx`
-    select witness.id from allrice_run_events witness
+  const matches = await tx<{ declared_tools: unknown }[]>`
+    select request.payload->'managedTools' as declared_tools
+    from allrice_run_events witness
     join allrice_run_events request on request.run_id=witness.run_id
       and request.organization_id=witness.organization_id and request.workspace_id=witness.workspace_id
       and request.event_type='harness.native'
@@ -101,6 +110,13 @@ export async function assertDEntryToolClaimWitness(
       and witness.event_type='harness.native' and witness.payload=${tx.json(expected)}
     limit 2 for share of witness,request`;
   if (matches.length !== 1) throw denied();
+  const declarations = managedToolDeclarations.safeParse(
+    matches[0]?.declared_tools,
+  );
+  if (!declarations.success) throw denied();
+  const names = Object.keys(declarations.data);
+  if (names.length > 64) throw denied();
+  return new Set(names);
 }
 
 /** The adapter supplies the observed native tool fact, never the model or

@@ -19,6 +19,7 @@ import type {
   CreateRuntimeOperationInput,
   RuntimeLedgerAdmission,
   RuntimeLedgerLease,
+  RuntimeLedgerTransaction,
 } from './types.ts';
 import { ensureRuntimeOperationRoot } from './root-service.ts';
 import {
@@ -26,6 +27,7 @@ import {
   unsettledDEntryToolOperations,
 } from '../d-entry-business-authority.ts';
 import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
+import { pinDEntryToolOperationFixture } from '../d-entry-tool-operation.fixture.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -460,17 +462,29 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
   });
 
   it('cancels only the selected A5 operation and joins issued work before releasing it', async () => {
-    const f = await fixture();
-    const makeA5 = () => {
+    const f = await fixture(10, randomUUID());
+    const makeA5 = async (
+      occurrence?: NonNullable<
+        Parameters<typeof pinDEntryToolOperationFixture>[2]
+      >['occurrence'],
+    ) => {
       const input = f.make();
-      input.snapshot.binding.policy = {
-        ...input.snapshot.binding.policy,
-        source: 'd-entry-a5',
+      const claim = await pinDEntryToolOperationFixture(
+        db,
+        input.snapshot.binding,
+        { occurrence },
+      );
+      return {
+        ...input,
+        dEntrySource: { claim, async registerBackendInputs() {} },
       };
-      return input;
     };
-    const active = makeA5();
-    const planned = makeA5();
+    const active = await makeA5();
+    const planned = await makeA5();
+    const { dEntrySource, ...withoutClaim } = active;
+    await expect(ledger().createOperation(withoutClaim)).rejects.toThrow(
+      'scope_mismatch',
+    );
     const sibling = f.make();
     const lease = await dispatch(active);
     await ledger().createOperation(planned);
@@ -478,8 +492,11 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const activeId = active.snapshot.binding.attempt.operationId;
     const plannedId = planned.snapshot.binding.attempt.operationId;
     const siblingId = sibling.snapshot.binding.attempt.operationId;
-    const duplicateClaim = makeA5();
-    duplicateClaim.snapshot.binding.policy = active.snapshot.binding.policy;
+    const duplicateClaim = await makeA5({
+      nativeSessionId: dEntrySource.claim.session.nativeSessionId,
+      turn: dEntrySource.claim.turn,
+      callId: dEntrySource.claim.callId,
+    });
     await expect(
       ledger().createOperation(duplicateClaim),
     ).rejects.toMatchObject({
@@ -617,24 +634,30 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         if (deny) throw Error('fixture denied admission');
       },
     });
-    async function create(claim: DEntryToolOperationClaim) {
+    async function create(
+      claim: DEntryToolOperationClaim,
+      transaction?: RuntimeLedgerTransaction,
+    ) {
       binding.policy = {
         source: 'd-entry-a5',
         snapshotId,
         digest: runtimeLedgerInputDigest(claim),
       };
-      return governed.createOperation({
-        ...input,
-        dEntrySource: {
-          claim,
-          async registerBackendInputs(tx) {
-            await tx`insert into allrice_task_resource_waits
+      return governed.createOperation(
+        {
+          ...input,
+          dEntrySource: {
+            claim,
+            async registerBackendInputs(tx) {
+              await tx`insert into allrice_task_resource_waits
               (id,organization_id,workspace_id,run_id,worker_id,call_id,operation_id,a5_call_id,state,reason)
               values(${randomUUID()},${organizationId},${workspaceId},${runId},
                 ${randomUUID()},${callId},${operationId},${snapshotId},'waiting','fair_queue')`;
+            },
           },
         },
-      });
+        transaction,
+      );
     }
     await expect(
       create({
@@ -642,7 +665,14 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         toolSchemaDigest: runtimeLedgerInputDigest('different'),
       }),
     ).rejects.toThrow('d_entry_tool_authority_unavailable');
-    await expect(create(proof)).rejects.toThrow('fixture denied admission');
+    await db.begin(async (tx) => {
+      await expect(create(proof, tx)).rejects.toThrow(
+        'fixture denied admission',
+      );
+      expect(
+        await tx`select id from allrice_run_events where id=${snapshotId}`,
+      ).toHaveLength(0);
+    });
     expect(
       await db`select id from allrice_run_events where id=${snapshotId}`,
     ).toHaveLength(0);
@@ -650,6 +680,21 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
       await db`select id from allrice_task_resource_waits where a5_call_id=${snapshotId}`,
     ).toHaveLength(0);
     deny = false;
+    await expect(
+      db.begin(async (tx) => {
+        expect((await create(proof, tx)).status).toBe('ready');
+        expect(
+          await tx`select id from allrice_run_events where id=${snapshotId}`,
+        ).toHaveLength(1);
+        expect(
+          await db`select id from allrice_run_events where id=${snapshotId}`,
+        ).toHaveLength(0);
+        throw Error('fixture rollback after creation');
+      }),
+    ).rejects.toThrow('fixture rollback after creation');
+    expect(
+      await db`select id from allrice_runtime_operations where id=${operationId}`,
+    ).toHaveLength(0);
     expect((await create(proof)).status).toBe('ready');
     expect((await create(proof)).status).toBe('ready');
     expect(
@@ -661,35 +706,27 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
   });
 
   it('revokes only operations that lost their last pinned Skill in the selected employee', async () => {
-    const f = await fixture();
+    const f = await fixture(10, randomUUID());
     const first = randomUUID();
     const sibling = randomUUID();
     const removed = randomUUID();
     const retained = randomUUID();
     const tool = 'workspace.document.read';
-    let sequence = 0;
-    async function createOperation(employeeInstanceId: string, ids: string[]) {
+    async function createOperation(
+      employeeInstanceId: string,
+      skillIds: string[],
+    ) {
       const input = f.make();
       const { binding } = input.snapshot;
-      binding.policy = { ...binding.policy, source: 'd-entry-a5' };
-      const claim = {
-        source: 'dsh-native-tool-operation-v1',
-        kind: 'claim',
-        callKey: runtimeLedgerInputDigest(binding.attempt),
-        operationId: binding.attempt.operationId,
-        session: {
-          employeeInstanceId,
-          workspaceId: f.ids.workspaceId,
-          personId: f.ids.userId,
-        },
+      const claim = await pinDEntryToolOperationFixture(db, binding, {
         tool,
-        skillPins: ids.map((id) => ({ id, revision: digest })),
-      };
-      await db`insert into allrice_run_events
-        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-        values(${binding.policy.snapshotId},${f.ids.organizationId},${f.ids.workspaceId},
-          ${f.ids.runId},${sequence++},'harness.native',${db.json(claim)})`;
-      await ledger().createOperation(input);
+        employeeInstanceId,
+        skillIds,
+      });
+      await ledger().createOperation({
+        ...input,
+        dEntrySource: { claim, async registerBackendInputs() {} },
+      });
       return binding.attempt.operationId;
     }
     const active = await createOperation(first, [removed]);

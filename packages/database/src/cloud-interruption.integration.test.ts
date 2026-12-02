@@ -10,12 +10,10 @@ import {
   runCloudCommandOperation,
 } from '../../../apps/worker/src/cloud-runner/executor.js';
 import { createCloudExecutionFixture } from './cloud-execution.fixture.ts';
+import { pinDEntryToolOperationFixture } from './d-entry-tool-operation.fixture.ts';
 import { cancelCloudRuntimeRun } from './cloud-operation-view.ts';
 import { cloudStableId } from './cloud-execution.ts';
-import {
-  createRuntimeOperationLedger,
-  runtimeLedgerInputDigest,
-} from './runtime-ledger/ledger.ts';
+import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import type * as Client from './core/client.ts';
 
 let db: ReturnType<typeof postgres>, admin: ReturnType<typeof postgres>;
@@ -135,24 +133,20 @@ suite('finite cloud interruption reconciliation', () => {
     async (status) => {
       const f = await fixture();
       const runId = randomUUID();
-      const callId = randomUUID();
       const operationId = randomUUID();
       const attemptId = randomUUID();
       const workerId = randomUUID();
       const base = f.created.snapshot.binding;
-      const task = { ...base.task, runId, rootRunId: runId };
-      const spec = { generation: '4.0' };
-      const claim = {
-        source: 'dsh-native-tool-operation-v1',
-        kind: 'claim',
-        callKey: runtimeLedgerInputDigest([runId, callId]),
-        operationId,
+      const task = {
+        ...base.task,
+        chatSessionId: base.task.chatSessionId ?? randomUUID(),
+        runId,
+        rootRunId: runId,
       };
+      const spec = { generation: '4.0' };
       await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,input)
       values(${runId},${f.org},${f.workspace},${base.requestedBy.id},'running',${db.json(spec)},'{}')`;
       await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
-      await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-      values(${callId},${f.org},${f.workspace},${runId},0,'harness.native',${db.json(claim)})`;
       const ledger = createRuntimeOperationLedger({
         database: db,
         admission: async () => {},
@@ -161,12 +155,8 @@ suite('finite cloud interruption reconciliation', () => {
         ...base,
         task,
         attempt: { ...base.attempt, operationId, attemptId },
-        policy: {
-          source: 'd-entry-a5' as const,
-          snapshotId: callId,
-          digest: runtimeLedgerInputDigest(claim),
-        },
       };
+      const claim = await pinDEntryToolOperationFixture(db, binding);
       await ledger.createRoot({
         task,
         deadlineAt: new Date(Date.now() + 60_000).toISOString(),
@@ -190,6 +180,16 @@ suite('finite cloud interruption reconciliation', () => {
         reservations: [
           { metric: 'tool_calls', accountingId: randomUUID(), amount: 1 },
         ],
+        dEntrySource: {
+          claim,
+          async registerBackendInputs(tx) {
+            await tx`insert into allrice_cloud_execution_inputs
+              (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
+              values(${operationId},${f.org},${f.workspace},${base.requestedBy.id},${runId},
+                ${binding.execution.grantId},${workerId},${binding.policy.snapshotId},
+                ${tx.json(binding)},${tx.json(f.created.payload)})`;
+          },
+        },
       });
       const lease = await ledger.dispatch({
         scope: task.scope,
@@ -197,10 +197,6 @@ suite('finite cloud interruption reconciliation', () => {
         leaseOwner: workerId,
         leaseMs: 60_000,
       });
-      await db`insert into allrice_cloud_execution_inputs
-      (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
-      values(${operationId},${f.org},${f.workspace},${base.requestedBy.id},${runId},
-        ${binding.execution.grantId},${workerId},${callId},${db.json(binding)},${db.json(f.created.payload)})`;
       const containerId = createHash('sha256').update(attemptId).digest('hex');
       const outcome =
         status === 'unknown'

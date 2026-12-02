@@ -64,7 +64,7 @@ export async function requireDEntryToolOperationPolicy(
     expiresAt <= record.occurred_at
   )
     throw denied();
-  await assertDEntryToolClaimWitness(tx, binding, proof);
+  const declaredTools = await assertDEntryToolClaimWitness(tx, binding, proof);
 
   const host = {
     personId: session.personId,
@@ -138,6 +138,7 @@ export async function requireDEntryToolOperationPolicy(
         session.employeeInstanceId,
         active,
         transaction,
+        declaredTools,
       );
       if (
         !skills.some(

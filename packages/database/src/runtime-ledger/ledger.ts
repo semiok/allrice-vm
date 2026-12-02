@@ -818,7 +818,10 @@ export function createRuntimeOperationLedger(options: {
       });
     },
 
-    async createOperation(input: CreateRuntimeOperationInput) {
+    async createOperation(
+      input: CreateRuntimeOperationInput,
+      transaction?: Tx,
+    ) {
       const snapshot = RuntimeOperationSnapshotSchema.parse(input.snapshot);
       if (
         snapshot.status !== 'planned' ||
@@ -862,7 +865,13 @@ export function createRuntimeOperationLedger(options: {
         amount: integer.parse(r.amount),
       }));
       bounded({ snapshot, payload, browserPayload, reservations });
-      return db.begin(async (tx) => {
+      const a5 = snapshot.binding.policy.source === 'd-entry-a5';
+      if (
+        (!a5 && (transaction || input.dEntrySource)) ||
+        (a5 && !input.dEntrySource)
+      )
+        throw new RuntimeLedgerError('scope_mismatch');
+      const create = async (tx: Tx) => {
         const assertBrowserInput = async () => {
           if (!browserPayload) return;
           const [registered] =
@@ -879,6 +888,7 @@ export function createRuntimeOperationLedger(options: {
           tx,
           snapshot.binding.task.scope,
           snapshot.binding.task.rootRunId,
+          Boolean(transaction),
         );
         const [prior] = await tx<OperationRow[]>`
           select * from allrice_runtime_operations where organization_id = ${root.organization_id}
@@ -991,7 +1001,11 @@ export function createRuntimeOperationLedger(options: {
           throw new RuntimeLedgerError('unavailable');
         ensureRootAdmits(root, await now(tx));
         return created;
-      });
+      };
+      // The A5 authority caller can retain its Host and task locks through
+      // commit. A savepoint confines a failed claim even if that caller catches
+      // the error and commits other work.
+      return transaction ? transaction.savepoint(create) : db.begin(create);
     },
 
     async dispatch(input: {

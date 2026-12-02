@@ -134,8 +134,12 @@ export async function readActiveOfficialSkills(
   instanceId: string,
   signal: AbortSignal,
   tx?: ContentTx,
+  registeredTools?: ReadonlySet<string>,
 ) {
-  const { skills, read } = await readOfficialSkillSources(signal);
+  const { skills, read } = await readOfficialSkillSources(
+    signal,
+    registeredTools,
+  );
   const select = async (transaction: ContentTx) => {
     if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
     const states = await readSelections(transaction, context);
