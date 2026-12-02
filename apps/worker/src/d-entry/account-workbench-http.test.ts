@@ -12,6 +12,7 @@ import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
@@ -582,6 +583,43 @@ it('writes observed follow frames on the real socket with no new login reads', a
   peer.close();
   await closed;
   expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('lets one cancelled stream drop its end frame while another sends on the same socket', async (t) => {
+  const f = await fixture(t);
+  const joined = deferred();
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    joined.resolve();
+    for await (const frame of bridge.incoming) expect(frame).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await joined.promise;
+  const reading = deferred();
+  f.assertCurrent.mockImplementationOnce(async () => {
+    reading.resolve();
+    throw new AccountAuthorityLeaseBusy();
+  });
+  const received = vi.fn();
+  peer.on('message', received);
+  const cancelled = new AbortController();
+  const ending = socket.send(
+    JSON.stringify({ type: 'end', streamId: 'cancelled' }),
+    undefined,
+    cancelled.signal,
+  );
+  const dropped = expect(ending).rejects.toHaveProperty('name', 'AbortError');
+  await reading.promise;
+  cancelled.abort();
+  await dropped;
+  const neighbor = JSON.stringify({ type: 'end', streamId: 'neighbor' });
+  const next = once(peer, 'message');
+  await socket.send(neighbor);
+  expect(String((await next)[0])).toBe(neighbor);
+  expect(received).toHaveBeenCalledOnce();
+  expect(peer.readyState).toBe(WebSocket.OPEN);
 });
 
 it('keeps the socket authority read in its admitted context when an old VM operation notifies it', async (t) => {

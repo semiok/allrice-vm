@@ -263,6 +263,43 @@ it('releases a certain rc.2 blank prompt rejection without using a generic gatew
 });
 
 describe('Node control uses the real generated issuer over the same native Peer carrier', () => {
+  it('reads a bounded Guest delivery proof from the real account follow', async () => {
+    const f = await setup();
+    f.host.provide('allriceAccountWorkspaceScope', {
+      permits: async () => true,
+    });
+    const issue = { ...f.selected, access: 'page' as const };
+    const signal = AbortSignal.timeout(5_000);
+    const activity = f.control.acquire(issue, signal);
+    try {
+      const scope = await activity.run(signal);
+      const follow = scope.streamPage(
+        {
+          kind: 'page',
+          scopeId: issue.scopeId,
+          endpoint: 'session/follow',
+          followId: randomUUID(),
+          args: {
+            request: { address: { kind: 'session', sessionId: 'root' } },
+          },
+        },
+        signal,
+      );
+      const frames = follow[Symbol.asyncIterator]();
+      expect(await frames.next()).toMatchObject({
+        value: { value: { type: 'snapshot' } },
+      });
+      const requested = performance.now();
+      const validUntil = await follow.confirmDelivery?.(true);
+      expect(validUntil).toBeGreaterThan(performance.now());
+      expect(validUntil).toBeLessThanOrEqual(requested + 951);
+      await frames.return?.();
+    } finally {
+      await activity.close();
+      await f.control.close();
+    }
+  });
+
   it.each(['job/list', 'terminal/attach'] as const)(
     'cancels a pending %s write on a child failure while the parent remains live',
     async (endpoint) => {

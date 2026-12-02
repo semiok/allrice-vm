@@ -1,5 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { PersonVmDiskPool, PersonVmError } from '@allrice/person-vm';
+import {
+  PersonVmAccountAttestationFailed,
+  PersonVmDiskPool,
+  PersonVmError,
+} from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { requireDEntryNativeIdentity } from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -165,6 +169,10 @@ describe('production account workbench physical startup', () => {
   it.each([
     { cause: undefined, expected: undefined },
     { cause: new PersonVmError('PROVIDER_FAILED'), expected: 'LEASE_CONFLICT' },
+    {
+      cause: new PersonVmAccountAttestationFailed(),
+      expected: 'PROVIDER_FAILED',
+    },
     {
       cause: new DOMException('Native proof deadline', 'TimeoutError'),
       expected: 'LEASE_CONFLICT',

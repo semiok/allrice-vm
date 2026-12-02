@@ -6,7 +6,7 @@ import { waitForPromptFact } from '../native-web/prompt-observation.js';
 // writer's hint was missed, an established stream must renew its evidence.
 const continuityIntervalMs = 5000;
 
-class FollowAuthorityPending extends Error {
+export class FollowAuthorityPending extends Error {
   constructor() {
     super('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
   }
@@ -134,13 +134,19 @@ export async function openFollowAuthority(
         else {
           const now = performance.now();
           const due = lease && validUntil - lease.expiresMs + lease.refreshMs;
-          // A successful slow proof still has some lifetime. Let already
-          // queued consumers use it before the next ordinary refresh.
+          // Give a successful proof time to pass through the locked writer
+          // or Guest confirmation. A change hint still fences immediately.
           const delayMs =
             due === undefined
               ? continuityIntervalMs
-              : lease?.retryAgedProof && due <= now
-                ? Math.max(0, validUntil - now)
+              : lease?.retryAgedProof
+                ? Math.max(
+                    0,
+                    Math.min(
+                      validUntil - now,
+                      Math.max(due - now, lease.expiresMs - lease.refreshMs),
+                    ),
+                  )
                 : Math.max(0, due - now);
           timer = setTimeout(scheduleCheck, delayMs);
           timer.unref();

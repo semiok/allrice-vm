@@ -91,6 +91,7 @@ export type ScopeFrame =
       type: 'follow-delivery-confirmed';
       scopeId: string;
       followId: string;
+      validForMs?: number;
     }>
   | Readonly<{
       type: 'skill-read';
@@ -224,7 +225,9 @@ export interface DEntryPrincipalControlScope {
   ): AsyncIterable<DEntryPageNativeItem> & {
     readonly revoked?: AbortSignal;
     readonly failed?: AbortSignal;
-    confirmDelivery?(waitedForAuthority: boolean): Promise<void> | undefined;
+    confirmDelivery?(
+      waitedForAuthority: boolean,
+    ): Promise<number | undefined> | undefined;
     send(input: DEntryPageInput): void;
   };
   close(): Promise<void>;

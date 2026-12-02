@@ -9,6 +9,7 @@ import {
 } from '@allrice/database';
 import {
   isUnfinishedPersonVmCreate,
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   type PersonVmBinding,
 } from '@allrice/person-vm';
@@ -185,6 +186,7 @@ export function createProductionAccountWorkbench(input: {
             signal.throwIfAborted();
             if (error instanceof DEntryAccountHostLeaseBusy)
               throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+            if (error instanceof PersonVmAccountAttestationFailed) throw error;
             // Node's timer wait wraps the recovery attempt's deadline.
             const deadline =
               error instanceof Error && error.name === 'AbortError'

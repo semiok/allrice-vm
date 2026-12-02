@@ -163,7 +163,11 @@ export interface DEntryAccountDocument {
       options?: { observe: true },
     ): Promise<RequestContext>;
     incoming: AsyncIterable<Frame>;
-    send(frame: string, assertObserved?: () => void): Promise<void>;
+    send(
+      frame: string,
+      assertObserved?: () => void,
+      caller?: AbortSignal,
+    ): Promise<void>;
     publish(directory: DEntryAccountDirectory): Promise<void>;
   }): Promise<void>;
 }
@@ -964,11 +968,14 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          async send(frame, assertObserved) {
+          async send(frame, assertObserved, caller) {
+            const delivery = caller
+              ? AbortSignal.any([active, caller])
+              : active;
             if (!assertObserved)
-              await currentOrClose(active, { observe: true });
+              await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
-            active.throwIfAborted();
+            delivery.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();
             assertObserved?.();
             await send(frame);

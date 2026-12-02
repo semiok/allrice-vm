@@ -220,6 +220,13 @@ export class PersonVmError extends Error {
   }
 }
 
+/** The exact Guest failed its sealed-profile or artifact verification. */
+export class PersonVmAccountAttestationFailed extends PersonVmError {
+  constructor(cause?: unknown) {
+    super('PROVIDER_FAILED', { cause });
+  }
+}
+
 export type PersonVmPrewarmTarget = Readonly<{
   vmId: string | null;
   instanceId: string | null;

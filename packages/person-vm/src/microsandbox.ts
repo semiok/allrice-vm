@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   PERSON_VM_MEMORY_MIB,
   type PersonVmBinding,
@@ -1931,7 +1932,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
       JSON.stringify(configured)
     )
-      throw new PersonVmError('PROVIDER_FAILED');
+      throw new PersonVmAccountAttestationFailed();
     await scope.assertCurrent();
     const paths = await this.accountPaths(scope, options.attachedMount);
     const artifact = await this.assertArtifact(
@@ -1940,7 +1941,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       true,
       undefined,
       { scope, paths, stage: options.stage },
-    );
+    ).catch((error: unknown) => {
+      scope.signal.throwIfAborted();
+      if (error instanceof PersonVmError && error.code === 'PROVIDER_FAILED')
+        throw new PersonVmAccountAttestationFailed(error);
+      throw error;
+    });
     const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
     const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);
     if (
@@ -1950,7 +1956,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       !artifact?.launch?.workDisk ||
       !artifact?.sandboxSha256
     )
-      throw new PersonVmError('PROVIDER_FAILED');
+      throw new PersonVmAccountAttestationFailed();
     await scope.assertCurrent();
     return {
       runtimeDigest,

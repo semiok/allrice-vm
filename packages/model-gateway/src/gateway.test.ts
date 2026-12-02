@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { request } from 'node:http';
+import { once } from 'node:events';
+import { request, ServerResponse } from 'node:http';
 import { zstdCompressSync } from 'node:zlib';
 import { Agent, buildConnector } from 'undici';
 import {
@@ -1537,6 +1538,69 @@ it.each(['logout', 'stalled authority', 'fresh second proof'] as const)(
     ]);
   },
 );
+
+it('joins a backpressured terminal write when its new observation is revoked', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const receipt = deferred<ServerResponse>();
+  const revoked = new AbortController();
+  let response: ServerResponse | undefined;
+  let terminalWrites = 0;
+  const original = ServerResponse.prototype.write;
+  const write = vi
+    .spyOn(ServerResponse.prototype, 'write')
+    .mockImplementation(function (this: ServerResponse, chunk, ...args) {
+      const accepted = Reflect.apply(original, this, [chunk, ...args]);
+      if (typeof chunk !== 'string' || !chunk.startsWith('{"type":"finish"'))
+        return accepted;
+      terminalWrites++;
+      receipt.resolve(this);
+      return false;
+    });
+  try {
+    const f = await gatewayFixture({
+      provider: native.provider,
+      authority: {
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          async close() {},
+          async deliverTerminal(_active, send) {
+            await send(() => {}, revoked.signal);
+          },
+        }),
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const collected = f.collect();
+    void collected.catch(() => {});
+    response = await receipt.promise;
+    expect(response?.writableEnded).toBe(false);
+    const closed = once(response!, 'close', {
+      signal: AbortSignal.timeout(1000),
+    });
+    revoked.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
+    await closed;
+    await collected.catch((error: unknown) => {
+      expect(error).toMatchObject({ cause: { code: 'UND_ERR_SOCKET' } });
+    });
+    expect(terminalWrites).toBe(1);
+    expect(f.admission.finished).toHaveLength(1);
+  } finally {
+    response?.emit('drain');
+    write.mockRestore();
+  }
+});
 
 it.each([
   ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],

@@ -538,24 +538,30 @@ it('schedules a successful but slow renewal relative to the last check start', a
   }
 });
 
-it('gives a successful slow model proof its remaining fresh time to dispatch', async () => {
-  const f = fixture();
-  f.verify.mockImplementation(async () => {
-    await new Promise<void>((resolve) => setTimeout(resolve, 700));
-  });
-  const opening = f.open({ modelDelivery: true });
-  await vi.advanceTimersByTimeAsync(700);
-  const watch = await opening;
-  try {
-    expect(watch.canDispatch()).toBe(true);
-    await vi.advanceTimersByTimeAsync(249);
-    expect(watch.canDispatch()).toBe(true);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(watch.canDispatch()).toBe(false);
-    expect(f.verify).toHaveBeenCalledTimes(2);
-  } finally {
-    const closed = watch.close();
-    await vi.advanceTimersByTimeAsync(700);
-    await closed;
-  }
-});
+it.each([
+  { duration: 640, nextRead: 940 },
+  { duration: 700, nextRead: 950 },
+])(
+  'lets a successful $duration ms proof complete a slow dispatch check',
+  async ({ duration, nextRead }) => {
+    const f = fixture();
+    f.verify.mockImplementation(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, duration));
+    });
+    const opening = f.open({ modelDelivery: true });
+    await vi.advanceTimersByTimeAsync(duration);
+    const watch = await opening;
+    try {
+      expect(watch.canDispatch()).toBe(true);
+      await vi.advanceTimersByTimeAsync(nextRead - duration - 1);
+      expect(watch.canDispatch()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(watch.canDispatch()).toBe(false);
+      expect(f.verify).toHaveBeenCalledTimes(2);
+    } finally {
+      const closed = watch.close();
+      await vi.advanceTimersByTimeAsync(duration);
+      await closed;
+    }
+  },
+);

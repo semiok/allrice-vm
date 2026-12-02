@@ -569,6 +569,17 @@ class Scope implements Projection {
     }
     return true;
   }
+  followDeliveryValidity() {
+    if (!this.ctx.get('allriceAccountWorkspaceScope')) return undefined;
+    return Math.max(
+      0,
+      Math.floor(
+        this.followObservedAt +
+          accountFollowCatalogMaxAgeMs -
+          performance.now(),
+      ),
+    );
+  }
   confirmFollowDelivery(followId: string) {
     const follow = this.deliveryFollow(followId);
     if (!follow) {
@@ -1205,12 +1216,11 @@ class PrincipalService extends TypertRemoteService {
           break;
         }
         if (gate.abort.signal.aborted) break;
-        if (
-          notice.type === 'follow-delivery-confirmed' &&
-          !scope.canDeliverFollowConfirmation(notice.followId)
-        )
-          continue;
-        yield notice;
+        if (notice.type === 'follow-delivery-confirmed') {
+          if (!scope.canDeliverFollowConfirmation(notice.followId)) continue;
+          const validForMs = scope.followDeliveryValidity();
+          yield validForMs === undefined ? notice : { ...notice, validForMs };
+        } else yield notice;
       }
       if (opened && withdrawn && !signal.aborted)
         yield { type: 'revoked', scopeId: issue.scopeId };

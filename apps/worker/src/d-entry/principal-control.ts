@@ -49,7 +49,7 @@ function deferred<T>() {
 }
 type FollowDelivery = {
   stop: AbortController;
-  check?: ReturnType<typeof deferred<void>>;
+  check?: ReturnType<typeof deferred<number | undefined>>;
 };
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
 type TerminalIdentity = { key: string; agentId: string; id: string };
@@ -688,7 +688,7 @@ export function createDEntryPrincipalControl(
                   return false;
                 }
                 if (frame.type === 'follow-delivery-confirmed' && published) {
-                  follows.get(frame.followId)?.check?.resolve();
+                  follows.get(frame.followId)?.check?.resolve(frame.validForMs);
                   return false;
                 }
                 if (frame.type === 'follow-revoked' && published) {
@@ -997,11 +997,17 @@ export function createDEntryPrincipalControl(
                 const confirm = async () => {
                   delivery.throwIfAborted();
                   if (!follow || !followId || follow.check) throw unknown();
-                  const check = deferred<void>();
+                  const check = deferred<number | undefined>();
+                  const sentAt = performance.now();
                   follow.check = check;
                   try {
                     handle.send({ type: 'confirm-follow-delivery', followId });
-                    await check.promise;
+                    const validForMs = await check.promise;
+                    // Deduct the entire round trip to stay conservative
+                    // without assuming synchronized Worker and Guest clocks.
+                    return validForMs === undefined
+                      ? undefined
+                      : sentAt + validForMs;
                   } finally {
                     follow.check = undefined;
                   }

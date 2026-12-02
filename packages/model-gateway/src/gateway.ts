@@ -508,8 +508,12 @@ export function createModelGateway(options: {
         ...(delivery ? [delivery] : []),
       ]);
       let terminalWritten = false;
-      const sendTerminal = (reply: StreamChunk, guard?: () => void) =>
-        send(response, reply, signal, () => {
+      const sendTerminal = (
+        reply: StreamChunk,
+        guard?: () => void,
+        active = signal,
+      ) =>
+        send(response, reply, active, () => {
           guard?.();
           terminalWritten = true;
         });
@@ -944,8 +948,12 @@ export function createModelGateway(options: {
         requestStage = 'terminal-delivery';
         if (ownedDelivery?.deliverTerminal) {
           try {
-            await ownedDelivery.deliverTerminal(signal, (guard) =>
-              sendTerminal(terminalReply, guard),
+            await ownedDelivery.deliverTerminal(signal, (guard, observation) =>
+              sendTerminal(
+                terminalReply,
+                guard,
+                observation ? AbortSignal.any([signal, observation]) : signal,
+              ),
             );
           } catch (error) {
             reportFailure('delivery-authorization', error);

@@ -3262,7 +3262,7 @@ export function createProductionNativeModelExecution(
                 { modelDelivery: true },
               );
               try {
-                await proof.deliver(write);
+                await proof.deliver((guard) => write(guard, proof.signal));
               } finally {
                 await proof.close();
               }

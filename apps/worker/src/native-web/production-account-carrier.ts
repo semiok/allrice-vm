@@ -37,6 +37,7 @@ import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
 } from '../d-entry/account-stream-authority.js';
+import { FollowAuthorityPending } from '../d-entry/follow-authority.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
@@ -1402,14 +1403,13 @@ export function createProductionAccountCarrier(
             ]);
             type Stream = {
               stop: AbortController;
+              cancel: AbortController;
               joined: Promise<void>;
               input?: (frame: DEntryPageInput) => Promise<void>;
               uplink?: ReturnType<typeof accountTerminalUplink>;
               reportLoss?: boolean;
             };
             const streams = new Map<string, Stream>();
-            const send = (value: unknown, assertObserved?: () => void) =>
-              socket.send(JSON.stringify(value), assertObserved);
             try {
               for await (const frame of socket.incoming) {
                 signal.throwIfAborted();
@@ -1417,8 +1417,10 @@ export function createProductionAccountCarrier(
                   const stream = streams.get(frame.streamId);
                   // The native mux drops frames for streams that already ended.
                   if (!stream) continue;
-                  if (frame.type === 'cancel') stream.stop.abort();
-                  else if (frame.type === 'item' && !stream.uplink)
+                  if (frame.type === 'cancel') {
+                    stream.cancel.abort();
+                    stream.stop.abort();
+                  } else if (frame.type === 'item' && !stream.uplink)
                     throw denied();
                   else if (stream.uplink && !stream.stop.signal.aborted) {
                     const write = stream.input;
@@ -1446,15 +1448,29 @@ export function createProductionAccountCarrier(
                 const { streamId, endpoint, payload } = frame;
                 if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
+                const browserCancel = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
                 const record: Stream = {
                   stop: streamStop,
+                  cancel: browserCancel,
                   joined: Promise.resolve(),
                   uplink:
                     endpoint === 'terminal/attach'
                       ? accountTerminalUplink(streamStop)
                       : undefined,
                 };
+                // Native failure still needs its own error frame. Only the
+                // browser's cancel may discard a pending scoped delivery.
+                const send = (value: unknown, assertObserved?: () => void) =>
+                  socket
+                    .send(
+                      JSON.stringify(value),
+                      assertObserved,
+                      browserCancel.signal,
+                    )
+                    .catch((error: unknown) => {
+                      if (!browserCancel.signal.aborted) throw error;
+                    });
                 const joined = (async () => {
                   if (isAccountTerminalEndpoint(endpoint)) {
                     const { args, sessionId } = accountTerminalRequest(
@@ -1519,9 +1535,11 @@ export function createProductionAccountCarrier(
                               } catch (error) {
                                 if (
                                   stream.failed?.aborted &&
-                                  error === stream.failed.reason
-                                )
+                                  delivery.reason === stream.failed.reason
+                                ) {
                                   record.reportLoss = true;
+                                  throw stream.failed.reason;
+                                }
                                 throw error;
                               }
                             };
@@ -1943,10 +1961,17 @@ export function createProductionAccountCarrier(
                             await authority.deliver(async (guard) => {
                               // A frame can wait on the Guest transport even
                               // when the Worker did not see a buffered item.
-                              await confirm(true);
+                              const validUntil = await confirm(true);
                               await send(
                                 { type: 'item', streamId, value },
-                                guard,
+                                () => {
+                                  guard();
+                                  if (
+                                    validUntil !== undefined &&
+                                    performance.now() >= validUntil
+                                  )
+                                    throw new FollowAuthorityPending();
+                                },
                               );
                             }, delivery);
                           } else

@@ -111,7 +111,10 @@ export interface ModelGatewayAuthority {
         /** A separate proof after the observation and request permit joined. */
         deliverTerminal?(
           signal: AbortSignal,
-          write: (assertObserved: () => void) => Promise<void>,
+          write: (
+            assertObserved: () => void,
+            observation?: AbortSignal,
+          ) => Promise<void>,
         ): Promise<void>;
         close(): Promise<void>;
       }

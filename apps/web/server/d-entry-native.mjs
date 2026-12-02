@@ -352,6 +352,10 @@ export function createDEntryNativeGateway({
             }
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
+                // A typed account close retires the remaining downlink. Any
+                // frame already handed off can finish, but queued frames must
+                // never start a browser write after the Worker has fenced it.
+                if (to === peer && accountCloseCode !== 1000) return;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
                 await new Promise((resolve, reject) =>
