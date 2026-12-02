@@ -2231,6 +2231,11 @@ export function createProductionNativeModelExecution(
               current,
             );
             await observe(current);
+            const lockTeam = owned.account?.lockTeamModelDispatch;
+            if (lockTeam) {
+              if (!tx) return reject();
+              await lockTeam(current, tx);
+            }
             await dispatch(current);
           };
           if (owned.business) {

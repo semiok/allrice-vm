@@ -1,5 +1,6 @@
 import {
   changeTeamTaskPlugin,
+  lockTeamTaskSession,
   readTeamTaskPluginGrant,
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
@@ -2067,26 +2068,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(teamWake.memoryPrompt).toBeUndefined();
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
-    let lockedForTeam: TransactionSql | undefined;
-    const writeTeamFrame = vi.fn(async (transaction?: unknown) => {
-      expect(transaction).toBe(lockedForTeam);
-    });
-    const dispatchTeamFrame = (
-      tx: TransactionSql | undefined,
-      wake = teamWake,
-    ) =>
+    const writeTeamFrame = vi.fn(async () => {});
+    const dispatchTeamFrame = (tx: TransactionSql, wake = teamWake) =>
       withDEntryAccountFirstModelDispatch(
         wake.context,
         f.a,
         signal,
         writeTeamFrame,
         tx,
-        async (locked) => {
-          if (!('savepoint' in locked))
-            throw Error('Expected a first-write transaction');
-          lockedForTeam = locked as TransactionSql;
-          await wake.lockAdmission(signal, lockedForTeam);
-        },
+        () => wake.lockAdmission(signal, tx),
       );
     guest.readNativeAttemptFor.mockImplementationOnce(
       async (_context, _address, active, _kind, assertCurrent) => {
@@ -2096,8 +2086,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     );
     const ownerReadsBeforeWire = currentModel.mock.calls.length;
-    await dispatchTeamFrame(undefined);
-    expect(lockedForTeam).toBeDefined();
+    await isolated.db.begin(dispatchTeamFrame);
     expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
 
     const toggleLocked = deferred();
@@ -2313,6 +2302,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await openModelGate();
       const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
       await queue.configureAccount(f.initial.personId, 1);
+      let teamGrantEpoch: string | undefined;
+      if (mode === 'schedule') {
+        const employee = await requireEmployeePanelsAccess(
+          f.context,
+          {
+            workspaceId: f.a.workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+          },
+          isolated.db,
+        );
+        await changeTeamTaskPlugin(
+          f.context,
+          employee,
+          {
+            operation: 'install',
+            revision: 0,
+            employeeIds: [f.a.employeeInstanceId],
+          },
+          signal,
+          isolated.db,
+        );
+        teamGrantEpoch =
+          (await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a))) ??
+          undefined;
+        if (!teamGrantEpoch) throw Error('Missing scheduled Team grant');
+      }
       const requestId = 'mixed-source';
       const human =
         mode === 'mixed'
@@ -2509,6 +2524,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             sessionId: f.a.nativeSessionId,
             adapterId: guest.modelAdapterId,
             recipient: 'e'.repeat(43),
+            ...(teamGrantEpoch && { teamGrantEpoch }),
             provider: route.provider,
             model: route.model,
           }),
@@ -2581,6 +2597,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           await isolated.db.begin(grant);
           expect(write).toHaveBeenCalledOnce();
+          if (teamGrantEpoch) {
+            const firstWire = vi.fn(async () => {
+              const acquired = await isolated.db.begin((tx) =>
+                lockTeamTaskSession(tx, f.a, f.a.nativeSessionId, true),
+              );
+              expect(acquired).toBe(false);
+            });
+            await execution.authority.withScheduledDispatch!(
+              modelCall,
+              redeemed.signal,
+              firstWire,
+            );
+            expect(firstWire).toHaveBeenCalledOnce();
+          }
           const rollback = Error('restore the exact fixture fence');
           await expect(
             isolated.db.begin(async (tx) => {

@@ -253,7 +253,7 @@ export async function withDEntryAccountFirstModelDispatch(
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
   signal: AbortSignal,
-  send: (transaction?: Sql) => Promise<void>,
+  send: () => Promise<void>,
   transaction?: Sql,
   lockExecution?: (tx: Sql) => Promise<void>,
 ) {
@@ -298,7 +298,7 @@ export async function withDEntryAccountFirstModelDispatch(
     if (context) await lockBrowser(tx, context);
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
-    await send(tx);
+    await send();
   }
   if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();

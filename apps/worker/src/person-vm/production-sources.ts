@@ -173,10 +173,7 @@ export function createProductionPersonVmSources(
                   employeeInstanceId: call.employeeInstanceId,
                   codex,
                 };
-                const teamDispatch =
-                  transaction || call.native.scheduledMessageIds
-                    ? execution.authority.teamModelDispatchGuard?.(call, signal)
-                    : undefined;
+
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
@@ -186,24 +183,26 @@ export function createProductionPersonVmSources(
                     call.native.scheduledOnly ? undefined : call.context,
                     target,
                     signal,
-                    (locked) =>
-                      send(
-                        teamDispatch && call.native.scheduledMessageIds
-                          ? locked
-                          : transaction,
-                      ),
+                    () => send(transaction),
                     tx,
-                    transaction || call.native.scheduledMessageIds
-                      ? teamDispatch
-                      : (locked) => {
-                          if (!execution.authority.lockAccountExecution)
-                            throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                          return execution.authority.lockAccountExecution(
+                    call.native.scheduledMessageIds
+                      ? undefined
+                      : transaction
+                        ? execution.authority.teamModelDispatchGuard?.(
                             call,
                             signal,
-                            locked,
-                          );
-                        },
+                          )
+                        : (locked) => {
+                            if (!execution.authority.lockAccountExecution)
+                              throw new ModelGatewayError(
+                                'AUTHORIZATION_DENIED',
+                              );
+                            return execution.authority.lockAccountExecution(
+                              call,
+                              signal,
+                              locked,
+                            );
+                          },
                   );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
