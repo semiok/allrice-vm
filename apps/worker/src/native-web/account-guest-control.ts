@@ -39,7 +39,6 @@ import {
   createAccountBrandMedia,
   type AccountBrandMediaDescriptor,
 } from './account-brand-media.js';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
