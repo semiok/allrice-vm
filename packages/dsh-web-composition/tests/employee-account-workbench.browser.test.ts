@@ -2769,7 +2769,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const draft = editor(roots[0]!);
             await draft.fill('前后');
             await selectDraftRange(draft, 1, 1);
-            await openTeamGuide();
+            // Another editable can receive focus before a sidebar action.
+            const otherEditor = page.getByRole('textbox', {
+              name: '其他编辑区',
+            });
+            await page.evaluate(() => {
+              const element = document.createElement('div');
+              element.contentEditable = 'true';
+              element.setAttribute('role', 'textbox');
+              element.setAttribute('aria-label', '其他编辑区');
+              element.textContent = '另一处编辑内容';
+              document.body.append(element);
+            });
+            try {
+              await selectDraftRange(otherEditor, 1, 1);
+              await openTeamGuide();
+            } finally {
+              await otherEditor.evaluate((element) => element.remove());
+            }
             const sends = calls.filter(
               ({ method }) => method === 'session/prompt',
             ).length;

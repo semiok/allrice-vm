@@ -165,7 +165,11 @@ export function bindEmployeePluginQuickDock(
               owns.root.target.nativeSessionId !== sessionId ||
               editors.get(sessionId) !== inputActions ||
               !(focused instanceof HTMLElement) ||
-              !focused.isContentEditable
+              !focused.isContentEditable ||
+              !focused.hasAttribute('data-composer-input') ||
+              focused
+                .closest('[data-conversation-session]')
+                ?.getAttribute('data-conversation-session') !== sessionId
             )
               return;
             lastInsertion.set(owns, {
