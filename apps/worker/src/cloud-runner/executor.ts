@@ -421,6 +421,43 @@ async function executeLeasedCloudOperation(
       cleanup_confirmed_at: Date | null;
     }[]
   >`select lease_token,container_id,outcome,cleanup_confirmed_at from allrice_cloud_execution_attempts where operation_id=${operationId}`;
+  if (
+    native &&
+    prior?.cleanup_confirmed_at &&
+    prior.outcome?.reason === 'completed'
+  ) {
+    const { outcome } = prior;
+    const snapshot = await ledger.readOperation(scope, operationId);
+    if (snapshot.status === 'succeeded') {
+      const artifacts = await publishCloudOperationArtifacts(
+        {
+          operationLease: { binding, leaseToken: prior.lease_token },
+          readSettled: true,
+          binding,
+          payload,
+          artifacts: outcome.artifacts,
+        },
+        options.storage,
+        db,
+      );
+      options.signal?.throwIfAborted();
+      return {
+        operationId,
+        status: snapshot.status,
+        artifacts: artifacts.map(({ object, fileName, versionId }) => ({
+          objectId: object.id,
+          checksum: object.checksum,
+          fileName,
+          versionId,
+        })),
+        output: outcome.output,
+        exitCode: outcome.exitCode,
+        reason: outcome.reason,
+        stopped: outcome.stopped,
+        cleanupConfirmed: true,
+      };
+    }
+  }
   let leaseToken = prior?.lease_token;
   const service =
     'kind' in payload && !!payload.arguments.background?.projectService;
@@ -1021,6 +1058,20 @@ async function executeLeasedCloudOperation(
     await db`update allrice_cloud_execution_attempts set cleanup_confirmed_at=clock_timestamp() where operation_id=${operationId} and cleanup_confirmed_at is null`;
   }
   const snapshot = await ledger.readOperation(scope, operationId);
+  if (native && snapshot.status === 'succeeded') {
+    await publishCloudOperationArtifacts(
+      {
+        operationLease: { binding, leaseToken },
+        readSettled: true,
+        binding,
+        payload,
+        artifacts: outcome.artifacts,
+      },
+      options.storage,
+      db,
+    );
+    options.signal?.throwIfAborted();
+  }
   return {
     operationId,
     status: snapshot.status,

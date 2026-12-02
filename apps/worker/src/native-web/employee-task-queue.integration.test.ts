@@ -2863,6 +2863,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
       ALLRICE_CLOUD_RUNNER_ENABLED: '1',
       ALLRICE_RUNTIME_POLICY_ENABLED: '1',
+      ALLRICE_PLATFORM_ADMIN_EMAILS: undefined,
     };
     const previous = Object.keys(vars).map(
       (key) => [key, process.env[key]] as const,
@@ -2914,6 +2915,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const [previousControls] = await db<{ version: number }[]>`
         select version from allrice_runtime_policy_controls
         where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+      const [administrator] = await db<{ email: string }[]>`
+        select email from allrice_users where id=${personId}`;
+      vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', administrator!.email);
       const previousVersion = previousControls?.version ?? null;
       await setRuntimePolicyControls(
         f.context,
@@ -3130,12 +3134,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
         override async cleanup() {}
       }
-      const result = await runCloudCommandOperation(created, {
+      const backend = new IsolatedBackend();
+      const execute = vi.spyOn(backend, 'execute');
+      const cleanup = vi.spyOn(backend, 'cleanup');
+      const options = {
         storage: runtimeFixtureStorage(db),
-        backend: new IsolatedBackend(),
+        backend,
         database: db,
         signal,
-      });
+      };
+      const result = await runCloudCommandOperation(created, options);
       expect(result.status).toBe('succeeded');
       expect(result.artifacts).toHaveLength(1);
       const [artifact] =
@@ -3151,6 +3159,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         a5_call_id: created.snapshot.binding.policy.snapshotId,
         state: 'completed',
       });
+      const replay = await runCloudCommandOperation(created, options);
+      expect(replay).toEqual(result);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(cleanup).toHaveBeenCalledOnce();
+      await revokeSession(f.login.token);
+      await expect(runCloudCommandOperation(created, options)).rejects.toThrow(
+        'd_entry_tool_authority_unavailable',
+      );
+      expect(execute).toHaveBeenCalledOnce();
     } finally {
       await closeDEntryAuthorityFeeds();
       for (const [key, value] of previous) vi.stubEnv(key, value);

@@ -1297,7 +1297,8 @@ export async function loadDEntryCloudCommandInputs(
  * is tenant-controlled data; it never becomes executable same-origin content. */
 export async function publishCloudOperationArtifacts(
   input: (
-    { context: ExecutionContext } | { operationLease: DEntryOperationLease }
+    | { context: ExecutionContext }
+    | { operationLease: DEntryOperationLease; readSettled?: true }
   ) & {
     binding: RuntimeActionBinding;
     payload: CloudExecutionPayload;
@@ -1313,6 +1314,7 @@ export async function publishCloudOperationArtifacts(
   const { binding, payload } = input;
   const operationLease =
     'operationLease' in input ? input.operationLease : null;
+  const readSettled = 'readSettled' in input && input.readSettled;
   if (
     (binding.policy.source === 'd-entry-a5') !== Boolean(operationLease) ||
     (operationLease && !runtimeContractEqual(operationLease.binding, binding))
@@ -1336,7 +1338,17 @@ export async function publishCloudOperationArtifacts(
     const [root] =
       await tx`select root_run_id from allrice_runtime_roots where root_run_id=${binding.task.rootRunId} and organization_id=${ctx.organizationId} and workspace_id=${ctx.workspaceId} and cancel_request_id is null and deadline_at>clock_timestamp() for update`;
     if (!root) throw new RuntimePolicyError('cloud_publication_revoked');
-    if (operationLease) await assertDEntryOperationLease(tx, operationLease);
+    if (readSettled) {
+      const [completed] = await tx`select id from allrice_runtime_operations
+        where id=${binding.attempt.operationId} and root_run_id=${binding.task.rootRunId}
+          and run_id=${ctx.runId} and organization_id=${ctx.organizationId}
+          and workspace_id=${ctx.workspaceId} and snapshot->'binding'=${tx.json(binding)}
+          and snapshot->>'status'='succeeded' and snapshot->>'cancelRequestId' is null for share`;
+      if (!operationLease || !completed)
+        throw new RuntimePolicyError('cloud_result_unconfirmed');
+    } else if (operationLease) {
+      await assertDEntryOperationLease(tx, operationLease);
+    }
     const [attempt] = await tx<
       {
         outcome: {
@@ -1347,7 +1359,8 @@ export async function publishCloudOperationArtifacts(
         artifacts: unknown;
       }[]
     >`select outcome,artifacts from allrice_cloud_execution_attempts where operation_id=${binding.attempt.operationId}
-        ${operationLease ? tx`and lease_token=${operationLease.leaseToken}` : tx``} for update`;
+        ${operationLease ? tx`and lease_token=${operationLease.leaseToken}` : tx``}
+        ${readSettled ? tx`and cleanup_confirmed_at is not null` : tx``} for update`;
     if (
       !attempt?.outcome?.stopped ||
       attempt.outcome.reason !== 'completed' ||
@@ -1418,7 +1431,7 @@ export async function publishCloudOperationArtifacts(
     };
     await assertProjectParents();
     // Exact cached revisions may be historical, but not revoked/deleted/expired.
-    if (existing.length) {
+    if (readSettled || existing.length) {
       if (operationLease || explicitRevision) {
         const outputs = payload.arguments.outputs ?? [];
         if (existing.length !== outputs.length)
