@@ -43,6 +43,7 @@ import {
   updateWorkAutomation,
   withDEntryBusinessAuthority,
   type DEntryTaskClaim,
+  type DEntryDataAction,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { unzipSync } from 'fflate';
@@ -248,6 +249,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['cloud', 'recover'],
     ['browser', 'completed'],
     ['workspace', 'completed'],
+    ['workspace', 'revoked'],
     ['static', 'completed'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
@@ -701,7 +703,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           };
         };
         const prepare = (
-          attempt: typeof authority,
+          attempt: DEntryDataAction,
           options: {
             cloud?: CloudRunnerBackend;
             browser?: typeof startBrowserControlDriver;
@@ -835,7 +837,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               ).rejects.toThrow('BROWSER_READ_ONLY');
               return {
                 perform,
-                observe: async (fence) => {
+                observe: async (fence: number) => {
                   const capturedAt = Date.now();
                   return {
                     screenshot: png,
@@ -898,6 +900,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await expect(prepare(stale)).rejects.toThrow(
               'browser_authority_unavailable',
             );
+            if (outcome === 'revoked') {
+              await revokeSession(f.login.token);
+              await closing.promise;
+              expect(
+                await db`select stopped_at from allrice_browser_workspaces where id=${opened.workspaceId}`,
+              ).toEqual([{ stopped_at: null }]);
+              closeRelease.resolve();
+              await stopDEntryBrowserWorkspaces();
+              expect(
+                await db`select state,stopped_at is not null as stopped from allrice_browser_workspaces where id=${opened.workspaceId}`,
+              ).toEqual([{ state: 'closed', stopped: true }]);
+              return;
+            }
             const close = await witness({
               command: 'close',
               workspaceId: opened.workspaceId,

@@ -32,12 +32,15 @@ import {
   type StorageObject,
   projectResolutionCloudArguments,
   ProjectDependencyResolveInputSchema,
+  ProjectVersionRefSchema,
+  ProjectServiceSourceUpdateSchema,
   type CloudProjectResolutionOrigin,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
 import { z } from 'zod';
 import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { assertDEntryCloudProject } from './d-entry-cloud-project.ts';
+import { readDEntryProjectSourceFact } from './d-entry-project-workspace.ts';
 import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
 import { createPlatformSkillAssetReader } from './platform-content/catalog.ts';
 import { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
@@ -692,6 +695,52 @@ async function checkDEntryCloudCommand(
             callId: binding.policy.snapshotId,
           },
         });
+        if (continuingService) {
+          const [service] = await tx<
+            { project_ref: unknown; pending_update: unknown }[]
+          >`
+            select project_ref,pending_update from allrice_project_services
+            where id=${binding.attempt.operationId} and run_id=${binding.task.runId}
+              and organization_id=${claim.session.organizationId} and workspace_id=${claim.session.workspaceId}
+              and owner_id=${claim.session.personId} and session_id=${claim.session.threadId}`;
+          if (!service)
+            throw new RuntimePolicyError('cloud_project_identity_changed');
+          const current = ProjectVersionRefSchema.parse(service.project_ref);
+          if (
+            !runtimeContractEqual(
+              current,
+              payload.arguments.projectSource.project,
+            )
+          ) {
+            const fact = await readDEntryProjectSourceFact(
+              tx,
+              claim.session,
+              current.snapshot,
+            );
+            if (fact.projectId !== current.projectId)
+              throw new RuntimePolicyError('cloud_project_identity_changed');
+          }
+          if (service.pending_update) {
+            const pending = ProjectServiceSourceUpdateSchema.parse(
+              service.pending_update,
+            );
+            const fact = await readDEntryProjectSourceFact(
+              tx,
+              claim.session,
+              pending.project.snapshot,
+            );
+            const checksum =
+              'sha256:' +
+              createHash('sha256')
+                .update(JSON.stringify(pending.snapshot))
+                .digest('hex');
+            if (
+              fact.projectId !== current.projectId ||
+              fact.object.checksum !== checksum
+            )
+              throw new RuntimePolicyError('cloud_project_identity_changed');
+          }
+        }
         const files: { path: string; object: StorageObject }[] = [];
         return { binding, payload, profile, files };
       }
