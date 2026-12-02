@@ -443,12 +443,26 @@ export function createModelGateway(options: {
       }
       let callId: string | undefined;
       let diagnosed = false;
+      type RequestStage =
+        | 'request-input'
+        | 'gateway-admission'
+        | 'admission-finish'
+        | 'memory-context'
+        | 'file-references'
+        | 'compose-input'
+        | 'provider-selection'
+        | 'claim-call'
+        | 'provider-stream'
+        | 'provider-after-attempt'
+        | 'provider-join'
+        | 'terminal-delivery';
+      let requestStage: RequestStage = 'request-input';
       const reportFailure = (
         stage:
           | Parameters<ModelPredispatchFailure>[0]
           | 'delivery-authorization'
           | 'call-authorization'
-          | 'provider-stream',
+          | RequestStage,
         error: unknown,
       ) => {
         if (diagnosed) return;
@@ -542,6 +556,7 @@ export function createModelGateway(options: {
             String(MODEL_GATEWAY_CONTRACT_VERSION)
         )
           throw new ModelGatewayError('INVALID_INPUT');
+        requestStage = 'gateway-admission';
         const terminalReply = await runGatewayAdmission<StreamChunk>(
           options.admission,
           binding,
@@ -558,6 +573,7 @@ export function createModelGateway(options: {
             let operationFailure: unknown;
             let operationFailed = false;
             try {
+              requestStage = 'request-input';
               const received = await readInput(request, signal);
               const kind = binding.native.attemptKind;
               if (
@@ -567,6 +583,7 @@ export function createModelGateway(options: {
                 throw new ModelGatewayError('BINDING_INVALID');
               let trustedContext: string | undefined;
               if (options.readTrustedContext && !received.purpose) {
+                requestStage = 'memory-context';
                 await assertDelivery(signal, false);
                 trustedContext = await options.readTrustedContext(
                   binding,
@@ -575,6 +592,7 @@ export function createModelGateway(options: {
                 );
                 await assertDelivery(signal, false);
               }
+              requestStage = 'file-references';
               const references = received.purpose
                 ? undefined
                 : await options.prepareReferences?.(
@@ -584,6 +602,7 @@ export function createModelGateway(options: {
                   );
               if (references) await assertDelivery(signal, false);
               signal.throwIfAborted();
+              requestStage = 'compose-input';
               const withSystem = trustedContext
                 ? {
                     ...received,
@@ -604,11 +623,14 @@ export function createModelGateway(options: {
               const digest =
                 'sha256:' +
                 createHash('sha256').update(serialized).digest('hex');
+              requestStage = 'provider-selection';
               const provider =
                 typeof options.provider === 'function'
                   ? options.provider(binding)
                   : options.provider;
+              requestStage = 'claim-call';
               callId = await options.store.claimCall(binding, digest);
+              requestStage = 'provider-stream';
               const accountDispatch =
                 ownedDelivery || binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
@@ -707,13 +729,7 @@ export function createModelGateway(options: {
               let deliveredPayload = false;
               for (;;) {
                 await assertDelivery(signal, observingFrames);
-                const result = await transport
-                  .run(() => iterator!.next())
-                  .catch((error: unknown) => {
-                    if (!transport!.hasStartedAttempt)
-                      reportFailure('provider-stream', error);
-                    throw error;
-                  });
+                const result = await transport.run(() => iterator!.next());
                 if (result.done) {
                   exhausted = true;
                   break;
@@ -826,12 +842,19 @@ export function createModelGateway(options: {
                 terminalReply = terminal;
               }
             } catch (error) {
+              if (
+                requestStage === 'provider-stream' &&
+                transport?.hasStartedAttempt
+              )
+                requestStage = 'provider-after-attempt';
+              reportFailure(requestStage, error);
               // Business failure is a value until actual shutdown has joined. A
               // normal upstream refusal must not leave an unknown admission item.
               operationFailure = error;
               operationFailed = true;
               controller.abort(error);
             } finally {
+              requestStage = 'provider-join';
               if (!exhausted && iterator) {
                 controller.abort(new Error('model_gateway_iterator_closed'));
                 try {
@@ -887,6 +910,8 @@ export function createModelGateway(options: {
                 });
               throw error;
             }
+            if (operationFailed) reportFailure(requestStage, operationFailure);
+            requestStage = 'admission-finish';
             return operationFailed
               ? { ok: false, error: operationFailure }
               : { ok: true, value: terminalReply! };
@@ -900,6 +925,7 @@ export function createModelGateway(options: {
         // Observation joined before admission released. Bound the fresh
         // terminal check so an earlier SQL fact cannot authorize a late frame
         // across a stalled Guest/route read.
+        requestStage = 'terminal-delivery';
         const terminalProofAgeMs = 950;
         const terminalSignal = ownedDelivery
           ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
@@ -923,6 +949,7 @@ export function createModelGateway(options: {
         await send(response, terminalReply, signal);
         response.end();
       } catch (error) {
+        reportFailure(requestStage, error);
         controller.abort(error);
         // Drain before any error response; a ledger failure supersedes an
         // apparently successful provider and keeps its unresolved DB lease.

@@ -407,6 +407,11 @@ it('reads terminal uplink in order without a login activity write per key', asyn
   });
   const peer = f.connect();
   await once(peer, 'message');
+  expect(f.authenticate.mock.calls.map((call) => call[3])).toEqual([
+    { recordActivity: false },
+    { recordActivity: false },
+    { recordActivity: false },
+  ]);
   const reads = f.authenticate.mock.calls.length;
   const frames = [
     {

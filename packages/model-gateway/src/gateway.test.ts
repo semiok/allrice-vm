@@ -1613,6 +1613,128 @@ it.each([
   },
 );
 
+it.each([
+  'memory-context',
+  'file-references',
+  'provider-selection',
+  'claim-call',
+] as const)(
+  'logs a redacted %s failure before a provider attempt',
+  async (stage) => {
+    const secret = 'private fixture text';
+    const failure = Object.assign(Error(secret), {
+      name: 'PostgresError',
+      code: '40001',
+    });
+    const fail = async () => {
+      throw failure;
+    };
+    const store = new FixtureStore();
+    if (stage === 'claim-call')
+      vi.spyOn(store, 'claimCall').mockRejectedValueOnce(failure);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const binding = modelBinding();
+      const f = await gatewayFixture({
+        nextBinding: () => binding,
+        provider:
+          stage === 'provider-selection'
+            ? () => {
+                throw failure;
+              }
+            : {
+                classify: () => null,
+                async *stream() {
+                  yield nativeFailure('Unexpected provider dispatch');
+                },
+              },
+        store,
+        ...(stage === 'memory-context' && { readTrustedContext: fail }),
+        ...(stage === 'file-references' && { prepareReferences: fail }),
+      });
+      cleanup.push(f.close);
+      const chunks = await f.collect();
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'PROVIDER_FAILED' } },
+      });
+      expect(store.calls.size).toBe(0);
+      expect(store.rows.size).toBe(0);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        { stage, code: '40001', nativeCallId: binding.native.callId },
+      );
+      expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it('attributes an admission release failure after confirmed upstream completion', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const admission = new FixtureAdmission();
+  admission.failFinish = true;
+  const store = new FixtureStore();
+  const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const f = await gatewayFixture({
+      provider: native.provider,
+      admission,
+      store,
+    });
+    cleanup.push(f.close);
+    expect((await f.collect()).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'LEDGER_UNAVAILABLE' } },
+    });
+    expect(upstream.requests).toHaveLength(1);
+    expect(logged).toHaveBeenCalledExactlyOnceWith(
+      '[model-gateway] request checkpoint failed',
+      {
+        stage: 'admission-finish',
+        code: 'LEDGER_UNAVAILABLE',
+        callId: store.calls.keys().next().value,
+      },
+    );
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+it('attributes a memory-expanded input limit to composition', async () => {
+  const binding = modelBinding();
+  const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const providerStream = vi.fn(async function* () {
+      yield nativeFailure('Unexpected provider dispatch');
+    });
+    const f = await gatewayFixture({
+      nextBinding: () => binding,
+      provider: { classify: () => null, stream: providerStream },
+      readTrustedContext: async () => 'x'.repeat(8 * 1024 * 1024),
+    });
+    cleanup.push(f.close);
+    await expect(f.collect()).rejects.toMatchObject({
+      failure: { code: 'INPUT_TOO_LARGE' },
+    });
+    expect(providerStream).not.toHaveBeenCalled();
+    expect(logged).toHaveBeenCalledExactlyOnceWith(
+      '[model-gateway] request checkpoint failed',
+      {
+        stage: 'compose-input',
+        code: 'INPUT_TOO_LARGE',
+        nativeCallId: binding.native.callId,
+      },
+    );
+  } finally {
+    logged.mockRestore();
+  }
+});
+
 it('does not start a delivery proof while the Host is still preparing the first Codex request', async () => {
   const upstream = await upstreamFixture();
   cleanup.push(upstream.close);

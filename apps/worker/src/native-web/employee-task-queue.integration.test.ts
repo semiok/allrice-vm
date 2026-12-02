@@ -2066,6 +2066,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     expect(withMemory.memoryPrompt).toBeDefined();
+    expect(withMemory.context).toMatchObject({
+      actor: login.actor,
+      sessionId: login.sessionId,
+      workspaceId: f.a.workspaceId,
+      memberships: expect.arrayContaining([
+        expect.objectContaining({
+          userId: login.actor.id,
+          organizationId: f.a.organizationId,
+          active: true,
+        }),
+      ]),
+    });
     expect(guest.accountMemoryPrompt).toHaveBeenCalledExactlyOnceWith(
       occurrence,
       expect.any(AbortSignal),

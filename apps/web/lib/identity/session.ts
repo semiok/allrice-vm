@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server';
 import type { RequestContext } from '@allrice/contracts';
 
 import {
-  authenticateSession,
+  readAuthenticatedSession,
   authenticatePlatformSession,
   DataAccessError,
   isPlatformAdmin,
@@ -81,7 +81,7 @@ async function authenticateRequest(
     const context =
       portal.kind === 'platform_admin'
         ? await authenticatePlatformSession(token)
-        : await authenticateSession(
+        : await readAuthenticatedSession(
             token,
             {
               organizationId: portalSession.organizationId,
@@ -101,7 +101,7 @@ async function authenticateRequest(
   const context =
     kind === 'platform_admin'
       ? await authenticatePlatformSession(token)
-      : await authenticateSession(
+      : await readAuthenticatedSession(
           token,
           {
             organizationId:

@@ -278,7 +278,7 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     workspace: string | undefined,
     signal: AbortSignal,
-    options?: { observe: true },
+    options?: { observe: true } | { recordActivity: true },
   ) {
     signal.throwIfAborted();
     const authenticated = await dependencies.authenticate(
@@ -288,7 +288,7 @@ export function createDEntryAccountWorkbenchHandlers(
         ...(workspace && { workspaceId: workspace }),
       },
       undefined,
-      options && { recordActivity: false },
+      options && { recordActivity: 'recordActivity' in options },
     );
     signal.throwIfAborted();
     if (
@@ -311,8 +311,9 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     id: string,
     signal: AbortSignal,
+    options?: { observe: true },
   ) {
-    const login = await context(token, org, undefined, signal);
+    const login = await context(token, org, undefined, signal, options);
     const document = await owner.lookup(id);
     if (
       !document ||
@@ -323,7 +324,10 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       throw denied();
     const active = AbortSignal.any([signal, document.revoked]);
-    async function current(caller: AbortSignal, options?: { observe: true }) {
+    async function current(
+      caller: AbortSignal,
+      options?: { observe: true } | { recordActivity: true },
+    ) {
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
@@ -402,8 +406,8 @@ export function createDEntryAccountWorkbenchHandlers(
           accountId,
           AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         );
-        const login = await current(active);
         if (!document.uploadAttachment) throw denied();
+        const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
         try {
           const receipt = await document.uploadAttachment(
@@ -743,6 +747,7 @@ export function createDEntryAccountWorkbenchHandlers(
         scope.organizationId,
         scope.accountId,
         signal,
+        { observe: true },
       );
       const { active } = admission;
       // The shared PostgreSQL listener can have been opened during a previous
@@ -755,7 +760,7 @@ export function createDEntryAccountWorkbenchHandlers(
         peers.has(scope.accountId)
       )
         throw denied();
-      const initial = await current(active);
+      const initial = await current(active, { observe: true });
       // The check above has yielded. Re-test at the synchronous upgrade edge.
       if (peers.has(scope.accountId)) throw denied();
       const admitted = document;
