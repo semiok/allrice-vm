@@ -15,6 +15,7 @@ import { DataAccessError } from './data.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readLockedDEntryNativeRootPin } from './d-entry-native-root.ts';
 import { readLockedDEntryTaskModelAdmission } from './d-entry-task-queue.ts';
+import { managedToolDeclarations } from './d-entry-tool-operation-claim.ts';
 
 const source = 'dsh-native-execution-evidence-v1';
 const proofVersion = 'dsh-adopted-text-v1';
@@ -84,6 +85,7 @@ const requestSchema = z
     adoptedModelConfiguration: model,
     contributingRequestIds: z.array(text),
     human: adopted,
+    managedTools: managedToolDeclarations.optional(),
   })
   .strict();
 const toolSchema = z

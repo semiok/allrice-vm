@@ -263,6 +263,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             source: { kind: 'human', loginSessionId },
           })})`;
         }
+        // Account prompts can carry a vocational tool beside the memory tools.
+        // Write its actual receipt rather than relaxing the memory proof schema.
+        const managedTools =
+          lane === 'account'
+            ? {
+                'market.quote': {
+                  version: 'sha256:' + '8'.repeat(64),
+                  schemaDigest: 'sha256:' + '9'.repeat(64),
+                },
+              }
+            : undefined;
         const write = (
           value: ModelCallBinding,
           human:
@@ -303,6 +314,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               [userRequest],
               retry,
               originalHuman,
+              managedTools,
             );
           });
         const receipt = await write(first, adopted);
@@ -312,6 +324,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           firstIssue: false,
         });
         expect(receipt.firstIssue).toBe(true);
+        expect(receipt.request.managedTools).toEqual(managedTools);
         const executionRef = first.execution.executionId;
         const firstSelection = {
           mode: 'issue' as const,

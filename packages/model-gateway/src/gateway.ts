@@ -252,14 +252,39 @@ const nativeDiagnosticCodes = new Set([
   'UNSUPPORTED_REASONING_EFFORT',
 ]);
 const localDiagnosticCodes = new Set([
+  'D_ENTRY_ACCOUNT_HOST_FENCE',
   'D_ENTRY_AUTHORITY_CLOSED',
   'D_ENTRY_AUTHORITY_DISCONNECTED',
   'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
+  'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED',
   'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
   'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
+  'MEMORY_CONTEXT_BUDGET_EXHAUSTED',
+  'MEMORY_CONTEXT_UNAVAILABLE',
+  'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
   'model_gateway_client_disconnected',
   'model_gateway_binding_revoked',
 ]);
+const diagnosticErrorNames = new Set([
+  'AbortError',
+  'AggregateError',
+  'DEntryAccountHostLeaseBusy',
+  'LlmError',
+  'ModelGatewayError',
+  'PersonVmError',
+  'PostgresError',
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'TimeoutError',
+  'TypeError',
+  'ZodError',
+]);
+function diagnosticErrorName(error: unknown) {
+  if (!(error instanceof Error)) return 'NonError';
+  const { name } = error;
+  return diagnosticErrorNames.has(name) ? name : 'Error';
+}
 function diagnosticCode(error: unknown): string {
   if (error instanceof ModelGatewayError || error instanceof PersonVmError)
     return error.code;
@@ -273,16 +298,17 @@ function diagnosticCode(error: unknown): string {
     if (error.name === 'TimeoutError') return 'TIMEOUT';
   }
   if (error instanceof Error) {
-    if (localDiagnosticCodes.has(error.message)) return error.message;
-    if ('code' in error && error.code === 'authorization_denied')
-      return 'AUTHORIZATION_DENIED';
+    const { message, name } = error;
+    if (name === 'ZodError') return 'SCHEMA_INVALID';
+    if (localDiagnosticCodes.has(message)) return message;
+    const code = 'code' in error ? error.code : undefined;
+    if (code === 'authorization_denied') return 'AUTHORIZATION_DENIED';
     if (
-      'code' in error &&
-      typeof error.code === 'string' &&
-      /^[0-9][0-9A-Z]{4}$/.test(error.code) &&
-      error.name === 'PostgresError'
+      typeof code === 'string' &&
+      /^[0-9][0-9A-Z]{4}$/.test(code) &&
+      name === 'PostgresError'
     )
-      return error.code;
+      return code;
     if (error instanceof TypeError) return 'TYPE_ERROR';
   }
   return 'UNKNOWN';
@@ -474,6 +500,7 @@ export function createModelGateway(options: {
           console.warn('[model-gateway] request checkpoint failed', {
             stage,
             code: diagnosticCode(error),
+            errorName: diagnosticErrorName(error),
             ...(callId && { callId }),
             ...(!callId && { nativeCallId: binding.native.callId }),
           });
