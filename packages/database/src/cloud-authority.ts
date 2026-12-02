@@ -41,7 +41,7 @@ import { z } from 'zod';
 import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { assertDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readDEntryProjectSourceFact } from './d-entry-project-workspace.ts';
-import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 import { createPlatformSkillAssetReader } from './platform-content/catalog.ts';
 import { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
 import {
@@ -790,7 +790,12 @@ async function checkDEntryCloudCommand(
       const files = await Promise.all(
         argumentsExpected.inputs.map(async (file) => ({
           path: file.path,
-          object: await readDEntryOperationInputFile(tx, claim.session, file),
+          object: await readDEntryRunInputFile(
+            tx,
+            binding.task.runId,
+            claim,
+            file,
+          ),
         })),
       );
       return { binding, payload, profile, files };

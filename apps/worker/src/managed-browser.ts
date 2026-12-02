@@ -98,6 +98,7 @@ interface PreparedManagedBrowserTask extends Omit<
     options?: { documentNavigation?: boolean },
   ) => Promise<URL | null>;
   resolvePublicAddresses: (hostname: string) => Promise<HostnameAddress[]>;
+  onStarting?: () => void;
   onClosed?: () => void;
 }
 
@@ -907,6 +908,7 @@ async function openManagedBrowserPage(input: {
   resolvePublicAddresses: (hostname: string) => Promise<HostnameAddress[]>;
   navigationTimeoutMs: number;
   signal?: AbortSignal;
+  onStarting?: () => void;
   onClosed?: () => void;
 }) {
   const executablePath = await resolveManagedBrowserExecutable();
@@ -917,6 +919,9 @@ async function openManagedBrowserPage(input: {
     );
   }
 
+  const chromiumSandbox = managedBrowserChromiumSandboxEnabled();
+  input.signal?.throwIfAborted();
+  input.onStarting?.();
   const proxy = await startManagedBrowserPinnedProxy({
     resolvePublicAddresses: input.resolvePublicAddresses,
   });
@@ -924,7 +929,7 @@ async function openManagedBrowserPage(input: {
     .launch({
       executablePath,
       headless: true,
-      chromiumSandbox: managedBrowserChromiumSandboxEnabled(),
+      chromiumSandbox,
       proxy: {
         server: proxy.server,
         username: proxy.username,
@@ -1164,6 +1169,7 @@ export async function runManagedBrowserTask(
   dependencies: ManagedBrowserDependencies = {},
   authority?: {
     assertRequest: (url: string) => void;
+    onStarting: () => void;
     onClosed: () => void;
   },
 ) {
@@ -1217,7 +1223,9 @@ export async function runManagedBrowserTask(
     navigationTimeoutMs,
     assertRequestAllowed,
     resolvePublicAddresses,
-    ...(authority ? { onClosed: authority.onClosed } : {}),
+    ...(authority
+      ? { onStarting: authority.onStarting, onClosed: authority.onClosed }
+      : {}),
   });
 }
 

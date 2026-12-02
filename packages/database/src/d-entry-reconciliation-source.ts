@@ -9,6 +9,7 @@ import {
   makeObjectKey,
   runtimeContractEqual,
   type RuntimeActionBinding,
+  type RuntimeUsageObservation,
   type StoragePort,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -450,140 +451,235 @@ export async function publishDEntryReconciliationExport(
   });
   if (!started.mayExecute) throw denied();
   const lease: DEntryOperationLease = { binding, leaseToken };
-  const source = await db.begin(async (tx) => {
-    await assertDEntryOperationLease(tx, lease);
-    const { original } = await authorizeExport(tx, binding, created.requestId);
-    return original;
-  });
-  const stored = await readArtifactBytes(storage, source.object, 2_000_000);
-  if (!source.bytes.equals(stored)) throw denied();
-  created.signal.throwIfAborted();
-  const bytes = await render(stored, {
-    objectId: source.object.id,
-    checksum: source.object.checksum!,
-  });
-  if (!bytes.byteLength || bytes.byteLength > 12_000_000) throw denied();
-  return db.begin(async (tx) => {
-    await lockWorkspaceStorageQuota(
-      tx,
-      scope.organizationId,
-      scope.workspaceId,
-    );
-    await assertDEntryOperationLease(tx, lease);
-    const { original, claim } = await authorizeExport(
-      tx,
-      binding,
-      created.requestId,
-    );
-    if (
-      original.object.id !== source.object.id ||
-      original.object.checksum !== source.object.checksum
-    )
-      throw denied();
-    const { organizationId, workspaceId, personId, threadId } = claim.session;
-    if (query.parentObjectId)
-      await assertExplicitOutputParent(
-        {
-          context: {
-            organizationId,
-            workspaceId,
-            policySnapshot: { subjectId: personId },
+  let storageAttempted = false;
+  let heartbeat: Promise<void> | undefined;
+  const renew = setInterval(() => {
+    if (!heartbeat) {
+      heartbeat = created.ledger
+        .heartbeat({ ...receipt, leaseMs: 15_000 })
+        .then(
+          () => {},
+          () => {},
+        )
+        .finally(() => {
+          heartbeat = undefined;
+        });
+    }
+  }, 2_000);
+  renew.unref();
+  const settle = async (amount: number, tx: TransactionSql) => {
+    const [meter] = await tx<
+      {
+        accounting_id: string;
+        source: RuntimeUsageObservation['source'];
+        created_at: Date;
+      }[]
+    >`
+      select r.accounting_id,b.source,o.created_at
+      from allrice_runtime_reservations r
+      join allrice_runtime_budgets b using(root_run_id,metric)
+      join allrice_runtime_operations o on o.id=r.operation_id
+      where r.operation_id=${operationId} and r.metric='tool_calls' and r.observation_id is null`;
+    if (!meter) return;
+    const at = new Date().toISOString();
+    await created.ledger.settleUsage(
+      {
+        scope,
+        operationId,
+        leaseToken,
+        observation: {
+          contractVersion: 1,
+          observationId: cloudStableId(operationId + ':usage'),
+          accountingId: meter.accounting_id,
+          task: binding.task,
+          source: meter.source,
+          accountingBoundary: { kind: 'operation', attempt: binding.attempt },
+          aggregation: 'self_only',
+          metric: 'tool_calls',
+          unit: 'calls',
+          currency: null,
+          state: 'settled',
+          mode: 'cumulative',
+          quality: 'measured',
+          amount,
+          window: {
+            id: cloudStableId(operationId + ':usage-window'),
+            startedAt: meter.created_at.toISOString(),
+            endedAt: at,
           },
-          sessionId: threadId,
-          parentObjectId: query.parentObjectId,
-          format: 'xlsx',
+          observedAt: at,
         },
+      },
+      tx,
+    );
+  };
+  try {
+    const source = await db.begin(async (tx) => {
+      await assertDEntryOperationLease(tx, lease);
+      const { original } = await authorizeExport(
         tx,
-        true,
-        true,
+        binding,
+        created.requestId,
       );
-    const id = cloudStableId(operationId + ':xlsx');
-    const object = StorageObjectSchema.parse({
-      id,
-      organizationId,
-      workspaceId,
-      ownerId: personId,
-      key: makeObjectKey({
+      return original;
+    });
+    const stored = await readArtifactBytes(storage, source.object, 2_000_000);
+    if (!source.bytes.equals(stored)) throw denied();
+    created.signal.throwIfAborted();
+    const bytes = await render(stored, {
+      objectId: source.object.id,
+      checksum: source.object.checksum!,
+    });
+    if (!bytes.byteLength || bytes.byteLength > 12_000_000) throw denied();
+    return await db.begin(async (tx) => {
+      await lockWorkspaceStorageQuota(
+        tx,
+        scope.organizationId,
+        scope.workspaceId,
+      );
+      await assertDEntryOperationLease(tx, lease);
+      const { original, claim } = await authorizeExport(
+        tx,
+        binding,
+        created.requestId,
+      );
+      if (
+        original.object.id !== source.object.id ||
+        original.object.checksum !== source.object.checksum
+      )
+        throw denied();
+      const { organizationId, workspaceId, personId, threadId } = claim.session;
+      if (query.parentObjectId)
+        await assertExplicitOutputParent(
+          {
+            context: {
+              organizationId,
+              workspaceId,
+              policySnapshot: { subjectId: personId },
+            },
+            sessionId: threadId,
+            parentObjectId: query.parentObjectId,
+            format: 'xlsx',
+          },
+          tx,
+          true,
+          true,
+        );
+      const id = cloudStableId(operationId + ':xlsx');
+      const object = StorageObjectSchema.parse({
+        id,
         organizationId,
         workspaceId,
         ownerId: personId,
-        category: 'exports',
-        objectId: id,
-      }),
-      checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
-      sizeBytes: bytes.byteLength,
-      mediaType,
-      immutable: true,
-      retentionUntil: null,
-      deletedAt: null,
-    });
-    const fileName =
-      Array.from(query.fileName, (c) =>
-        c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
-      )
-        .join('')
-        .replace(/\.xlsx$/iu, '') + '.xlsx';
-    created.signal.throwIfAborted();
-    await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
-    created.signal.throwIfAborted();
-    const version = await registerDEntryToolExport(
-      {
-        object,
-        fileName,
-        format: 'xlsx',
-        namePolicy: 'personal-deliverable',
-        ...(query.parentObjectId
-          ? { parentObjectId: query.parentObjectId }
-          : {}),
-        changeSummary: '按已确认的云端整数分对账结果生成；未重新计算或改写金额',
-      },
-      lease,
-      tx,
-    );
-    const evidence = {
-      sourceObjectId: source.object.id,
-      sourceChecksum: source.object.checksum,
-      sourceOperationId: original.binding.attempt.operationId,
-      versionId: version.id,
-      objectId: object.id,
-      checksum: object.checksum,
-    };
-    const digest = runtimePolicyDigest(evidence);
-    await tx`insert into allrice_workbench_artifacts(
+        key: makeObjectKey({
+          organizationId,
+          workspaceId,
+          ownerId: personId,
+          category: 'exports',
+          objectId: id,
+        }),
+        checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+        sizeBytes: bytes.byteLength,
+        mediaType,
+        immutable: true,
+        retentionUntil: null,
+        deletedAt: null,
+      });
+      const fileName =
+        Array.from(query.fileName, (c) =>
+          c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
+        )
+          .join('')
+          .replace(/\.xlsx$/iu, '') + '.xlsx';
+      created.signal.throwIfAborted();
+      const version = await registerDEntryToolExport(
+        {
+          object,
+          fileName,
+          format: 'xlsx',
+          namePolicy: 'personal-deliverable',
+          ...(query.parentObjectId
+            ? { parentObjectId: query.parentObjectId }
+            : {}),
+          changeSummary:
+            '按已确认的云端整数分对账结果生成；未重新计算或改写金额',
+        },
+        lease,
+        tx,
+      );
+      created.signal.throwIfAborted();
+      storageAttempted = true;
+      await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
+      created.signal.throwIfAborted();
+      const evidence = {
+        sourceObjectId: source.object.id,
+        sourceChecksum: source.object.checksum,
+        sourceOperationId: original.binding.attempt.operationId,
+        versionId: version.id,
+        objectId: object.id,
+        checksum: object.checksum,
+      };
+      const digest = runtimePolicyDigest(evidence);
+      await tx`insert into allrice_workbench_artifacts(
       version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,execution,request_id,request_digest)
       values(${version.id},${organizationId},${workspaceId},${personId},${binding.task.runId},'document',
         ${tx.json({ kind: 'tool_result', runId: binding.task.runId, operationId, stepId: null })},
         ${tx.json(binding.execution)},${'reconciliation:' + operationId},${digest})`;
-    await assertDEntryOperationLease(tx, lease);
-    await authorizeExport(tx, binding, created.requestId);
-    created.signal.throwIfAborted();
-    const result = await created.ledger.recordReceipt(
-      {
-        ...receipt,
-        receiptId: cloudStableId(operationId + ':result'),
-        signal: {
-          type: 'operation.outcome',
-          result: {
-            status: 'succeeded',
-            effects: 'applied',
-            evidence: {
-              id: cloudStableId(operationId + ':evidence'),
-              recordedAt: new Date().toISOString(),
-              digest,
+      await assertDEntryOperationLease(tx, lease);
+      await authorizeExport(tx, binding, created.requestId);
+      created.signal.throwIfAborted();
+      const result = await created.ledger.recordReceipt(
+        {
+          ...receipt,
+          receiptId: cloudStableId(operationId + ':result'),
+          signal: {
+            type: 'operation.outcome',
+            result: {
+              status: 'succeeded',
+              effects: 'applied',
+              evidence: {
+                id: cloudStableId(operationId + ':evidence'),
+                recordedAt: new Date().toISOString(),
+                digest,
+              },
             },
           },
+          evidence,
         },
-        evidence,
-      },
-      tx,
-    );
-    if (result.disposition !== 'applied') throw denied();
-    created.signal.throwIfAborted();
-    return {
-      object,
-      version,
-      sourceObjectId: source.object.id,
-      sourceChecksum: source.object.checksum,
-    };
-  });
+        tx,
+      );
+      if (result.disposition !== 'applied') throw denied();
+      await settle(1, tx);
+      created.signal.throwIfAborted();
+      return {
+        object,
+        version,
+        sourceObjectId: source.object.id,
+        sourceChecksum: source.object.checksum,
+      };
+    });
+  } catch (error) {
+    await db.begin(async (tx) => {
+      const result = await created.ledger.recordReceipt(
+        {
+          ...receipt,
+          receiptId: cloudStableId(operationId + ':failed'),
+          signal: storageAttempted
+            ? { type: 'operation.uncertain', reason: 'receipt_missing' }
+            : {
+                type: 'operation.outcome',
+                result: { status: 'failed', effects: 'none', evidence: null },
+              },
+          evidence: { storageAttempted },
+        },
+        tx,
+      );
+      if (!storageAttempted && result.disposition === 'applied')
+        await settle(0, tx);
+    });
+    throw error;
+  } finally {
+    clearInterval(renew);
+    await heartbeat;
+  }
 }

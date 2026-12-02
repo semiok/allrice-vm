@@ -39,7 +39,7 @@ export async function publishDEntryNativeData(
   storage: StoragePort,
   render: () => Promise<RenderedData>,
   registered?: (version: { id: string; checksum: string }) => Promise<void>,
-  publicationPart?: 'source' | 'report' | 'diff' | 'screenshot',
+  publicationPart?: 'source' | 'report' | 'diff' | 'screenshot' | 'snapshot',
 ) {
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
@@ -124,19 +124,6 @@ export async function publishDEntryNativeData(
       retentionUntil: null,
     });
     return withDEntryDataAction(tx, authority, tool, async () => {
-      // A rolled-back SQL registration may leave bytes under this same
-      // private key. Accept only identical bytes and never overwrite them.
-      if (await storage.exists(object)) {
-        const previous = await readArtifactBytes(storage, object, 8_000_000);
-        if (!previous.equals(content.bytes))
-          throw new RuntimePolicyError('d_entry_export_replay_conflict');
-      } else {
-        await storage.put(
-          object,
-          new Blob([Uint8Array.from(content.bytes)]).stream(),
-        );
-      }
-      authority.signal.throwIfAborted();
       const version = await registerDEntryDataExport(
         {
           object,
@@ -154,6 +141,19 @@ export async function publishDEntryNativeData(
         tool,
         tx,
       );
+      // A rolled-back SQL registration may leave bytes under this same
+      // private key. Accept only identical bytes and never overwrite them.
+      if (await storage.exists(object)) {
+        const previous = await readArtifactBytes(storage, object, 8_000_000);
+        if (!previous.equals(content.bytes))
+          throw new RuntimePolicyError('d_entry_export_replay_conflict');
+      } else {
+        await storage.put(
+          object,
+          new Blob([Uint8Array.from(content.bytes)]).stream(),
+        );
+      }
+      authority.signal.throwIfAborted();
       await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,
         run_id,kind,provenance,request_id,request_digest)
         values(${version.id},${organizationId},${workspaceId},${personId},${runId},${kind},

@@ -17,6 +17,17 @@ import {
 } from '@allrice/contracts';
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { runManagedBrowserTask } from '../managed-browser.js';
+export async function dEntryBrowserApprovalClosed(
+  db: ReturnType<typeof getDatabase>,
+  operationId: string,
+) {
+  const [approval] = await db`select id from allrice_approval_requests
+    where resource_id=${operationId} and resource_type='runtime_operation'
+      and (status='rejected' or runtime_expires_at<=clock_timestamp()
+        or runtime_revoked_at is not null)`;
+  return Boolean(approval);
+}
+
 type BrowserOperation = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
 type Capacity = NonNullable<
   Awaited<ReturnType<typeof reserveDEntryBrowserRun>>
@@ -29,9 +40,15 @@ export function runDEntryBrowserOperation(
   signal: AbortSignal,
   db = getDatabase(),
   backend = runManagedBrowserTask,
+  publish?: Parameters<
+    typeof runDEntryBrowserPhysicalOperation<
+      Awaited<ReturnType<typeof runManagedBrowserTask>>
+    >
+  >[3]['publish'],
 ) {
   return runDEntryBrowserPhysicalOperation(op, signal, db, {
-    run: async ({ capacity, signal, deadline, onClosed }) => {
+    ...(publish ? { publish } : {}),
+    run: async ({ capacity, signal, deadline, onStarting, onClosed }) => {
       const { args, profile } = capacity;
       return backend(
         {
@@ -50,6 +67,7 @@ export function runDEntryBrowserOperation(
             if (!browserOriginAllowed(url, profile))
               throw Error('BROWSER_ORIGIN_DENIED');
           },
+          onStarting,
           onClosed,
         },
       );
@@ -67,6 +85,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       signal: AbortSignal;
       deadline: number;
       leaseToken: string;
+      onStarting(): void;
       onClosed(): void;
       assertCurrent(): Promise<void>;
     }): Promise<Result>;
@@ -147,6 +166,10 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
             )
           )
             throw error;
+          if (await dEntryBrowserApprovalClosed(db, operationId)) {
+            await cancel();
+            throw Error('BROWSER_APPROVAL_CLOSED');
+          }
           await delay(250, undefined, { signal: lifetime });
         }
       }
@@ -188,13 +211,15 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
         lifetime,
         AbortSignal.timeout(Math.max(1, deadline)),
       ]);
-      closed = false;
       result = await physical.run({
         capacity,
         signal: execution,
         deadline,
         leaseToken: lease.leaseToken,
         assertCurrent,
+        onStarting: () => {
+          closed = false;
+        },
         onClosed: () => {
           closed = true;
         },

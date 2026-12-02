@@ -340,12 +340,13 @@ export async function checkDEntryBrowserRun(
           throw denied();
         const observation = BrowserObservationSchema.parse(saved.observation);
         if (
-          observation.id !== command.observationId ||
-          !browserObservationCurrent(observation, {
-            profileId: command.profileId,
-            fence: command.fence,
-            now: Date.now(),
-          }) ||
+          (command.action.type === 'click' &&
+            (observation.id !== command.observationId ||
+              !browserObservationCurrent(observation, {
+                profileId: command.profileId,
+                fence: command.fence,
+                now: Date.now(),
+              }))) ||
           (command.action.type === 'click' &&
             !observation.elements.some(
               ({ id, tag, sensitive }) =>
@@ -753,7 +754,8 @@ export async function createDEntryBrowserAction(
         action: args.action,
       });
       const observation = BrowserObservationSchema.parse(owner.observation);
-      if (observation.id !== args.observationId) throw denied();
+      if (args.action.type === 'click' && observation.id !== args.observationId)
+        throw denied();
       const key = `d-entry-browser-act:${task.runId}:${input.claim.callKey}`;
       const operationId = cloudStableId(key);
       const plan = {
@@ -1115,7 +1117,7 @@ export function finishDEntryBrowserRun(
   outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown',
   receipt: Parameters<Created['ledger']['recordReceipt']>[0],
   db: Database = getDatabase(),
-  staticResult?: (tx: TransactionSql) => Promise<{
+  publish?: (tx: TransactionSql) => Promise<void | {
     outcome: BrowserVerificationOutcome;
     reportId: string;
     screenshotId: string;
@@ -1124,7 +1126,7 @@ export function finishDEntryBrowserRun(
   const { binding } = op.snapshot;
   return db.begin(async (tx) => {
     const { scope } = binding.task;
-    if (op.intent.kind === 'd-entry-a5-static-browser')
+    if (publish)
       await lockWorkspaceStorageQuota(
         tx,
         scope.organizationId,
@@ -1134,7 +1136,8 @@ export function finishDEntryBrowserRun(
       where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} for update`;
     let verified:
-      Awaited<ReturnType<NonNullable<typeof staticResult>>> | undefined;
+      | Exclude<Awaited<ReturnType<NonNullable<typeof publish>>>, void>
+      | undefined;
     if (outcome === 'succeeded') {
       try {
         await tx.savepoint(async (check) => {
@@ -1145,9 +1148,10 @@ export function finishDEntryBrowserRun(
             now: new Date(),
             phase: 'heartbeat',
           });
+          const publication = await publish?.(check);
           if (op.intent.kind === 'd-entry-a5-static-browser') {
-            if (!staticResult) throw denied();
-            verified = await staticResult(check);
+            if (!publication) throw denied();
+            verified = publication;
           }
         });
       } catch {

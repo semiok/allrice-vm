@@ -176,7 +176,7 @@ export {
 } from './d-entry-reconciliation-source.ts';
 export type { DEntryDataAction } from './d-entry-data-action.ts';
 export { withDEntryDataAction } from './d-entry-data-action.ts';
-export { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 export { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
 export { publishDEntryNativeData } from './d-entry-data-publication.ts';
 export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';

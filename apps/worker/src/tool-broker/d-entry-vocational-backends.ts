@@ -7,8 +7,9 @@ import {
   executeDEntryProjectWorkspace,
   getDatabase,
   listDEntryBrowserProfiles,
+  publishDEntryNativeData,
   readArtifactBytes,
-  readDEntryOperationInputFile,
+  readDEntryRunInputFile,
   readOfficialResource,
   withDEntryDataAction,
 } from '@allrice/database';
@@ -18,6 +19,9 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { runManagedBrowserTask } from '../managed-browser.js';
+import { inspectOffice } from '../office/inspect.js';
+import { officeMediaTypes, type OfficeFormat } from '../office/package.js';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
 import {
@@ -30,6 +34,7 @@ import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.j
 import {
   runCloudCommandOperation,
   startCloudProjectService,
+  CloudProjectServiceStartError,
 } from '../cloud-runner/executor.js';
 import type { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import { HandlerError } from '../errors.js';
@@ -40,7 +45,22 @@ import { executeResearchTool } from './handlers/research.js';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
 import { z } from 'zod';
 
+export const dEntryDocumentReadArguments = z.strictObject({
+  objectId: UuidSchema,
+  maxCharacters: z.int().min(1_000).max(24_000).optional(),
+  pages: z.array(z.int().min(1)).min(1).max(10).optional(),
+  includeStructure: z.boolean().optional(),
+  location: z.enum(['auto', 'cloud']).optional(),
+});
+
 type Dispatch = () => Promise<unknown>;
+export function vocationalOperationStatus(operationId: string, status: string) {
+  return {
+    operationId,
+    status,
+    message: '请核对这次操作的回执；结果未确认时请勿重发。',
+  };
+}
 
 /** The Worker authenticates the native occurrence before entering this seam.
  * The native transaction registers the exact attempt. Its returned closure
@@ -69,31 +89,56 @@ export async function prepareDEntryVocationalBackend(
     const args = z.record(z.string(), z.unknown()).parse(input.arguments);
     const authorize = () =>
       db.begin((tx) => withDEntryDataAction(tx, input, tool, async () => {}));
+    const record = (
+      outcome: 'succeeded' | 'failed' | 'canceled',
+      itemCount?: number,
+    ) =>
+      db.begin(async (tx) => {
+        const { organizationId, workspaceId, personId } = claim.session;
+        const [run] =
+          await tx`select id from allrice_runs where id=${input.runId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}
+          for no key update`;
+        if (!run) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+        const [saved] =
+          await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+          select ${organizationId},${workspaceId},${input.runId},
+            (select coalesce(max(e.sequence)+1,0) from allrice_run_events e where e.run_id=w.run_id),
+            'harness.native', ${tx.json({
+              source: claim.source,
+              kind: 'research-result',
+              witnessId: claim.witnessId,
+              tool,
+              outcome,
+              itemCount: itemCount ?? null,
+            })}
+          from allrice_run_events w where w.id=${claim.witnessId} and w.run_id=${input.runId}
+            and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
+            and w.event_type='harness.native' and w.payload @> ${tx.json({ source: claim.source, kind: 'witness', tool })}
+          returning id`;
+        if (!saved) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+      });
     return async () => {
       await authorize();
       const result = await executeResearchTool({
         name: tool,
         arguments: args,
         signal,
+      }).catch(async (error: unknown) => {
+        await record(signal.aborted ? 'canceled' : 'failed');
+        throw error;
       });
+      await record('succeeded', result.itemCount);
       await authorize();
       return result.modelContent;
     };
   }
   if (claim.tool === 'workspace.document.read') {
-    const args = z
-      .strictObject({
-        objectId: UuidSchema,
-        maxCharacters: z.int().min(1_000).max(300_000).optional(),
-        pages: z.array(z.int().min(1)).min(1).max(10).optional(),
-        includeStructure: z.boolean().optional(),
-        location: z.enum(['auto', 'cloud']).optional(),
-      })
-      .parse(input.arguments);
+    const args = dEntryDocumentReadArguments.parse(input.arguments);
     const authorize = () =>
       db.begin((tx) =>
         withDEntryDataAction(tx, input, 'workspace.document.read', () =>
-          readDEntryOperationInputFile(tx, claim.session, args),
+          readDEntryRunInputFile(tx, input.runId, claim, args),
         ),
       );
     return async () => {
@@ -110,14 +155,21 @@ export async function prepareDEntryVocationalBackend(
         maximumDocumentBytes,
       );
       signal.throwIfAborted();
-      const parsed = await parseDocument({
-        bytes,
-        mediaType: file.mediaType,
-        fileName: file.id,
-        maximumCharacters: Math.min(args.maxCharacters ?? 24_000, 24_000),
-        pages: args.pages,
-        includeStructure: args.includeStructure,
-      });
+      const limit = args.maxCharacters ?? 24_000;
+      const format = (Object.keys(officeMediaTypes) as OfficeFormat[]).find(
+        (kind) => officeMediaTypes[kind] === file.mediaType,
+      );
+      const parsed =
+        args.includeStructure && format
+          ? await inspectOffice(bytes, format, limit)
+          : await parseDocument({
+              bytes,
+              mediaType: file.mediaType,
+              fileName: file.id,
+              maximumCharacters: limit,
+              pages: args.pages,
+              includeStructure: args.includeStructure,
+            });
       const current = await authorize();
       if (current.checksum !== file.checksum)
         throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
@@ -191,22 +243,70 @@ export async function prepareDEntryVocationalBackend(
   if (claim.tool === 'browser.run') {
     const created = await createDEntryBrowserRun(input, db);
     return async () => {
-      const result = await runDEntryBrowserOperation(created, signal, db);
+      const artifacts: {
+        objectId: string;
+        checksum: string | null;
+        versionId: string;
+      }[] = [];
+      const result = await runDEntryBrowserOperation(
+        created,
+        signal,
+        db,
+        runManagedBrowserTask,
+        async (capture, tx) => {
+          const publish = async (
+            bytes: Buffer,
+            part: 'snapshot' | 'screenshot',
+            format: 'json' | 'png',
+            mediaType: string,
+          ) => {
+            const artifact = await publishDEntryNativeData(
+              tx,
+              input,
+              'browser.run',
+              storage,
+              async () => ({
+                bytes,
+                mediaType,
+                format,
+                fileName: `browser-${part}.${format}`,
+              }),
+              undefined,
+              part,
+            );
+            artifacts.push({
+              objectId: artifact.object.id,
+              checksum: artifact.object.checksum,
+              versionId: artifact.version.id,
+            });
+          };
+          await publish(
+            capture.contentSnapshot.bytes,
+            'snapshot',
+            'json',
+            capture.contentSnapshot.mediaType,
+          );
+          if (capture.screenshot) {
+            await publish(
+              capture.screenshot.bytes,
+              'screenshot',
+              'png',
+              capture.screenshot.mediaType,
+            );
+          }
+        },
+      );
       if (
         result.status !== 'succeeded' ||
         !('result' in result) ||
         !result.result
       )
-        throw new HandlerError(
-          result.physicallyStopped
-            ? 'BROWSER_TASK_STOPPED'
-            : 'BROWSER_CLOSE_UNCONFIRMED',
-          '本次浏览操作没有可交付结果。请核对原操作状态。',
-          false,
-        );
-      const { finalUrl, title, text, actions } = result.result;
+        return vocationalOperationStatus(result.operationId, result.status);
+      const { finalUrl, title, text, actions, capturedAt } = result.result;
       return {
         operationId: result.operationId,
+        capturedAt,
+        artifacts,
         content: managedBrowserUntrustedContent({
           url: finalUrl,
           title,
@@ -262,13 +362,23 @@ export async function prepareDEntryVocationalBackend(
       'kind' in created.payload &&
       created.payload.arguments.background?.projectService
     )
-      return () =>
-        startCloudProjectService(created, {
-          storage,
-          database: db,
-          signal,
-          ...(options.cloud ? { backend: options.cloud } : {}),
-        });
+      return async () => {
+        try {
+          return await startCloudProjectService(created, {
+            storage,
+            database: db,
+            signal,
+            ...(options.cloud ? { backend: options.cloud } : {}),
+          });
+        } catch (error) {
+          if (error instanceof CloudProjectServiceStartError)
+            return vocationalOperationStatus(
+              error.operationId,
+              error.result.status,
+            );
+          throw error;
+        }
+      };
     return async () => {
       const result = await runCloudCommandOperation(created, {
         storage,
@@ -282,10 +392,9 @@ export async function prepareDEntryVocationalBackend(
         !('cleanupConfirmed' in result) ||
         !result.cleanupConfirmed
       )
-        throw new HandlerError(
-          'CLOUD_RESULT_UNAVAILABLE',
-          '本次执行没有可交付结果。请核对原操作回执。',
-          false,
+        return vocationalOperationStatus(
+          result.operationId,
+          result.status === 'succeeded' ? 'unknown' : result.status,
         );
       return {
         operationId: result.operationId,

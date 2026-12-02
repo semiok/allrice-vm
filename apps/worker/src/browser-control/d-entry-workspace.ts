@@ -1,3 +1,4 @@
+import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserObservation, StoragePort } from '@allrice/contracts';
 import {
@@ -14,7 +15,10 @@ import {
   type getDatabase,
 } from '@allrice/database';
 import { startBrowserControlDriver } from './driver.js';
-import { runDEntryBrowserPhysicalOperation } from './d-entry-run.js';
+import {
+  dEntryBrowserApprovalClosed,
+  runDEntryBrowserPhysicalOperation,
+} from './d-entry-run.js';
 
 type DB = ReturnType<typeof getDatabase>;
 type Opening = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
@@ -137,6 +141,7 @@ export function openDEntryBrowserWorkspace(
       capacity,
       leaseToken,
       assertCurrent,
+      onStarting,
       onClosed,
     }) {
       const profileId = capacity.payload.profileId;
@@ -158,6 +163,8 @@ export function openDEntryBrowserWorkspace(
       lifetime.addEventListener('abort', closeSignal, { once: true });
       if (lifetime.aborted) closeSignal();
       try {
+        lifetime.throwIfAborted();
+        onStarting();
         const driver = await open({
           profileId,
           profile: {
@@ -254,6 +261,7 @@ export async function actDEntryBrowserWorkspace(
   ]);
   const admission = createRuntimePolicyAdmission(op.ledger.policyOptions);
   controller.busy = true;
+  let stopRenewal: (() => Promise<void>) | undefined;
   try {
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
@@ -281,6 +289,8 @@ export async function actDEntryBrowserWorkspace(
           )
         )
           throw error;
+        if (await dEntryBrowserApprovalClosed(db, operationId))
+          throw unavailable();
         await delay(250, undefined, { signal });
       }
     }
@@ -295,6 +305,21 @@ export async function actDEntryBrowserWorkspace(
       receiptId: cloudStableId(operationId + ':start'),
     });
     if (!started.mayExecute) throw unavailable();
+    const renewLease = inFlightHeartbeat(async () => {
+      signal.throwIfAborted();
+      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+    });
+    let pendingRenewal: Promise<unknown> | undefined;
+    const timer = setInterval(() => {
+      pendingRenewal = renewLease().catch(() => {
+        controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+      });
+    }, 2_000);
+    timer.unref();
+    stopRenewal = async () => {
+      clearInterval(timer);
+      await pendingRenewal;
+    };
     controller.checkAction = async () => {
       signal.throwIfAborted();
       await db.begin(async (transaction) => {
@@ -337,6 +362,8 @@ export async function actDEntryBrowserWorkspace(
           )
         : undefined,
     );
+    await stopRenewal();
+    stopRenewal = undefined;
     if (!latest) throw unavailable();
     signal.throwIfAborted();
     return workspaceView(op.command.workspaceId, latest);
@@ -348,6 +375,7 @@ export async function actDEntryBrowserWorkspace(
     );
     throw error;
   } finally {
+    await stopRenewal?.();
     controller.checkAction = undefined;
     controller.busy = false;
   }

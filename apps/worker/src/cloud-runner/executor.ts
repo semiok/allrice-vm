@@ -7,6 +7,7 @@ import {
   type createDEntryCloudOperation,
   createCloudOperationLedger,
   createRuntimePolicyAdmission,
+  createDedicatedDatabase,
   loadCloudCommandInputs,
   loadDEntryCloudCommandInputs,
   publishCloudOperationArtifacts,
@@ -348,9 +349,13 @@ export async function runCloudCommandOperation(
   const id = created.snapshot.binding.attempt.operationId;
   // The same mutex as cold recovery. A second HTTP/Host delivery must not
   // inspect or stop an operation whose first dispatcher still owns it.
-  const connection = await database.reserve();
+  // The owner can outlive the model call while a preview is open. Keep its
+  // session lock off the pool used to approve, renew and settle operations.
+  const ownerDatabase = createDedicatedDatabase(database);
   let locked = false;
+  let connection: Awaited<ReturnType<typeof ownerDatabase.reserve>> | undefined;
   try {
+    connection = await ownerDatabase.reserve();
     const [lock] = await connection<{ locked: boolean }[]>`
       select pg_try_advisory_lock(15,hashtext(${id})) as locked`;
     locked = lock?.locked === true;
@@ -430,10 +435,11 @@ export async function runCloudCommandOperation(
     return result;
   } finally {
     try {
-      if (locked)
+      if (locked && connection)
         await connection`select pg_advisory_unlock(15,hashtext(${id}))`;
     } finally {
-      connection.release();
+      connection?.release();
+      await ownerDatabase.end({ timeout: 2 });
     }
   }
 }
@@ -530,7 +536,7 @@ async function executeLeasedCloudOperation(
       await taskDeadlineOpen(db, binding.task.rootRunId, created.deadlineAt)
     ) {
       if (options.signal?.aborted || !(await currentWorker(created, db))) {
-        if (options.signal?.aborted) await cancel();
+        if (options.signal?.aborted || native) await cancel();
         return {
           operationId,
           status: options.signal?.aborted ? 'cancel_requested' : 'blocked',
@@ -566,6 +572,7 @@ async function executeLeasedCloudOperation(
             approval.expired ||
             approval.revoked)
         ) {
+          if (native) await cancel();
           return {
             operationId,
             status: 'blocked',

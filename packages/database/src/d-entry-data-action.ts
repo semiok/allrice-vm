@@ -18,6 +18,7 @@ export type DEntryDataTool =
   | 'workspace.project'
   | 'workspace.export.create'
   | 'browser.workspace'
+  | 'browser.run'
   | 'workspace.document.read'
   | 'workspace.skill.read'
   | 'wechat.article.search'

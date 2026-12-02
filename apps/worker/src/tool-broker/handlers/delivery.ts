@@ -36,20 +36,29 @@ import { stringValue, textValue } from '../input-values.js';
 import type { RiceToolHandler, RiceToolHandlerContext } from '../types.js';
 import { z } from 'zod';
 
+export const dEntryWorkspaceExportArguments = z.strictObject({
+  content: z.string().min(1).max(200_000),
+  fileName: z.string().trim().min(1).max(120),
+  format: z.enum([
+    'text',
+    'markdown',
+    'html',
+    'json',
+    'docx',
+    'xlsx',
+    'pptx',
+    'pdf',
+  ]),
+  parentObjectId: UuidSchema.optional(),
+  changeSummary: z.string().max(2_000).optional(),
+});
+
 export async function exportDEntryWorkspaceData(
   authority: DEntryDataAction,
   storageRoot: string,
   db = getDatabase(),
 ) {
-  const args = z
-    .strictObject({
-      content: z.string().max(200_000),
-      fileName: z.string().trim().min(1).max(120),
-      format: z.enum(['text', 'markdown', 'json']),
-      parentObjectId: UuidSchema.optional(),
-      changeSummary: z.string().max(2_000).optional(),
-    })
-    .parse(authority.arguments);
+  const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
   return db.begin((tx) =>
     publishDEntryNativeData(
       tx,

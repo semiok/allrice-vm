@@ -14,7 +14,13 @@ import type {
   NativeMemoryToolObservation,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
-import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
+import { z } from 'zod';
+import { dEntryWorkspaceExportArguments } from '../tool-broker/handlers/delivery.js';
+import {
+  dEntryDocumentReadArguments,
+  prepareDEntryVocationalBackend,
+  vocationalOperationStatus,
+} from '../tool-broker/d-entry-vocational-backends.js';
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
 import type { createProductionAccountModel } from './production-account-model.js';
 import {
@@ -58,8 +64,18 @@ export const vocationalTools: NonNullable<
   const declaration = {
     ref,
     name: 'mcp__allrice__vocational_' + manifest.dshWireName,
-    description: definition.description,
-    parameters: definition.inputSchema,
+    description:
+      ref === 'workspace.export.create'
+        ? '按用户请求将内容发布为当前工作区的正式成果。支持文字、HTML、JSON、Word、Excel、PowerPoint 和 PDF。更新已有成果时提供原对象 ID，生成新版本。'
+        : ref === 'workspace.document.read'
+          ? '读取本次用户已选文件或同一次执行的成果。返回有界正文；Office 可用 includeStructure 检查结构，PDF 可按页读取。'
+          : definition.description,
+    parameters:
+      ref === 'workspace.export.create'
+        ? z.toJSONSchema(dEntryWorkspaceExportArguments)
+        : ref === 'workspace.document.read'
+          ? z.toJSONSchema(dEntryDocumentReadArguments)
+          : definition.inputSchema,
   };
   return { ...declaration, version: runtimePolicyDigest(declaration) };
 });
@@ -207,12 +223,37 @@ export async function executeVocationalCall(input: {
         callId: native.callId,
       })}`;
     if (prior) throw unavailable();
+    const [unsettled] = await transaction<{ id: string; status: string }[]>`
+      select op.id,op.snapshot->>'status' as status from allrice_runtime_operations op
+      join allrice_run_events claim on claim.id::text=op.snapshot->'binding'->'policy'->>'snapshotId'
+        and claim.run_id=op.run_id and claim.organization_id=op.organization_id
+        and claim.workspace_id=op.workspace_id and claim.event_type='harness.native'
+      where op.run_id=${run.runId} and op.organization_id=${run.organizationId}
+        and op.workspace_id=${run.workspaceId}
+        and op.snapshot->>'status' in ('waiting_user','ready','dispatched','running','unknown','cancel_requested')
+        and claim.payload @> ${transaction.json({
+          source: native.source,
+          kind: 'claim',
+          session: {
+            nativeSessionId: session.nativeSessionId,
+            employeeInstanceId: session.employeeInstanceId,
+            personId: session.personId,
+          },
+          tool: native.tool,
+          argumentsDigest: native.argumentsDigest,
+        })}
+      order by op.created_at,op.id limit 1`;
+    if (unsettled)
+      return () =>
+        Promise.resolve(
+          vocationalOperationStatus(unsettled.id, unsettled.status),
+        );
     signal.throwIfAborted();
     await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
       select ${witnessId},${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
         'harness.native',${transaction.json({ ...native, kind: 'witness', nativeSessionId: session.nativeSessionId })}
       from allrice_run_events where run_id=${run.runId}`;
-    return prepareDEntryVocationalBackend({
+    const execute = await prepareDEntryVocationalBackend({
       runId: run.runId,
       workerId,
       requestId,
@@ -235,6 +276,23 @@ export async function executeVocationalCall(input: {
         expiresAt: new Date(Date.now() + 675_000).toISOString(),
       },
     });
+    return async () => {
+      try {
+        return await execute();
+      } catch (error) {
+        signal.throwIfAborted();
+        const [owned] = await db<{ id: string; status: string }[]>`
+          select op.id,op.snapshot->>'status' as status from allrice_runtime_operations op
+          join allrice_run_events claim on claim.id::text=op.snapshot->'binding'->'policy'->>'snapshotId'
+            and claim.run_id=op.run_id and claim.organization_id=op.organization_id
+            and claim.workspace_id=op.workspace_id and claim.event_type='harness.native'
+          where op.run_id=${run.runId} and op.organization_id=${run.organizationId}
+            and op.workspace_id=${run.workspaceId}
+            and claim.payload->>'witnessId'=${witnessId} limit 1`;
+        if (!owned) throw error;
+        return vocationalOperationStatus(owned.id, owned.status);
+      }
+    };
   });
   signal.throwIfAborted();
   const result = await dispatch();

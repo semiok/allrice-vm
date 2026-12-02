@@ -6,6 +6,7 @@ import {
   assertProjectOutputParent,
   assertExplicitOutputParent,
 } from './project-output-parent.ts';
+import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { linkTaskOperationCall } from './task-clock.ts';
 import {
@@ -441,6 +442,16 @@ export async function createDEntryCloudOperation(
         sources: skills,
         signal,
       });
+      await withDEntryNativeToolCallAuthority(
+        tx,
+        task,
+        claim,
+        input.requestId,
+        async () => {
+          for (const file of args.inputs)
+            await readDEntryRunInputFile(tx, runId, claim, file);
+        },
+      );
       return CloudCommandSchema.parse({
         capability: 'cloud.process.execute',
         arguments: args,

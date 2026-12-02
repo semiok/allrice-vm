@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BrowserProfileSchema,
+  encodeEmployeeFileMention,
   BrowserObservationSchema,
   staticBrowserImageV1,
   type BrowserObservation,
@@ -255,6 +256,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['cloud', 'skill_revoked'],
     ['cloud', 'recover'],
     ['browser', 'completed'],
+    ['browser', 'prelaunch_failure'],
     ['workspace', 'completed'],
     ['workspace', 'revoked'],
     ['static', 'completed'],
@@ -285,6 +287,29 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await openModelGate();
         const db = isolated.db;
         const nativeQueue = createDEntryTaskQueue(db, f.hostStore);
+        const reconciliationInputs =
+          kind === 'reconciliation'
+            ? [
+                [
+                  'invoices.csv',
+                  'invoice_id,amount,currency\nINV-01,25.50,CNY\n',
+                ],
+                [
+                  'payments.csv',
+                  'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
+                ],
+              ].map(([path, content]) => {
+                const bytes = Buffer.from(content!);
+                return {
+                  path: path!,
+                  bytes,
+                  objectId: randomUUID(),
+                  checksum:
+                    'sha256:' +
+                    createHash('sha256').update(bytes).digest('hex'),
+                };
+              })
+            : [];
         const requestId = 'cloud-source-prompt';
         const queued = await nativeQueue.enqueuePrompt(
           f.context,
@@ -296,7 +321,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 sessionId: f.a.nativeSessionId,
                 requestId,
                 mode: 'queue',
-                content: [{ type: 'text', text: '请在已授权的云端沙箱执行。' }],
+                content: [
+                  {
+                    type: 'text',
+                    text: [
+                      '请在已授权的云端沙箱执行。',
+                      ...reconciliationInputs.map(
+                        ({ path, objectId, checksum }) =>
+                          encodeEmployeeFileMention({
+                            threadId: f.a.threadId,
+                            label: path,
+                            pin: { kind: 'deliverable', objectId, checksum },
+                          }),
+                      ),
+                    ].join('\n'),
+                  },
+                ],
               },
             },
           },
@@ -429,18 +469,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         let reconciliationArgs;
         if (kind === 'reconciliation') {
           const inputs = [];
-          for (const [path, text] of [
-            ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
-            [
-              'payments.csv',
-              'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
-            ],
-          ] as const) {
-            const bytes = Buffer.from(text);
-            const checksum =
-              'sha256:' + createHash('sha256').update(bytes).digest('hex');
+          for (const {
+            path,
+            bytes,
+            checksum,
+            objectId,
+          } of reconciliationInputs) {
             const pending = await createStorageMetadata(f.context, {
-              id: randomUUID(),
+              id: objectId,
               workspaceId,
               category: 'uploads',
               mediaType: 'text/csv',
@@ -1559,6 +1595,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 guard!.assertRequest('https://other.example.com/docs'),
               ).toThrow('BROWSER_ORIGIN_DENIED');
               guard!.assertRequest(browserArgs.url);
+              if (outcome === 'prelaunch_failure')
+                throw Error('BROWSER_EXECUTABLE_MISSING');
+              guard!.onStarting();
               if (outcome === 'revoked') {
                 const browserSignal = input.signal!;
                 const aborted = browserSignal.aborted
@@ -1613,7 +1652,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await dispatched;
           }
           expect(await dispatched).toMatchObject({
-            status: outcome === 'revoked' ? 'canceled' : 'succeeded',
+            status:
+              outcome === 'revoked'
+                ? 'canceled'
+                : outcome === 'prelaunch_failure'
+                  ? 'failed'
+                  : 'succeeded',
             physicallyStopped: true,
             ...(outcome === 'completed' && {
               result: { text: 'Isolated evidence' },
@@ -1965,6 +2009,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           );
           expect(workbook.sourceChecksum).toBe(original.checksum);
           expect(workbook.version.fileName).toBe('核对.xlsx');
+          expect(
+            await db`select settled_amount::int from allrice_runtime_reservations
+            where operation_id=${planned.snapshot.binding.attempt.operationId} and metric='tool_calls'`,
+          ).toEqual([{ settled_amount: 1 }]);
           const duplicateRenderer = vi.fn(async () => {
             throw Error('A settled XLSX was rendered again');
           });

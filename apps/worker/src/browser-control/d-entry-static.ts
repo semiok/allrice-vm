@@ -41,9 +41,18 @@ export async function verifyDEntryStaticBrowser(
     | undefined;
 
   const result = await runDEntryBrowserPhysicalOperation(op, signal, db, {
-    async run({ capacity, signal, leaseToken, onClosed, assertCurrent }) {
+    async run({
+      capacity,
+      signal,
+      leaseToken,
+      onStarting,
+      onClosed,
+      assertCurrent,
+    }) {
       const bytes = await readArtifactBytes(storage, args.object, 100_000);
       await assertCurrent();
+      signal.throwIfAborted();
+      onStarting();
       const verification = await backend
         .executeStaticBrowser(
           { target, contentBase64: bytes.toString('base64') },

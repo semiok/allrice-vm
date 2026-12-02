@@ -1,6 +1,64 @@
-import { StorageObjectSchema, UuidSchema } from '@allrice/contracts';
+import {
+  decodeEmployeeFileMention,
+  StorageObjectSchema,
+  UuidSchema,
+} from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
+import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
+import { z } from 'zod';
+
+const queuedContent = z.object({
+  request: z.object({
+    content: z.array(
+      z.object({ type: z.string(), text: z.string().optional() }),
+    ),
+  }),
+});
+
+export async function readDEntryRunInputFile(
+  tx: TransactionSql,
+  runId: string,
+  claim: Pick<DEntryToolOperationClaim, 'session' | 'taskId' | 'taskClaimId'>,
+  input: { objectId: string; checksum?: string },
+) {
+  const { session, taskId, taskClaimId } = claim;
+  const object = await readDEntryOperationInputFile(tx, session, input);
+  const [output] =
+    await tx`select a.version_id from allrice_workbench_artifacts a
+    join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=${session.threadId}
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
+    where a.run_id=${runId} and a.organization_id=${session.organizationId}
+      and a.workspace_id=${session.workspaceId} and a.owner_id=${session.personId}
+      and v.object_id=${object.id} for share of a,v`;
+  if (output) return object;
+  const [task] = await tx<
+    { input: unknown }[]
+  >`select input from allrice_d_entry_task_queue
+    where id=${taskId} and claim_id=${taskClaimId}
+      and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+      and person_id=${session.personId} and employee_instance_id=${session.employeeInstanceId}
+      and thread_id=${session.threadId} and native_session_id=${session.nativeSessionId}
+      and source='prompt' and native_receipt_id is not null for share`;
+  const content = queuedContent.safeParse(task?.input);
+  const selected =
+    content.success &&
+    content.data.request.content.some(
+      ({ type, text }) =>
+        type === 'text' &&
+        text?.split('\n').some((line) => {
+          const mention = decodeEmployeeFileMention(line.trim());
+          return (
+            mention?.threadId === session.threadId &&
+            mention.pin.kind === 'deliverable' &&
+            mention.pin.objectId === object.id &&
+            mention.pin.checksum === object.checksum
+          );
+        }),
+    );
+  if (!selected) throw new RuntimePolicyError('cloud_input_not_authorized');
+  return object;
+}
 
 /** Cloud input objects must belong to the admitted thread. A private object
  * from another employee is not authorized by possession of its ID or digest. */
