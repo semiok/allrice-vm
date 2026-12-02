@@ -479,7 +479,6 @@ export async function createDEntryCloudOperation(
     // into the command. A different raw tool occurrence still bears its own
     // arguments digest; it cannot launch the same pending physical work.
     if (!('kind' in payload)) {
-      const { origin: _origin, ...command } = payload;
       const [pending] = await tx<{ id: string }[]>`
         select op.id from allrice_cloud_execution_inputs i
         join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
@@ -488,7 +487,7 @@ export async function createDEntryCloudOperation(
         where i.run_id=${runId} and i.organization_id=${organizationId}
           and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.a5_call_id is not null
           and op.id<>${operationId} and op.snapshot#>>'{binding,task,chatSessionId}'=${threadId}
-          and i.payload - 'origin'=${tx.json(command)}
+          and i.payload - 'origin'=(${tx.json(payload)}::jsonb - 'origin')
           and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
             or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
         order by op.created_at,op.id limit 1`;
