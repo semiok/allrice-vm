@@ -2,7 +2,10 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -400,10 +403,14 @@ it.each([
       accountEmployeeToolPromptProof,
       true,
     ).catch(rejected);
-    expect(stop).toHaveBeenCalledOnce();
-    expect(rejected).not.toHaveBeenCalled();
-    confirmStop();
-    await checked;
+    try {
+      expect(stop).toHaveBeenCalledOnce();
+      await nextTurn();
+      expect(rejected).not.toHaveBeenCalled();
+    } finally {
+      confirmStop?.();
+      await checked;
+    }
     expect(rejected).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
     );
