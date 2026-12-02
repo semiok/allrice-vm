@@ -13,6 +13,16 @@ const details = z.strictObject({
   whatItDoes: detail,
   howToUse: z.array(detail).length(3),
   exampleTasks: z.array(detail).length(3),
+  workflowSteps: z
+    .array(
+      z.strictObject({
+        text: detail,
+        confirmation: z.enum(['required', 'if-unclear']).optional(),
+      }),
+    )
+    .min(1)
+    .max(12)
+    .optional(),
 });
 
 const description = z.strictObject({

@@ -186,3 +186,66 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.workflowDialog[role='dialog'] {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(560px, 100%);
+  max-block-size: calc(100dvh - var(--ar-space-8));
+}
+
+.workflowDialogContent {
+  min-block-size: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  font: var(--ar-font-body);
+}
+
+.workflowDialogContent > p {
+  margin-block: 0 var(--ar-space-3);
+}
+
+.workflowDialogContent > h3 {
+  margin: var(--ar-space-4) 0 var(--ar-space-2);
+  font: var(--ar-font-heading);
+}
+
+.workflowSteps,
+.workflowExamples {
+  display: grid;
+  gap: var(--ar-space-2);
+}
+
+.workflowSteps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workflowSteps > li {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--ar-space-2);
+}
+
+.workflowConfirmation {
+  margin-inline-start: var(--ar-space-2);
+}
+
+.workflowExample {
+  block-size: auto;
+  min-inline-size: 0;
+  justify-content: space-between;
+  padding-block: var(--ar-space-2);
+  text-align: start;
+  white-space: normal;
+}
+
+.workflowExample > svg {
+  flex: none;
+}
+
+.workflowDialogContent > .workflowContinuation {
+  margin-block-start: var(--ar-space-3);
+}
