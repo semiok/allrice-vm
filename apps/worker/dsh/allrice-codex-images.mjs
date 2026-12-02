@@ -17,7 +17,7 @@ const workModels = new Set([
   'gpt-5.3-codex-spark',
 ]);
 
-/** One image request, no retries or fallback. OAuth stays inside native DSH. */
+/** Resolve OAuth through native DSH and send one request without retries. */
 export async function generateCodexImage(models, params, request = fetch) {
   if (
     !workModels.has(params?.workModel) ||
