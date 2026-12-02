@@ -2650,6 +2650,7 @@ suite(
         sendChatMessage(actor.context, actor.scope.workspaceId, sessionId, {
           text,
           sessionReferenceIds,
+          deliveryMode: sessionReferenceIds.length ? 'follow_up' : 'auto',
           clientMessageId: randomUUID(),
         });
       const session = (actor: Actor) =>
