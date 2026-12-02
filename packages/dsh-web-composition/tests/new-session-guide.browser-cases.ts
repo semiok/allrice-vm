@@ -68,8 +68,14 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     .getByRole('dialog', { name: '交付资料' })
     .waitFor({ state: 'hidden' });
   await guide.getByRole('button', { name: '返回新会话', exact: true }).click();
-  await page.getByRole('tab', { name: /^交付成果/ }).waitFor();
-  await page.getByRole('button', { name: '收起右侧边栏', exact: true }).click();
+  const delivery = page.getByRole('tab', { name: /^交付成果/ });
+  await delivery.getByRole('button', { name: '关闭', exact: true }).click();
+  await delivery.waitFor({ state: 'hidden' });
+  const collapse = page.getByRole('button', {
+    name: '收起右侧边栏',
+    exact: true,
+  });
+  if (await collapse.isVisible()) await collapse.click();
   await card.waitFor();
 }
 
