@@ -170,7 +170,7 @@ export async function createProductionModelRouting(
   lifetime: AbortSignal,
   ownerId: string,
   readModelImage: ReadProductionModelImage,
-  accountHost = false,
+  { accountHost = false, accountCodexSearch = false } = {},
 ) {
   const config = readConfig();
   const revocationPath = process.env.ALLRICE_DSH_MODEL_REVOCATIONS_FILE;
@@ -264,26 +264,17 @@ export async function createProductionModelRouting(
         );
       }
     }
-    let accountSearch = accountHost
-      ? runtimes.find(
-          (
-            runtime,
-          ): runtime is Awaited<
-            ReturnType<typeof createProductionCodexRuntime>
-          > => 'readSearchSlot' in runtime,
-        )
-      : undefined;
-    if (
-      accountHost &&
-      !accountSearch &&
-      !process.env.DEEPSEEK_API_KEY?.trim()
-    ) {
+    // A conversation's scoped route cannot choose the platform search slot.
+    if (accountCodexSearch && !('readSearchSlot' in fallback))
       searchOnly = await createProductionCodexRuntime(
         lifetime,
         ownerId + ':web-search',
       );
-      accountSearch = searchOnly;
-    }
+    const accountSearch = accountCodexSearch
+      ? 'readSearchSlot' in fallback
+        ? fallback
+        : searchOnly
+      : undefined;
     function rulesFor(binding: VmOwner) {
       return (config?.rules ?? [])
         .filter(

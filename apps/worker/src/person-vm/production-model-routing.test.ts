@@ -24,6 +24,7 @@ import {
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { createProductionModelRouting } from './production-model-routing.js';
+import * as CodexRuntime from './production-codex-runtime.js';
 import { createProductionOpenAiRuntime } from './production-openai-runtime.js';
 
 vi.mock('@allrice/database', async (original) => ({
@@ -139,22 +140,58 @@ it('keeps account search on the platform Codex slot when the default conversatio
   vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
   vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-4.1-mini');
   vi.stubEnv('ALLRICE_OPENAI_API_KEY', openAiKey);
-  vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', undefined);
-  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
-  vi.stubEnv('DEEPSEEK_API_KEY', undefined);
-  const routing = await createProductionModelRouting(
-    new AbortController().signal,
-    'account-search-with-openai',
-    async () => {
-      throw Error('fixture does not read images');
-    },
-    true,
+  vi.stubEnv(
+    'ALLRICE_DSH_MODEL_ROUTES',
+    JSON.stringify({
+      routes: [
+        { id: 'scoped', provider: 'openai-codex', model: 'gpt-6.1-sol' },
+      ],
+      rules: [
+        {
+          route: 'scoped',
+          organizationId: modelBinding().vm.organizationId,
+          personId: modelBinding().vm.personId,
+          scope: 'subagent',
+        },
+      ],
+    }),
   );
-  cleanups.push(routing.close);
-  expect(routing.fallback.route).toMatchObject(modelRoutes.openai);
-  expect(routing.readAccountSearchSlot).toBeTypeOf('function');
-  expect(routing.accountModelSelection).toBeUndefined();
-  expect(routing.matches({ ...modelBinding(), ...fallback })).toBe(false);
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
+  const real = CodexRuntime.createProductionCodexRuntime;
+  const runtime = vi
+    .spyOn(CodexRuntime, 'createProductionCodexRuntime')
+    .mockImplementation(async (...args) => {
+      const route = await real(...args);
+      return {
+        ...route,
+        readSearchSlot: async (signal) => ({
+          slot: 1,
+          model: route.route.model,
+          revoked: signal,
+          assertCurrent: async () => {},
+        }),
+      };
+    });
+  try {
+    const signal = new AbortController().signal;
+    const routing = await createProductionModelRouting(
+      signal,
+      'account-search-with-openai',
+      async () => {
+        throw Error('fixture does not read images');
+      },
+      { accountHost: true, accountCodexSearch: true },
+    );
+    cleanups.push(routing.close);
+    expect(routing.fallback.route).toMatchObject(modelRoutes.openai);
+    expect(await routing.readAccountSearchSlot?.(signal)).toMatchObject({
+      model: fallback.model,
+    });
+    expect(routing.accountModelSelection).toBeUndefined();
+    expect(routing.matches({ ...modelBinding(), ...fallback })).toBe(false);
+  } finally {
+    runtime.mockRestore();
+  }
 });
 
 it('selects only trusted tenant/person rules in order for exact sessions, child trees and task tiers', async () => {
