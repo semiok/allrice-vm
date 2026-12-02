@@ -135,11 +135,19 @@ const teamExample: Example = {
 export function bindEmployeeNewSessionGuide(
   ctx: Context,
   selection: EmployeeAccountSelection,
+  employeeName: (employeeId: string) => string | undefined,
   sources: NewSessionGuideSources = {},
 ) {
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
-  return ctx.slots.inject('conversation.input.dock', () =>
+  const hero = 'conversation.hero.brand.mark';
+  const removeMark = ctx.slots.inject(hero, () =>
+    // The account guide owns the greeting. Keep the other native hero seats.
+    ctx.slots.register({ name: hero, priority: -110 }, () => (
+      <span data-allrice-hero-brand className={css.hiddenMark} hidden />
+    )),
+  );
+  const removeGuide = ctx.slots.inject('conversation.input.dock', () =>
     ctx.slots.register(
       { name: 'conversation.input.dock', id: 'allrice-new-session-guide' },
       (props: InputDock) => {
@@ -168,6 +176,7 @@ export function bindEmployeeNewSessionGuide(
             ctx={ctx}
             root={root}
             selection={selection}
+            employeeName={employeeName}
             sources={sources}
             {...props}
           />
@@ -175,12 +184,17 @@ export function bindEmployeeNewSessionGuide(
       },
     ),
   );
+  return () => {
+    removeGuide();
+    removeMark();
+  };
 }
 
 function NewSessionGuide({
   ctx,
   root,
   selection,
+  employeeName,
   sources,
   sessionId,
   inputActions,
@@ -188,8 +202,12 @@ function NewSessionGuide({
   ctx: Context;
   root: EmployeeAccountActiveRoot;
   selection: EmployeeAccountSelection;
+  employeeName: (employeeId: string) => string | undefined;
   sources: NewSessionGuideSources;
 }) {
+  const name = useSyncExternalStore(selection.subscribe, () =>
+    employeeName(root.root.target.employeeInstanceId),
+  );
   const [industry, setIndustry] = useState<readonly IndustryPackGuide[]>([]);
   const [brandMedia, setBrandMedia] = useState(false);
   const [teamTasks, setTeamTasks] = useState(false);
@@ -498,36 +516,42 @@ function NewSessionGuide({
           )}
         </div>
       ) : (
-        <div className={css.grid} data-guide-pages={pages.length}>
-          {pages.map((item) => {
-            const { title, description, Art } = cards[item];
-            return (
-              <Button
-                key={item}
-                ref={(node) => {
-                  if (node) cardButtons.current.set(item, node);
-                  else cardButtons.current.delete(item);
-                }}
-                className={css.card}
-                variant="outline"
-                data-guide-page={item}
-                onPointerDown={capture}
-                onClick={() => showPage(item)}
-              >
-                <span className={css.visualField}>
-                  <Art />
-                </span>
-                <span className={css.copy}>
-                  <span className={css.title}>
-                    <strong>{title}</strong>
-                    <IconChevronRightOutlineRegular size={14} />
+        <>
+          <header className={css.welcome}>
+            <h1>{name ? `你好，我是${name}` : '你好'}</h1>
+            <p>看一个接近手头工作的例子，或直接写下任务。</p>
+          </header>
+          <div className={css.grid} data-guide-pages={pages.length}>
+            {pages.map((item) => {
+              const { title, description, Art } = cards[item];
+              return (
+                <Button
+                  key={item}
+                  ref={(node) => {
+                    if (node) cardButtons.current.set(item, node);
+                    else cardButtons.current.delete(item);
+                  }}
+                  className={css.card}
+                  variant="outline"
+                  data-guide-page={item}
+                  onPointerDown={capture}
+                  onClick={() => showPage(item)}
+                >
+                  <span className={css.visualField}>
+                    <Art />
                   </span>
-                  <span className={css.description}>{description}</span>
-                </span>
-              </Button>
-            );
-          })}
-        </div>
+                  <span className={css.copy}>
+                    <span className={css.title}>
+                      <strong>{title}</strong>
+                      <IconChevronRightOutlineRegular size={14} />
+                    </span>
+                    <span className={css.description}>{description}</span>
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        </>
       )}
       {shownDetail && (
         <Modal

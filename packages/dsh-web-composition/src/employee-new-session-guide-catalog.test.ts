@@ -71,8 +71,8 @@ it('keeps the guide and derives panels from allowed capabilities in product orde
   ]);
   expect(newSessionGuidePages(packs, true, true)).toEqual([
     'industry',
-    'apps',
     'guide',
+    'apps',
   ]);
 });
 

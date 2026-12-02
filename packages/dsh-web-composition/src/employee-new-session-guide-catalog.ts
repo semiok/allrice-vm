@@ -59,6 +59,8 @@ export function newSessionGuidePages(
   brandMedia: boolean,
   teamTasks: boolean,
 ): NewSessionGuidePage[] {
+  if (industry.length > 0 && (brandMedia || teamTasks))
+    return ['industry', 'guide', 'apps'];
   const pages: NewSessionGuidePage[] = [];
   if (industry.length > 0) pages.push('industry');
   if (brandMedia || teamTasks) pages.push('apps');

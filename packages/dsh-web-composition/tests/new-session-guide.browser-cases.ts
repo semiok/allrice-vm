@@ -13,6 +13,13 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   const guide = blankSessionGuide(page);
   const card = guide.getByRole('button', { name: /^使用指南/ });
   await card.waitFor();
+  await guide
+    .getByRole('heading', { name: '你好，我是产品策划', exact: true })
+    .waitFor();
+  await guide
+    .getByText('看一个接近手头工作的例子，或直接写下任务。', { exact: true })
+    .waitFor();
+  expect(await page.locator('[data-allrice-hero-name]').count()).toBe(0);
   expect(
     await guide.locator('[data-guide-pages]').getAttribute('data-guide-pages'),
   ).toBe('1');
@@ -50,7 +57,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     .toBe(true);
   await editor.press('ControlOrMeta+a');
   await editor.press('Backspace');
-  await expect.poll(() => editor.innerText()).toBe('');
+  await expect.poll(async () => (await editor.innerText()).trim()).toBe('');
 
   await guide.getByRole('button', { name: /^交付资料/ }).click();
   await page
@@ -143,6 +150,23 @@ export async function captureBlankGuide(
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
+        const card = await guide
+          .locator('[data-guide-page="guide"]')
+          .boundingBox();
+        const composer = await page
+          .locator('[data-composer-card]')
+          .boundingBox();
+        expect(card && composer).toBeTruthy();
+        if (width === 390) {
+          expect(card!.x).toBeCloseTo(composer!.x, 0);
+          expect(card!.width).toBeCloseTo(composer!.width, 0);
+        } else if (variant === 'single') {
+          expect(card!.width).toBeCloseTo((composer!.width - 13) / 2, 0);
+          expect(card!.x + card!.width / 2).toBeCloseTo(
+            composer!.x + composer!.width / 2,
+            0,
+          );
+        }
         if (variant === 'double') {
           const apps = await guide
             .locator('[data-guide-page="apps"]')
@@ -151,8 +175,14 @@ export async function captureBlankGuide(
             .locator('[data-guide-page="guide"]')
             .boundingBox();
           expect(apps && instructions).toBeTruthy();
-          if (width === 1440) expect(apps!.y).toBeCloseTo(instructions!.y, 0);
-          else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
+          if (width === 1440) {
+            expect(apps!.y).toBeCloseTo(instructions!.y, 0);
+            expect(apps!.x).toBeCloseTo(composer!.x, 0);
+            expect(instructions!.x + instructions!.width).toBeCloseTo(
+              composer!.x + composer!.width,
+              0,
+            );
+          } else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
         }
         await page.screenshot({
           path: join(artifacts, variant + '-' + width + '-' + mode + '.png'),

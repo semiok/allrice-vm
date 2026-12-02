@@ -451,6 +451,12 @@ export function bindEmployeeAccountWorkbench(
       });
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
+      function employeeName(employeeId: string) {
+        const workspace = port.getDirectory()?.workspace;
+        return workspace
+          ? employeeChoice(workspace, employeeId)?.currentVersion.manifest.name
+          : undefined;
+      }
       native.provide('allriceEmployeeAccountSelection', selection);
       if (port.antCollab)
         bindEmployeeAntCollab(
@@ -471,20 +477,16 @@ export function bindEmployeeAccountWorkbench(
                 : null;
             },
           },
-          (employeeId) => {
-            const workspace = port.getDirectory()?.workspace;
-            return workspace
-              ? employeeChoice(workspace, employeeId)?.currentVersion.manifest
-                  .name
-              : undefined;
-          },
+          employeeName,
         );
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
         );
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
-          ctx.effect(() => bindEmployeeNewSessionGuide(ctx, selection)),
+          ctx.effect(() =>
+            bindEmployeeNewSessionGuide(ctx, selection, employeeName),
+          ),
         );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
