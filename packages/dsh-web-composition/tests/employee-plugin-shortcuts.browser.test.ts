@@ -39,7 +39,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     });
     const browser = await chromium.launch({
       headless: true,
-      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+      executablePath:
+        process.env.ALLRICE_BROWSER_EXECUTABLE ??
+        process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE,
     });
     try {
       const page = await browser.newPage({
