@@ -70,6 +70,11 @@ function fixture() {
     acknowledge(threadId?: string): void;
   }[] = [];
   const reads: string[] = [];
+  const writes: {
+    sessionId: string;
+    signal: AbortSignal;
+    reply(): void;
+  }[] = [];
   const state = {
     enabled: false,
     revision: 0,
@@ -103,8 +108,24 @@ function fixture() {
     expect(path).toBe('/api/v1/d-entry/account/rpc');
     if (body.endpoint === 'session/modelCatalog')
       return Response.json({ models: [] });
-    expect(body.endpoint).toBe('allrice-ant-collab/read');
     const envelope = JSON.parse(body.envelope);
+    if (body.endpoint === 'allrice-ant-collab/set') {
+      return new Promise<Response>((resolve) => {
+        writes.push({
+          sessionId: envelope.payload.args.sessionId,
+          signal: init.signal!,
+          reply() {
+            resolve(
+              Response.json({
+                rpcId: envelope.rpcId,
+                result: { ok: true, value: { ...state, enabled: true } },
+              }),
+            );
+          },
+        });
+      });
+    }
+    expect(body.endpoint).toBe('allrice-ant-collab/read');
     reads.push(envelope.payload.args.sessionId);
     return Response.json({
       rpcId: envelope.rpcId,
@@ -121,7 +142,15 @@ function fixture() {
     next,
     pending,
     reads,
+    writes,
     state,
+    enable: (target: typeof first, cancelBeforeDispatch: AbortSignal) =>
+      workbench.antCollab!(
+        target,
+        { ...state, enabled: true },
+        new AbortController().signal,
+        cancelBeforeDispatch,
+      ),
     modelCatalog: () =>
       profileTransport.transport.fetch('api/session/modelCatalog', {
         method: 'POST',
@@ -229,6 +258,34 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge();
     await expect(catalog).resolves.toMatchObject({ status: 200 });
     expect(reads).toEqual([]);
+  });
+
+  it('cancels a guide write still waiting for native focus without cancelling the shared confirmation', async () => {
+    const { next, pending, writes, commit, enable } = fixture();
+    commit(next);
+    const guide = new AbortController();
+    const result = expect(enable(next, guide.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    guide.abort();
+    await result;
+    expect(pending[0]!.signal.aborted).toBe(false);
+    pending[0]!.acknowledge();
+    expect(writes).toEqual([]);
+  });
+
+  it('retains the authoritative response when the guide closes after dispatch', async () => {
+    const { next, pending, writes, commit, enable } = fixture();
+    commit(next);
+    const guide = new AbortController();
+    const enabled = enable(next, guide.signal);
+    pending[0]!.acknowledge();
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    guide.abort();
+    expect(writes[0]!.sessionId).toBe(next.nativeSessionId);
+    expect(writes[0]!.signal.aborted).toBe(false);
+    writes[0]!.reply();
+    await expect(enabled).resolves.toMatchObject({ enabled: true });
   });
 
   it('does not dispatch a request after its focus is superseded', async () => {

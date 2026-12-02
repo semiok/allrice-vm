@@ -5,6 +5,10 @@ import type {
   EmployeePluginScope,
 } from './employee-plugin-carrier-authority';
 
+/** Invalidation only. Readers still ask the server for the exact scoped grant. */
+export const employeePluginDirectoryChanged =
+  'allrice.employee-plugin-directory-changed';
+
 const directory = z.object({
   instanceId: z.string(),
   modules: z.array(

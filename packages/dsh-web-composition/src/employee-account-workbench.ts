@@ -1,3 +1,4 @@
+import { bindEmployeePluginQuickDock } from './employee-plugin-quick-dock';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement } from 'react';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -69,6 +70,8 @@ export interface EmployeeAccountWorkbenchPort {
     wanted:
       { enabled: boolean; revision: number; grantEpoch: string } | undefined,
     signal: AbortSignal,
+    /** Stop waiting to send without cancelling a write already on the wire. */
+    beforeDispatch?: AbortSignal,
   ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
@@ -448,12 +451,6 @@ export function bindEmployeeAccountWorkbench(
         )
           native.layout.selectPanel(unavailable);
       });
-      bindEmployeeSidebar(native, {
-        ...port.sidebar,
-        getSnapshot: () => sidebarSnapshot,
-        subscribe,
-        ...(port.loginSessionId && { vocationalSkillsPanel }),
-      });
       bindEmployeePluginCarrier(native, {
         signal: active,
         subscribe,
@@ -468,33 +465,47 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
-      if (port.antCollab)
-        bindEmployeeAntCollab(
-          native,
-          port.antCollab,
-          {
-            subscribe,
-            getSnapshot() {
-              const root = activeRoot();
-              const id = nativeSelection.selected();
-              if (!root || !id) return null;
-              if (id === root.target.nativeSessionId) return selected;
-              const child = native.sessions.binding(id)?.session.getSnapshot()
-                .subagent?.address;
-              return child?.parentSessionId === root.target.nativeSessionId &&
-                child.childSessionId === id
-                ? selected
-                : null;
+      const employeeFor = (id: string) => {
+        const workspace = port.getDirectory()?.workspace;
+        return workspace ? employeeChoice(workspace, id) : undefined;
+      };
+      const teamDock = port.antCollab
+        ? bindEmployeeAntCollab(
+            native,
+            port.antCollab,
+            {
+              subscribe,
+              getSnapshot() {
+                const root = activeRoot();
+                const id = nativeSelection.selected();
+                if (!root || !id) return null;
+                if (id === root.target.nativeSessionId) return selected;
+                const child = native.sessions.binding(id)?.session.getSnapshot()
+                  .subagent?.address;
+                return child?.parentSessionId === root.target.nativeSessionId &&
+                  child.childSessionId === id
+                  ? selected
+                  : null;
+              },
             },
-          },
-          (employeeId) => {
-            const workspace = port.getDirectory()?.workspace;
-            return workspace
-              ? employeeChoice(workspace, employeeId)?.currentVersion.manifest
-                  .name
-              : undefined;
-          },
-        );
+            (employeeId) =>
+              employeeFor(employeeId)?.currentVersion.manifest.name,
+          )
+        : undefined;
+      bindEmployeeSidebar(native, {
+        ...port.sidebar,
+        getSnapshot: () => sidebarSnapshot,
+        subscribe,
+        ...(port.loginSessionId && {
+          vocationalSkillsPanel,
+          PluginShortcuts: bindEmployeePluginQuickDock(
+            native,
+            selection,
+            employeeFor,
+            teamDock,
+          ),
+        }),
+      });
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),

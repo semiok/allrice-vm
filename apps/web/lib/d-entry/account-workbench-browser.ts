@@ -306,14 +306,17 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
-    async antCollab(root, state, caller) {
-      caller.throwIfAborted();
+    async antCollab(root, state, caller, beforeDispatch) {
+      const admission = beforeDispatch
+        ? AbortSignal.any([caller, beforeDispatch])
+        : caller;
+      admission.throwIfAborted();
       if (!sameSelection(root, catalogSelection))
         throw Error('Session unavailable');
       if (catalogFocus || root.threadId !== serverThread) {
         const focus = syncCatalogSelection();
         try {
-          await waitForCatalogFocus(focus, caller);
+          await waitForCatalogFocus(focus, admission);
         } catch (error) {
           // A caller timeout can retire a stalled confirmation only once
           // there is nobody else still waiting for it.
@@ -328,7 +331,7 @@ export function createAccountWorkbenchBrowser(
           throw error;
         }
       }
-      caller.throwIfAborted();
+      admission.throwIfAborted();
       if (
         root.threadId !== serverThread ||
         !sameSelection(root, catalogSelection)
