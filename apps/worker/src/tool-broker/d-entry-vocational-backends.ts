@@ -1,10 +1,12 @@
 import {
   createDEntryBrowserRun,
+  createDEntryBrowserAction,
   createDEntryCloudOperation,
   createDEntryReconciliationExport,
   controlDEntryProjectService,
   executeDEntryProjectWorkspace,
   getDatabase,
+  listDEntryBrowserProfiles,
 } from '@allrice/database';
 import {
   ProjectWorkspaceCommandSchema,
@@ -13,6 +15,12 @@ import {
 import { LocalStorageAdapter } from '@allrice/storage';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
+import {
+  actDEntryBrowserWorkspace,
+  closeDEntryBrowserWorkspace,
+  openDEntryBrowserWorkspace,
+} from '../browser-control/d-entry-workspace.js';
+import type { startBrowserControlDriver } from '../browser-control/driver.js';
 import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.js';
 import {
   runCloudCommandOperation,
@@ -36,6 +44,7 @@ export async function prepareDEntryVocationalBackend(
   options: {
     db?: ReturnType<typeof getDatabase>;
     cloud?: CloudRunnerBackend;
+    browser?: typeof startBrowserControlDriver;
   } = {},
 ): Promise<Dispatch> {
   const { claim, signal, storageRoot } = input;
@@ -83,6 +92,24 @@ export async function prepareDEntryVocationalBackend(
       return () =>
         verifyDEntryStaticBrowser(created, storage, signal, db, options.cloud);
     }
+    if (args.command === 'open') {
+      const created = await createDEntryBrowserRun(input, db);
+      return () =>
+        openDEntryBrowserWorkspace(
+          created,
+          storage,
+          signal,
+          db,
+          options.browser,
+        );
+    }
+    if (args.command === 'act') {
+      const created = await createDEntryBrowserAction(input, db);
+      return () => actDEntryBrowserWorkspace(created, input, storage, db);
+    }
+    if (args.command === 'close')
+      return () => closeDEntryBrowserWorkspace(input, db);
+    return () => listDEntryBrowserProfiles(input, db);
   }
   if (
     claim.tool === 'workspace.project' &&

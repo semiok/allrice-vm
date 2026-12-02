@@ -162,6 +162,11 @@ export * from './browser-control-artifact.ts';
 export * from './browser-control-authority.ts';
 export {
   createDEntryBrowserRun,
+  createDEntryBrowserAction,
+  finishDEntryBrowserAction,
+  listDEntryBrowserProfiles,
+  recordDEntryBrowserObservation,
+  requestDEntryBrowserClose,
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
 } from './d-entry-browser-run.ts';

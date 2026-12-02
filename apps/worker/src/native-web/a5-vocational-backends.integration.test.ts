@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BrowserProfileSchema,
+  BrowserObservationSchema,
+  staticBrowserImageV1,
+  type BrowserObservation,
   cloudPlatform,
   cloudToolchainImageV1,
 } from '@allrice/contracts';
@@ -29,8 +32,10 @@ import {
   manageOfficialVocationalSkill,
   markStorageReady,
   publishDEntryReconciliationExport,
+  projectServicePreviewTarget,
   readActiveOfficialSkills,
   recordDEntryBusinessRunOrigin,
+  readArtifactBrowserVerification,
   reserveDEntryBrowserRun,
   revokeSession,
   runtimePolicyDigest,
@@ -49,10 +54,13 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
+import { type startBrowserControlDriver } from '../browser-control/driver.js';
+import { stopDEntryBrowserWorkspaces } from '../browser-control/d-entry-workspace.js';
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import {
   recoverCloudCommandOperations,
   runCloudCommandOperation,
+  stopCloudProjectServices,
 } from '../cloud-runner/executor.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
@@ -239,11 +247,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['cloud', 'skill_revoked'],
     ['cloud', 'recover'],
     ['browser', 'completed'],
+    ['workspace', 'completed'],
+    ['static', 'completed'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
     ['reconciliation', 'completed'],
     ['project', 'completed'],
+    ['project', 'preview'],
     ['export', 'completed'],
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
@@ -308,16 +319,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           network: 'none',
           maximumConcurrency: 1,
         };
-        const action =
-          kind === 'browser' ? 'cloud.browser.act' : 'cloud.process.execute';
-        const capability =
-          kind === 'browser' ? 'browser.navigate' : 'process.execute';
+        const isBrowser = ['browser', 'workspace', 'static'].includes(kind);
+        const action = isBrowser
+          ? 'cloud.browser.act'
+          : 'cloud.process.execute';
+        const capability = isBrowser ? 'browser.navigate' : 'process.execute';
         await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
         values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online',${db.json([capability])})`;
-        if (kind === 'browser') {
+        if (isBrowser) {
           await db`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
             values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,
-              ${db.json(BrowserProfileSchema.parse({ version: 1, origins: ['https://example.com'] }))},true)`;
+              ${db.json(BrowserProfileSchema.parse({ version: 1, origins: ['https://example.com'], ...(kind === 'static' ? { network: 'public_https' } : {}) }))},true)`;
         } else {
           await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
             values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
@@ -335,7 +347,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             version: (previousVersion ?? 0) + 1,
             enabled: true,
             mode: 'execute',
-            rules: [{ action, effect: 'allow' }],
+            rules: [
+              { action, effect: 'allow' },
+              ...(isBrowser
+                ? [
+                    {
+                      action: 'cloud.browser.observe' as const,
+                      effect: 'allow' as const,
+                    },
+                  ]
+                : []),
+            ],
           },
           previousVersion,
           db,
@@ -445,7 +467,47 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           };
         }
         const projectLock = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n";
+        const html = Buffer.from('<title>A5 saved HTML</title><p>42</p>');
+        const checksum =
+          'sha256:' + createHash('sha256').update(html).digest('hex');
+        const versionId = randomUUID();
+        if (kind === 'static') {
+          const pending = await createStorageMetadata(f.context, {
+            id: randomUUID(),
+            workspaceId,
+            category: 'exports',
+            mediaType: 'text/html',
+            sizeBytes: html.length,
+            checksum,
+            visibility: 'private',
+            immutable: true,
+            retentionUntil: null,
+          });
+          await storage.put(pending.object, new Blob([html]).stream());
+          await markStorageReady(f.context, pending.object.id);
+          await db`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+            values(${versionId},${organizationId},${workspaceId},${personId},${pending.object.id},${randomUUID()},1,${threadId},'test.html','html')`;
+        }
         const variants = {
+          workspace: {
+            arguments: { command: 'open', url: browserArgs.url },
+            tool: 'browser.workspace',
+            skill: 'browser-research',
+            names: ['browser.workspace', 'browser.run'],
+          },
+          static: {
+            arguments: {
+              command: 'verify',
+              artifact: { versionId, checksum },
+              plan: {
+                version: 1,
+                steps: [{ type: 'title_equals', expected: 'A5 saved HTML' }],
+              },
+            },
+            tool: 'browser.workspace',
+            skill: 'browser-research',
+            names: ['browser.workspace', 'browser.run'],
+          },
           browser: {
             arguments: browserArgs,
             tool: 'browser.run',
@@ -604,14 +666,262 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           skillPins: [{ id: pinned.source.id, revision: pinned.revision }],
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
         };
-        if (kind === 'project' || kind === 'export') {
-          const authority = {
-            runId,
-            claim,
-            requestId: randomUUID(),
-            arguments: args,
-            signal,
+        const authority = {
+          runId,
+          claim,
+          requestId: randomUUID(),
+          arguments: args,
+          signal,
+        };
+        let nextSequence = observed.callSequence;
+        const witness = async (parameters: unknown) => {
+          const callId = randomUUID();
+          const witnessId = randomUUID();
+          const nextObserved = {
+            ...observed,
+            callId,
+            callSequence: ++nextSequence,
+            argumentsDigest: runtimePolicyDigest(parameters),
           };
+          await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            select ${witnessId},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
+              ${db.json({ ...nextObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
+            from allrice_run_events where run_id=${runId}`;
+          return {
+            ...authority,
+            arguments: parameters,
+            claim: {
+              ...claim,
+              callId,
+              callSequence: nextObserved.callSequence,
+              argumentsDigest: nextObserved.argumentsDigest,
+              witnessId,
+              callKey: runtimePolicyDigest([nativeSessionId, 1, callId]),
+            },
+          };
+        };
+        const prepare = (
+          attempt: typeof authority,
+          options: {
+            cloud?: CloudRunnerBackend;
+            browser?: typeof startBrowserControlDriver;
+          } = {},
+        ) =>
+          db.begin((transaction) =>
+            prepareDEntryVocationalBackend(
+              {
+                ...attempt,
+                transaction,
+                workerId,
+                storageRoot: isolated.storageRoot,
+              },
+              { db, ...options },
+            ),
+          );
+        const png = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAEAAAAASUVORK5CYII=',
+          'base64',
+        );
+        if (kind === 'static') {
+          class VerificationBackend extends CloudRunnerBackend {
+            override async executeStaticBrowser(
+              ...[document, plan, controls]: Parameters<
+                CloudRunnerBackend['executeStaticBrowser']
+              >
+            ) {
+              expect(Buffer.from(document.contentBase64, 'base64')).toEqual(
+                html,
+              );
+              expect(await controls.maintainLease()).toBe(true);
+              const containerId = 'a'.repeat(64);
+              await controls.onCreated?.(containerId);
+              const at = new Date().toISOString();
+              const observationId = randomUUID();
+              return {
+                stopped: true,
+                reason: 'completed' as const,
+                containerId,
+                exitCode: 0,
+                imageDigest: staticBrowserImageV1,
+                output: '',
+                artifacts: [],
+                elapsedMs: 1,
+                staticVerification: {
+                  browserVersion: 'locked Chromium fixture',
+                  screenshotBase64: png.toString('base64'),
+                  screenshotObservationId: observationId,
+                  report: {
+                    version: 1 as const,
+                    target: document.target,
+                    planDigest: runtimePolicyDigest(plan),
+                    startedAt: at,
+                    completedAt: at,
+                    verdict: 'passed' as const,
+                    errorCode: null,
+                    steps: [
+                      {
+                        index: 0,
+                        type: 'title_equals' as const,
+                        status: 'passed' as const,
+                        observationId,
+                        pageDigest: digest,
+                        expected: 'A5 saved HTML',
+                        actual: 'A5 saved HTML',
+                        errorCode: null,
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            override async cleanup() {}
+          }
+          const backend = new VerificationBackend();
+          const invalid = await witness({
+            ...args,
+            artifact: { versionId, checksum: digest },
+          });
+          await expect(prepare(invalid, { cloud: backend })).rejects.toThrow();
+          const dispatch = await prepare(authority, { cloud: backend });
+          const result = (await dispatch()) as {
+            reportId: string;
+            screenshotId: string;
+          };
+          expect(
+            await readArtifactBrowserVerification(
+              {
+                actor: { type: 'user', id: personId },
+                organizationId,
+                workspaceId,
+              },
+              threadId,
+              result.reportId,
+              db,
+            ),
+          ).toMatchObject({
+            outcome: {
+              physicalStopConfirmed: true,
+              report: { verdict: 'passed' },
+            },
+            screenshotArtifactId: result.screenshotId,
+          });
+          expect(
+            await db`select job_id,state,container_id from allrice_static_browser_verifications where run_id=${runId}`,
+          ).toEqual([
+            { job_id: null, state: 'completed', container_id: 'a'.repeat(64) },
+          ]);
+          return;
+        }
+        if (kind === 'workspace') {
+          let revision = 0;
+          const closing = deferred();
+          const closeRelease = deferred();
+          const perform = vi.fn(async () => ({}));
+          const browser: typeof startBrowserControlDriver = vi.fn(
+            async ({ profileId, profile, requestApproval }) => {
+              expect(
+                profile.allowUploads ||
+                  profile.allowDownloads ||
+                  profile.allowHumanCredentials,
+              ).toBe(false);
+              await expect(
+                requestApproval({
+                  url: browserArgs.url,
+                  method: 'POST',
+                  urlDigest: digest,
+                  bodyDigest: digest,
+                  bodyBytes: 1,
+                }),
+              ).rejects.toThrow('BROWSER_READ_ONLY');
+              return {
+                perform,
+                observe: async (fence) => {
+                  const capturedAt = Date.now();
+                  return {
+                    screenshot: png,
+                    observation: BrowserObservationSchema.parse({
+                      version: 1,
+                      id: randomUUID(),
+                      profileId,
+                      fence,
+                      revision: ++revision,
+                      capturedAt: new Date(capturedAt).toISOString(),
+                      expiresAt: new Date(capturedAt + 60_000).toISOString(),
+                      url: browserArgs.url,
+                      title: 'A5 workspace',
+                      text: 'read only',
+                      pageDigest: digest,
+                      screenshotObjectId: null,
+                      elements: [
+                        {
+                          id: 'e1',
+                          tag: 'button',
+                          label: 'Details',
+                          inputType: '',
+                          sensitive: false,
+                        },
+                      ],
+                    }),
+                  };
+                },
+                close: async () => {
+                  closing.resolve();
+                  await closeRelease.promise;
+                },
+              };
+            },
+          );
+          const start = await prepare(authority, { browser });
+          const opened = (await start()) as {
+            workspaceId: string;
+            profileId: string;
+            fence: number;
+            observation: BrowserObservation;
+          };
+          try {
+            const act = await witness({
+              command: 'act',
+              workspaceId: opened.workspaceId,
+              profileId: opened.profileId,
+              fence: opened.fence,
+              observationId: opened.observation.id,
+              action: { type: 'click', elementId: 'e1' },
+            });
+            const next = (await (await prepare(act))()) as typeof opened;
+            expect(next.observation.revision).toBe(
+              opened.observation.revision + 1,
+            );
+            expect(next.observation.screenshotObjectId).toBeTruthy();
+            expect(browser).toHaveBeenCalledOnce();
+            expect(perform).toHaveBeenCalledTimes(2);
+            const stale = await witness(act.arguments);
+            await expect(prepare(stale)).rejects.toThrow(
+              'browser_authority_unavailable',
+            );
+            const close = await witness({
+              command: 'close',
+              workspaceId: opened.workspaceId,
+              fence: opened.fence,
+            });
+            const stopped = (await prepare(close))();
+            await Promise.race([
+              closing.promise,
+              stopped.then(() => {
+                throw Error('Closed without joining driver');
+              }),
+            ]);
+            expect(
+              await db`select stopped_at from allrice_browser_workspaces where id=${opened.workspaceId}`,
+            ).toEqual([{ stopped_at: null }]);
+            closeRelease.resolve();
+            expect(await stopped).toMatchObject({ confirmedStopped: true });
+          } finally {
+            closeRelease.resolve();
+            await stopDEntryBrowserWorkspaces();
+          }
+          return;
+        }
+        if (kind === 'project' || kind === 'export') {
           if (kind === 'project') {
             const stored = await executeDEntryProjectWorkspace(
               authority,
@@ -643,7 +953,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             if (!('saved' in stored) || !stored.saved)
               throw Error('Missing project source');
             const executeArgs = {
-              action: 'execute',
+              ...(outcome === 'preview'
+                ? {
+                    action: 'service_start',
+                    service: { port: 5173, leaseMs: 120_000 },
+                  }
+                : { action: 'execute' }),
               project: stored.project,
               executable: '/usr/local/bin/node',
               args: ['src/main.mjs'],
@@ -671,34 +986,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 pids: 64,
               },
             };
-            let nextSequence = observed.callSequence;
-            const witness = async (parameters: unknown) => {
-              const callId = randomUUID();
-              const witnessId = randomUUID();
-              const nextObserved = {
-                ...observed,
-                callId,
-                callSequence: ++nextSequence,
-                argumentsDigest: runtimePolicyDigest(parameters),
-              };
-              await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-                select ${witnessId},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
-                  ${db.json({ ...nextObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
-                from allrice_run_events where run_id=${runId}`;
-              return {
-                ...authority,
-                arguments: parameters,
-                claim: {
-                  ...claim,
-                  callId,
-                  callSequence: nextObserved.callSequence,
-                  argumentsDigest: nextObserved.argumentsDigest,
-                  witnessId,
-                  callKey: runtimePolicyDigest([nativeSessionId, 1, callId]),
-                },
-              };
-            };
             const executeAuthority = await witness(executeArgs);
+            const serviceExit = deferred();
             const operation = await db.begin((transaction) =>
               createDEntryCloudOperation(
                 {
@@ -738,11 +1027,36 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   .update(controls.attemptId)
                   .digest('hex');
                 await controls.onCreated?.(containerId);
+                const service = controls.projectService;
+                if (outcome === 'preview') {
+                  if (!service) throw Error('Missing A5 service runner');
+                  await service.onEvent({
+                    type: 'starting',
+                    sequence: 0,
+                    processId: service.id,
+                    attemptId: controls.attemptId,
+                    containerId,
+                    hardDeadlineAt: service.hardDeadlineAt,
+                  });
+                  await service.onEvent({
+                    type: 'ready',
+                    sequence: 1,
+                    processId: service.id,
+                    attemptId: controls.attemptId,
+                    port: 5173,
+                    visibility: 'container_only',
+                  });
+                  await serviceExit.promise;
+                  expect((await service.exchange()).stopRequested).toBe(true);
+                }
                 return {
-                  reason: 'completed' as const,
+                  reason:
+                    outcome === 'preview'
+                      ? ('canceled' as const)
+                      : ('completed' as const),
                   stopped: true,
                   output: 'verified project',
-                  exitCode: 0,
+                  exitCode: outcome === 'preview' ? 137 : 0,
                   containerId,
                   imageDigest: payload.imageDigest,
                   elapsedMs: 1,
@@ -775,6 +1089,45 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 };
               }
               override async cleanup() {}
+            }
+            if (outcome === 'preview') {
+              const backend = new ProjectBackend();
+              const dispatch = await prepare(executeAuthority, {
+                cloud: backend,
+              });
+              const id = operation.snapshot.binding.attempt.operationId;
+              const principal = {
+                actor: { type: 'user' as const, id: personId },
+                organizationId,
+                workspaceId,
+              };
+              try {
+                expect(await dispatch()).toMatchObject({
+                  id,
+                  state: 'ready',
+                  stopped: false,
+                });
+                await db`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${runId}`;
+                expect(
+                  await projectServicePreviewTarget(principal, id, db),
+                ).toMatchObject({
+                  serviceId: id,
+                  port: 5173,
+                  backend: 'cloud',
+                });
+                await revokeSession(f.login.token);
+                await expect(
+                  projectServicePreviewTarget(principal, id, db),
+                ).rejects.toThrow('project_service_unavailable');
+              } finally {
+                serviceExit.resolve();
+                await stopCloudProjectServices();
+              }
+              expect(
+                await db`select cleanup_confirmed_at is not null as cleaned
+                from allrice_cloud_execution_attempts where operation_id=${id}`,
+              ).toEqual([{ cleaned: true }]);
+              return;
             }
             expect(
               await runCloudCommandOperation(operation, {
