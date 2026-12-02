@@ -92,6 +92,7 @@ import {
   EmployeeRuntimeContentError,
 } from '../../../packages/database/src/employees/employee-runtime-content.ts';
 import { acquireConversationRuntime } from '../../../packages/database/src/conversation/conversation-runtime.ts';
+import { updateQueuedMessage } from '../../../packages/database/src/conversation/queued-messages.ts';
 import { resolveEmployeeExecution } from '../../../packages/database/src/employees/employeehub.ts';
 import { updateUserPreferences } from '../../../packages/database/src/user-preferences.ts';
 import {
@@ -2760,6 +2761,28 @@ suite(
       expect(before.nativeKey).toMatch(/^brand-media-[a-f0-9]{64}$/);
       expect(before.excludedMessageIds).toEqual([orphanMessage!.id]);
       expect(before.excludedMessageIds).not.toContain(humanMessage!.id);
+      const queued = await generate(
+        a,
+        candidateIntent(a, { sessionId: aSession.id }),
+      );
+      await expect(
+        updateQueuedMessage(
+          a.context,
+          a.scope.workspaceId,
+          aSession.id,
+          queued.userMessage.id,
+          {
+            action: 'steer',
+            expectedTurnId: 'prior-turn',
+            expectedGeneration: 0,
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'queued_module_invocation_requires_turn',
+      });
+      await cancelRun(a.context, a.scope.workspaceId, queued.run.id, {
+        reason: '撤销前保留后续聊天验收',
+      });
 
       await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
       await expect(guard.check()).rejects.toMatchObject({

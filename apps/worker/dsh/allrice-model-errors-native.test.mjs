@@ -560,10 +560,14 @@ async function scenario({
 }
 
 it('guards the actual pinned Codex POST after public DSH stream admission', async () => {
-  const ordinary = await scenario({ contentCallsAllowed: 50 });
+  const ordinary = await scenario({
+    contentCallsAllowed: 50,
+    failures: [],
+  });
   expect(ordinary.requests).toHaveLength(1);
   const guarded = await scenario({
     contentCallsAllowed: ordinary.checksAtFirstPost,
+    failures: [],
     checkPhysicalRequests: true,
   });
   expect(guarded.requests).toHaveLength(0);

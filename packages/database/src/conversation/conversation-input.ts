@@ -133,9 +133,12 @@ export async function claimConversationSteer(input: {
         message: string;
         input_kind: 'steer_current' | 'ask_user' | null;
         expected_turn_id: string;
+        has_module_invocation: boolean;
       }[]
     >`
-      select id, followup_run_id, client_user_message_id, message, input_kind, expected_turn_id
+      select id, followup_run_id, client_user_message_id, message, input_kind, expected_turn_id,
+        exists (select 1 from allrice_employee_runs er where er.run_id=c.followup_run_id
+          and er.execution_snapshot ? 'moduleInvocation') as has_module_invocation
       from allrice_conversation_commands c
       where organization_id = ${values.organizationId}
         and command_type = 'steer'
@@ -156,6 +159,14 @@ export async function claimConversationSteer(input: {
     `;
     const command = rows[0];
     if (!command) return null;
+    // Old commands may have been persisted before the queue disallowed
+    // steering a module invocation into a Run with a different authority.
+    if (command.has_module_invocation) {
+      await transaction`update allrice_conversation_commands
+        set state='rejected',error_code='MODULE_INVOCATION_REQUIRES_TURN',updated_at=now()
+        where id=${command.id}`;
+      return null;
+    }
     await transaction`
       update allrice_conversation_commands
       set state = 'claimed', worker_id = ${values.workerId},
