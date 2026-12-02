@@ -1552,55 +1552,87 @@ export function createProductionAccountCarrier(
                   if (endpoint === 'job/list') {
                     const { args } =
                       DEntryPageRpcRequestSchema.shape.payload.parse(payload);
-                    const request = jobListArgs.parse(args);
-                    const sessionId = request.request.sessionId;
+                    const {
+                      request: { sessionId },
+                    } = jobListArgs.parse(args);
                     const context = await socket.current(child);
                     const target = await authorize(context, sessionId, child);
-                    await use(
-                      context,
-                      target.proof,
+                    const authority = await openAccountStreamAuthority(
+                      target.proof.identity,
+                      context.sessionId,
                       child,
-                      async (scope, scopeId, active) => {
-                        let previous: string | undefined;
-                        const rows = scope.streamPage(
-                          {
-                            kind: 'page',
-                            scopeId,
-                            endpoint,
-                            args: { request: { sessionId } },
-                          },
-                          active,
+                      async (checking) => {
+                        const current = await socket.current(checking, {
+                          observe: true,
+                        });
+                        const fresh = await authorize(
+                          current,
+                          sessionId,
+                          checking,
                         );
-                        for await (const item of rows) {
-                          if (item.scopeId !== scopeId) throw denied();
-                          const value = projectAccountJobRows(
-                            item.value,
-                            sessionId,
-                          );
-                          const projected = JSON.stringify(value);
-                          if (projected === previous) continue;
-                          const current = await socket.current(active, {
-                            observe: true,
-                          });
-                          const fresh = await authorize(
-                            current,
-                            sessionId,
+                        if (
+                          fresh.parentNativeSessionId !==
+                            target.parentNativeSessionId ||
+                          fresh.rootNativeSessionId !==
+                            target.rootNativeSessionId ||
+                          fresh.bindingRef !== target.bindingRef ||
+                          fresh.proof.rootBindingRef !==
+                            target.proof.rootBindingRef ||
+                          !sameDEntryIdentity(
+                            fresh.proof.identity,
+                            target.proof.identity,
+                          )
+                        )
+                          throw denied();
+                      },
+                      undefined,
+                      { workbenchDelivery: true },
+                    );
+                    try {
+                      await use(
+                        context,
+                        target.proof,
+                        authority.signal,
+                        async (scope, scopeId, active) => {
+                          let previous: string | undefined;
+                          const rows = scope.streamPage(
+                            {
+                              kind: 'page',
+                              scopeId,
+                              endpoint,
+                              args: { request: { sessionId } },
+                            },
                             active,
                           );
-                          if (
-                            fresh.bindingRef !== target.bindingRef ||
-                            fresh.rootNativeSessionId !==
-                              target.rootNativeSessionId
-                          )
-                            throw denied();
-                          active.throwIfAborted();
-                          await send({ type: 'item', streamId, value });
-                          previous = projected;
-                        }
-                        active.throwIfAborted();
-                      },
-                    );
-                    await send({ type: 'end', streamId });
+                          const assertDelivery = () => {
+                            active.throwIfAborted();
+                            rows.revoked?.throwIfAborted();
+                            authority.assertCurrent();
+                          };
+                          for await (const item of rows) {
+                            if (item.scopeId !== scopeId) throw denied();
+                            const value = projectAccountJobRows(
+                              item.value,
+                              sessionId,
+                            );
+                            const projected = JSON.stringify(value);
+                            if (projected === previous) continue;
+                            let pending;
+                            while ((pending = authority.pending()))
+                              await pending;
+                            await send(
+                              { type: 'item', streamId, value },
+                              assertDelivery,
+                            );
+                            previous = projected;
+                          }
+                          assertDelivery();
+                        },
+                      );
+                      await send({ type: 'end', streamId });
+                    } finally {
+                      await authority.close();
+                    }
                     return;
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
