@@ -17,10 +17,13 @@ import ToolRuntime, {
 import { expect, it, vi } from 'vitest';
 import {
   accountEmployeePresetTools,
+  accountEmployeeToolPromptProof,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
+import { accountGuestProviderProof } from './account-terminal-provider.js';
+import { requireAccountGuestProviders } from './production-account-control.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -309,6 +312,39 @@ it('keeps native file references without mounting preset filesystem tools or the
       config: [{ name: '@deepseek-ai/dsh-working-directory' }],
     },
   ]);
+});
+
+it('joins a retained Guest that has current follow providers but old model tool prompts', async () => {
+  const signal = new AbortController().signal;
+  const providers = accountGuestProviderProof;
+  let confirmStop!: () => void;
+  const stop = vi.fn(
+    () => new Promise<void>((resolve) => (confirmStop = resolve)),
+  );
+  await expect(
+    requireAccountGuestProviders(
+      { providers, toolPrompt: accountEmployeeToolPromptProof },
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+    ),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+
+  const rejected = vi.fn();
+  const checked = requireAccountGuestProviders(
+    { providers },
+    stop,
+    signal,
+    accountEmployeeToolPromptProof,
+  ).catch(rejected);
+  expect(stop).toHaveBeenCalledOnce();
+  expect(rejected).not.toHaveBeenCalled();
+  confirmStop();
+  await checked;
+  expect(rejected).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+  );
 });
 
 it('offers Bash for an account TXT attachment without offering a denied native read tool', async () => {
