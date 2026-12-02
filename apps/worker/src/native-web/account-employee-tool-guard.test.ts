@@ -288,6 +288,49 @@ async function managedFixture(
   };
 }
 
+it('offers Bash for an account TXT attachment without offering a denied native read tool', async () => {
+  const h = await managedFixture();
+  try {
+    const path = '/work/.allrice-account-attachments/files/fixture/proof.txt';
+    const read = vi.fn(async () => 'unexpected native read');
+    h.ctx.tools.register(
+      defineTool({
+        name: 'read',
+        description: 'Read a file.',
+        parameters: { file_path: { type: 'string', required: true } },
+        output: {
+          schema: { type: 'string' },
+          render: (_args, text) => [{ type: 'text', text }],
+        },
+        execute: read,
+      }),
+    );
+    const prompt = await h.ctx.systemPrompt.assemble({ agent: h.agent });
+    expect(prompt.tools.map(({ name }) => name)).toContain('bash');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain('read');
+    expect(await h.call('read', { file_path: path })).toMatchObject({
+      isError: true,
+      error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+    });
+    expect(read).not.toHaveBeenCalled();
+    const command = 'cat -- ' + path;
+    expect(
+      await h.call('bash', { command, description: 'Read the uploaded TXT' }),
+    ).toMatchObject({
+      isError: false,
+      value: { stdout: { text: 'namespace stdout' } },
+    });
+    expect(h.shell).toHaveBeenCalledExactlyOnceWith(
+      h.binding.nativeSessionId,
+      { entry: 'shell', command, readOnly: true },
+      expect.any(AbortSignal),
+      undefined,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
 it('sends EOF to a native foreground Bash command after the A2 startup byte', async () => {
   const h = await managedFixture();
   try {
@@ -580,6 +623,11 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
           );
         },
       });
+      const prompt = await h.ctx.systemPrompt.assemble({
+        scope: h.agent,
+        agent: h.agent,
+      });
+      expect(prompt.tools.map(({ name }) => name)).not.toContain('bash');
       expect(await h.call('bash', h.shellArgs)).toMatchObject({
         isError: true,
       });

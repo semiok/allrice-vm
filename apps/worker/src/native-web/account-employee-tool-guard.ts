@@ -391,8 +391,7 @@ export function installAccountEmployeeToolGuard(
     lifetime: AbortSignal;
   },
 ) {
-  function approved(exec: ToolExecution) {
-    const { agent, name } = exec;
+  function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
@@ -401,10 +400,25 @@ export function installAccountEmployeeToolGuard(
     if (options.antCollab?.definition(agent, name) !== definition) return null;
     return { agent, definition, ant: true };
   }
-  ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
+  ctx.tools.guard(({ agent, name }) =>
+    approved(agent, name) ? undefined : unavailable,
+  );
   if (!options) return;
+  // DSH publishes registered schemas before it runs execution guards. Keep
+  // model-facing tools aligned with the definitions this account can execute.
+  ctx.on(
+    'system-prompt/assemble',
+    async (_assembly, { agent }, next) => {
+      const prompt = await next();
+      return {
+        ...prompt,
+        tools: prompt.tools.filter(({ name }) => approved(agent, name)),
+      };
+    },
+    { global: true, prepend: true },
+  );
   ctx.on('tools/execute', async (exec, next) => {
-    const access = approved(exec);
+    const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
     const previous = exec.signal;
     const retiring = new AbortController();
@@ -414,7 +428,7 @@ export function installAccountEmployeeToolGuard(
       options.lifetime,
     ]);
     const unwatch = ctx.on('tools/change', () => {
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         retiring.abort(Error(unavailable));
     });
     try {
@@ -431,7 +445,7 @@ export function installAccountEmployeeToolGuard(
       read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
       active.throwIfAborted();
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         throw Error(unavailable);
       const assertCurrent = async (readSignal: AbortSignal) => {
         const fresh = await options.readCurrent(access.agent, readSignal);
