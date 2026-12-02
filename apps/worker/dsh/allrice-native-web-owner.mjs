@@ -732,7 +732,15 @@ function adoptedVocationalCsv(message) {
     if (
       !ref ||
       typeof ref.name !== 'string' ||
-      !/^[^\x00-\x1f\\/]{1,120}\.csv$/iu.test(ref.name) ||
+      ref.name.length < 5 ||
+      ref.name.length > 124 ||
+      !ref.name.toLowerCase().endsWith('.csv') ||
+      [...ref.name].some(
+        (character) =>
+          character.charCodeAt(0) < 32 ||
+          character === '/' ||
+          character === '\\',
+      ) ||
       !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
       !Number.isSafeInteger(ref.bytes) ||
       ref.bytes < 1 ||

@@ -68,7 +68,15 @@ export async function publishDEntryVocationalInputs(
   const inputs = files.map(({ name, checksum, data }) => {
     const bytes = Buffer.from(data, 'base64');
     if (
-      !/^[^\x00-\x1f\\/]{1,120}\.csv$/iu.test(name) ||
+      name.length < 5 ||
+      name.length > 124 ||
+      !name.toLowerCase().endsWith('.csv') ||
+      [...name].some(
+        (character) =>
+          character.charCodeAt(0) < 32 ||
+          character === '/' ||
+          character === '\\',
+      ) ||
       !bytes.length ||
       bytes.length > 1_000_000 ||
       bytes.toString('base64') !== data ||
