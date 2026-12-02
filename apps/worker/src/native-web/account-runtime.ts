@@ -687,15 +687,20 @@ export function createStageAAccountRuntime(input: {
       busy = error;
     }
     const row = await store.read(binding.personId);
+    signal.throwIfAborted();
+    const stopping =
+      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (
       expected &&
       (!row ||
         !sameDEntryAccountHost(row.key, expected.host) ||
         row.jobId !== expected.jobId ||
-        (row.phase !== 'running' && !(busy && row.phase === 'stopping')))
+        (row.phase !== 'running' && !stopping))
     )
       throw new AccountWorkbenchHostLost();
-    if (busy && expected) throw busy;
+    // Idle can commit between the physical read and this Host read.
+    if (expected && (busy || stopping))
+      throw busy ?? new AccountAuthorityLeaseBusy();
     if (
       !row?.jobId ||
       row.phase !== 'running' ||

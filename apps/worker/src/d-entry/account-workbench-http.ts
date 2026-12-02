@@ -746,6 +746,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (
             active.aborted &&
             error === active.reason &&
+            (error !== loss?.revoked.reason || !accountCarrierLost(error)) &&
             accountRpcFailures.has(reply)
           )
             throw accountRpcFailures.get(reply);

@@ -223,6 +223,7 @@ export interface DEntryPrincipalControlScope {
     signal: AbortSignal,
   ): AsyncIterable<DEntryPageNativeItem> & {
     readonly revoked?: AbortSignal;
+    readonly failed?: AbortSignal;
     confirmDelivery?(waitedForAuthority: boolean): Promise<void> | undefined;
     send(input: DEntryPageInput): void;
   };

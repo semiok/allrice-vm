@@ -34,8 +34,8 @@ import { createOwnedModelTransport } from './owned-transport.ts';
 type Fetch = typeof globalThis.fetch;
 async function waitForWire(
   observed: Promise<void>,
-  sending: Promise<Response>,
   signal: AbortSignal,
+  sending?: Promise<Response>,
 ) {
   signal.throwIfAborted();
   let rejectStopped!: (reason: unknown) => void;
@@ -47,9 +47,13 @@ async function waitForWire(
     await Promise.race([
       observed,
       stopped,
-      sending.then(() => {
-        throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
-      }),
+      ...(sending
+        ? [
+            sending.then(() => {
+              throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+            }),
+          ]
+        : []),
     ]);
     signal.throwIfAborted();
   } finally {
@@ -517,7 +521,7 @@ export function createMeteredTransport(options: {
             // The pinned HTTP/1 driver transitions into its body iterator
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
-            await waitForWire(nativeClose.headersReady, sending, requestSignal);
+            await waitForWire(nativeClose.headersReady, requestSignal, sending);
             const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
             const writeFirst = async (active: AbortSignal) => {
               active.throwIfAborted();
@@ -533,8 +537,8 @@ export function createMeteredTransport(options: {
               try {
                 await waitForWire(
                   nativeClose.bodyWritten,
-                  sending,
                   AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                  sending,
                 );
               } catch (error) {
                 // Stop the wire before unwinding the SQL locks.
@@ -544,7 +548,9 @@ export function createMeteredTransport(options: {
             };
             for (let retried = false; ; retried = true) {
               const observed = options.observeModelDelivery?.(requestSignal);
-              if (observed) await waitForWire(observed, sending, requestSignal);
+              // The single sending observer above already aborts requestSignal
+              // before dispatch. Each retry attaches only to its own proof.
+              if (observed) await waitForWire(observed, requestSignal);
               try {
                 await options.withContextCurrent(
                   requestSignal,
@@ -573,11 +579,7 @@ export function createMeteredTransport(options: {
                 )
                   throw error;
                 if (options.waitForModelDelivery)
-                  await waitForWire(
-                    delay(100, undefined, { signal: requestSignal }),
-                    sending,
-                    requestSignal,
-                  );
+                  await delay(100, undefined, { signal: requestSignal });
               }
             }
             if (!nativeClose.wroteBody)

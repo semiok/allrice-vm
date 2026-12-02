@@ -1623,6 +1623,9 @@ export function createProductionAccountCarrier(
                             },
                             active,
                           );
+                          const delivery = rows.failed
+                            ? AbortSignal.any([active, rows.failed])
+                            : active;
                           for await (const item of rows) {
                             if (item.scopeId !== scopeId) throw denied();
                             const value = projectAccountJobRows(
@@ -1637,14 +1640,11 @@ export function createProductionAccountCarrier(
                                   { type: 'item', streamId, value },
                                   assertObserved,
                                 ),
-                              rows.revoked
-                                ? AbortSignal.any([active, rows.revoked])
-                                : active,
+                              delivery,
                             );
                             previous = projected;
                           }
-                          active.throwIfAborted();
-                          rows.revoked?.throwIfAborted();
+                          delivery.throwIfAborted();
                         },
                       );
                       await send({ type: 'end', streamId });

@@ -8,6 +8,7 @@ import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
+import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -457,18 +458,25 @@ it('only renews recently lost documents for the original authenticated login', a
 });
 
 it.for([
-  { frozen: false, separateFailure: false, status: 409 },
-  { frozen: true, separateFailure: false, status: 404 },
-  { frozen: false, separateFailure: true, status: 503 },
+  { frozen: false, failure: 'none', status: 409 },
+  { frozen: true, failure: 'none', status: 404 },
+  { frozen: false, failure: 'thrown', status: 503 },
+  { frozen: false, failure: 'retained-reply', status: 409 },
+  { frozen: true, failure: 'retained-reply', status: 404 },
 ])(
-  'rechecks cutover and the exact failure on an in-flight settings write (HTTP $status)',
-  async ({ frozen, separateFailure, status }, t) => {
+  'rechecks cutover and the exact $failure failure on an in-flight settings write (HTTP $status)',
+  async ({ frozen, failure, status }, t) => {
     const f = await fixture(t);
     const admitted = deferred();
     f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
       admitted.resolve();
       await once(signal, 'abort');
-      if (separateFailure) throw new PersonVmError('CLEANUP_INCOMPLETE');
+      if (failure === 'thrown') throw new PersonVmError('CLEANUP_INCOMPLETE');
+      if (failure === 'retained-reply') {
+        const reply = Response.json({ ok: false });
+        accountRpcFailures.set(reply, new PersonVmError('CLEANUP_INCOMPLETE'));
+        return reply;
+      }
       signal.throwIfAborted();
       return Response.json({ ok: true });
     });

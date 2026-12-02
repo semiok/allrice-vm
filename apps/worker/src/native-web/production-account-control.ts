@@ -347,6 +347,8 @@ export function createProductionStageAAccountControl(input: {
       busy = error;
     }
     const row = await input.store.read(entry.host.personId);
+    const stopping =
+      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (
       entries.get(entry.host.personId) !== entry ||
       !entry.job ||
@@ -355,11 +357,11 @@ export function createProductionStageAAccountControl(input: {
       row.jobId !== entry.job.jobId ||
       (row.phase !== 'running' &&
         !(allowStarting && row.phase === 'starting') &&
-        !(busy && row.phase === 'stopping'))
+        !stopping)
     )
       throw unavailable();
     signal.throwIfAborted();
-    if (busy) throw busy;
+    if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
   }
 
   // A restarted Worker loses upload grants. The trusted Guest's finish

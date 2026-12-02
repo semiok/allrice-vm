@@ -1903,97 +1903,111 @@ it('blocks a first model write when the account changes after the attempt is reg
   }
 });
 
-it('joins the acquired socket when both first-write grants refuse the body', async () => {
-  const upstream = await upstreamFixture();
-  cleanup.push(upstream.close);
-  const native = await nativeProviderFixture(upstream.url);
-  cleanup.push(native.close);
-  const connect = buildConnector({ allowH2: false });
-  let closed = false;
-  const dispatcher = new Agent({
-    connect(options, callback) {
-      connect(options, (error, socket) => {
-        if (error) {
-          callback(error, null);
-          return;
-        }
-        socket!.once('close', () => {
-          closed = true;
+it.each([false, true])(
+  'joins the acquired socket when first-write grants refuse the body (socket drops after retries: %s)',
+  async (repeated) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const connect = buildConnector({ allowH2: false });
+    let closed = false;
+    let disconnect: (() => void) | undefined;
+    const dispatcher = new Agent({
+      connect(options, callback) {
+        connect(options, (error, socket) => {
+          if (error) {
+            callback(error, null);
+            return;
+          }
+          socket!.once('close', () => {
+            closed = true;
+          });
+          disconnect = () => socket!.destroy();
+          callback(null, socket!);
         });
-        callback(null, socket!);
-      });
-    },
-  });
-  cleanup.push(() => dispatcher.destroy());
-  const admission = new FixtureAdmission();
-  const finish = admission.finish.bind(admission);
-  const finished = vi
-    .spyOn(admission, 'finish')
-    .mockImplementation((permit) => {
-      expect(closed).toBe(true);
-      return finish(permit);
+      },
     });
-  const store = new FixtureStore();
-  const finishAttempt = store.finishAttempt.bind(store);
-  vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
-    expect(closed).toBe(true);
-    return finishAttempt(receipt);
-  });
-  let grants = 0;
-  const f = await gatewayFixture({
-    admission,
-    store,
-    provider: {
-      ...native.provider,
-      requireTransportProof: true,
-      fetchOwned: (fetch, input, init) => {
-        const owned = { ...init, dispatcher };
-        return fetch(input, owned);
+    cleanup.push(() => dispatcher.destroy());
+    const admission = new FixtureAdmission();
+    const finish = admission.finish.bind(admission);
+    const finished = vi
+      .spyOn(admission, 'finish')
+      .mockImplementation((permit) => {
+        expect(closed).toBe(true);
+        return finish(permit);
+      });
+    const store = new FixtureStore();
+    const finishAttempt = store.finishAttempt.bind(store);
+    vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
+      expect(closed).toBe(true);
+      return finishAttempt(receipt);
+    });
+    let grants = 0;
+    const f = await gatewayFixture({
+      admission,
+      store,
+      provider: {
+        ...native.provider,
+        requireTransportProof: true,
+        fetchOwned: (fetch, input, init) => {
+          const owned = { ...init, dispatcher };
+          return fetch(input, owned);
+        },
       },
-    },
-    authority: {
-      async assertCall(_binding, signal) {
-        signal.throwIfAborted();
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          canDispatch: () => false,
+          ...(repeated && {
+            async deliver(
+              _signal: AbortSignal,
+              write: (assertObserved: () => void) => Promise<void>,
+            ) {
+              await write(() => {});
+            },
+          }),
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        async withAccountModelDispatch(
+          _binding,
+          _signal,
+          _route,
+          _effort,
+          write,
+        ) {
+          grants++;
+          if (repeated && grants === 3) disconnect!();
+          await write();
+        },
+        async authorizeUsage() {
+          throw Error('Unexpected fixture usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('Unexpected fixture reconciliation');
+        },
       },
-      openDelivery: () => ({
-        signal: new AbortController().signal,
-        canDispatch: () => false,
-        async close() {},
-      }),
-      async assertDeliveryObserved(_binding, signal) {
-        signal.throwIfAborted();
-      },
-      async withAccountModelDispatch(
-        _binding,
-        _signal,
-        _route,
-        _effort,
-        write,
-      ) {
-        grants++;
-        await write();
-      },
-      async authorizeUsage() {
-        throw Error('Unexpected fixture usage request');
-      },
-      async confirmOwnerStopped() {
-        throw Error('Unexpected fixture reconciliation');
-      },
-    },
-  });
-  cleanup.push(f.close);
-  expect((await f.collect()).at(-1)).toMatchObject({
-    type: 'finish',
-    reason: { kind: 'error' },
-  });
-  expect(upstream.requests).toHaveLength(0);
-  expect(grants).toBe(2);
-  expect(finished).toHaveBeenCalledOnce();
-  expect(f.admission.records.size).toBe(0);
-  expect([...f.store.rows.values()]).toMatchObject([
-    { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
-  ]);
-});
+    });
+    cleanup.push(f.close);
+    expect((await f.collect()).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error' },
+    });
+    expect(upstream.requests).toHaveLength(0);
+    expect(grants).toBe(repeated ? 3 : 2);
+    expect(finished).toHaveBeenCalledOnce();
+    expect(f.admission.records.size).toBe(0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
+    ]);
+  },
+);
 
 it('rechecks after empty text, reasoning, and tool frames before model content', async () => {
   const upstream = await upstreamFixture();

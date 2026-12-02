@@ -884,6 +884,7 @@ export function createDEntryPrincipalControl(
                 'allricePrincipal/streamScoped'
               ].invoke(root.remote, { call }, input.carrier);
               const current = AbortSignal.any([business, active]);
+              const failed = new AbortController();
               const child = new Relay(
                 handle,
                 issue.scopeId,
@@ -892,6 +893,7 @@ export function createDEntryPrincipalControl(
                   'allricePrincipal/streamScoped'
                 ].result.create(),
                 (frame) => {
+                  if (frame.type === 'page-error') failed.abort(frame.error);
                   if (!current.aborted && frame.type === 'item')
                     observed?.item(frame);
                   return true;
@@ -908,14 +910,16 @@ export function createDEntryPrincipalControl(
                   children.delete(child);
                   current.removeEventListener('abort', cancelled);
                 },
-                () => {
+                (error: unknown) => {
                   current.removeEventListener('abort', cancelled);
+                  failed.abort(error);
                 },
               );
               if (current.aborted) cancelled();
               let taken = false;
               let buffered = false;
               return {
+                failed: failed.signal,
                 isBuffered: () => buffered,
                 close: () => child.close(),
                 send(command: DEntryPageInput) {
@@ -1009,6 +1013,7 @@ export function createDEntryPrincipalControl(
                 }
                 return {
                   revoked: follow?.stop.signal,
+                  failed: child.failed,
                   confirmDelivery:
                     follow && followId
                       ? (waitedForAuthority) =>
