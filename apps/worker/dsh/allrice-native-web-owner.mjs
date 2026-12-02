@@ -2776,12 +2776,34 @@ export function applyNativeWebOwner(
                   resolveCallReference,
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {
+                        const session = currentSession(request.sessionId);
+                        const turn = session && delegations.turn(session);
+                        const eligible =
+                          !request.purpose &&
+                          !!session &&
+                          turn != null &&
+                          promptFacts.hasVocationalClaim(session) &&
+                          request.tools?.some(({ name }) =>
+                            isVocationalTool(name),
+                          );
+                        const adopted =
+                          eligible &&
+                          (await observePromptOrigins(
+                            scope,
+                            session,
+                            session.seq - 1,
+                            turn,
+                            'assistant',
+                            delegations,
+                            request.signal ?? signal,
+                          ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
-                            promptFacts.hasVocationalClaim(
-                              currentSession(request.sessionId),
-                            ),
+                            !!adopted?.request?.human &&
+                              !adopted.delegated &&
+                              !adopted.scheduled?.length &&
+                              !adopted.teamRelay,
                           )) ?? request;
                         return (
                           (await account.prepareTeamModelRequest(

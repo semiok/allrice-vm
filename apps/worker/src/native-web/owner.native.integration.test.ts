@@ -448,7 +448,7 @@ it.skipIf(!cli)(
     const args = { symbol: 'AAPL' };
     const tool = vocationalTools.find(({ ref }) => ref === 'market.quote')!;
     const wire = new Map<string, boolean>();
-    let offeredSession: string | undefined;
+    const offered = { sessionId: '' };
     let allowed = true;
     let executed = false;
     let afterResult = false;
@@ -462,7 +462,7 @@ it.skipIf(!cli)(
           response.end(
             JSON.stringify({
               tools:
-                allowed && body.id === offeredSession
+                allowed && body.id === offered.sessionId
                   ? ['market.quote', 'market.history']
                   : [],
             }),
@@ -473,7 +473,7 @@ it.skipIf(!cli)(
         if (request.url?.startsWith('/v1/reference')) {
           const mayOffer =
             request.url === '/v1/reference' &&
-            body.sessionId === offeredSession &&
+            body.sessionId === offered.sessionId &&
             allowed &&
             !executed;
           if (mayOffer) {
@@ -500,7 +500,7 @@ it.skipIf(!cli)(
               expect(fact).toMatchObject({
                 name: tool.name,
                 callId,
-                executionSessionRef: offeredSession,
+                executionSessionRef: offered.sessionId,
                 dispatch: { kind: 'sealed-handler', version: tool.version },
               });
               expect(fact.sequence).toBeGreaterThan(fact.assistantSequence);
@@ -573,7 +573,7 @@ it.skipIf(!cli)(
     ready.resolve(f);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
-    offeredSession = root.value.sessionId;
+    offered.sessionId = root.value.sessionId;
     async function invoke(id: string) {
       const sessionId = root.value.sessionId;
       const principal = await openPromptScope(f, sessionId, signal);

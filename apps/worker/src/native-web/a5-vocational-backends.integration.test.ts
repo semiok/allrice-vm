@@ -13,6 +13,7 @@ import {
 } from '@allrice/contracts';
 import {
   authenticateSession,
+  assertDEntryAccountHostWriter,
   closeDEntryAuthorityFeeds,
   cloudStableId,
   createChatSession,
@@ -56,6 +57,11 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
+import {
+  executeVocationalCall,
+  prepareVocationalAdmission,
+  vocationalTools,
+} from '../person-vm/production-vocational-tools.js';
 import { type startBrowserControlDriver } from '../browser-control/driver.js';
 import { stopDEntryBrowserWorkspaces } from '../browser-control/d-entry-workspace.js';
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
@@ -259,6 +265,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['project', 'completed'],
     ['project', 'preview'],
     ['export', 'completed'],
+    ['export', 'native_ingress'],
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
@@ -578,6 +585,56 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         );
         const pinned = skills.find(({ source }) => source.name === skill);
         if (!pinned) throw Error('Missing scoped official fixture Skill');
+        const nativeTool = vocationalTools.find(({ ref }) => ref === tool)!;
+        const human = {
+          kind: 'ordinary-human-message' as const,
+          sequence: accepted.cursor,
+          digest,
+          occurrence: {
+            requestId,
+            messageId: accepted.messageId,
+            sessionId: nativeSessionId,
+            turn: 1,
+            scopeId: randomUUID(),
+          },
+        };
+        const execution = { runId, executionId };
+        const admission =
+          outcome === 'native_ingress'
+            ? await prepareVocationalAdmission(
+                {
+                  context: f.context,
+                  session: f.a,
+                  memoryPrompt: { revoked: signal, register() {} },
+                  vocationalSource: {
+                    ...f.initial,
+                    taskId: runId,
+                    taskClaimId: armed.claimId,
+                    loginSessionId: f.context.sessionId!,
+                  },
+                  goal: undefined,
+                  messages: undefined,
+                  attempt: { delegated: false },
+                  execution,
+                  async lockAdmission(active, tx) {
+                    await assertDEntryAccountHostWriter(tx, f.initial, true);
+                    active.throwIfAborted();
+                  },
+                  async assertAdmission(active) {
+                    active.throwIfAborted();
+                  },
+                },
+                {
+                  request: null,
+                  human,
+                  proofState: 'adopted',
+                  vocationalToolVersions: vocationalTools
+                    .filter(({ ref }) => tools.has(ref))
+                    .map(({ name, version }) => ({ name, version })),
+                },
+                signal,
+              )
+            : undefined;
         const observed = {
           executionId,
           nativeSessionId,
@@ -618,12 +675,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               nativeAttemptId: attemptId,
               nativeCursor: accepted.cursor,
               turn: 1,
-              managedTools: Object.fromEntries(
-                [...tools].map((name) => [
-                  name,
-                  { version: digest, schemaDigest: digest },
-                ]),
-              ),
+              managedTools:
+                admission?.declarations ??
+                Object.fromEntries(
+                  [...tools].map((name) => [
+                    name,
+                    { version: digest, schemaDigest: digest },
+                  ]),
+                ),
             };
             await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
             values(${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${tx.json(step)}),
@@ -632,6 +691,68 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ${tx.json({ ...observed, source: 'dsh-native-tool-operation-v1', kind: 'witness' })})`;
           },
         );
+        if (outcome === 'native_ingress') {
+          if (!admission) throw Error('Missing vocational admission');
+          const call = {
+            admission,
+            receipt: {
+              run: { runId, organizationId, workspaceId, ownerId: personId },
+              request: {
+                source: 'dsh-native-execution-evidence-v1' as const,
+                kind: 'request' as const,
+                b: runId,
+                executionId,
+                gatewayCallId: randomUUID(),
+                nativeAttemptId: attemptId,
+                nativeCursor: accepted.cursor,
+                turn: 1,
+                adoptedModelConfiguration: null,
+                contributingRequestIds: [requestId],
+                human,
+              },
+            },
+            fact: {
+              attemptId,
+              human,
+              assistantSequence: observed.assistantSequence,
+              callId: randomUUID(),
+              name: nativeTool.name,
+              sequence: observed.callSequence,
+              executionSessionRef: nativeSessionId,
+              executionParentRef: null,
+              dispatch: {
+                kind: 'sealed-handler' as const,
+                version: nativeTool.version,
+              },
+            },
+            args,
+            workerId,
+            storageRoot,
+            signal,
+          };
+          const flushed = await executeVocationalCall(call);
+          expect(flushed.outcome).toBe('result');
+          expect(JSON.parse(flushed.text)).toMatchObject({
+            fileName: 'summary.txt',
+          });
+          await expect(executeVocationalCall(call)).rejects.toThrow(
+            'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+          );
+          await expect(
+            executeVocationalCall({
+              ...call,
+              fact: { ...call.fact, executionSessionRef: f.b.nativeSessionId },
+            }),
+          ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+          await revokeSession(f.login.token);
+          await expect(
+            executeVocationalCall({
+              ...call,
+              fact: { ...call.fact, callId: randomUUID() },
+            }),
+          ).rejects.toThrow();
+          return;
+        }
         const {
           executionId: eventId,
           attemptId: modelAttemptId,

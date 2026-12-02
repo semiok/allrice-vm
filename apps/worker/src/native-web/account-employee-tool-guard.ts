@@ -47,7 +47,7 @@ type VocationalRegistration = {
   refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
 };
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v5';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v6';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -621,14 +621,23 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      const active = signal ?? options.lifetime;
       if (
         agent &&
         scope === agent &&
         !goalRound(agent) &&
-        options.delegationDepthOf(agent) === 0 &&
-        (await options.vocational?.refresh(agent, signal ?? options.lifetime))
-      )
-        return ctx.systemPrompt.assemble(context);
+        options.delegationDepthOf(agent) === 0
+      ) {
+        // A lost optional projection hides its tools. The native core and
+        // other account capabilities still use their independent grants.
+        const changed = await options.vocational
+          ?.refresh(agent, active)
+          .catch(() => {
+            active.throwIfAborted();
+            return false;
+          });
+        if (changed) return ctx.systemPrompt.assemble(context);
+      }
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already
       // holds a tool snapshot. Reassemble once after the mount is published.

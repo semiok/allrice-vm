@@ -1161,6 +1161,7 @@ export function createProductionStageAAccountControl(input: {
             nonce: z.uuid(),
             modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
             modelSelection: z.literal(true).optional(),
+            vocationalTools: z.literal(true).optional(),
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
@@ -1189,9 +1190,10 @@ export function createProductionStageAAccountControl(input: {
         );
         // A previous Guest can still be adopted without a refreshed model
         // catalog. Only a Guest launched with model sync needs this adapter.
-        const adapter = recovered.data.modelSelection
-          ? await input.prepareGuestModelAdapter(host, active)
-          : undefined;
+        const adapter =
+          recovered.data.modelSelection || recovered.data.vocationalTools
+            ? await input.prepareGuestModelAdapter(host, active)
+            : undefined;
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,

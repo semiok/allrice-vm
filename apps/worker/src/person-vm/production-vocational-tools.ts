@@ -28,6 +28,18 @@ type Account = Awaited<
 type Receipt = NonNullable<
   Awaited<ReturnType<typeof recordNativeExecutionRequest>>
 >;
+type VocationalAccount = Pick<
+  Account,
+  | 'context'
+  | 'session'
+  | 'memoryPrompt'
+  | 'vocationalSource'
+  | 'goal'
+  | 'messages'
+  | 'execution'
+  | 'lockAdmission'
+  | 'assertAdmission'
+> & { attempt: Pick<Account['attempt'], 'delegated'> };
 
 export const vocationalTools: NonNullable<
   NativeWebModelAdapter['vocationalTools']
@@ -63,7 +75,7 @@ type Declaration = { version: string; schemaDigest: string };
 type SkillPin = { id: string; revision: string };
 
 export async function prepareVocationalAdmission(
-  account: Account,
+  account: VocationalAccount,
   observed: NativeRequestObservation | null,
   signal: AbortSignal,
 ) {
@@ -130,7 +142,7 @@ type Admission = NonNullable<
 
 export async function executeVocationalCall(input: {
   admission: Admission;
-  receipt: Receipt;
+  receipt: Pick<Receipt, 'run' | 'request'>;
   fact: NativeMemoryToolObservation;
   args: unknown;
   workerId: string;
