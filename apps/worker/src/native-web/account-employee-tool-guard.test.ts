@@ -366,31 +366,39 @@ it.each([
   'account-employee-tool-prompt-v2',
   'account-employee-tool-prompt-v3',
   'account-employee-tool-prompt-v4',
+  'account-employee-tool-prompt-v5',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
     const signal = new AbortController().signal;
     const providers = accountGuestProviderProof;
+    const webSearch = 'account-managed-web-search-v1';
     let confirmStop!: () => void;
     const stop = vi.fn(
       () => new Promise<void>((resolve) => (confirmStop = resolve)),
     );
     await expect(
       requireAccountGuestProviders(
-        { providers, toolPrompt: accountEmployeeToolPromptProof },
+        { providers, toolPrompt: 'account-employee-tool-prompt-v6', webSearch },
         stop,
         signal,
         accountEmployeeToolPromptProof,
+        true,
       ),
     ).resolves.toBeUndefined();
     expect(stop).not.toHaveBeenCalled();
 
     const rejected = vi.fn();
     const checked = requireAccountGuestProviders(
-      { providers, ...(oldToolPrompt && { toolPrompt: oldToolPrompt }) },
+      {
+        providers,
+        webSearch,
+        ...(oldToolPrompt && { toolPrompt: oldToolPrompt }),
+      },
       stop,
       signal,
       accountEmployeeToolPromptProof,
+      true,
     ).catch(rejected);
     expect(stop).toHaveBeenCalledOnce();
     expect(rejected).not.toHaveBeenCalled();

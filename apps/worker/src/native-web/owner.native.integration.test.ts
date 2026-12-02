@@ -525,16 +525,27 @@ it.skipIf(!cli)(
           ]),
         );
         const projected = JSON.stringify(body);
+        const skills = body.messages.flatMap(
+          ({
+            source,
+          }: {
+            source?: { kind: string; entries?: { name: string }[] };
+          }) =>
+            source?.kind === 'skill-catalog'
+              ? (source.entries ?? []).map(({ name }) => name)
+              : [],
+        );
         if (enabled) {
           expect(body.tools).toEqual(
             expect.arrayContaining([expect.objectContaining({ name: wire })]),
           );
-          if (step === 1) expect(projected).toContain('brand-media');
+          if (step === 1) expect(skills).toContain('brand-media');
           else expect(projected).toContain(marker);
         } else {
           expect(projected).not.toContain(wire);
           expect(projected).not.toContain(marker);
           expect(projected).not.toContain('allrice:brand-media');
+          expect(skills).not.toContain('brand-media');
         }
         const chunk =
           step === 1
