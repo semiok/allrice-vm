@@ -42,6 +42,11 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
+type VocationalRegistration = {
+  definition(agent: Agent, name: string): ToolDefinition | undefined;
+  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+};
+
 export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v5';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
@@ -556,6 +561,7 @@ export function installAccountEmployeeToolGuard(
       | 'executeTool'
     >;
     joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -574,7 +580,10 @@ export function installAccountEmployeeToolGuard(
     if (!definition) return null;
     if (
       options.admitted().get(name) === definition ||
-      options.goalDefinition?.(agent, name) === definition
+      options.goalDefinition?.(agent, name) === definition ||
+      (!goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0 &&
+        options.vocational?.definition(agent, name) === definition)
     )
       return { agent, definition, ant: false };
     if (
@@ -612,6 +621,14 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      if (
+        agent &&
+        scope === agent &&
+        !goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0 &&
+        (await options.vocational?.refresh(agent, signal ?? options.lifetime))
+      )
+        return ctx.systemPrompt.assemble(context);
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already
       // holds a tool snapshot. Reassemble once after the mount is published.
@@ -656,18 +673,23 @@ export function installAccountEmployeeToolGuard(
           )
             return false;
           const managed = admitted.get(schema.name);
+          const vocational =
+            scope === agent && !goalRound(agent) && !delegated
+              ? options.vocational?.definition(agent, schema.name)
+              : undefined;
           const ant = team?.get(schema.name);
           const goal =
             scope === agent
               ? options.goalDefinition?.(agent, schema.name)
               : undefined;
-          if (!managed && !ant && !goal) return false;
+          if (!managed && !ant && !goal && !vocational) return false;
           const definition = ctx.tools.get(schema.name, agent);
           if (
             !definition ||
             (definition !== managed &&
               definition !== ant &&
-              definition !== goal)
+              definition !== goal &&
+              definition !== vocational)
           )
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
@@ -764,7 +786,11 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const observed = shell || access.ant || exec.name === 'web_search';
+      const vocational =
+        options.vocational?.definition(access.agent, exec.name) ===
+        access.definition;
+      const observed =
+        shell || access.ant || exec.name === 'web_search' || vocational;
       const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
@@ -792,7 +818,13 @@ export function installAccountEmployeeToolGuard(
           if (live?.get(exec.name) !== access.definition)
             throw Error(unavailable);
         }
+        if (vocational) {
+          await options.vocational!.refresh(access.agent, readSignal);
+          if (approved(exec.agent, exec.name)?.definition !== access.definition)
+            throw Error(unavailable);
+        }
       };
+      if (vocational) await assertCurrent(read);
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
       if (observed) {
@@ -901,6 +933,7 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
     joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
@@ -925,6 +958,7 @@ export async function installAccountEmployeeTools(
     admitted: () => admitted,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
+    vocational: input.vocational,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,

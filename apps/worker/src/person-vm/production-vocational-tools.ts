@@ -1,0 +1,253 @@
+import { randomUUID } from 'node:crypto';
+import {
+  allRiceToolManifest,
+  vocationalManagedToolNames,
+  vocationalManagedTools,
+} from '@allrice/contracts';
+import {
+  getDatabase,
+  readActiveOfficialSkills,
+  runtimePolicyDigest,
+} from '@allrice/database';
+import type { NativeWebModelAdapter } from '../native-web/launch.js';
+import type {
+  NativeMemoryToolObservation,
+  NativeRequestObservation,
+} from '../native-web/prompt-observation.js';
+import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
+import { riceToolDefinitions } from '../tool-broker/definitions.js';
+import type { createProductionAccountModel } from './production-account-model.js';
+import {
+  matchNativeToolObservation,
+  type recordNativeExecutionRequest,
+} from './production-native-execution-evidence.js';
+
+type Account = Awaited<
+  ReturnType<ReturnType<typeof createProductionAccountModel>>
+>;
+type Receipt = NonNullable<
+  Awaited<ReturnType<typeof recordNativeExecutionRequest>>
+>;
+
+export const vocationalTools: NonNullable<
+  NativeWebModelAdapter['vocationalTools']
+> = vocationalManagedToolNames.map((ref) => {
+  const manifest = allRiceToolManifest.find(
+    ({ canonicalName }) => canonicalName === ref,
+  );
+  const definition = riceToolDefinitions.find(({ name }) => name === ref);
+  if (
+    !definition ||
+    !manifest ||
+    !('dshWireName' in manifest) ||
+    !manifest.dshWireName
+  )
+    throw Error(`Missing vocational tool definition: ${ref}`);
+  const declaration = {
+    ref,
+    name: 'mcp__allrice__vocational_' + manifest.dshWireName,
+    description: definition.description,
+    parameters: definition.inputSchema,
+  };
+  return { ...declaration, version: runtimePolicyDigest(declaration) };
+});
+
+const byName = new Map(vocationalTools.map((tool) => [tool.name, tool]));
+
+export function isVocationalNativeTool(name: string) {
+  return byName.has(name);
+}
+
+const unavailable = () => Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+type Declaration = { version: string; schemaDigest: string };
+type SkillPin = { id: string; revision: string };
+
+export async function prepareVocationalAdmission(
+  account: Account,
+  observed: NativeRequestObservation | null,
+  signal: AbortSignal,
+) {
+  const tools = observed?.vocationalToolVersions;
+  if (!tools?.length) return;
+  const source = account.vocationalSource;
+  if (
+    !account.memoryPrompt ||
+    !source ||
+    account.session.parentNativeSessionId !== null ||
+    account.attempt.delegated ||
+    account.goal ||
+    account.messages?.length ||
+    observed.proofState !== 'adopted' ||
+    !observed.human
+  )
+    throw unavailable();
+  const { skills } = await readActiveOfficialSkills(
+    account.context,
+    account.session.employeeInstanceId,
+    signal,
+    undefined,
+    vocationalManagedTools,
+  );
+  const declarations = new Map<string, Declaration>();
+  const pins = new Map<string, SkillPin[]>();
+  const declared = new Set(tools.map(({ name }) => byName.get(name)?.ref));
+  for (const { name, version } of tools) {
+    const definition = byName.get(name);
+    if (
+      !definition ||
+      definition.version !== version ||
+      declarations.has(definition.ref)
+    )
+      throw unavailable();
+    const selected = skills.flatMap(({ source, revision }) =>
+      source.requiredToolRefs.some((ref) => ref === definition.ref) &&
+      source.requiredToolRefs.every((ref) => declared.has(ref))
+        ? [{ id: source.id, revision }]
+        : [],
+    );
+    if (selected.length === 0) throw unavailable();
+    declarations.set(definition.ref, {
+      version,
+      schemaDigest: runtimePolicyDigest({
+        name,
+        description: definition.description,
+        parameters: definition.parameters,
+      }),
+    });
+    pins.set(definition.ref, selected);
+  }
+  return {
+    declarations: Object.fromEntries(declarations),
+    pins,
+    account,
+    source,
+  };
+}
+
+type Admission = NonNullable<
+  Awaited<ReturnType<typeof prepareVocationalAdmission>>
+>;
+
+export async function executeVocationalCall(input: {
+  admission: Admission;
+  receipt: Receipt;
+  fact: NativeMemoryToolObservation;
+  args: unknown;
+  workerId: string;
+  storageRoot: string;
+  signal: AbortSignal;
+}) {
+  const { admission, receipt, fact, args, workerId, storageRoot, signal } =
+    input;
+  const { account } = admission;
+  const tool = byName.get(fact.name);
+  const { run, request } = receipt;
+  const declaration = tool && admission.declarations[tool.ref];
+  const skillPins = tool && admission.pins.get(tool.ref);
+  if (
+    !tool ||
+    !declaration ||
+    !skillPins ||
+    fact.dispatch.kind !== 'sealed-handler' ||
+    fact.dispatch.version !== declaration.version ||
+    fact.executionSessionRef !== account.session.nativeSessionId ||
+    fact.executionParentRef !== null ||
+    account.execution.runId !== run.runId ||
+    account.execution.executionId !== request.executionId ||
+    !matchNativeToolObservation(request, fact)
+  )
+    throw unavailable();
+  const db = getDatabase();
+  const session = account.session;
+  const requestId = randomUUID();
+  const native = {
+    source: 'dsh-native-tool-operation-v1' as const,
+    executionId: request.executionId,
+    attemptId: request.nativeAttemptId,
+    cursor: request.nativeCursor,
+    turn: request.turn,
+    assistantSequence: fact.assistantSequence,
+    callSequence: fact.sequence,
+    callId: fact.callId,
+    tool: tool.ref,
+    toolVersion: declaration.version,
+    toolSchemaDigest: declaration.schemaDigest,
+    argumentsDigest: runtimePolicyDigest(args),
+  };
+  const dispatch = await db.begin(async (transaction) => {
+    await transaction`set local lock_timeout = '1500ms'`;
+    await transaction`set local statement_timeout = '10000ms'`;
+    await account.lockAdmission(signal, transaction);
+    const [locked] =
+      await transaction`select id from allrice_runs where id=${run.runId}
+      and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
+      and owner_id=${run.ownerId} and state='running' and visibility='private'
+      and execution_spec->>'generation'='4.0' for no key update`;
+    if (!locked) throw unavailable();
+    const witnessId = randomUUID();
+    const [prior] =
+      await transaction`select 1 from allrice_run_events where run_id=${run.runId}
+      and event_type='harness.native' and payload @> ${transaction.json({
+        source: native.source,
+        kind: 'witness',
+        nativeSessionId: session.nativeSessionId,
+        turn: native.turn,
+        callId: native.callId,
+      })}`;
+    if (prior) throw unavailable();
+    signal.throwIfAborted();
+    await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      select ${witnessId},${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
+        'harness.native',${transaction.json({ ...native, kind: 'witness', nativeSessionId: session.nativeSessionId })}
+      from allrice_run_events where run_id=${run.runId}`;
+    return prepareDEntryVocationalBackend({
+      runId: run.runId,
+      workerId,
+      requestId,
+      storageRoot,
+      signal,
+      transaction,
+      arguments: args,
+      claim: {
+        ...native,
+        kind: 'claim',
+        session,
+        ...admission.source,
+        callKey: runtimePolicyDigest([
+          session.nativeSessionId,
+          request.turn,
+          fact.callId,
+        ]),
+        witnessId,
+        skillPins,
+        expiresAt: new Date(Date.now() + 675_000).toISOString(),
+      },
+    });
+  });
+  signal.throwIfAborted();
+  const result = await dispatch();
+  await account.assertAdmission(signal);
+  const { skills } = await readActiveOfficialSkills(
+    account.context,
+    session.employeeInstanceId,
+    signal,
+    undefined,
+    vocationalManagedTools,
+  );
+  if (
+    !skills.some(({ source, revision }) =>
+      skillPins.some(
+        (pin) => pin.id === source.id && pin.revision === revision,
+      ),
+    )
+  )
+    throw unavailable();
+  signal.throwIfAborted();
+  const text = typeof result === 'string' ? result : JSON.stringify(result);
+  if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
+    return {
+      outcome: 'unknown' as const,
+      text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
+    };
+  return { outcome: 'result' as const, text };
+}

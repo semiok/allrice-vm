@@ -1222,6 +1222,7 @@ export async function openNativeWebOwner(input: {
         wanted: Parameters<typeof observeNativePrompt>[1],
         caller: AbortSignal,
         memory = false,
+        vocational = false,
       ) {
         const key = accountPromptKey(wanted);
         if (
@@ -1238,12 +1239,13 @@ export async function openNativeWebOwner(input: {
           AbortSignal.any([signal, caller, stop.signal]),
           input.launch.auth.timeoutMs,
           undefined,
-          memory
+          memory || vocational
             ? async (fact, active, args) =>
                 (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
             : undefined,
+          vocational,
         );
-        if (memory)
+        if (memory || vocational)
           accountPrompts.set(key, { observer: observation, calls, stop });
         own(
           observation.settled.finally(() => {

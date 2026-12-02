@@ -7,10 +7,16 @@ import {
   executeDEntryProjectWorkspace,
   getDatabase,
   listDEntryBrowserProfiles,
+  readArtifactBytes,
+  readDEntryOperationInputFile,
+  readOfficialResource,
+  readActiveOfficialSkills,
+  withDEntryDataAction,
 } from '@allrice/database';
 import {
   ProjectWorkspaceCommandSchema,
   ProjectServiceControlInputSchema,
+  UuidSchema,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
@@ -31,6 +37,9 @@ import { HandlerError } from '../errors.js';
 import { exportDEntryWorkspaceData } from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
+import { executeResearchTool } from './handlers/research.js';
+import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
+import { z } from 'zod';
 
 type Dispatch = () => Promise<unknown>;
 
@@ -51,6 +60,129 @@ export async function prepareDEntryVocationalBackend(
   signal.throwIfAborted();
   const db = options.db ?? getDatabase();
   const storage = new LocalStorageAdapter(storageRoot);
+  if (
+    claim.tool === 'wechat.article.search' ||
+    claim.tool === 'wechat.article.read' ||
+    claim.tool === 'market.quote' ||
+    claim.tool === 'market.history'
+  ) {
+    const tool = claim.tool;
+    const args = z.record(z.string(), z.unknown()).parse(input.arguments);
+    const authorize = () =>
+      db.begin((tx) => withDEntryDataAction(tx, input, tool, async () => {}));
+    return async () => {
+      await authorize();
+      const result = await executeResearchTool({
+        name: tool,
+        arguments: args,
+        signal,
+      });
+      await authorize();
+      return result.modelContent;
+    };
+  }
+  if (claim.tool === 'workspace.document.read') {
+    const args = z
+      .strictObject({
+        objectId: UuidSchema,
+        maxCharacters: z.int().min(1_000).max(300_000).optional(),
+        pages: z.array(z.int().min(1)).min(1).max(10).optional(),
+        includeStructure: z.boolean().optional(),
+        location: z.enum(['auto', 'cloud']).optional(),
+      })
+      .parse(input.arguments);
+    const authorize = () =>
+      db.begin((tx) =>
+        withDEntryDataAction(tx, input, 'workspace.document.read', () =>
+          readDEntryOperationInputFile(tx, claim.session, args),
+        ),
+      );
+    return async () => {
+      const file = await authorize();
+      if (args.pages && file.mediaType !== 'application/pdf')
+        throw new HandlerError(
+          'TOOL_INPUT_INVALID',
+          'pages 仅适用于 PDF 文档',
+          false,
+        );
+      const bytes = await readArtifactBytes(
+        storage,
+        file,
+        maximumDocumentBytes,
+      );
+      signal.throwIfAborted();
+      const parsed = await parseDocument({
+        bytes,
+        mediaType: file.mediaType,
+        fileName: file.id,
+        maximumCharacters: Math.min(args.maxCharacters ?? 24_000, 24_000),
+        pages: args.pages,
+        includeStructure: args.includeStructure,
+      });
+      const current = await authorize();
+      if (current.checksum !== file.checksum)
+        throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
+      return {
+        source: { objectId: file.id, checksum: file.checksum },
+        ...parsed,
+      };
+    };
+  }
+  if (claim.tool === 'workspace.skill.read') {
+    const args = z
+      .strictObject({
+        skill: z.string().min(1).max(128),
+        path: z.string().min(1).max(512),
+      })
+      .parse(input.arguments);
+    return () =>
+      db.begin((tx) =>
+        withDEntryDataAction(
+          tx,
+          input,
+          'workspace.skill.read',
+          async (_task, skills) => {
+            const skill = skills.find(
+              ({ source }) => source.name === args.skill,
+            );
+            const resource = skill?.source.resources.find(
+              ({ path }) => path === args.path,
+            );
+            if (!skill || !resource || resource.bytes > 64_000)
+              throw new HandlerError(
+                'TOOL_SOURCE_CHANGED',
+                '技能资源不可用',
+                false,
+              );
+            const { read } = await readActiveOfficialSkills(
+              {
+                actor: { type: 'user', id: claim.session.personId },
+                requestId: input.requestId,
+                sessionId: claim.loginSessionId,
+                organizationId: claim.session.organizationId,
+                workspaceId: claim.session.workspaceId,
+                authenticatedAt: '',
+                memberships: [],
+              },
+              claim.session.employeeInstanceId,
+              signal,
+              tx,
+            );
+            const bytes = await readOfficialResource(
+              skill.source,
+              resource,
+              read,
+            );
+            return {
+              skill: args.skill,
+              path: args.path,
+              checksum: resource.checksum,
+              content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
+            };
+          },
+        ),
+      );
+  }
   if (claim.tool === 'workspace.export.create')
     return () => exportDEntryWorkspaceData(input, storageRoot, db);
   if (claim.tool === 'workspace.reconciliation.export') {

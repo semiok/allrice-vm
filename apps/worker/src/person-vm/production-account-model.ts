@@ -597,6 +597,16 @@ export function createProductionAccountModel(
       identity,
       context,
       loginSessionId: task.loginSessionId ?? undefined,
+      vocationalSource: task.loginSessionId
+        ? {
+            instanceId: key.instanceId,
+            leaseEpoch: key.leaseEpoch,
+            generation: key.generation,
+            taskId: exactTaskId,
+            taskClaimId: exactClaimId,
+            loginSessionId: task.loginSessionId,
+          }
+        : undefined,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,

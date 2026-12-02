@@ -12,7 +12,7 @@ export async function readDEntryOperationInputFile(
     personId: string;
     threadId: string;
   },
-  input: { objectId: string; checksum: string },
+  input: { objectId: string; checksum?: string },
 ) {
   const [row] = await tx<
     {
@@ -32,7 +32,8 @@ export async function readDEntryOperationInputFile(
       and s.owner_id=o.owner_id and s.archived_at is null and s.execution_generation='4.0'
     where o.id=${UuidSchema.parse(input.objectId)} and o.organization_id=${scope.organizationId}
       and o.workspace_id=${scope.workspaceId} and o.owner_id=${scope.personId}
-      and o.state='ready' and o.deleted_at is null and o.immutable and o.checksum=${input.checksum}
+      and o.state='ready' and o.deleted_at is null and o.immutable
+      and (${input.checksum ?? null}::text is null or o.checksum=${input.checksum ?? null})
       and (o.retention_until is null or o.retention_until>clock_timestamp())
       and (
         (o.category='uploads' and exists (

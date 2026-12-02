@@ -87,6 +87,12 @@ import {
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import type { ProductionNativeModelExecution } from './production-sources.js';
 import {
+  executeVocationalCall,
+  isVocationalNativeTool,
+  prepareVocationalAdmission,
+  vocationalTools,
+} from './production-vocational-tools.js';
+import {
   createHostSearch,
   readGuestSearch,
   webSearchPath,
@@ -207,6 +213,7 @@ async function persistExecution(
     accountDelegated?: true;
     accountSchedule?: DEntryTaskScheduleTurn;
     accountGoal?: DEntryGoalModelReceipt;
+    managedTools?: Parameters<typeof recordNativeExecutionRequest>[6];
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,
@@ -396,6 +403,7 @@ async function persistExecution(
             contributingRequestIds,
             !!event,
             observed?.originalHuman,
+            provenance.managedTools,
           )
         : null;
     active.throwIfAborted();
@@ -602,6 +610,7 @@ export type NativeModelAccountAttribution = Readonly<{
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
   account?: NativeModelAccountAttribution,
+  vocational?: { workerId: string; storageRoot: string },
 ): ProductionNativeModelExecution & {
   prepareGuestModelAdapter(
     binding: PersonVmBinding,
@@ -752,6 +761,9 @@ export function createProductionNativeModelExecution(
           EvidenceReceipt & {
             memoryExecutionRef?: string;
             business?: NativeModelBusinessAdmission;
+            vocationalAdmission?: Awaited<
+              ReturnType<typeof prepareVocationalAdmission>
+            >;
           }
         >
       >();
@@ -882,6 +894,23 @@ export function createProductionNativeModelExecution(
           AbortSignal.any([signal, prompt.revoked]),
           async (active) => {
             const receipt = toolRequests.get(prompt)?.get(fact.attemptId);
+            if (isVocationalNativeTool(fact.name)) {
+              if (
+                !vocational ||
+                !receipt?.vocationalAdmission ||
+                !argumentsFromTool
+              )
+                return null;
+              await prompt.assertObserved(active);
+              return executeVocationalCall({
+                ...vocational,
+                admission: receipt.vocationalAdmission,
+                receipt,
+                fact,
+                args: argumentsFromTool.value,
+                signal: active,
+              });
+            }
             const toolId =
               fact.name === 'mcp__allrice__memory_read'
                 ? 'memory_read'
@@ -1074,6 +1103,7 @@ export function createProductionNativeModelExecution(
           webSearchEnabled:
             input.webSearch !== undefined &&
             (authorizeAccount !== undefined || !scoped),
+          ...(authorizeAccount && vocational && { vocationalTools }),
         };
       };
       const uninstall = authorizeAccount
@@ -3079,6 +3109,14 @@ export function createProductionNativeModelExecution(
                             call,
                             admitted,
                           );
+                        const vocationalAdmission =
+                          vocational && accountAdmission
+                            ? await prepareVocationalAdmission(
+                                accountAdmission,
+                                observation,
+                                admitted,
+                              )
+                            : undefined;
                         const evidence = await persistExecution(
                           call,
                           scope,
@@ -3106,6 +3144,7 @@ export function createProductionNativeModelExecution(
                             recoveredOriginalRequestId,
                             accountSchedule: accountAdmission?.scheduleTurn,
                             accountGoal: accountAdmission?.goal,
+                            managedTools: vocationalAdmission?.declarations,
                             ...((accountChild ||
                               (accountAdmission &&
                                 delegated &&
@@ -3147,6 +3186,7 @@ export function createProductionNativeModelExecution(
                           entry.memoryEvidence = evidence;
                           entry.memoryAuthor = author;
                         }
+                        if (vocationalAdmission && !author) return reject();
                         if (kind === 'assistant')
                           for (const member of direct)
                             sourceExecutions.set(member, call.execution);
@@ -3169,7 +3209,11 @@ export function createProductionNativeModelExecution(
                           // Model references and tool facts use separate
                           // transports. A later request cannot evict an older
                           // receipt before the prompt carrier has drained.
-                          if (accountPrompt && entry.memoryAuthor === author) {
+                          if (
+                            accountPrompt &&
+                            (entry.memoryAuthor === author ||
+                              vocationalAdmission)
+                          ) {
                             toolRequests.set(author, new Map());
                             accountPrompt.register(
                               evidence.request.nativeAttemptId,
@@ -3182,6 +3226,7 @@ export function createProductionNativeModelExecution(
                             ?.set(evidence.request.nativeAttemptId, {
                               ...evidence,
                               business: entry.business,
+                              vocationalAdmission,
                             });
                         }
                         return input.issueCall(

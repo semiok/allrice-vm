@@ -538,6 +538,8 @@ const nativeToolBodyClaims = new Map();
 const witnessedNativeTools = new WeakSet();
 const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
+const publishedVocationalTools = new WeakMap();
+const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
@@ -559,6 +561,52 @@ export function withNativeToolEvidence(tool, version) {
   };
   witnessedNativeTools.add(wrapped);
   return wrapped;
+}
+
+function withVocationalToolPublication(tool, version) {
+  if (!isVocationalTool(tool.name) || !/^sha256:[a-f0-9]{64}$/.test(version))
+    throw Error('Invalid native vocational tool registration');
+  const wrapped = {
+    ...tool,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted();
+      const result = await nativeToolBodyClaims.get(exec.token)?.(
+        wrapped,
+        version,
+        args,
+      );
+      exec.signal.throwIfAborted();
+      if (typeof result?.text !== 'string')
+        throw Error('Native vocational call unavailable');
+      return result.text;
+    },
+  };
+  witnessedNativeTools.add(wrapped);
+  publishedVocationalTools.set(wrapped, version);
+  return wrapped;
+}
+
+function readVocationalToolVersions(scope, session, toolSchemas) {
+  const agent = scope.agents.get(session.id);
+  if (
+    !agent ||
+    !isNativeOrdinaryRoot(session.header) ||
+    original(agent.session) !== original(session)
+  )
+    return [];
+  return (toolSchemas ?? []).flatMap((schema) => {
+    if (!isVocationalTool(schema.name)) return [];
+    const definition = original(scope.tools.get(schema.name, agent));
+    const version = publishedVocationalTools.get(definition);
+    if (
+      !version ||
+      schema.description !== definition.description ||
+      schema.deferLoading === true ||
+      !isDeepStrictEqual(schema.parameters, definition.parameters)
+    )
+      throw Error('Native vocational schema is unavailable');
+    return [{ name: schema.name, version }];
+  });
 }
 
 // The future sealed memory registration must use this wrapper around the
@@ -1090,6 +1138,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 callId,
                 name,
                 sequence: event.seq,
+                argumentsJson: event.data.arguments,
               },
         );
       },
@@ -1129,10 +1178,56 @@ export function observeNativePrompts(scope, lifetime, capture) {
           exec.signal.aborted ||
           !capture() ||
           !observers.has(observer.id) ||
-          (!publishedMemoryTools.has(wrapped) && observer.handlerRecords >= 7)
+          (!publishedMemoryTools.has(wrapped) &&
+            !publishedVocationalTools.has(wrapped) &&
+            observer.handlerRecords >= 7)
         )
           return false;
         sealedVersion = version;
+        if (publishedVocationalTools.get(wrapped) === version) {
+          const claimed = inboxClaims.get(session);
+          if (
+            claimed?.turn !== attempt.turn ||
+            claimed.messageId !== attempt.human.occurrence.messageId ||
+            !isNativeOrdinaryRoot(session.header)
+          )
+            return false;
+          let originalArgs;
+          try {
+            originalArgs =
+              typeof call.argumentsJson === 'string'
+                ? JSON.parse(call.argumentsJson)
+                : call.argumentsJson;
+          } catch {
+            return false;
+          }
+          if (!isDeepStrictEqual(originalArgs, args)) return false;
+          return observer
+            .publishMemoryCall(
+              {
+                attemptId: attempt.id,
+                assistantSequence: attempt.assistantSeq,
+                callId: call.callId,
+                name: call.name,
+                sequence: call.sequence,
+                human: attempt.human,
+                executionSessionRef: session.id,
+                executionParentRef: null,
+                dispatch: { kind: 'sealed-handler', version },
+              },
+              exec.signal,
+              { value: args },
+            )
+            .then((result) =>
+              capture() &&
+              observers.has(observer.id) &&
+              attempts.get(session) === attempt &&
+              inboxClaims.get(session) === claimed &&
+              original(scope.tools.get(exec.name, exec.agent)) === wrapped
+                ? result
+                : null,
+            );
+        }
         if (publishedMemoryTools.has(wrapped)) {
           const toolId = wrapped.name.slice('mcp__allrice__'.length);
           const inHost = hostMemoryTools.has(wrapped);
@@ -1155,7 +1250,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
               {
                 attemptId: attempt.id,
                 assistantSequence: attempt.assistantSeq,
-                ...call,
+                callId: call.callId,
+                name: call.name,
+                sequence: call.sequence,
                 human: attempt.human,
                 executionSessionRef: session.id,
                 executionParentRef:
@@ -1199,6 +1296,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       // through the waterfall. Retain only a successful, still-registered call.
       if (
         !publishedMemoryTools.has(definition) &&
+        !publishedVocationalTools.has(definition) &&
         !result.isError &&
         !exec.signal.aborted &&
         capture() &&
@@ -1211,7 +1309,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
         const fact = JSON.stringify({
           attemptId: attempt.id,
           assistantSequence: attempt.assistantSeq,
-          ...call,
+          callId: call.callId,
+          name: call.name,
+          sequence: call.sequence,
           human: attempt.human,
           dispatch: sealedVersion
             ? { kind: 'sealed-handler', version: sealedVersion }
@@ -1296,8 +1396,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
             !result ||
             typeof result.text !== 'string' ||
             (result.outcome !== 'result' && result.outcome !== 'unknown') ||
-            Buffer.byteLength(result.text) > 10_000)) ||
-        !observer.memoryReplies.get(value.ticket)?.(result ?? ref)
+            Buffer.byteLength(result.text) >
+              (observer.memoryReplies.get(value.ticket)?.vocational
+                ? 128_000
+                : 10_000))) ||
+        !observer.memoryReplies.get(value.ticket)?.finish(result ?? ref)
       )
         return notFound();
       return globalThis.Response.json({ accepted: true });
@@ -1334,7 +1437,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
         close = () => {
           if (!observers.delete(id)) return false;
           signal.removeEventListener('abort', abort);
-          for (const finish of observer.memoryReplies.values()) finish(null);
+          for (const { finish } of observer.memoryReplies.values())
+            finish(null);
           group.delete(observer);
           if (group.size === 0) sources.delete(key);
           observer.unclaim?.();
@@ -1353,16 +1457,22 @@ export function observeNativePrompts(scope, lifetime, capture) {
           rememberOutcomeUnknown: false,
           async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
             if (value.memoryCalls !== true) return null;
+            const vocational = isVocationalTool(fact.name);
             const ticket = randomUUID();
             const frame = JSON.stringify({ ticket, fact, argumentsFromTool });
             if (
-              Buffer.byteLength(frame) > (argumentsFromTool ? 24 * 1024 : 2500)
+              Buffer.byteLength(frame) >
+              (vocational
+                ? 8 * 1024 * 1024
+                : argumentsFromTool
+                  ? 24 * 1024
+                  : 2500)
             )
               return null;
             const active = globalThis.AbortSignal.any([
               nativeSignal,
               signal,
-              globalThis.AbortSignal.timeout(30_000),
+              globalThis.AbortSignal.timeout(vocational ? 670_000 : 30_000),
             ]);
             active.throwIfAborted();
             return new Promise((resolve, reject) => {
@@ -1376,7 +1486,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 if (finish(null) && observers.has(id) && !signal.aborted)
                   send('memory-call-cancel ' + ticket);
               };
-              observer.memoryReplies.set(ticket, finish);
+              observer.memoryReplies.set(ticket, { finish, vocational });
               active.addEventListener('abort', cancel, { once: true });
               try {
                 send('memory-call ' + frame);
@@ -1414,6 +1524,12 @@ export function observeNativePrompts(scope, lifetime, capture) {
   };
   return Object.assign(read, {
     attest,
+    hasVocationalClaim(session) {
+      const native = original(session);
+      const claim = native && inboxClaims.get(native);
+      const attempt = native && attempts.get(native);
+      return !!claim?.messageId && claim.turn === attempt?.turn;
+    },
     memoryToolVersions(session, attemptId, toolSchemas) {
       const attempt = attempts.get(original(session));
       return readMemoryToolVersions(
@@ -2249,6 +2365,17 @@ export function applyNativeWebOwner(
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
+          if (modelAdapter.vocationalTools?.length) {
+            if (!account?.setVocationalTools)
+              throw Error(
+                'Native vocational account registration is unavailable',
+              );
+            const disposeVocational = await account.setVocationalTools(
+              modelAdapter.vocationalTools,
+              withVocationalToolPublication,
+            );
+            scope.on('dispose', disposeVocational);
+          }
           if (modelAdapter.memoryTools !== undefined) {
             const definitions = installNativeMemoryTools(
               scope,
@@ -2519,6 +2646,14 @@ export function applyNativeWebOwner(
                         value.nativeAttemptId,
                         origin.request.toolSchemas,
                       ),
+                      ...(modelAdapter.vocationalTools?.length &&
+                        promptFacts.hasVocationalClaim(found.session) && {
+                          vocationalToolVersions: readVocationalToolVersions(
+                            scope,
+                            found.session,
+                            origin.request.toolSchemas,
+                          ),
+                        }),
                     },
                     inheritedPromptIndexes: origin.prompts.flatMap(
                       (prompt, index) =>
@@ -2631,28 +2766,39 @@ export function applyNativeWebOwner(
                   lifetime: signal,
                   resolveCallReference,
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
-                    ? (request) =>
-                        account.prepareTeamModelRequest(
-                          request,
-                          async (sessionId, proofSignal) => {
-                            if (delegations.isTeamChild(sessionId)) return true;
-                            const session = scope.sessions.get(sessionId);
-                            const turn = session
-                              ? delegations.turn(session)
-                              : null;
-                            if (!session || turn === null) return false;
-                            const origin = await observePromptOrigins(
-                              scope,
-                              session,
-                              session.seq - 1,
-                              turn,
-                              'compaction',
-                              delegations,
-                              proofSignal,
-                            );
-                            return origin?.teamRelay === true;
-                          },
-                        )
+                    ? async (request) => {
+                        const projected =
+                          (await account.prepareVocationalModelRequest?.(
+                            request,
+                            promptFacts.hasVocationalClaim(
+                              currentSession(request.sessionId),
+                            ),
+                          )) ?? request;
+                        return (
+                          (await account.prepareTeamModelRequest(
+                            projected,
+                            async (sessionId, proofSignal) => {
+                              if (delegations.isTeamChild(sessionId))
+                                return true;
+                              const session = scope.sessions.get(sessionId);
+                              const turn = session
+                                ? delegations.turn(session)
+                                : null;
+                              if (!session || turn === null) return false;
+                              const origin = await observePromptOrigins(
+                                scope,
+                                session,
+                                session.seq - 1,
+                                turn,
+                                'compaction',
+                                delegations,
+                                proofSignal,
+                              );
+                              return origin?.teamRelay === true;
+                            },
+                          )) ?? { request: projected }
+                        );
+                      }
                     : undefined,
                 },
               }),

@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import type { OfficialSkillSource } from '@allrice/contracts';
+import {
+  vocationalManagedTools,
+  type OfficialSkillSource,
+} from '@allrice/contracts';
 import type { ContentIdentity } from '../content-maintenance.ts';
 import { readDEntryCutoverState } from '../d-entry-account-cutover.ts';
 import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
@@ -62,7 +65,10 @@ export async function activeOfficialSkillNames(
   instanceId: string,
 ) {
   if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
-  const { skills } = await readOfficialSkillSources();
+  const { skills } = await readOfficialSkillSources(
+    undefined,
+    vocationalManagedTools,
+  );
   const states = await readSelections(tx, context);
   return skills
     .filter((source) => active(source, current(source, states), instanceId))

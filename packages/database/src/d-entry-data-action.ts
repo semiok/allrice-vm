@@ -15,7 +15,15 @@ export type DEntryDataAction = {
   signal: AbortSignal;
 };
 export type DEntryDataTool =
-  'workspace.project' | 'workspace.export.create' | 'browser.workspace';
+  | 'workspace.project'
+  | 'workspace.export.create'
+  | 'browser.workspace'
+  | 'workspace.document.read'
+  | 'workspace.skill.read'
+  | 'wechat.article.search'
+  | 'wechat.article.read'
+  | 'market.quote'
+  | 'market.history';
 
 /** A data-only effect belongs to the authenticated native call and its
  * canonical argument bytes. The scoped Run lock is also the event/CAS fence. */
@@ -23,7 +31,12 @@ export async function withDEntryDataAction<T>(
   tx: TransactionSql,
   input: DEntryDataAction,
   tool: DEntryDataTool,
-  execute: (task: ReturnType<typeof RuntimeTaskRefSchema.parse>) => Promise<T>,
+  execute: (
+    task: ReturnType<typeof RuntimeTaskRefSchema.parse>,
+    skills: Parameters<
+      Parameters<typeof withDEntryNativeToolCallAuthority>[4]
+    >[0]['skills'],
+  ) => Promise<T>,
   waitForRun = false,
 ) {
   const { runId, claim, signal } = input;
@@ -60,8 +73,8 @@ export async function withDEntryDataAction<T>(
     task,
     claim,
     input.requestId,
-    async ({ signal: authority }) => {
-      const result = await execute(task);
+    async ({ signal: authority, skills }) => {
+      const result = await execute(task, skills);
       authority.throwIfAborted();
       signal.throwIfAborted();
       return result;

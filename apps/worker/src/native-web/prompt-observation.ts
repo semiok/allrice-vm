@@ -59,6 +59,15 @@ export const NativeRequestObservationSchema = z
       .strict()
       .nullable()
       .optional(),
+    vocationalToolVersions: z
+      .array(
+        z.strictObject({
+          name: z.string().min(1).max(128),
+          version: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        }),
+      )
+      .max(13)
+      .optional(),
     proofState: z.enum([
       'adopted',
       'no-unique-text',
@@ -159,6 +168,7 @@ export function observeNativePrompt(
   setupTimeoutMs: number,
   onTool?: (fact: NativeToolObservation) => void,
   onMemoryCall?: PublishNativeMemoryCall,
+  vocational = false,
 ) {
   const close = new AbortController();
   const current = AbortSignal.any([signal, close.signal]);
@@ -196,10 +206,12 @@ export function observeNativePrompt(
       throw failed();
     tickets.add(frame.ticket);
     const stop = new AbortController();
+    const managed =
+      vocational && frame.fact.name.startsWith('mcp__allrice__vocational_');
     const active = AbortSignal.any([
       current,
       stop.signal,
-      AbortSignal.timeout(30_000),
+      AbortSignal.timeout(managed ? 670_000 : 30_000),
     ]);
     const done = Promise.resolve()
       .then(async () => {
@@ -318,7 +330,11 @@ export function observeNativePrompt(
           } else throw failed();
         }
       },
-      onMemoryCall === undefined ? undefined : 128 * 1024,
+      vocational
+        ? 16 * 1024 * 1024
+        : onMemoryCall === undefined
+          ? undefined
+          : 128 * 1024,
     )
     .then(() => {
       if (decoder.decode() || tail || !terminal) throw failed();
