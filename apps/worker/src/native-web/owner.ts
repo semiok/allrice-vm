@@ -77,6 +77,7 @@ import {
   nativePageRpcByteLimit,
   nativeWebTransport,
   type NativeOwnedUnary,
+  type NativeWebSocketTiming,
 } from './transport.js';
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import { nativeSetupError, nativeSetupTarget } from './startup-diagnostic.js';
@@ -442,6 +443,7 @@ export async function openNativeWebOwner(input: {
       diagnosticError?: unknown;
       closeCode?: number;
       httpStatus?: number;
+      websocketTiming?: NativeWebSocketTiming;
       exitCode?: number;
       timedOut?: boolean;
     },
@@ -459,12 +461,15 @@ export async function openNativeWebOwner(input: {
             : undefined,
           phase: 'after-native-control-baseline',
           source,
-          ...nativeSetupError(
-            details?.diagnosticError ?? reason,
-            details?.httpStatus === 101 ? undefined : details?.httpStatus,
-          ),
+          ...(source !== 'websocket' || details?.diagnosticError !== undefined
+            ? nativeSetupError(
+                details?.diagnosticError ?? reason,
+                details?.httpStatus === 101 ? undefined : details?.httpStatus,
+              )
+            : {}),
           handshakeStatus: details?.httpStatus,
           closeCode: details?.closeCode,
+          websocketTiming: details?.websocketTiming,
           exitCode: details?.exitCode,
           timedOut: details?.timedOut,
         });
@@ -508,11 +513,12 @@ export async function openNativeWebOwner(input: {
   const transport = nativeWebTransport(
     input.launch.auth.origin,
     carrier.signal,
-    ({ error, closeCode, httpStatus }) =>
+    ({ error, closeCode, httpStatus, timing }) =>
       lost('websocket', undefined, {
         diagnosticError: error,
         closeCode,
         httpStatus,
+        websocketTiming: timing,
       }),
     (error, status, failed, source) => {
       if (!recordingStartup()) return;

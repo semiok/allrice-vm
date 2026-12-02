@@ -546,11 +546,13 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
-                // rc.2 otherwise terminates the private Worker–Guest mux
-                // after two missed 2 s heartbeats, even when the job is alive.
+                // rc.2 terminates after two unanswered pings. Give the
+                // private Worker–Guest link 30 s from the first unanswered
+                // ping, matching MSB's published-port write stall budget.
+                // TCP close and native job-exit handling stay independent.
                 {
                   id: 'typert-gateway',
-                  config: { websocketHeartbeatIntervalMs: 5000 },
+                  config: { websocketHeartbeatIntervalMs: 15_000 },
                 },
                 // A named rc.2 patch checks the existing package name. It
                 // cannot replace it. Mount the account providers separately.

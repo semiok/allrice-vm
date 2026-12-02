@@ -10,6 +10,7 @@ import {
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { brandMediaTools } from '@allrice/contracts';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
@@ -1152,6 +1153,99 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
+  'keeps the real rc.2 account control WebSocket and its PTY through delayed heartbeat replies',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const firstDelayedPong = latch();
+    const pendingPongs: (() => void)[] = [];
+    let delayPongs = false;
+    const create = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = create(...args);
+        return {
+          ...transport,
+          createWebSocket(url) {
+            const wire = transport.createWebSocket(url);
+            const socket = wire as unknown as WebSocket;
+            const pong = socket.pong.bind(socket);
+            vi.spyOn(socket, 'pong').mockImplementation((...args) => {
+              if (!delayPongs) return pong(...args);
+              pendingPongs.push(() => pong(...args));
+              firstDelayedPong.resolve();
+            });
+            return wire;
+          },
+        };
+      },
+    );
+    const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+      accountHost: true,
+    });
+    const signal = AbortSignal.timeout(45_000);
+    const { value } = await f.owner.createRootFor(f.context, {}, signal);
+    const scopeId = randomUUID();
+    const terminal = f.owner.acquirePrincipal(
+      {
+        scopeId,
+        access: 'page',
+        terminalOwner: true,
+        identity: {
+          ...f.principalProfile,
+          organizationId: f.context.organizationId,
+          personId: f.owner.binding.personId,
+          threadId: null,
+        },
+      },
+      signal,
+      f.context,
+    );
+    cleanup.push(() => terminal.close());
+    try {
+      const page = await terminal.run(signal);
+      const agentId = value.sessionId;
+      const id = randomUUID();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/create',
+            args: { agentId, request: { id, cols: 80, rows: 24 } },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { id, state: 'running' } });
+      delayPongs = true;
+      await waitForPromptFact(firstDelayedPong.promise, signal);
+      // rc.2 terminates after two unanswered intervals. Time the delay
+      // from a real Ping so it exceeds the old 10 s window in every phase.
+      await delay(11_500, undefined, { signal });
+      expect(f.owner.controlReady()).toBe(true);
+      expect(f.owner.revoked.aborted).toBe(false);
+      delayPongs = false;
+      for (const send of pendingPongs.splice(0)) send();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/list',
+            args: { sessionId: agentId },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: [{ id, state: 'running' }] });
+      expect(f.child.exitCode).toBeNull();
+    } finally {
+      delayPongs = false;
+      pendingPongs.length = 0;
+      await terminal.close();
+    }
+  },
+);
+
+it.skipIf(!cli)(
   'reattaches the exact running account Host after a lost carrier with an open PTY',
   { tags: [tag], timeout: 30000 },
   async () => {
@@ -1164,7 +1258,7 @@ it.skipIf(!cli)(
           ...transport,
           createWebSocket(url) {
             const socket = transport.createWebSocket(url);
-            disconnect.push(() => socket.close());
+            disconnect.push(() => (socket as unknown as WebSocket).terminate());
             return socket;
           },
         };
