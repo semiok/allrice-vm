@@ -3446,6 +3446,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await teamShortcut.waitFor();
               await brandShortcut.waitFor();
               expect(
+                await quickDock.evaluate((section) => {
+                  const skills = section.previousElementSibling;
+                  return [
+                    skills?.previousElementSibling?.getAttribute('aria-label'),
+                    skills?.getAttribute('aria-label'),
+                  ];
+                }),
+              ).toEqual(['自动化任务', '职业技能']);
+
+              expect(
                 await quickDock.getByRole('button').allTextContents(),
               ).toEqual(['品牌自媒体', '团队任务']);
               const brandGuide = page.getByRole('dialog', {

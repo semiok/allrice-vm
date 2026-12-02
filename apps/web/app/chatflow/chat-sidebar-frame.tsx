@@ -196,7 +196,6 @@ export function ChatSidebarFrame({
             </Tooltip>
           )}
         </div>
-        {!collapsed && pluginShortcuts}
         {onOpenAutomations && (
           <Button
             size="sm"
@@ -225,6 +224,7 @@ export function ChatSidebarFrame({
             <span className={sidebarUi.newSessionLabel}>职业技能</span>
           </Button>
         )}
+        {!collapsed && pluginShortcuts}
         {showingArchive && !collapsed && (
           <div className={archiveCss.archiveHeader}>
             <Button
