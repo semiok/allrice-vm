@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { DEntryAccountDirectory } from '@allrice/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  DEntryAccountDirectory,
+  RequestContext,
+} from '@allrice/contracts';
 import * as database from '@allrice/database';
 import * as profile from '../d-entry/released-profile.js';
 import {
@@ -273,5 +276,183 @@ it('projects native Job rows only for the authorized session with no private spi
   expect(projectAccountJobRows(wire, 'other-empty-session')).toEqual({
     type: 'rows',
     jobs: [],
+  });
+});
+
+describe('sealed account Goal RPC', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function open(enabled: boolean) {
+    const life = new AbortController();
+    const host = { ...root, generation: 'epoch' };
+    const get = vi.fn(async () => null);
+    const mutate = vi.fn<(...args: unknown[]) => Promise<unknown>>(
+      async () => ({ id: 'goal-1', revision: 1 }),
+    );
+    const command = vi.fn(async () => ({
+      kind: 'mutation',
+      mutation: { operation: 'create', objective: 'Check progress' },
+    }));
+    const pause = vi.fn();
+    const origin = { ...root, parentNativeSessionId: null };
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: '/fixture',
+      manifestSha256: 'a'.repeat(64),
+    });
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      manifestSha256: 'a'.repeat(64),
+      graph: {},
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+      allowed as Awaited<
+        ReturnType<typeof database.readDEntryAccountDirectory>
+      >,
+    );
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+      binding: origin,
+    } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockResolvedValue({
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'root-origin',
+    } as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >);
+    const native = {
+      host,
+      jobId: 'job-1',
+      assertCurrent: vi.fn(),
+      revoked: life.signal,
+      ...(enabled && { goal: { get, mutate, command, pause } }),
+    } as unknown as Awaited<
+      ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+    >;
+    const context = {
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+    } as RequestContext;
+    const carrier = await createProductionAccountCarrier(async () => native)({
+      host: native.host,
+      jobId: native.jobId,
+      context,
+      workspaceId: root.workspaceId,
+      initial: root,
+      signal: life.signal,
+    });
+    const rpc = async (method: string, args: object) => {
+      const response = await carrier.rpc(
+        context,
+        {
+          accountId: 'test-account',
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'goal-rpc',
+            method,
+            payload: { args },
+          }),
+        },
+        life.signal,
+      );
+      return (await response.json()).result;
+    };
+    return { carrier, command, get, mutate, rpc };
+  }
+
+  it('keeps both native mutation entrances closed when Goal is disabled', async () => {
+    const { carrier, command, mutate, rpc } = await open(false);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress' },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line: '/goal Check progress',
+          submittedAttachments: [],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(command).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('sends the native slash command through sealed Goal admission', async () => {
+    const { carrier, command, mutate, rpc } = await open(true);
+    const agentId = root.nativeSessionId;
+    const line = '/goal Check progress';
+    const result = { commandId: 'goal-command', result: { kind: 'success' } };
+    command.mockImplementationOnce(async () => {
+      carrier.setSelection?.({ ...root });
+      return {
+        kind: 'mutation',
+        mutation: { operation: 'create', objective: 'Check progress' },
+      };
+    });
+    mutate.mockResolvedValueOnce(result);
+    try {
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line,
+          submittedAttachments: [],
+        }),
+      ).toEqual({ ok: true, value: result });
+      expect(command).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        line,
+        expect.any(AbortSignal),
+        'plan',
+      );
+      expect(mutate).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        'goal-rpc',
+        { operation: 'create', objective: 'Check progress' },
+        expect.any(AbortSignal),
+        line,
+        expect.any(Function),
+      );
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('cannot grant a mutation for a nonselected root or a cap over 16', async () => {
+    const { carrier, get, mutate, rpc } = await open(true);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 17 },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(await rpc('goals/get', { agentId: foreignId })).toMatchObject({
+        ok: false,
+      });
+      expect(get).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 2 },
+        }),
+      ).toEqual({ ok: true, value: { ref: { id: 'goal-1', revision: 1 } } });
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      await carrier.close();
+    }
   });
 });

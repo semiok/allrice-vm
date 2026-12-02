@@ -49,33 +49,34 @@ export function nativeSearchToolPatches(webSearchEnabled: boolean) {
   return patches;
 }
 
-/** Only authenticated AllRice providers may publish employee Skills. Keep
- * the native skill service/tool, and remove its filesystem discovery sources
- * from all presets including retained sessions with a previous mode. */
-export function nativeEmployeeSkillPatches(
+/** Keep filesystem Skill discovery and unadmitted Goal dispatch out of
+ * every employee preset, including presets restored from old sessions. */
+export function nativeEmployeePresetPatches(
   overlays: ReturnType<typeof nativeSearchToolPatches>,
 ) {
+  const suppressed = new Set([
+    '@deepseek-ai/dsh-command-goal',
+    '@deepseek-ai/dsh-tool-goal',
+    '@deepseek-ai/dsh-goal-round-driver',
+  ]);
   return composeEntries([...nativeWebBundlePatches(), overlays]).flatMap(
     (entry) => {
       if (entry.name !== '@deepseek-ai/dsh-agent-preset') return [];
       const plugins = entry.config?.plugins as
         { name: string; disabled?: boolean }[] | undefined;
-      if (
-        !plugins?.some(
-          ({ name }) => name === '@deepseek-ai/dsh-skill-filesystem',
-        )
-      )
-        return [];
+      if (!plugins) return [];
       return [
         {
           id: entry.id,
           config: {
             ...entry.config,
-            plugins: plugins.map((plugin) =>
-              plugin.name === '@deepseek-ai/dsh-skill-filesystem'
-                ? { ...plugin, disabled: true }
-                : plugin,
-            ),
+            plugins: plugins
+              .filter(({ name }) => !suppressed.has(name))
+              .map((plugin) =>
+                plugin.name === '@deepseek-ai/dsh-skill-filesystem'
+                  ? { ...plugin, disabled: true }
+                  : plugin,
+              ),
           },
         },
       ];

@@ -42,7 +42,7 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v4';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v5';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -538,6 +538,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
@@ -559,7 +560,10 @@ export function installAccountEmployeeToolGuard(
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
-    if (options.admitted().get(name) === definition)
+    if (
+      options.admitted().get(name) === definition ||
+      options.goalDefinition?.(agent, name) === definition
+    )
       return { agent, definition, ant: false };
     if (options.antCollab?.definition(agent, name) !== definition) return null;
     return { agent, definition, ant: true };
@@ -591,7 +595,7 @@ export function installAccountEmployeeToolGuard(
   ctx.on(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
-      const { agent, signal } = context;
+      const { agent, scope, signal } = context;
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already
       // holds a tool snapshot. Reassemble once after the mount is published.
@@ -633,9 +637,18 @@ export function installAccountEmployeeToolGuard(
             return false;
           const managed = admitted.get(schema.name);
           const ant = team?.get(schema.name);
-          if (!managed && !ant) return false;
+          const goal =
+            scope === agent
+              ? options.goalDefinition?.(agent, schema.name)
+              : undefined;
+          if (!managed && !ant && !goal) return false;
           const definition = ctx.tools.get(schema.name, agent);
-          if (!definition || (definition !== managed && definition !== ant))
+          if (
+            !definition ||
+            (definition !== managed &&
+              definition !== ant &&
+              definition !== goal)
+          )
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
@@ -872,6 +885,7 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       | 'definition'
@@ -889,6 +903,7 @@ export async function installAccountEmployeeTools(
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
     joinContextSections: input.joinContextSections,
+    goalDefinition: input.goalDefinition,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,

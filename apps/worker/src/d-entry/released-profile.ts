@@ -384,6 +384,10 @@ const guestFiles = [
     'node_modules/@allrice/dsh-web-composition/host/settings-account.mjs',
   ],
   [
+    'guest/host/readonly-goal.mjs',
+    'node_modules/@allrice/dsh-web-composition/host/readonly-goal.mjs',
+  ],
+  [
     'guest/host/plugin-manager.mjs',
     'node_modules/@allrice/dsh-web-composition/host/plugin-manager.mjs',
   ],

@@ -11,6 +11,7 @@ import {
   accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
+  D_ENTRY_GOAL_MAX_ROUNDS,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
   type DEntryAccountHostKey,
@@ -31,7 +32,7 @@ import {
 } from '@allrice/person-vm';
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import {
-  nativeEmployeeSkillPatches,
+  nativeEmployeePresetPatches,
   nativeWebBundlePatches,
   nativeSearchToolPatches,
 } from './search-tools.js';
@@ -67,6 +68,7 @@ export type NativeWebConfiguration = Readonly<{
           presets: readonly DEntryEmployeePresetSnapshot[];
           seal: { runtimeDigest: string; bwrapSha256: string };
           secret: string;
+          goalEnabled?: true;
         }>;
       }>
   );
@@ -281,7 +283,7 @@ export async function prepareNativeWebLaunch(
       ? nativeScopedModelPatches(modelAdapter.scoped)
       : nativeSearchToolPatches(modelAdapter.webSearchEnabled === true)
     : [];
-  const skillPatches = nativeEmployeeSkillPatches(modelPatches);
+  const presetPatches = nativeEmployeePresetPatches(modelPatches);
   const permissionPatches = [
     {
       id: 'sandbox-policy',
@@ -302,13 +304,14 @@ export async function prepareNativeWebLaunch(
       },
     },
   ];
+  const goalEnabled = config.account?.goalEnabled === true;
   let accountEntry;
   if (config.account) {
     if (!modelAdapter) throw new PersonVmError('PROVIDER_FAILED');
     const standard = composeEntries([
       ...nativeWebBundlePatches(),
       modelPatches,
-      skillPatches,
+      presetPatches,
       permissionPatches,
     ]).find(
       ({ id, name }) =>
@@ -331,6 +334,7 @@ export async function prepareNativeWebLaunch(
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        ...(goalEnabled && { goalEnabled: true }),
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
@@ -460,6 +464,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
+                  ...(goalEnabled && { goalCommandAvailable: true }),
                 },
               },
               {
@@ -490,6 +495,18 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 },
               },
               ...(accountEntry ? [accountEntry] : []),
+              ...(goalEnabled
+                ? [
+                    {
+                      id: 'allrice-account-goal-service',
+                      name: `file://${accountModules}/account-goal-service.js`,
+                      config: {
+                        cliPath: config.cliPath,
+                        defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS,
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
           ...(config.terminalEnabled === false
@@ -579,18 +596,26 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     ]),
               ]
             : []),
-          ...skillPatches,
+          ...presetPatches,
           ...permissionPatches,
           ...(config.employeeInstructions !== undefined
             ? nativeEmployeePersonaPatches([
                 ...modelPatches,
-                ...skillPatches,
+                ...presetPatches,
                 ...permissionPatches,
               ])
             : []),
           // rc.2 applies this Host-owned overlay after profile and home patches.
           { id: 'session-log-deepseek', disabled: true },
           { id: 'ui-settings-session-log', disabled: true },
+          { id: 'goal', disabled: true },
+          { id: 'command-goal', disabled: !goalEnabled },
+          { id: 'tool-goal', disabled: true },
+          { id: 'goal-round-driver', disabled: !goalEnabled },
+          ...(goalEnabled
+            ? [{ id: 'allrice-readonly-goal', disabled: true }]
+            : []),
+          { id: 'ui-goal', disabled: true },
         ]),
         mode: 0o600,
       },

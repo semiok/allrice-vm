@@ -16,6 +16,10 @@ import {
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryEmployeeSessionBindingSchema,
+  DEntryGoalMutationReceiptSchema,
+  DEntryGoalMutationSchema,
+  DEntryGoalScopeSchema,
+  type DEntryGoalMutation,
   accountAntCollabStateSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
@@ -27,6 +31,8 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  createDEntryTaskQueue,
+  DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
   dEntryBusinessRootDigest,
   finishDEntryA2Write,
@@ -47,7 +53,10 @@ import {
   type DEntryTaskClaim,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import {
+  createDEntryEmployeeSessionGate,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
 import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
@@ -79,6 +88,7 @@ import {
   accountTaskDatabaseUnavailable,
   createAccountTaskRuntime,
 } from './account-task-runtime.js';
+import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
@@ -105,6 +115,7 @@ import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { accountEmployeeToolPromptProof } from './account-employee-tool-guard.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 
 import {
   accountDirectoryReply,
@@ -157,6 +168,27 @@ const reverseWriteArgs = z.strictObject({
   operationId: z.uuid(),
 });
 const reverseRequest = z.discriminatedUnion('command', [
+  z.strictObject({
+    command: z.literal('authorize-goal'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      scope: DEntryGoalScopeSchema,
+      mutation: DEntryGoalMutationSchema,
+    }),
+  }),
+  z.strictObject({
+    command: z.literal('authorize-goal-round'),
+    generation: z.uuid(),
+    args: z.strictObject({ scope: DEntryGoalScopeSchema }),
+  }),
+  z.strictObject({
+    command: z.literal('record-goal-mutation'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      scope: DEntryGoalScopeSchema,
+      receipt: DEntryGoalMutationReceiptSchema,
+    }),
+  }),
   z.strictObject({
     command: z.literal('read-session'),
     generation: z.uuid(),
@@ -249,6 +281,9 @@ type Entry = {
   guest?: StageAAccountGuestControl;
   model?: Awaited<ReturnType<ProductionAccountModelOwner['currentModel']>>;
   tasks?: ReturnType<typeof createAccountTaskRuntime>;
+  goals?: ReturnType<typeof createAccountGoalRuntime>;
+  goalAvailable?: boolean;
+  goalExpected?: boolean;
   retiring?: Promise<void>;
   terminalAdmission?: {
     pending: Map<string, Promise<void>>;
@@ -275,6 +310,7 @@ export function createProductionStageAAccountControl(input: {
     terminalEnabled: boolean;
     cleanupTimeoutMs: number;
     nativeMemoryEnabled: boolean;
+    nativeGoalEnabled?: boolean;
   };
   prepareGuestModelAdapter(
     binding: PersonVmBinding,
@@ -510,6 +546,18 @@ export function createProductionStageAAccountControl(input: {
     await assertExact(entry, signal);
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
+  }
+
+  function goalRuntime(entry: Entry, owner: NativeWebOwner) {
+    return (entry.goals ??= createAccountGoalRuntime({
+      host: entry.host,
+      queue: createDEntryTaskQueue(undefined, input.store, {
+        requireCutover: true,
+      }),
+      lifetime: owner.revoked,
+      invoke: (command, args, signal) =>
+        call(entry, command, args, signal, owner),
+    }));
   }
 
   function guestControl(
@@ -778,6 +826,11 @@ export function createProductionStageAAccountControl(input: {
         active,
         accountEmployeeToolPromptProof,
       );
+      const goalAvailable = z
+        .object({ goalEnabled: z.literal(true) })
+        .safeParse(evidence).success;
+      if (entry.goalExpected === true && !goalAvailable) throw unavailable();
+      entry.goalAvailable = goalAvailable;
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
       throw error;
@@ -786,12 +839,27 @@ export function createProductionStageAAccountControl(input: {
       entry.activityOffset =
         (entry.activityOffset ?? 0) + entry.owner.nativeActivityRevision() + 1;
     entry.owner = owner;
+    entry.goals = undefined;
     entry.guest = guestControl(entry, job, owner);
     entry.unpublished = undefined;
     entry.model = {
       key: host,
       guest: owner,
       sessions: entry.guest.sessions,
+      ...(entry.goalAvailable &&
+        input.configuration.nativeGoalEnabled && {
+          async readGoalAttempt(id, fact, signal) {
+            if (fact.nativeInstanceId !== job.jobId) throw denied();
+            await assertCarrier(entry, owner, signal);
+            const receipt = await goalRuntime(entry, owner).readRound(
+              id,
+              fact,
+              signal,
+            );
+            await assertCarrier(entry, owner, signal);
+            return receipt;
+          },
+        }),
       async readAcceptedMessage(id, messageId, signal) {
         if (!(await currentOrigin(entry, id))) throw denied();
         return readInbox(
@@ -993,6 +1061,7 @@ export function createProductionStageAAccountControl(input: {
                 bwrapSha256: guest.seal.bwrapSha256,
               },
               secret,
+              ...(configuration.nativeGoalEnabled && { goalEnabled: true }),
             },
           },
           host,
@@ -1010,6 +1079,7 @@ export function createProductionStageAAccountControl(input: {
         launch,
         adapter,
         secret,
+        goalExpected: configuration.nativeGoalEnabled === true,
         stop: new AbortController(),
         profiles: new Map(
           roster.entries.map((profile) => [
@@ -1523,6 +1593,7 @@ export function createProductionStageAAccountControl(input: {
       async observe(task, signal) {
         const attempt = task.attempt;
         if (
+          task.source === 'goal' ||
           !attempt?.messageId ||
           attempt.cursor === null ||
           !attempt.receiptId
@@ -1666,10 +1737,35 @@ export function createProductionStageAAccountControl(input: {
         };
       },
     };
+    const goalQueue = createDEntryTaskQueue(undefined, input.store, {
+      requireCutover: true,
+    });
+    let inspectPriorGoals = true;
     entry.tasks = createAccountTaskRuntime({
       host: entry.host,
       store: input.store,
       lifetime: owner.revoked,
+      async observeGoalWork(signal) {
+        try {
+          if (entry.goalAvailable)
+            await goalRuntime(entry, owner).observe(
+              signal,
+              input.configuration.nativeGoalEnabled === true,
+            );
+          else if (inspectPriorGoals) {
+            await goalQueue.settleRetiredGoals(entry.host, signal);
+            const tasks = await goalQueue.listGoalActivations(entry.host, {
+              previousGenerations: true,
+            });
+            inspectPriorGoals = tasks.length > 0;
+          }
+        } catch (error) {
+          // Missing family-join evidence leaves A3/A4 fenced. The same
+          // observer retries while this Host still serves the account.
+          if (signal.aborted || error instanceof DEntryAccountHostFenceError)
+            throw error;
+        }
+      },
       ports: {
         sessionAuthority: authority,
         sessionNative: guest.sessions,
@@ -1727,19 +1823,21 @@ export function createProductionStageAAccountControl(input: {
         signal.throwIfAborted();
         const chunk = Buffer.from(raw as Uint8Array);
         bytes += chunk.byteLength;
-        if (bytes > 4096) throw denied();
+        if (bytes > 16384) throw denied();
         chunks.push(chunk);
       }
       const body = reverseRequest.parse(
         JSON.parse(Buffer.concat(chunks).toString('utf8')),
       );
+      if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
       const job = entry.job;
       if (!job || body.generation !== entry.host.generation) throw denied();
       const finishing =
         body.command === 'finish-a2-write' ||
         body.command === 'finish-ant-collab' ||
         body.command === 'discard-terminal-a2-write' ||
-        body.command === 'finish-attachment';
+        body.command === 'finish-attachment' ||
+        body.command === 'record-goal-mutation';
       const verify = async (active: AbortSignal) => {
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
@@ -1750,7 +1848,11 @@ export function createProductionStageAAccountControl(input: {
       };
       await verify(signal);
       const id =
-        body.command === 'register-child' ? body.args.parent : body.args.id;
+        'scope' in body.args
+          ? body.args.scope.nativeSessionId
+          : body.command === 'register-child'
+            ? body.args.parent
+            : body.args.id;
       const { personId, organizationId } = entry.host;
       const origin = finishing ? null : await currentOrigin(entry, id);
       if (!finishing && !origin) throw denied();
@@ -1780,6 +1882,38 @@ export function createProductionStageAAccountControl(input: {
               'cache-control': 'no-store',
             });
             response.end(JSON.stringify({ epoch }));
+            return;
+          }
+          if (
+            body.command === 'authorize-goal' ||
+            body.command === 'authorize-goal-round' ||
+            body.command === 'record-goal-mutation'
+          ) {
+            const owner = entry.owner;
+            if (
+              !owner ||
+              !entry.goalAvailable ||
+              (body.command !== 'record-goal-mutation' &&
+                !input.configuration.nativeGoalEnabled)
+            )
+              throw denied();
+            const goals = goalRuntime(entry, owner);
+            if (body.command === 'authorize-goal')
+              await goals.authorize(
+                body.args.scope,
+                body.args.mutation,
+                active,
+              );
+            else if (body.command === 'authorize-goal-round')
+              await goals.authorizeRound(body.args.scope, active);
+            else
+              await goals.recordMutation(
+                body.args.scope,
+                body.args.receipt,
+                active,
+              );
+            await verify(active);
+            response.writeHead(204).end();
             return;
           }
           if (body.command === 'admit-ant-collab') {
@@ -2328,8 +2462,143 @@ export function createProductionStageAAccountControl(input: {
         return path;
       };
       await assertCurrent(args.context, args.signal);
+      const goalBinding = async (
+        context: RequestContext,
+        id: string,
+        signal: AbortSignal,
+      ) => {
+        await assertCurrent(context, signal);
+        const origin = await currentOrigin(entry, id);
+        if (
+          !origin ||
+          origin.binding.parentNativeSessionId !== null ||
+          origin.binding.workspaceId !== args.workspaceId
+        )
+          throw denied();
+        await createDEntryEmployeeSessionGate(guest.sessions).assertPreset(
+          origin.binding,
+          signal,
+        );
+        await withAccountSessionAuthority(
+          entry,
+          context,
+          id,
+          signal,
+          async () => undefined,
+        );
+        await assertCurrent(context, signal);
+        return origin.binding;
+      };
       return {
         authorizePreview,
+        ...(entry.goalAvailable &&
+          input.configuration.nativeGoalEnabled && {
+            goal: {
+              async mutate(
+                context: RequestContext,
+                id: string,
+                requestId: string,
+                mutation: DEntryGoalMutation,
+                signal: AbortSignal,
+                line?: string,
+                approve?: (value: JsonValue) => void,
+              ) {
+                const binding = await goalBinding(context, id, signal);
+                return goalRuntime(entry, owner).mutate(
+                  context,
+                  binding,
+                  requestId,
+                  mutation,
+                  signal,
+                  line,
+                  approve,
+                );
+              },
+              async pause(
+                context: RequestContext,
+                id: string,
+                expected: { id: string; revision: number },
+                signal: AbortSignal,
+                line?: string,
+                selection?: AbortSignal,
+              ) {
+                const binding = await goalBinding(context, id, signal);
+                return goalRuntime(entry, owner).pause(
+                  context,
+                  binding,
+                  expected,
+                  signal,
+                  line,
+                  selection,
+                );
+              },
+              async clear(
+                context: RequestContext,
+                id: string,
+                expected: { id: string; revision: number },
+                line: string,
+                signal: AbortSignal,
+                selection: AbortSignal,
+              ) {
+                const binding = await goalBinding(context, id, signal);
+                const result = await withAccountSessionAuthority(
+                  entry,
+                  context,
+                  id,
+                  signal,
+                  async ({ origin }, tx, active) => {
+                    await assertDEntryA2WriteOpen(tx, origin.session);
+                    return goalRuntime(entry, owner).clear(
+                      binding,
+                      expected,
+                      line,
+                      active,
+                      tx,
+                      selection,
+                    );
+                  },
+                );
+                await goalBinding(context, id, signal);
+                return result;
+              },
+              async command(
+                context: RequestContext,
+                id: string,
+                line: string,
+                signal: AbortSignal,
+                phase: 'plan' | 'readonly',
+              ) {
+                await goalBinding(context, id, signal);
+                const result = await call(
+                  entry,
+                  phase === 'plan'
+                    ? 'goal-command-plan'
+                    : 'goal-command-readonly',
+                  { id, line },
+                  signal,
+                  owner,
+                );
+                await goalBinding(context, id, signal);
+                return result;
+              },
+              async get(
+                context: RequestContext,
+                id: string,
+                signal: AbortSignal,
+              ) {
+                await goalBinding(context, id, signal);
+                const result = await call(
+                  entry,
+                  'goal-read',
+                  { id },
+                  signal,
+                  owner,
+                );
+                await goalBinding(context, id, signal);
+                return result;
+              },
+            },
+          }),
         host: entry.host,
         jobId: args.jobId,
         binding: entry.host,

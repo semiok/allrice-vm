@@ -3,6 +3,7 @@ import type { StoragePort } from '@allrice/contracts';
 import { z } from 'zod';
 import {
   isDEntryNativeRunJournalCurrent,
+  isDEntryRetiredGoalJournalCurrent,
   assertDEntryNativeDeliveryRun,
   createDedicatedDatabase,
   getDatabase,
@@ -12,10 +13,12 @@ import {
   sweepDEntryNativeDeliveryReservations,
   type DEntryNativeRunJournalOwner,
   listDEntryNativeRunCandidates,
+  listDEntryRetiredGoalRunCandidates,
   publishDEntryNativeRunTerminal,
 } from '@allrice/database';
 import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
+import type { ProductionAccountModelOwner } from './production-account-model.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
 
 type JournalOwner = Pick<
@@ -269,6 +272,75 @@ export async function reconcileNativeRunTerminals(
         }
       }
       employeePositions.set(scope.employeeInstanceId, page.next);
+    }
+    await wait(10_000, undefined, { signal, ref: false }).catch(
+      (error: unknown) => {
+        if (!signal.aborted) throw error;
+      },
+    );
+  }
+}
+
+/** The successor can read the same account's sealed disk. Only positive
+ * retirement and a physical journal terminal can settle the original Run. */
+export async function reconcileRetiredNativeGoalRuns(
+  account: Pick<ProductionAccountModelOwner, 'currentModel'>,
+  signal: AbortSignal,
+) {
+  let cursor: Awaited<
+    ReturnType<typeof listDEntryRetiredGoalRunCandidates>
+  >['next'];
+  while (!signal.aborted) {
+    const page = await listDEntryRetiredGoalRunCandidates(cursor).catch(
+      () => null,
+    );
+    if (page) {
+      cursor = page.next;
+      for (const { candidate, owner } of page.candidates) {
+        if (signal.aborted) break;
+        try {
+          const deadline = AbortSignal.any([
+            signal,
+            AbortSignal.timeout(5_000),
+          ]);
+          const { key, guest } = await account.currentModel(
+            {
+              organizationId: owner.organizationId,
+              personId: owner.personId,
+              vmId: owner.vmId,
+              instanceId: owner.vmInstanceId,
+              leaseEpoch: owner.leaseEpoch,
+            },
+            deadline,
+          );
+          if (!guest.readPersistedRunTerminalFor) continue;
+          const active = AbortSignal.any([deadline, guest.revoked]);
+          const reader = { host: key, jobId: guest.nativeInstanceId };
+          const end = await guest.readPersistedRunTerminalFor(
+            dEntryNativeRunJournalSelection(candidate),
+            async (reading) => {
+              if (
+                !(await isDEntryRetiredGoalJournalCurrent(
+                  candidate,
+                  owner,
+                  reader,
+                  reading,
+                ))
+              )
+                throw new PersonVmError('LEASE_LOST');
+            },
+            active,
+            true,
+          );
+          if (end)
+            await publishDEntryNativeRunTerminal(candidate, end, active, {
+              owner,
+              retiredGoalReader: reader,
+            });
+        } catch {
+          // The positive stop receipt remains available for the next scan.
+        }
+      }
     }
     await wait(10_000, undefined, { signal, ref: false }).catch(
       (error: unknown) => {

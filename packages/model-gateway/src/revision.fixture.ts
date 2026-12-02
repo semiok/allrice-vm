@@ -183,7 +183,7 @@ export async function responsesFixture(
       | 'content_filter'
       | 'failed'
       | 'missing';
-    tools?: boolean;
+    tools?: boolean | ((requestCount: number) => boolean);
     holdFailedBody?: boolean;
     failuresBeforeSuccess?: number;
     onRequestBody?(body: Buffer, contentEncoding: string | undefined): void;
@@ -203,7 +203,7 @@ export async function responsesFixture(
         Buffer.concat(body),
         request.headers['content-encoding'],
       );
-      requests.push(request.url!);
+      const requestNumber = requests.push(request.url!);
       active++;
       response.once('close', () => {
         active--;
@@ -247,11 +247,15 @@ export async function responsesFixture(
         item: completedMessage,
       });
       const output: object[] = [completedMessage];
-      if (options.tools) {
+      if (
+        typeof options.tools === 'function'
+          ? options.tools(requestNumber)
+          : options.tools
+      ) {
         const item = {
           type: 'function_call',
-          id: 'fc-fixture',
-          call_id: 'call-fixture',
+          id: `fc-fixture-${requestNumber}`,
+          call_id: `call-fixture-${requestNumber}`,
           name: 'lookup',
           arguments: '',
         };

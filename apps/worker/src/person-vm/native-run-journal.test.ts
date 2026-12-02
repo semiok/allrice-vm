@@ -42,6 +42,71 @@ const selection = {
   turn: 1,
 };
 
+it('closes a Goal Run only with the exact durable Goal message and turn', () => {
+  const selected = {
+    ...selection,
+    nativeRequestId: 'goal-message-2',
+    turn: 2,
+    cursor: 7,
+    goal: {
+      goalId: 'goal-native',
+      revision: 3,
+      round: 2,
+      messageId: 'goal-message-2',
+      cursor: 5,
+      nativeTurn: 2,
+      nativeTurnStartSequence: 4,
+    },
+  };
+  const data = (round: number) => ({
+    id: `goal-message-${round}`,
+    source: { kind: 'goal', goalId: 'goal-native', revision: 3, round },
+  });
+  const events = [
+    { type: 'session/meta', data: {} },
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: data(1) },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: data(2) },
+    {
+      type: 'user/message',
+      data: {
+        id: 'closing-context',
+        source: { kind: 'tool-goal', form: 'notice' },
+      },
+    },
+    { type: 'step/start', data: { turn: 2, step: 2 } },
+    { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  ].map((event, seq) => ({ ...event, seq, time: seq }));
+  const journal = { header: { id: sessionId }, events, inheritedEventCount: 0 };
+  expect(findDEntryNativeRunTerminal(selected, journal)).toMatchObject({
+    turn: 2,
+    sequence: 8,
+    reason: 'completed',
+  });
+  expect(
+    findDEntryNativeRunTerminal(
+      { ...selected, goal: { ...selected.goal, round: 1, cursor: 2 } },
+      journal,
+    ),
+  ).toBeNull();
+  const mixed = events.map((event) =>
+    event.seq === 6
+      ? {
+          ...event,
+          data: {
+            id: 'human-message',
+            source: { kind: 'user', rpcId: 'human-request' },
+          },
+        }
+      : event,
+  );
+  expect(
+    findDEntryNativeRunTerminal(selected, { ...journal, events: mixed }),
+  ).toBeNull();
+});
+
 it('loads the retained probe backend through the sealed CLI tree from an unrelated cwd', async () => {
   const workspace = await realpath(new URL('../../../../', import.meta.url));
   const cli = await realpath(

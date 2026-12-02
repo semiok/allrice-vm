@@ -1,3 +1,4 @@
+import type { Sql } from 'postgres';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -16,7 +17,7 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ModelGatewayError } from './contract.ts';
 import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
-import type { GatewayProvider } from './contract.ts';
+import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
 import { DEEPSEEK_CHAT_URL, DEEPSEEK_RESPONSES_URL } from './deepseek-api.ts';
@@ -165,6 +166,187 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
+it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
+  'holds the Goal receipt through the first provider write (%s)',
+  async (state) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const store = new FixtureStore();
+    const binding = modelBinding();
+    const goal = {
+      messageId: 'native-goal-message',
+      receiptId: 'native-goal-receipt',
+    };
+    let active = true;
+    store.beforeStart = async () => {
+      active = state !== 'fenced';
+    };
+    const transaction = {} as Sql;
+    const checkReferences = vi.fn();
+    let loginCurrent = true;
+    let loginChecks = 0;
+    const withGoalDispatch = vi.fn<
+      NonNullable<ModelGatewayAuthority['withGoalDispatch']>
+    >(async (selected, signal, dispatch) => {
+      expect(selected.native.goal).toEqual(goal);
+      if (!active) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      await dispatch(signal, transaction, () => {
+        if (state === 'expired on socket' && ++loginChecks >= 3)
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        if (!loginCurrent) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      });
+    });
+    const withScheduledDispatch = vi.fn();
+    const f = await gatewayFixture({
+      provider,
+      store,
+      binding: { ...binding, native: { ...binding.native, goal } },
+      async prepareReferences(_call, messages) {
+        return {
+          messages,
+          async withCurrent(signal, _authority, dispatch, current) {
+            expect(current).toBe(transaction);
+            signal.throwIfAborted();
+            checkReferences();
+            loginCurrent = state !== 'expired';
+            await dispatch(current);
+          },
+        };
+      },
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        withGoalDispatch,
+        withScheduledDispatch,
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    await f.collect();
+    expect(withGoalDispatch).toHaveBeenCalledTimes(1);
+    expect(withScheduledDispatch).not.toHaveBeenCalled();
+    expect(checkReferences).toHaveBeenCalledTimes(state === 'fenced' ? 0 : 1);
+    expect(upstream.requests).toHaveLength(state === 'current' ? 1 : 0);
+    if (state === 'expired on socket') expect(loginChecks).toBe(3);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: state === 'current' },
+    ]);
+  },
+);
+it.each([
+  'current',
+  'login expires',
+  'follow expires',
+  'follow renews',
+  'goal follow renews',
+  'follow rollback unknown',
+] as const)(
+  'holds account login and follow proof through the actual first write (%s)',
+  async (state) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const store = new FixtureStore();
+    let followCurrent = true;
+    let loginChecks = 0;
+    let modelGrants = 0;
+    const renew = state.endsWith('renews');
+    const rollbackUnknown = state === 'follow rollback unknown';
+    const shouldSend = state === 'current' || renew;
+    const goal = state.startsWith('goal ');
+    const binding = modelBinding();
+    const transaction = {} as Sql;
+    const withGoalDispatch = vi.fn<
+      NonNullable<ModelGatewayAuthority['withGoalDispatch']>
+    >(async (_binding, signal, dispatch) =>
+      dispatch(signal, transaction, () => {}),
+    );
+    const f = await gatewayFixture({
+      provider,
+      store,
+      binding: goal
+        ? {
+            ...binding,
+            native: {
+              ...binding.native,
+              goal: { messageId: 'goal-message', receiptId: 'goal-receipt' },
+            },
+          }
+        : binding,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          canDispatch: () => followCurrent,
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          signal.throwIfAborted();
+          if (!followCurrent && (renew || rollbackUnknown)) {
+            followCurrent = true;
+          }
+        },
+        withGoalDispatch,
+        async withAccountModelDispatch(
+          _binding,
+          _signal,
+          _route,
+          _effort,
+          write,
+        ) {
+          modelGrants++;
+          try {
+            await write(undefined, () => {
+              loginChecks++;
+              if (loginChecks === 2 && state === 'login expires')
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              if (
+                loginChecks === 2 &&
+                (renew || rollbackUnknown || state === 'follow expires')
+              )
+                followCurrent = false;
+            });
+          } catch (error) {
+            if (rollbackUnknown)
+              throw Error('fixture transaction rollback failed');
+            throw error;
+          }
+        },
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    await f.collect();
+
+    expect(loginChecks).toBeGreaterThanOrEqual(2);
+    if (renew || rollbackUnknown) expect(modelGrants).toBe(renew ? 2 : 1);
+    expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
+    expect(upstream.requests).toHaveLength(shouldSend ? 1 : 0);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: shouldSend },
+    ]);
+  },
+);
 it('hashes the same trusted context that reaches the provider, and refuses stale context before claiming', async () => {
   const sent = vi.fn();
   const store = new FixtureStore();
