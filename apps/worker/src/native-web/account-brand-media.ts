@@ -120,7 +120,7 @@ export function createAccountBrandMedia(
       interpolate: false,
       text: () =>
         listening.get(agent)
-          ? '已授权读取品牌自媒体记录。用 brand-media 技能了解流程。选入、变更文章和发布等操作由品牌自媒体面板确认。'
+          ? `已授权读取品牌自媒体记录。用 ${skillName} 技能了解流程。选入、变更文章和发布等操作由品牌自媒体面板确认。`
           : '',
     });
     mounted.set(agent, definition);

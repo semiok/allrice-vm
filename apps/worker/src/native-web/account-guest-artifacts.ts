@@ -3,7 +3,6 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
 import {
-  brandMediaModule,
   brandMediaNativeParameters,
   brandMediaTools,
   brandMediaUsage,
@@ -19,7 +18,10 @@ export const accountBrandMediaDescriptor = {
     parameters: brandMediaNativeParameters(brandMediaTools[0].input),
   },
   toolNames: brandMediaTools.map(({ dshWireName }) => dshWireName),
-  skillName: brandMediaModule.skills[0],
+  // rc.2 accepts this name. Personal ZIP Skill names are limited to 64
+  // characters, so their name-only invocation and history stay distinct.
+  skillName:
+    'allrice-managed-brand-media-read-only-application-instructions-v1',
   skillContent: brandMediaUsage.content,
 } satisfies AccountBrandMediaDescriptor;
 

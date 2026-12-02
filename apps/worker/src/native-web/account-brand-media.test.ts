@@ -1,5 +1,8 @@
 import { URL } from 'node:url';
-import { brandMediaTools } from '@allrice/contracts';
+import {
+  brandMediaTools,
+  PersonalSkillDefinitionSchema,
+} from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
@@ -24,6 +27,7 @@ import {
 } from './account-brand-media.js';
 
 const wire = brandMediaTools[0].dshWireName;
+const { skillName } = accountBrandMediaDescriptor;
 
 it('recognizes the first claimed native prompt before its journal receipt and excludes mixed schedule input', async () => {
   const url = new URL(
@@ -102,6 +106,12 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   }
   const a = employee('brand-a');
   const b = employee('brand-b');
+  a.ctx.get('skills')!.register({
+    name: 'brand-media',
+    description: 'Personal ZIP Skill',
+    content: 'Personal instructions',
+    source: 'custom',
+  });
   let grant: string | null = 'sha256:' + 'a'.repeat(64);
   const human = createUserMessage({
     source: { kind: 'user' },
@@ -136,9 +146,20 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(await ctx.skills.list({ scope: b })).toEqual([]);
     expect(await brand.observe(a, signal)).toBe(true);
     expect(ctx.tools.get(wire, a)).toBe(brand.definition(a, wire));
-    expect(await ctx.skills.list({ scope: a })).toEqual([
-      expect.objectContaining({ name: 'brand-media' }),
-    ]);
+    expect(await ctx.skills.list({ scope: a })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: skillName,
+          provider: 'allrice-brand-media',
+        }),
+        expect.objectContaining({ name: 'brand-media', source: 'custom' }),
+      ]),
+    );
+    expect(
+      PersonalSkillDefinitionSchema.shape.name.safeParse(skillName).success,
+    ).toBe(false);
+    expect(brand.requiresGrant('skill', { name: skillName })).toBe(true);
+    expect(brand.requiresGrant('skill', { name: 'brand-media' })).toBe(false);
     expect((await brand.prepare(options, joinContextSections)).grant).toBe(
       grant,
     );
@@ -158,7 +179,9 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       brand.execute(a, signal, signal, async () => read()),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
     expect(await brand.observe(a, signal)).toBe(false);
-    expect(await ctx.skills.list({ scope: a })).toEqual([]);
+    expect(await ctx.skills.list({ scope: a })).toEqual([
+      expect.objectContaining({ name: 'brand-media', source: 'custom' }),
+    ]);
     expect(
       (await brand.prepare(options, joinContextSections)).grant,
     ).toBeUndefined();
@@ -215,7 +238,8 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
           kind: 'skill-catalog',
           form: 'catalog',
           entries: [
-            { name: 'brand-media', description: 'removed guide' },
+            { name: skillName, description: 'removed guide' },
+            { name: 'brand-media', description: 'personal ZIP guide' },
             { name: 'ordinary', description: 'retain' },
           ],
         },
@@ -263,6 +287,8 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
     { type: 'text', text: joinContextSections(ordinaryContext) },
   ]);
   expect(JSON.stringify(output)).toContain('ordinary: retain');
+  expect(JSON.stringify(output)).toContain('brand-media: personal ZIP guide');
+  expect(JSON.stringify(output)).not.toContain(skillName);
   expect(JSON.stringify(output)).not.toContain('BrandMedia');
   const current = createUserMessage({
     content: [{ type: 'text', text: 'new ordinary request' }],

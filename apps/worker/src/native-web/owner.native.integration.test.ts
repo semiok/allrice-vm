@@ -40,6 +40,7 @@ import {
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
+import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { readGuestSearch } from '../person-vm/production-web-search.js';
@@ -441,6 +442,7 @@ it.skipIf(!cli)(
     const signal = AbortSignal.timeout(55_000);
     const capability = randomBytes(32).toString('base64url');
     const wire = brandMediaTools[0].dshWireName;
+    const { skillName } = accountBrandMediaDescriptor;
     const grant = 'sha256:' + 'a'.repeat(64);
     const marker = 'synthetic-owned-brand-topic';
     const guideTitle = '品牌自媒体使用说明';
@@ -550,7 +552,7 @@ it.skipIf(!cli)(
           expect(projected).not.toContain(marker);
           expect(projected).not.toContain(guideTitle);
           expect(projected).not.toContain('allrice:brand-media');
-          expect(skills).not.toContain('brand-media');
+          expect(skills).not.toContain(skillName);
         }
         const chunk =
           step === 1 || step === 2
@@ -560,7 +562,9 @@ it.skipIf(!cli)(
                 id: 'call-0',
                 name: step === 1 ? 'skill' : wire,
                 argumentsDelta:
-                  step === 1 ? '{"name":"brand-media"}' : '{"view":"topics"}',
+                  step === 1
+                    ? JSON.stringify({ name: skillName })
+                    : '{"view":"topics"}',
               }
             : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
         respond(chunk, step === 1 || step === 2 ? 'tool-calls' : 'stop');
