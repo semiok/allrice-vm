@@ -1,30 +1,46 @@
-import { randomBytes } from 'node:crypto';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
-import type { DEntryAccountHostStore } from '@allrice/database';
-import type {
-  PersonVmNativeWebGuestAddress,
-  PersonVmStore,
+import {
+  createDedicatedDatabase,
+  type DEntryAccountHostStore,
+  type getDatabase,
+} from '@allrice/database';
+import {
+  createEgressGateway,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
+import {
+  PersonVmService,
+  PostgresPersonVmStore,
+  type PersonVmEgressReceipt,
+  type PersonVmNativeWebGuestAddress,
 } from '@allrice/person-vm';
 import { vi } from 'vitest';
 import { z } from 'zod';
+import { harness } from '../../../packages/person-vm/src/test-support.ts';
 import * as profile from '../src/d-entry/released-profile.js';
 import { createProductionStageAAccountControl } from '../src/native-web/production-account-control.js';
+import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
+import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
+import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
 
-/** Substitute physical launch only. The real launch planner emits the relay
- * configuration and the Worker uses its production authenticated resolver. */
+/** Substitute the physical launch. The loopback gateway, VM admission,
+ * service registration and Worker authorization are the production paths. */
 export async function openBrandMediaControlFixture(
   host: DEntryAccountHostKey,
   store: DEntryAccountHostStore,
-  vmStore: Pick<PersonVmStore, 'read'>,
+  db: ReturnType<typeof getDatabase>,
   jobId: string,
 ) {
   const lifetime = new AbortController();
-  const access = {
-    origin: 'http://127.0.0.1:31234',
-    capability: randomBytes(32).toString('base64url'),
-  };
+  let access: GuestEgressAccess | undefined;
+  function installedAccess() {
+    if (!access) throw Error('Missing installed account egress access');
+    return access;
+  }
+  const openSql = () => createDedicatedDatabase(db);
+  const vmStore = new PostgresPersonVmStore(openSql);
   const runtimeDigest = '1'.repeat(64);
   let secret: string | undefined;
   const control = createProductionStageAAccountControl({
@@ -61,6 +77,7 @@ export async function openBrandMediaControlFixture(
             throw Error('No retained guest in this fixture');
           },
           async stage(files) {
+            const access = installedAccess();
             const patch = files.find(({ path }) =>
               path.endsWith('/owner.patch.json'),
             );
@@ -96,11 +113,11 @@ export async function openBrandMediaControlFixture(
       },
     },
     async readEgress() {
-      return access;
+      return installedAccess();
     },
     async prepareGuestModelAdapter() {
       return {
-        ...access,
+        ...installedAccess(),
         provider: 'openai-codex',
         model: 'fixture-codex',
         modelInfo: {
@@ -122,6 +139,68 @@ export async function openBrandMediaControlFixture(
       nativeMemoryEnabled: false,
     },
   });
+  const current = createProductionPersonVmAuthority(lifetime.signal);
+  const egress = createProductionEgressAuthority({
+    startup: {
+      catalog() {
+        throw Error('Unexpected employee catalog access');
+      },
+    },
+    modelAuthority: {
+      async assertCall() {
+        throw Error('Unexpected outbound model call');
+      },
+    },
+    modelRoute: () => false,
+    accountHost: true,
+    lifetime: lifetime.signal,
+  });
+  const vm = new PersonVmService({
+    ...harness(vmStore).options,
+    authority: current.authority,
+    egress: {
+      prepare: (...args) => gateway.prepare(...args),
+      assertActive: (...args) => gateway.assertActive(...args),
+      revoke: (...args) => gateway.revoke(...args),
+    },
+  });
+  const gateway = createEgressGateway({
+    vm,
+    admission: vm.createAdmissionHost({ openSql }),
+    authority: egress.authority,
+    policy: { routes: [] },
+    services: [bindProductionAccountControl(control.service, current, egress)],
+    lifetime: lifetime.signal,
+    transport: {
+      async read() {
+        throw Error('Unexpected upstream HTTP read');
+      },
+    },
+    async revokeModel() {},
+    provisioner: {
+      async endpoint() {
+        return {
+          host: '127.0.0.1',
+          port: 0,
+          guestOrigin: 'http://127.0.0.1:0',
+        };
+      },
+      async install(_binding, _mount, value) {
+        access = value;
+      },
+      async remove() {},
+    },
+  });
+  let receipt: PersonVmEgressReceipt | undefined;
+  async function close() {
+    lifetime.abort();
+    try {
+      if (receipt)
+        await gateway.revoke(receipt, 'stop', AbortSignal.timeout(5_000));
+    } finally {
+      await control.close();
+    }
+  }
   const seal = vi
     .spyOn(profile, 'readWorkerEmployeeWebSeal')
     .mockResolvedValueOnce({
@@ -132,6 +211,17 @@ export async function openBrandMediaControlFixture(
     .spyOn(profile, 'readReleasedGuestProfile')
     .mockResolvedValueOnce([{ path: 'package.json', contents: '{}' }]);
   try {
+    receipt = await gateway.prepare(
+      host,
+      { gatewayPorts: [], mount: '/fixture/mount' },
+      lifetime.signal,
+    );
+    const [saved] = await db`update person_virtual_machines
+      set egress_receipt=${db.json({ ...receipt, gatewayPorts: [...receipt.gatewayPorts] })}
+      where person_id=${host.personId} and vm_id=${host.vmId}
+        and instance_id=${host.instanceId} and lease_epoch=${host.leaseEpoch}
+      returning person_id`;
+    if (!saved) throw Error('Missing exact account VM for egress receipt');
     await control.control.command(host, lifetime.signal, {
       scope: {
         binding: host,
@@ -165,23 +255,56 @@ export async function openBrandMediaControlFixture(
       lifetime.signal,
     );
   } catch (error) {
-    lifetime.abort();
-    await control.close();
+    await close();
     throw error;
   } finally {
     material.mockRestore();
     seal.mockRestore();
   }
+  const controlSecret = secret;
+  if (!controlSecret) throw Error('Missing staged account control secret');
   return {
+    capability: installedAccess().capability,
+    secret: controlSecret,
+    async handle(request: IncomingMessage, response: ServerResponse) {
+      const disconnected = new AbortController();
+      response.once('close', () => disconnected.abort());
+      const active = AbortSignal.any([lifetime.signal, disconnected.signal]);
+      // Share the Guest's model and control origin on macOS. Relay the unchanged
+      // request bytes and headers into the actual authenticated egress listener.
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const upstream = await fetch(
+        new URL(control.service.path, installedAccess().origin),
+        {
+          method: request.method,
+          headers: {
+            authorization: String(request.headers.authorization ?? ''),
+            'x-allrice-account-control': String(
+              request.headers['x-allrice-account-control'] ?? '',
+            ),
+            'content-type': String(request.headers['content-type'] ?? ''),
+          },
+          body: Buffer.concat(chunks),
+          signal: active,
+        },
+      );
+      const body = Buffer.from(await upstream.arrayBuffer());
+      response.writeHead(upstream.status, {
+        'content-type':
+          upstream.headers.get('content-type') ?? 'application/json',
+      });
+      response.end(body);
+    },
     async request(
-      command: 'read-brand-media-grant' | 'brand-media',
+      command: 'read-session' | 'read-brand-media-grant' | 'brand-media',
       args: object,
     ) {
       const body = Buffer.from(
         JSON.stringify({ generation: host.generation, command, args }),
       );
       const request = new IncomingMessage(new Socket());
-      request.headers['x-allrice-account-control'] = secret;
+      request.headers['x-allrice-account-control'] = controlSecret;
       request.method = 'POST';
       request.url = '/v1/account-control';
       request.push(body);
@@ -199,9 +322,6 @@ export async function openBrandMediaControlFixture(
         body: JSON.parse(String(end.mock.calls[0]?.[0])) as unknown,
       };
     },
-    async close() {
-      lifetime.abort();
-      await control.close();
-    },
+    close,
   };
 }

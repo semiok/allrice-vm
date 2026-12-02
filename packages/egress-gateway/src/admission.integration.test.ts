@@ -1,5 +1,5 @@
 /** Real PG admission and HTTP egress. Native VM/disk/readiness and upstream are
- * explicit fixtures; no real VM/model or private VM store SQL. */
+ * explicit fixtures; a separate connection can witness conflicting locks. */
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -500,5 +500,73 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
       active: 0,
       deferred: 0,
     });
+  });
+  it('qualifies managed HTTP ingress while a model transaction shares the physical VM row', async () => {
+    const f = await setup();
+    await f.vm.assertAdmissionBinding(f.rc, f.binding, caller.signal);
+    const pinned = latch();
+    const release = latch();
+    const db = open();
+    const pin = db.begin(async (tx) => {
+      await tx`select person_id from person_virtual_machines
+        where person_id=${f.binding.personId} for share`;
+      pinned.resolve();
+      await release.promise;
+    });
+    try {
+      await Promise.race([pinned.promise, pin]);
+      await expect(
+        f.request('/managed', AbortSignal.timeout(3_000)),
+      ).resolves.toMatchObject({ status: 200, body: 'managed' });
+      expect(f.permits).toEqual([]);
+    } finally {
+      release.resolve();
+      await pin;
+    }
+  });
+  it('rechecks a revocation already being written before managed HTTP dispatch', async () => {
+    const f = await setup();
+    await f.vm.assertAdmissionBinding(f.rc, f.binding, caller.signal);
+    const written = latch<number>();
+    const release = latch();
+    const db = open();
+    const writer = db.begin(async (tx) => {
+      const [owner] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      await tx`update person_virtual_machines
+        set admission_state=jsonb_set(admission_state,'{revoked}',to_jsonb('test-revocation'::text))
+        where person_id=${f.binding.personId}`;
+      written.resolve(owner!.pid);
+      await release.promise;
+    });
+    let pending: ReturnType<typeof f.request> | undefined;
+    try {
+      const pid = await Promise.race([written.promise, writer]);
+      if (pid === undefined) throw Error('Missing revocation writer');
+      pending = f.request('/managed');
+      const observer = open();
+      await Promise.race([
+        expect
+          .poll(async () => {
+            const [row] = await observer<{ waiting: boolean }[]>`select exists(
+            select 1 from pg_stat_activity where ${pid}::int=any(pg_blocking_pids(pid))
+          ) as waiting`;
+            return row?.waiting;
+          })
+          .toBe(true),
+        pending.then(() => {
+          throw Error('Managed HTTP returned before the revocation committed');
+        }),
+      ]);
+      release.resolve();
+      await writer;
+      expect(await pending).toMatchObject({ status: 502 });
+      expect(f.managedCalls).toBe(0);
+    } finally {
+      release.resolve();
+      await writer;
+      await pending?.catch(() => {});
+    }
   });
 });

@@ -35,6 +35,7 @@ import {
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
+  assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
   finishDEntryA2Write,
   getDatabase,
@@ -130,6 +131,37 @@ import {
 
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
+
+type BrandMediaReadStage =
+  | 'request-schema'
+  | 'guest-generation'
+  | 'resolve-authority'
+  | 'root-origin'
+  | 'egress-admission'
+  | 'host-pin'
+  | 'accepted-prompt'
+  | 'business-authority'
+  | 'records'
+  | 'delivery';
+
+function logBrandMediaReadFailure(stage: BrandMediaReadStage, error?: unknown) {
+  const code = error instanceof Error && 'code' in error ? error.code : null;
+  console.warn('[person-vm] account BrandMedia read rejected', {
+    stage,
+    ...(error !== undefined && {
+      code:
+        code === 'authorization_denied' ||
+        code === 'source_unavailable' ||
+        code === '55P03' ||
+        code === '57014' ||
+        code === 'AUTHORIZATION_DENIED' ||
+        code === 'LEASE_LOST' ||
+        code === 'LEASE_CONFLICT'
+          ? code
+          : 'unavailable',
+    }),
+  });
+}
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
 
 export async function readCurrentAccountGuestSessionOrigin(
@@ -1834,12 +1866,26 @@ export function createProductionStageAAccountControl(input: {
         if (bytes > 16384) throw denied();
         chunks.push(chunk);
       }
-      const body = reverseRequest.parse(
-        JSON.parse(Buffer.concat(chunks).toString('utf8')),
-      );
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const parsed = reverseRequest.safeParse(raw);
+      if (!parsed.success) {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          'command' in raw &&
+          raw.command === 'brand-media'
+        )
+          logBrandMediaReadFailure('request-schema');
+        throw parsed.error;
+      }
+      const body = parsed.data;
       if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
       const job = entry.job;
-      if (!job || body.generation !== entry.host.generation) throw denied();
+      const brandRead = body.command === 'brand-media';
+      if (!job || body.generation !== entry.host.generation) {
+        if (brandRead) logBrandMediaReadFailure('guest-generation');
+        throw denied();
+      }
       const finishing =
         body.command === 'finish-a2-write' ||
         body.command === 'finish-ant-collab' ||
@@ -1854,7 +1900,12 @@ export function createProductionStageAAccountControl(input: {
         if (entries.get(entry.host.personId) !== entry || entry.job !== job)
           throw denied();
       };
-      await verify(signal);
+      try {
+        await verify(signal);
+      } catch (error) {
+        if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+        throw error;
+      }
       const id =
         'scope' in body.args
           ? body.args.scope.nativeSessionId
@@ -1863,7 +1914,10 @@ export function createProductionStageAAccountControl(input: {
             : body.args.id;
       const { personId, organizationId } = entry.host;
       const origin = finishing ? null : await currentOrigin(entry, id);
-      if (!finishing && !origin) throw denied();
+      if (!finishing && !origin) {
+        if (brandRead) logBrandMediaReadFailure('root-origin');
+        throw denied();
+      }
       const context: RequestContext = {
         requestId: randomUUID(),
         sessionId: randomUUID(),
@@ -1876,6 +1930,11 @@ export function createProductionStageAAccountControl(input: {
       return {
         context,
         assertCurrent: verify,
+        ...(brandRead && {
+          onAuthorizationFailure(error: unknown) {
+            logBrandMediaReadFailure('egress-admission', error);
+          },
+        }),
         async dispatch(response, active) {
           await verify(active);
           if (body.command === 'read-brand-media-grant') {
@@ -1893,13 +1952,21 @@ export function createProductionStageAAccountControl(input: {
             return;
           }
           if (body.command === 'brand-media') {
-            if (!origin || origin.binding.parentNativeSessionId !== null)
-              throw denied();
             const wanted = body.args;
             const read = wanted.read;
-            const value = await input.store.withWriter(
-              entry.host,
-              async ({ tx }) => {
+            let stage: BrandMediaReadStage = 'root-origin';
+            try {
+              if (!origin || origin.binding.parentNativeSessionId !== null)
+                throw denied();
+              const value = await getDatabase().begin(async (tx) => {
+                // This command never changes the Host. The exact shared
+                // pin can coexist with a concurrent model first write.
+                stage = 'host-pin';
+                await tx`set local lock_timeout='500ms'`;
+                await tx`set local statement_timeout='1500ms'`;
+                await assertDEntryAccountHostWriter(tx, entry.host, true);
+                active.throwIfAborted();
+                stage = 'accepted-prompt';
                 const task = await readLockedDEntryTaskModelAdmission(
                   tx,
                   entry.host,
@@ -1922,6 +1989,7 @@ export function createProductionStageAAccountControl(input: {
                   memberships: [],
                   authenticatedAt: new Date().toISOString(),
                 };
+                stage = 'business-authority';
                 return withDEntryBusinessAuthority(
                   {
                     address: origin.binding,
@@ -1930,6 +1998,7 @@ export function createProductionStageAAccountControl(input: {
                   },
                   active,
                   async (scope, locked, checked) => {
+                    stage = 'records';
                     const result = await readAccountBrandMediaTool(
                       locked,
                       scope,
@@ -1942,14 +2011,18 @@ export function createProductionStageAAccountControl(input: {
                   },
                   (use) => use(tx),
                 );
-              },
-            );
-            await verify(active);
-            response.writeHead(200, {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
-            });
-            response.end(JSON.stringify({ result: value }));
+              });
+              stage = 'delivery';
+              await verify(active);
+              response.writeHead(200, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store',
+              });
+              response.end(JSON.stringify({ result: value }));
+            } catch (error) {
+              logBrandMediaReadFailure(stage, error);
+              throw error;
+            }
             return;
           }
           if (body.command === 'read-ant-collab-grant') {

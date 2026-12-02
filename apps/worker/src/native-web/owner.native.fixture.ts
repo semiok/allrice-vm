@@ -174,9 +174,10 @@ export async function setupNativeWebFixture(
   isolated?: {
     accountHost?: true;
     accountHostKey?: DEntryAccountHostKey;
+    accountControlSecret?: string;
     accountVocationalControl?: true;
     accountGoalEnabled?: boolean;
-    accountBrandMedia?: 'synthetic';
+    accountBrandMedia?: 'synthetic' | 'production-control';
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
@@ -273,7 +274,10 @@ export async function setupNativeWebFixture(
     guestPort: port,
     dshHome,
     agentsHome: join(root, 'agents'),
-    workdir: root,
+    workdir:
+      isolated?.accountBrandMedia === 'production-control'
+        ? await realpath(root)
+        : root,
     cliPath,
     startupTimeoutMs: isolated?.startupTimeoutMs ?? 10_000,
     nativeMemoryEnabled: isolated?.nativeMemoryEnabled,
@@ -288,7 +292,7 @@ export async function setupNativeWebFixture(
         profiles: [principalProfile],
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
-        secret: '3'.repeat(64),
+        secret: isolated.accountControlSecret ?? '3'.repeat(64),
         ...(isolated.accountGoalEnabled && { goalEnabled: true as const }),
       },
     }),
@@ -477,12 +481,15 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountVocationalTools, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountGuestSessionBinding, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { assertNativeEmployeeAgent } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'connection', 'fileUploads'] : [])];
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['connection', 'fileUploads'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
+         ...(${isolated.accountBrandMedia === 'production-control'} ? ['agentPresets', 'sessionProjections'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
@@ -530,26 +537,8 @@ export async function setupNativeWebFixture(
            let brandMedia, brandOrigin, joinContextSections;
            if (${Boolean(isolated.accountBrandMedia)}) {
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
-             const { createAccountBrandMedia } = await import(${JSON.stringify(new URL('../../dist/native-web/account-brand-media.js', import.meta.url).href)});
-             const ask = async (action, body, signal) => {
-               const response = await fetch(config.reverseOrigin + '/fixture/brand-media-' + action, {
-                 method: 'POST', body: JSON.stringify(body), signal,
-               });
-               if (!response.ok) throw Error('Synthetic BrandMedia authority failed');
-               return response.json();
-             };
-             brandMedia = createAccountBrandMedia(ctx, {
-               input: agent => brandOrigin?.(agent.id, 'dispatch')?.messageId,
-               async grant(agent, signal, phase) {
-                 return brandOrigin?.(agent.id, phase) ? ask('grant', { id: agent.id }, signal) : null;
-               },
-               async read(agent, grant, input, signal) {
-                 const source = brandOrigin?.(agent.id, 'dispatch');
-                 if (!source || source.rootSessionId !== agent.id) throw Error('Missing native BrandMedia source');
-                 const { requestId, messageId, cursor } = source;
-                 return ask('read', { id: agent.id, grant, input, requestId, messageId, cursor }, signal);
-               },
-             }, lifetime.signal, config.brandMedia);
+             const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
+             brandMedia = createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
            }
            const { admitMemoryTools } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
@@ -558,7 +547,19 @@ export async function setupNativeWebFixture(
              ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
-             async readCurrent(agent) {
+             async readCurrent(agent, signal) {
+               if (${isolated.accountBrandMedia === 'production-control'}) {
+                 // Use the production A2 read and verifier. The test launch
+                 // declares a local workspace and the native standard preset.
+                 const current = await readAccountGuestSessionBinding(config, lifetime.signal, agent.id, signal);
+                 if (!current) throw Error('Missing current account session');
+                 assertNativeEmployeeAgent(ctx, agent, {
+                   ...current.binding,
+                   cwd: ${JSON.stringify(configuration.workdir)},
+                   preset: { ...current.binding.preset, agentPreset: 'standard' },
+                 });
+                 return current;
+               }
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
              },
            });

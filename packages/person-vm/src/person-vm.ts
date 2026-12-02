@@ -31,6 +31,7 @@ import {
   checkAdmissionBinding,
   rowBinding,
   PostgresPersonVmAdmissionStore,
+  type AdmissionTransaction,
 } from './admission-store.ts';
 import type {
   PersonVmActivityCursor,
@@ -3953,22 +3954,25 @@ export class PersonVmService
       throw new PersonVmError('RUNTIME_NOT_READY');
     const egress = this.options.egress;
     if (!egress) throw new PersonVmError('EGRESS_UNAVAILABLE');
-    const receipt = await shared.transaction(
-      identity.personId,
-      signal,
-      async (tx) => {
-        checkAdmissionBinding(tx, binding);
-        if (tx.row.disk_retained !== true) throw new PersonVmError('NOT_FOUND');
-        if (!tx.row.egress_receipt)
-          throw new PersonVmError('EGRESS_UNAVAILABLE');
-        return this.receipt(
-          binding,
-          tx.row.egress_receipt as PersonVmEgressReceipt,
+    const qualify = (current: Pick<AdmissionTransaction, 'row' | 'state'>) => {
+      checkAdmissionBinding(current, binding);
+      if (current.row.disk_retained !== true)
+        throw new PersonVmError('NOT_FOUND');
+      if (!current.row.egress_receipt)
+        throw new PersonVmError('EGRESS_UNAVAILABLE');
+      return this.receipt(
+        binding,
+        current.row.egress_receipt as PersonVmEgressReceipt,
+      );
+    };
+    // An initialized generation already has the required authority facts.
+    // Only initialize or roll it via the existing locked transaction.
+    const current = await shared.readBinding(identity.personId, signal);
+    const receipt = current.current
+      ? qualify(current)
+      : await shared.transaction(identity.personId, signal, async (tx) =>
+          qualify(tx),
         );
-      },
-    );
-    // No physical lease/running assertion: admit/activate/wake retain those
-    // responsibilities. Do not hold a PG row lock while checking local egress.
     await egress.assertActive(receipt, signal);
     signal.throwIfAborted();
   }
