@@ -347,6 +347,43 @@ it('pauses a delivery when a new proof is needed at the actual write edge', asyn
   }
 });
 
+it('realigns slow Worker and Guest observations that otherwise never overlap', async () => {
+  const f = fixture();
+  f.verify.mockImplementation(async (signal) => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+    signal.throwIfAborted();
+  });
+  const opened = f.open({ workbenchDelivery: true });
+  await vi.advanceTimersByTimeAsync(600);
+  const watch = await opened;
+  const send = vi.fn();
+  try {
+    const result = watch.deliver(async (guard) => {
+      // Guest catalog starts at 450 and renews on the same 950 ms
+      // cadence, with each read consuming 600 ms of its own window.
+      const start = 450 + 950 * Math.floor((performance.now() - 450) / 950);
+      const wait = start + 600 - performance.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      expect(performance.now()).toBeLessThan(start + 950);
+      guard(true);
+      send();
+    });
+    await vi.advanceTimersByTimeAsync(949);
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect(send).toHaveBeenCalledOnce();
+    expect(f.verify).toHaveBeenCalledTimes(3);
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    const close = watch.close();
+    await vi.advanceTimersByTimeAsync(600);
+    await close;
+  }
+});
+
 it('holds model bytes until a renewed proof settles after the previous proof expires', async () => {
   const f = fixture();
   const watch = await f.open({ modelDelivery: true });

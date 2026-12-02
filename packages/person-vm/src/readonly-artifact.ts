@@ -739,12 +739,20 @@ async function metadataFile(
       s.size <= 0 ||
       s.size > BigInt(limit)
     )
-      invalid();
+      throw new PersonVmAccountAttestationFailed();
     const bytes = await fd.readFile({ signal });
-    if (bytes.length > limit) invalid();
+    if (bytes.length > limit) throw new PersonVmAccountAttestationFailed();
     return bytes;
   } finally {
     await fd.close();
+  }
+}
+
+function parseReadonlyReference(bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch (cause) {
+    throw new PersonVmAccountAttestationFailed(cause);
   }
 }
 
@@ -889,12 +897,13 @@ export async function selectedReadonlyRuntimeDisk(
       MANIFEST_BYTES,
       signal,
     );
-    const saved = object(JSON.parse(data.toString('utf8')));
+    const saved = object(parseReadonlyReference(data));
     return Object.hasOwn(saved, 'runtimeDiskSha256') ? disk : undefined;
   } catch (error) {
     if (create && (error as NodeJS.ErrnoException).code === 'ENOENT')
       return disk.provision === 'disk' ? disk : undefined;
     signal.throwIfAborted();
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
@@ -967,7 +976,7 @@ export async function readonlyArtifactReference(
   type Reference = ReturnType<typeof reference>;
   async function check(expected: Reference) {
     const raw = await metadataFile(path, MANIFEST_BYTES, signal);
-    const saved: unknown = JSON.parse(raw.toString('utf8'));
+    const saved = parseReadonlyReference(raw);
     if (!isDeepStrictEqual(saved, expected))
       throw new PersonVmAccountAttestationFailed();
   }

@@ -681,6 +681,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
         const result = directory(await document.directory(login, active));
         await current(active);
+        active.throwIfAborted();
         json(response, result);
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
@@ -702,6 +703,7 @@ export function createDEntryAccountWorkbenchHandlers(
           throw denied();
         const selected = directory(result.directory);
         await awaitAccountAuthorityRead(active, () => current(active));
+        active.throwIfAborted();
         json(response, { threadId: result.threadId, directory: selected });
       } else if (operation === 'session-change') {
         const input = inputs['session-change'].parse(body);
@@ -712,6 +714,7 @@ export function createDEntryAccountWorkbenchHandlers(
           await document.changeSession(login, input, active),
         );
         await awaitAccountAuthorityRead(active, () => current(active));
+        active.throwIfAborted();
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
         const { accountId, endpoint, envelope } = rpc;
@@ -763,6 +766,7 @@ export function createDEntryAccountWorkbenchHandlers(
         const input = { accountId, reference, revision };
         const bytes = await document.bundle(input, active);
         await current(active);
+        active.throwIfAborted();
         response
           .writeHead(200, {
             'content-type': 'application/javascript',

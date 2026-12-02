@@ -968,10 +968,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     try {
       const directory = await lstat(this.options.socketRoot);
       if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       const alias = await lstat(home);
       if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

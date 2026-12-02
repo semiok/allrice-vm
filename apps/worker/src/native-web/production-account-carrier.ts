@@ -1969,9 +1969,9 @@ export function createProductionAccountCarrier(
                               await send(
                                 { type: 'item', streamId, value },
                                 () => {
-                                  guard();
                                   if (performance.now() >= validUntil)
                                     throw new FollowAuthorityPending();
+                                  guard(true);
                                 },
                               );
                             }, delivery);

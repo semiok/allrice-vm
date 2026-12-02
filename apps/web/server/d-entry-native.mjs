@@ -1,4 +1,5 @@
 /* global AbortController, clearInterval, fetch, setInterval */
+import { Buffer } from 'node:buffer';
 import { on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
@@ -17,8 +18,11 @@ import {
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
 
-const accountRevocation =
-  accountFramePrefix + JSON.stringify({ type: 'revoked' });
+const accountRevocation = Buffer.from(
+  accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+);
+const isAccountRevocation = (message, binary) =>
+  !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
 
 /** Web transports only to its fixed Worker. The Worker decodes and authorizes
  * EVERY logical Mux open; this is never a browser-to-guest opaque WS tunnel. */
@@ -245,8 +249,7 @@ export function createDEntryNativeGateway({
             worker.on('message', (message, binary) => {
               // Observe the trusted Worker notice even when an earlier
               // browser send is still backpressured.
-              if (!binary && message.toString() === accountRevocation)
-                accountCloseCode = 4403;
+              if (isAccountRevocation(message, binary)) accountCloseCode = 4403;
             });
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
@@ -370,8 +373,7 @@ export function createDEntryNativeGateway({
                   to === peer &&
                   accountCloseCode !== 1000 &&
                   (accountCloseCode !== 4403 ||
-                    binary ||
-                    message.toString() !== accountRevocation)
+                    !isAccountRevocation(message, binary))
                 )
                   continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');

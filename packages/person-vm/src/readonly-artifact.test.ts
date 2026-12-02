@@ -454,6 +454,17 @@ it('per-VM0600 derived receipt is create-only, exact, and does not confuse epoch
   expect(JSON.parse(await readFile(path, 'utf8')).personId).toBe(
     binding.personId,
   );
+  await writeFile(path, '{');
+  await expect(
+    readonlyArtifactReference(
+      home,
+      binding,
+      f.c,
+      false,
+      signal(),
+      descriptorSha256,
+    ),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
 });
 it('real public inspect desired/active readonly fields are all required; no legacy/extra/pending fallback', async () => {
   const { c } = await fixture();

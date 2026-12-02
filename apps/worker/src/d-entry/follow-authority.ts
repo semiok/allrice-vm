@@ -167,7 +167,10 @@ export async function openFollowAuthority(
     }
   }
   async function deliver<T>(
-    write: (assertObserved: () => void, waited: boolean) => Promise<T>,
+    write: (
+      assertObserved: (peerProofCurrent?: true) => void,
+      waited: boolean,
+    ) => Promise<T>,
     caller = signal,
   ) {
     let waited = false;
@@ -179,8 +182,13 @@ export async function openFollowAuthority(
       }
       const observed = revision;
       try {
-        return await write(() => {
+        return await write((peerProofCurrent) => {
           caller.throwIfAborted();
+          // If the Guest became ready during our renewal, a complete read
+          // immediately after the one in progress shifts our next window.
+          // Two slow periodic reads can otherwise remain out of phase.
+          if (peerProofCurrent && lease?.retryAgedProof && pending)
+            scheduleCheck();
           assertCurrent();
           if (observed !== revision) throw new FollowAuthorityPending();
         }, waited);
