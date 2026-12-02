@@ -44,6 +44,12 @@ import { createEmployeeSessionAuthority } from './employee-session-authority.js'
 import type { accountGuestHistory } from './account-guest-runtime.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 
+export class AccountWorkbenchHostLost extends PersonVmError {
+  constructor() {
+    super('LEASE_LOST');
+  }
+}
+
 export type StageAAccountGuestControl = Readonly<{
   host: DEntryAccountHostKey;
   jobId: string;
@@ -670,25 +676,31 @@ export function createStageAAccountRuntime(input: {
     try {
       await assertPhysical(binding, signal);
     } catch (error) {
+      if (
+        expected &&
+        error instanceof PersonVmError &&
+        error.code === 'LEASE_LOST'
+      )
+        throw new AccountWorkbenchHostLost();
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
     const row = await store.read(binding.personId);
+    if (
+      expected &&
+      (!row ||
+        row.phase !== 'running' ||
+        !sameDEntryAccountHost(row.key, expected.host) ||
+        row.jobId !== expected.jobId)
+    )
+      throw new AccountWorkbenchHostLost();
     if (
       !row?.jobId ||
       row.phase !== 'running' ||
       !sameDEntryAccountVm(row.key, binding)
     )
       return unavailable();
-    if (busy) {
-      if (
-        expected &&
-        (!sameDEntryAccountHost(row.key, expected.host) ||
-          row.jobId !== expected.jobId)
-      )
-        return unavailable();
-      throw busy;
-    }
+    if (busy) throw busy;
     const port = await exactControl(row.key, row.jobId, signal);
     return port ?? unavailable();
   }

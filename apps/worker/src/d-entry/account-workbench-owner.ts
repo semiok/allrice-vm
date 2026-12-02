@@ -24,7 +24,10 @@ import {
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
-import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
+import {
+  AccountWorkbenchHostLost,
+  type createStageAAccountPersonVm,
+} from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import {
   accountCarrierLost,
@@ -449,6 +452,15 @@ export function createStageAAccountWorkbenchOwner(input: {
           next.workspaceId !== scope.workspaceId
         )
           throw denied();
+        const currentControl = async () => {
+          try {
+            return await runtime.runningControl(binding, active, control);
+          } catch (error) {
+            if (error instanceof AccountWorkbenchHostLost)
+              documentStop.abort(error);
+            throw error;
+          }
+        };
         try {
           await runtime.service.assertCurrentBinding(next, binding, active);
         } catch (error) {
@@ -459,10 +471,10 @@ export function createStageAAccountWorkbenchOwner(input: {
             throw error;
           // The generic Person VM read also returns LEASE_CONFLICT for
           // stopped instances. Check the exact Host before reading again.
-          await runtime.runningControl(binding, active, control);
+          await currentControl();
           await runtime.service.assertCurrentBinding(next, binding, active);
         }
-        const current = await runtime.runningControl(binding, active, control);
+        const current = await currentControl();
         if (
           !sameDEntryAccountHost(current.host, control.host) ||
           current.jobId !== control.jobId

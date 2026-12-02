@@ -104,15 +104,13 @@ const allowedPrevious: Record<
 };
 
 export class DEntryAccountHostFenceError extends Error {
-  constructor(message = 'D_ENTRY_ACCOUNT_HOST_FENCE') {
-    super(message);
+  constructor() {
+    super('D_ENTRY_ACCOUNT_HOST_FENCE');
   }
 }
 
 export class DEntryAccountHostLeaseBusy extends DEntryAccountHostFenceError {
-  constructor() {
-    super('D_ENTRY_ACCOUNT_HOST_LEASE_BUSY');
-  }
+  override readonly name = 'DEntryAccountHostLeaseBusy';
 }
 
 function denied(): never {
