@@ -77,6 +77,8 @@ export function createAccountWorkbenchBrowser(
   let reconnectCheck: AbortController | undefined;
   let serverThread: string | undefined = bootstrap.initial.threadId;
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let openingThread: Promise<void> | undefined;
+  let teamReads = new AbortController();
   let catalogFocus:
     | {
         selection: DEntrySelectionInput;
@@ -216,12 +218,32 @@ export function createAccountWorkbenchBrowser(
     directory.publish(receipt.directory);
     return receipt.threadId;
   };
+  function onSelectionStarted(caller: AbortSignal) {
+    const navigation = AbortSignal.any([signal, caller]);
+    if (navigation.aborted) return;
+    let finish!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      finish = () => resolve();
+    }).finally(() => {
+      navigation.removeEventListener('abort', finish);
+      if (openingThread === completion) openingThread = undefined;
+    });
+    openingThread = completion;
+    // Keep the old root fenced until the native selection commits or the
+    // navigation is abandoned, including time spent waiting for native lists.
+    navigation.addEventListener('abort', finish, { once: true });
+    teamReads.abort();
+    teamReads = new AbortController();
+  }
   const openThread: EmployeeAccountWorkbenchPort['openThread'] = (
     selection,
     options,
   ) => {
+    options.signal.throwIfAborted();
+    if (!openingThread) onSelectionStarted(options.signal);
     catalogFocus?.stop.abort();
     catalogFocus = undefined;
+    serverThread = undefined;
     return selectThread(selection, options);
   };
   function syncCatalogSelection() {
@@ -253,27 +275,53 @@ export function createAccountWorkbenchBrowser(
     return catalogFocus;
   }
 
+  async function waitForAcknowledgement(
+    acknowledged: Promise<void>,
+    caller?: AbortSignal | null,
+  ) {
+    caller?.throwIfAborted();
+    if (!caller) return acknowledged;
+    let stopWaiting!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      stopWaiting = () => reject(caller.reason);
+      caller.addEventListener('abort', stopWaiting, { once: true });
+    });
+    try {
+      await Promise.race([acknowledged, cancelled]);
+    } finally {
+      caller.removeEventListener('abort', stopWaiting);
+    }
+  }
+
   async function waitForCatalogFocus(
     focus: NonNullable<typeof catalogFocus>,
     caller?: AbortSignal | null,
   ) {
-    caller?.throwIfAborted();
     focus.waiters++;
-    let stopWaiting: (() => void) | undefined;
-    const cancelled =
-      caller &&
-      new Promise<never>((_resolve, reject) => {
-        stopWaiting = () => reject(caller.reason);
-        caller.addEventListener('abort', stopWaiting, { once: true });
-      });
     try {
-      await (cancelled
-        ? Promise.race([focus.acknowledged, cancelled])
-        : focus.acknowledged);
+      await waitForAcknowledgement(focus.acknowledged, caller);
     } finally {
-      if (stopWaiting) caller?.removeEventListener('abort', stopWaiting);
       focus.waiters--;
     }
+  }
+
+  async function readModelCatalog(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+  ) {
+    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    try {
+      do {
+        while (openingThread)
+          await waitForAcknowledgement(openingThread, active);
+        if (catalogFocus || catalogSelection.threadId !== serverThread)
+          await waitForCatalogFocus(syncCatalogSelection(), active);
+      } while (openingThread);
+    } catch {
+      active.throwIfAborted();
+      return new Response(null, { status: 503 });
+    }
+    return request('rpc', fields, active);
   }
 
   const workbench: EmployeeAccountWorkbenchPort = {
@@ -306,10 +354,16 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
+    onSelectionStarted,
     async antCollab(root, state, caller, beforeDispatch) {
       const admission = beforeDispatch
         ? AbortSignal.any([caller, beforeDispatch])
         : caller;
+      admission.throwIfAborted();
+      if (!sameSelection(root, catalogSelection))
+        throw Error('Session unavailable');
+      while (openingThread)
+        await waitForAcknowledgement(openingThread, admission);
       admission.throwIfAborted();
       if (!sameSelection(root, catalogSelection))
         throw Error('Session unavailable');
@@ -333,6 +387,7 @@ export function createAccountWorkbenchBrowser(
       }
       admission.throwIfAborted();
       if (
+        openingThread ||
         root.threadId !== serverThread ||
         !sameSelection(root, catalogSelection)
       )
@@ -340,6 +395,10 @@ export function createAccountWorkbenchBrowser(
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
+      // Retire in-flight reads at navigation start. Writes retain their caller signal.
+      const active = state
+        ? caller
+        : AbortSignal.any([caller, teamReads.signal]);
       const rpcId = crypto.randomUUID();
       const reply = await request(
         'rpc',
@@ -357,11 +416,11 @@ export function createAccountWorkbenchBrowser(
             },
           }),
         },
-        caller,
+        active,
       );
       if (!reply.ok) throw Error('Ant collaboration unavailable');
       const wire = await reply.json();
-      caller.throwIfAborted();
+      active.throwIfAborted();
       if (wire.rpcId !== rpcId || wire.result?.ok !== true)
         throw Error('Ant collaboration unavailable');
       return accountAntCollabStateSchema.parse(wire.result.value);
@@ -510,17 +569,8 @@ export function createAccountWorkbenchBrowser(
               ? nameRestoredSession(init.body)
               : init.body,
         };
-        if (
-          endpoint.data === 'session/modelCatalog' &&
-          (catalogFocus || catalogSelection.threadId !== serverThread)
-        )
-          return waitForCatalogFocus(syncCatalogSelection(), init.signal).then(
-            () => request('rpc', fields, init.signal),
-            () => {
-              init.signal?.throwIfAborted();
-              return new Response(null, { status: 503 });
-            },
-          );
+        if (endpoint.data === 'session/modelCatalog')
+          return readModelCatalog(fields, init.signal);
         return request('rpc', fields, init.signal);
       },
       createWebSocket(input) {

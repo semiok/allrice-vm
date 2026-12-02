@@ -103,6 +103,7 @@ import {
 } from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 
 async function selectDraftRange(editor: Locator, start: number, end: number) {
   await editor.focus();
@@ -149,6 +150,12 @@ vi.mock('../../../apps/web/node_modules/next/headers.js', () => ({
 const accountCookie = new AsyncLocalStorage<string>();
 browserCookie.get = () => accountCookie.getStore();
 
+type SlowSelectionEvent =
+  | { kind: 'select-response'; status: number }
+  | { kind: 'commit'; threadId: string }
+  | { kind: 'read'; nativeSessionId: string }
+  | { kind: 'read-response'; status: number };
+
 declare global {
   interface Window {
     __a6Sockets: WebSocket[];
@@ -174,7 +181,7 @@ declare global {
       openFiles(): void;
       openTerminal(): void;
       cancelNavigation(): void;
-      nextSelectionRpc(): Promise<{
+      nextSelectionRpc(probeRpc?: boolean): Promise<{
         threadId: string;
         nativeSessionId: string;
         urlThreadId: string | null;
@@ -182,6 +189,10 @@ declare global {
       }>;
       inspect(): unknown;
       generation(): number | null;
+    };
+    __a6SlowSelection?: {
+      events: SlowSelectionEvent[];
+      restore(): void;
     };
     __a6SelectionRpc?: ReturnType<
       NonNullable<Window['__a6Observed']>['nextSelectionRpc']
@@ -4646,7 +4657,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             db,
           );
           const team = await readTeamTaskPlugin(context, employeeA, db);
-          await changeTeamTaskPlugin(
+          const enabledA = await changeTeamTaskPlugin(
             context,
             employeeA,
             {
@@ -4672,27 +4683,107 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               });
           });
+          await changeTeamTaskPlugin(
+            context,
+            employeeB,
+            {
+              operation: 'configure',
+              revision: enabledA.revision,
+              employeeChanges: [
+                { employeeId: employeeB.employeeInstanceId, enabled: true },
+              ],
+            },
+            active,
+            db,
+          );
           phase = 'storage-denied';
           await page.reload();
           await editor(roots[1]!).waitFor();
+          await vi.waitFor(() =>
+            expect(calls).toContainEqual(
+              expect.objectContaining({
+                phase: 'storage-denied',
+                method: 'allrice-ant-collab/read',
+                status: 200,
+              }),
+            ),
+          );
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
-          phase = 'explicit-new';
           const selections: {
             selection: { threadId?: string };
             operationId?: string;
           }[] = [];
-          await page.evaluate(() => {
-            window.__a6SelectionRpc = window.__a6Observed!.nextSelectionRpc();
-          });
+          const selectPath = '/api/v1/d-entry/account/select';
+          await page.route(
+            origin + selectPath,
+            async (route) => {
+              const reply = await route.fetch();
+              // The carrier has chosen the new root. Keep Chromium on the old
+              // root across at least one background renewal.
+              await delay(2_200);
+              await route.fulfill({ response: reply });
+            },
+            { times: 1 },
+          );
+          const selectionReceipt = page.waitForResponse(
+            (reply) => new URL(reply.url()).pathname === selectPath,
+          );
+          await page.evaluate((selectPath) => {
+            const original = window.fetch;
+            const events: SlowSelectionEvent[] = [];
+            let selecting = false;
+            let committedSessionId: string | undefined;
+            window.__a6SelectionRpc = window
+              .__a6Observed!.nextSelectionRpc(false)
+              .then((receipt) => {
+                committedSessionId = receipt.nativeSessionId;
+                events.push({ kind: 'commit', threadId: receipt.threadId });
+                return receipt;
+              });
+            window.__a6SlowSelection = {
+              events,
+              restore() {
+                window.fetch = original;
+                delete window.__a6SlowSelection;
+              },
+            };
+            window.fetch = async (input, init) => {
+              if (input === selectPath) {
+                selecting = true;
+                const reply = await original(input, init);
+                events.push({ kind: 'select-response', status: reply.status });
+                return reply;
+              }
+              if (
+                selecting &&
+                input === '/api/v1/d-entry/account/rpc' &&
+                typeof init?.body === 'string'
+              ) {
+                const { endpoint, envelope } = JSON.parse(init.body);
+                if (endpoint === 'allrice-ant-collab/read') {
+                  const nativeSessionId =
+                    JSON.parse(envelope).payload.args.sessionId;
+                  const afterCommit = nativeSessionId === committedSessionId;
+                  events.push({ kind: 'read', nativeSessionId });
+                  const reply = await original(input, init);
+                  events.push({ kind: 'read-response', status: reply.status });
+                  // Measure the first successful read, before normal renewals.
+                  if (afterCommit && reply.ok) window.fetch = original;
+                  return reply;
+                }
+              }
+              return original(input, init);
+            };
+          }, selectPath);
           page.on('request', (request) => {
             if (
-              new URL(request.url()).pathname ===
-                '/api/v1/d-entry/account/select' &&
-              phase === 'explicit-new'
+              phase === 'explicit-new' &&
+              new URL(request.url()).pathname === selectPath
             )
               selections.push(request.postDataJSON());
           });
+          phase = 'explicit-new';
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
             .click();
@@ -4700,6 +4791,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const created = explicitCreates[0]!;
           expect(created.employeeInstanceId).toBe(employeeInstanceId);
           expect(created.threadId).not.toBe(threadId);
+          await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+          expect((await selectionReceipt).status()).toBe(200);
           await page.waitForURL(
             (url) => url.searchParams.get('threadId') === created.threadId,
           );
@@ -4714,8 +4807,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             threadId: created.threadId,
             nativeSessionId: created.nativeSessionId,
             urlThreadId: created.threadId,
-            outcome: 'ok',
+            outcome: 'committed',
           });
+          await openTeamGuide();
+          await antToggle.and(page.locator(':enabled')).waitFor();
+          const selectionEvents = await page.evaluate(() => {
+            const trace = window.__a6SlowSelection!;
+            trace.restore();
+            return trace.events;
+          });
+          expect(selectionEvents).toEqual([
+            { kind: 'select-response', status: 200 },
+            { kind: 'commit', threadId: created.threadId },
+            { kind: 'read', nativeSessionId: created.nativeSessionId },
+            { kind: 'read-response', status: 200 },
+          ]);
+          console.log(
+            'A8 slow account selection:',
+            JSON.stringify(selectionEvents),
+          );
+          await teamGuide
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
           expect(selections).toEqual([
             expect.objectContaining({ operationId: expect.any(String) }),
           ]);
@@ -4922,6 +5035,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             (url) => url.searchParams.get('openError') === 'denied',
           );
           await createdEditor.waitFor({ state: 'hidden' });
+          expect(calls).not.toContainEqual(
+            expect.objectContaining({
+              method: 'allrice-ant-collab/read',
+              status: 404,
+            }),
+          );
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();

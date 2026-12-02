@@ -70,6 +70,8 @@ function fixture() {
     acknowledge(threadId?: string): void;
   }[] = [];
   const reads: string[] = [];
+  const readSignals: AbortSignal[] = [];
+  const modelReads: string[] = [];
   const writes: {
     sessionId: string;
     signal: AbortSignal;
@@ -106,8 +108,10 @@ function fixture() {
       });
     }
     expect(path).toBe('/api/v1/d-entry/account/rpc');
-    if (body.endpoint === 'session/modelCatalog')
+    if (body.endpoint === 'session/modelCatalog') {
+      modelReads.push(path);
       return Response.json({ models: [] });
+    }
     const envelope = JSON.parse(body.envelope);
     if (body.endpoint === 'allrice-ant-collab/set') {
       return new Promise<Response>((resolve) => {
@@ -127,6 +131,7 @@ function fixture() {
     }
     expect(body.endpoint).toBe('allrice-ant-collab/read');
     reads.push(envelope.payload.args.sessionId);
+    readSignals.push(init.signal!);
     return Response.json({
       rpcId: envelope.rpcId,
       result: { ok: true, value: state },
@@ -142,6 +147,8 @@ function fixture() {
     next,
     pending,
     reads,
+    readSignals,
+    modelReads,
     writes,
     state,
     enable: (target: typeof first, cancelBeforeDispatch: AbortSignal) =>
@@ -151,6 +158,9 @@ function fixture() {
         new AbortController().signal,
         cancelBeforeDispatch,
       ),
+    start: (signal: AbortSignal) => workbench.onSelectionStarted!(signal),
+    open: (target: typeof first, signal: AbortSignal) =>
+      workbench.openThread(selection(target), { create: true, signal }),
     modelCatalog: () =>
       profileTransport.transport.fetch('api/session/modelCatalog', {
         method: 'POST',
@@ -164,6 +174,90 @@ function fixture() {
 }
 
 describe('account workbench browser focus', () => {
+  it('holds selected-root reads through the select receipt and native commit', async () => {
+    const {
+      first,
+      next,
+      pending,
+      reads,
+      modelReads,
+      open,
+      read,
+      modelCatalog,
+      commit,
+    } = fixture();
+    const navigation = new AbortController();
+    const opened = open(next, navigation.signal);
+    const stale = expect(read(first)).rejects.toThrow('Session unavailable');
+    const catalog = modelCatalog();
+    expect(reads).toEqual([]);
+    expect(modelReads).toEqual([]);
+    expect(pending).toHaveLength(1);
+
+    pending[0]!.acknowledge(next.threadId);
+    await expect(opened).resolves.toBe(next.threadId);
+    expect(reads).toEqual([]);
+    expect(modelReads).toEqual([]);
+    expect(pending).toHaveLength(1);
+
+    commit(next);
+    navigation.abort();
+    await stale;
+    await expect(catalog).resolves.toMatchObject({ status: 200 });
+    await read(next);
+    expect(modelReads).toHaveLength(1);
+    expect(reads).toEqual([next.nativeSessionId]);
+    expect(pending).toHaveLength(1);
+  });
+  it('fences the old root while waiting for a locally known target to mount', async () => {
+    const {
+      first,
+      next,
+      pending,
+      reads,
+      modelReads,
+      start,
+      read,
+      modelCatalog,
+      commit,
+    } = fixture();
+    const navigation = new AbortController();
+    start(navigation.signal);
+    const stale = expect(read(first)).rejects.toThrow('Session unavailable');
+    const catalog = modelCatalog();
+    expect(pending).toEqual([]);
+    expect(reads).toEqual([]);
+    expect(modelReads).toEqual([]);
+
+    commit(next);
+    navigation.abort();
+    await stale;
+    expect(pending.map(({ threadId }) => threadId)).toEqual([next.threadId]);
+    expect(modelReads).toEqual([]);
+    pending[0]!.acknowledge();
+    await expect(catalog).resolves.toMatchObject({ status: 200 });
+    expect(modelReads).toHaveLength(1);
+    expect(reads).toEqual([]);
+  });
+
+  it('cancels a dispatched read at navigation start and keeps the write caller signal', async () => {
+    const { first, start, read, readSignals, enable, writes } = fixture();
+    const stale = expect(read(first)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    const write = enable(first, new AbortController().signal);
+    expect(readSignals).toHaveLength(1);
+    expect(writes).toHaveLength(1);
+    const navigation = new AbortController();
+    start(navigation.signal);
+    expect(readSignals[0]!.aborted).toBe(true);
+    expect(writes[0]!.signal.aborted).toBe(false);
+    writes[0]!.reply();
+    await stale;
+    await expect(write).resolves.toMatchObject({ enabled: true });
+    navigation.abort();
+  });
+
   it('rejects a different thread or employee before joining pending focus', async () => {
     const { first, next, pending, reads, commit, read } = fixture();
     commit(next);
