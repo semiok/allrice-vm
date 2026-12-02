@@ -195,6 +195,7 @@ export function createProductionAccountModel(
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
       (attempt.delegated !== Boolean(parent) && !teamRelay) ||
+      (teamRelay && !wanted.teamGrantEpoch) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||

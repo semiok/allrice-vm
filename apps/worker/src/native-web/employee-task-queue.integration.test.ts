@@ -1,3 +1,7 @@
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
@@ -2019,7 +2023,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       teamRootRelay: true,
       observation: adoptedObservation,
     });
-    const teamWake = await authorize(f.initial, selector, 'assistant', signal);
+    // A native relay already adopted by the inbox cannot start another
+    // billable model call after its Team permission disappears.
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const plugin = await changeTeamTaskPlugin(
+      login,
+      f.a,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      isolated.db,
+    );
+    const teamGrantEpoch = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    if (!teamGrantEpoch) throw Error('Missing Team grant after installation');
+    const teamSelector = { ...selector, teamGrantEpoch };
+    const teamWake = await authorize(
+      f.initial,
+      teamSelector,
+      'assistant',
+      signal,
+    );
     expect(teamWake.execution.runId).not.toBe(task.id);
     expect(teamWake.context.sessionId).toBe(login.sessionId);
     expect(teamWake.memoryPrompt).toBeUndefined();
@@ -2047,6 +2077,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         throw rollbackTeamClaim;
       }),
     ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    await changeTeamTaskPlugin(
+      login,
+      f.a,
+      {
+        operation: 'configure',
+        revision: plugin.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: false },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    await expect(
+      authorize(f.initial, teamSelector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
     expect(writeTeamFrame).toHaveBeenCalledOnce();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
