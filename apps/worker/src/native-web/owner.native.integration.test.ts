@@ -847,6 +847,9 @@ it.skipIf(!cli)(
     const signal = AbortSignal.timeout(55_000);
     const capability = randomBytes(32).toString('base64url');
     const wire = brandMediaTools[0].dshWireName;
+    const vocational = vocationalTools.find(
+      ({ ref }) => ref === 'wechat.article.search',
+    )!;
     const { skillName } = accountBrandMediaDescriptor;
     const grant = 'sha256:' + 'a'.repeat(64);
     const marker = 'synthetic-owned-brand-topic';
@@ -895,6 +898,10 @@ it.skipIf(!cli)(
         if (request.url === '/fixture/brand-media-grant') {
           grants();
           json(enabled ? grant : null);
+          return;
+        }
+        if (request.url === '/fixture-vocational-grants') {
+          json({ tools: [vocational.ref] });
           return;
         }
         if (request.url === '/fixture/brand-media-read') {
@@ -954,6 +961,15 @@ it.skipIf(!cli)(
             expect.objectContaining({ name: 'web_search' }),
           ]),
         );
+        const vocationalTool = expect.objectContaining({
+          name: vocational.name,
+        });
+        if (step === 1 || !enabled)
+          expect(body.tools).toEqual(expect.arrayContaining([vocationalTool]));
+        else
+          expect(body.tools).not.toEqual(
+            expect.arrayContaining([vocationalTool]),
+          );
         const projected = JSON.stringify(body);
         const skills = body.messages.flatMap(
           ({
@@ -1027,6 +1043,7 @@ it.skipIf(!cli)(
           name: 'fixture-codex',
         },
         webSearchEnabled: true,
+        vocationalTools: [vocational],
       },
     );
     ready.resolve(f);
@@ -1044,6 +1061,8 @@ it.skipIf(!cli)(
           scopeId: principal.issue.scopeId,
         },
         f.owner.revoked,
+        false,
+        true,
       );
       try {
         await waitForPromptFact(proof.ready, signal);

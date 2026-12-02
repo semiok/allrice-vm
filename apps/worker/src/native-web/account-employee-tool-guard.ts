@@ -818,6 +818,8 @@ export function installAccountEmployeeToolGuard(
       const vocational =
         options.vocational?.definition(access.agent, exec.name) ===
         access.definition;
+      if (vocational)
+        options.brandMedia?.assertVocationalAllowed(access.agent, previous);
       const observed =
         shell || access.ant || exec.name === 'web_search' || vocational;
       const read = observed
@@ -848,6 +850,7 @@ export function installAccountEmployeeToolGuard(
             throw Error(unavailable);
         }
         if (vocational) {
+          options.brandMedia?.assertVocationalAllowed(access.agent, previous);
           await options.vocational!.refresh(access.agent, readSignal);
           if (approved(exec.agent, exec.name)?.definition !== access.definition)
             throw Error(unavailable);
