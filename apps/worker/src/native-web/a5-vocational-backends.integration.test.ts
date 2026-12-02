@@ -727,7 +727,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             },
             args,
             workerId,
-            storageRoot,
+            storageRoot: isolated.storageRoot,
             signal,
           };
           const flushed = await executeVocationalCall(call);

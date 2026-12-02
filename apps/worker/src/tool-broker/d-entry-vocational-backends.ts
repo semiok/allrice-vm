@@ -10,7 +10,6 @@ import {
   readArtifactBytes,
   readDEntryOperationInputFile,
   readOfficialResource,
-  readActiveOfficialSkills,
   withDEntryDataAction,
 } from '@allrice/database';
 import {
@@ -141,7 +140,7 @@ export async function prepareDEntryVocationalBackend(
           tx,
           input,
           'workspace.skill.read',
-          async (_task, skills) => {
+          async (_task, { skills, readSkillAsset }) => {
             const skill = skills.find(
               ({ source }) => source.name === args.skill,
             );
@@ -154,24 +153,10 @@ export async function prepareDEntryVocationalBackend(
                 '技能资源不可用',
                 false,
               );
-            const { read } = await readActiveOfficialSkills(
-              {
-                actor: { type: 'user', id: claim.session.personId },
-                requestId: input.requestId,
-                sessionId: claim.loginSessionId,
-                organizationId: claim.session.organizationId,
-                workspaceId: claim.session.workspaceId,
-                authenticatedAt: '',
-                memberships: [],
-              },
-              claim.session.employeeInstanceId,
-              signal,
-              tx,
-            );
             const bytes = await readOfficialResource(
               skill.source,
               resource,
-              read,
+              readSkillAsset,
             );
             return {
               skill: args.skill,

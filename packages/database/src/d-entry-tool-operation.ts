@@ -31,6 +31,7 @@ type CurrentNativeToolCall<T extends DEntryNativeToolCall> = {
   context: RequestContext;
   expiresAt: Date;
   skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
+  readSkillAsset: Awaited<ReturnType<typeof readActiveOfficialSkills>>['read'];
   signal: AbortSignal;
 };
 
@@ -236,7 +237,7 @@ export async function withDEntryNativeToolCallAuthority<
         for share of queue,fence,step`;
       if (!exact) throw denied();
       await transaction`select pg_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + session.organizationId}, 0))`;
-      const { skills } = await readActiveOfficialSkills(
+      const { skills, read } = await readActiveOfficialSkills(
         context,
         session.employeeInstanceId,
         active,
@@ -257,6 +258,7 @@ export async function withDEntryNativeToolCallAuthority<
         context,
         expiresAt,
         skills: pinned,
+        readSkillAsset: read,
         signal: active,
       });
       const [valid] = await transaction`select 1

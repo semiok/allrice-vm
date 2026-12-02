@@ -339,6 +339,14 @@ export async function setupNativeWebFixture(
       await mkdir(dirname(file.path), { recursive: true });
       let contents = file.contents;
       if (
+        managedModel?.vocationalTools?.length &&
+        file.path.endsWith('/native-web/owner.mjs')
+      )
+        contents = contents.replace(
+          'const code = publicationCodes.has(error?.code)',
+          "write(2, String(error?.stack ?? error) + '\\n', () => {});\n      const code = publicationCodes.has(error?.code)",
+        );
+      if (
         isolateProfile &&
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {

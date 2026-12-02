@@ -33,9 +33,10 @@ export async function withDEntryDataAction<T>(
   tool: DEntryDataTool,
   execute: (
     task: ReturnType<typeof RuntimeTaskRefSchema.parse>,
-    skills: Parameters<
-      Parameters<typeof withDEntryNativeToolCallAuthority>[4]
-    >[0]['skills'],
+    source: Pick<
+      Parameters<Parameters<typeof withDEntryNativeToolCallAuthority>[4]>[0],
+      'skills' | 'readSkillAsset'
+    >,
   ) => Promise<T>,
   waitForRun = false,
 ) {
@@ -73,8 +74,8 @@ export async function withDEntryDataAction<T>(
     task,
     claim,
     input.requestId,
-    async ({ signal: authority, skills }) => {
-      const result = await execute(task, skills);
+    async ({ signal: authority, skills, readSkillAsset }) => {
+      const result = await execute(task, { skills, readSkillAsset });
       authority.throwIfAborted();
       signal.throwIfAborted();
       return result;
