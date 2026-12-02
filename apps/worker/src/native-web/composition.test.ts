@@ -2299,10 +2299,21 @@ it('stages the existing governed Bash overlay for every employee from the same p
       file.path.endsWith('/owner.patch.json'),
     );
     expect(patches).toHaveLength(f.web.receipt.endpoints.length);
-    const privacyIds = ['session-log-deepseek', 'ui-settings-session-log'];
+    const disabledIds = [
+      'session-log-deepseek',
+      'ui-settings-session-log',
+      'goal',
+      'command-goal',
+      'tool-goal',
+      'goal-round-driver',
+      'ui-goal',
+    ];
+    const governedSkillPlugins = expect.arrayContaining([
+      expect.objectContaining({ id: 'skill-filesystem', disabled: true }),
+      expect.objectContaining({ id: 'tool-skill' }),
+    ]);
     for (const patch of patches) {
       const overlay = JSON.parse(patch.contents);
-      const privacy = privacyIds.map((id) => ({ id, disabled: true }));
       expect(overlay).toMatchObject([
         { id: 'web-runtime' },
         {
@@ -2332,16 +2343,18 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           ],
         },
-        ...['preset-standard', 'preset-ptc', 'preset-cordis'].map((id) => ({
+        ...[
+          'preset-standard',
+          'preset-ptc',
+          'preset-minimal',
+          'preset-cordis',
+        ].map((id) => ({
           id,
           config: {
-            plugins: expect.arrayContaining([
-              expect.objectContaining({
-                id: 'skill-filesystem',
-                disabled: true,
-              }),
-              expect.objectContaining({ id: 'tool-skill' }),
-            ]),
+            plugins:
+              id === 'preset-minimal'
+                ? expect.any(Array)
+                : governedSkillPlugins,
           },
         })),
         {
@@ -2362,12 +2375,12 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           },
         },
-        ...privacy,
+        ...disabledIds.map((id) => ({ id, disabled: true })),
       ]);
       const composed = composeEntries([
         [
           {
-            insert: privacyIds.map((id) => ({
+            insert: disabledIds.map((id) => ({
               id,
               name: `test-${id}`,
               disabled: false,
@@ -2377,7 +2390,7 @@ it('stages the existing governed Bash overlay for every employee from the same p
         ],
         overlay,
       ]);
-      for (const id of privacyIds)
+      for (const id of disabledIds)
         expect(composed.find((entry) => entry.id === id)?.disabled, id).toBe(
           true,
         );
