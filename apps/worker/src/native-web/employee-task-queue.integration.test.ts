@@ -13,6 +13,10 @@ import type {
   DEntryGoalRoundReceipt,
 } from '@allrice/contracts';
 import {
+  DEntryGoalMutationSchema,
+  DEntryGoalScopeSchema,
+} from '@allrice/contracts';
+import {
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
@@ -45,7 +49,12 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import {
+  createAssistantMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import {
   createEveryScheduleRecord,
   renderRecurringReminderBatchFraming,
@@ -57,6 +66,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createAccountGoalGuestFixture } from '../../test/account-goal-guest.fixture.js';
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
@@ -64,6 +74,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -426,6 +437,144 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       runId: dEntryGoalRunId(scope, ref),
     };
   }
+
+  it('settles the first native /goal as succeeded after its completed reply', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const objective = 'Return the Goal settlement marker and complete the Goal';
+    const line = '/goal ' + objective;
+    let guestFixture:
+      Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
+    const runtime: ReturnType<typeof createAccountGoalRuntime> =
+      createAccountGoalRuntime({
+        host,
+        queue,
+        lifetime: signal,
+        async invoke(command, args, active) {
+          const scope = DEntryGoalScopeSchema.parse(Reflect.get(args, 'scope'));
+          if (command === 'goal-mutate') {
+            guestFixture = await createAccountGoalGuestFixture(
+              {
+                authorize: (request, current) =>
+                  runtime.authorize(request.scope, request.mutation, current),
+                authorizeRound: runtime.authorizeRound,
+                recordMutation: (receipt, current) =>
+                  runtime.recordMutation(receipt.scope, receipt, current),
+              },
+              true,
+              { scope, binding: f.a },
+            );
+            const mutation = DEntryGoalMutationSchema.parse(
+              Reflect.get(args, 'mutation'),
+            );
+            expect(args).toMatchObject({ scope, mutation, line });
+            return guestFixture.guest.mutate({ scope, mutation, line }, active);
+          }
+          if (command === 'goal-close' && guestFixture) {
+            expect(args).toEqual({ scope, disposition: 'natural' });
+            return guestFixture.guest.close({ scope, disposition: 'natural' });
+          }
+          throw Error(`Unexpected Goal command ${command}`);
+        },
+      });
+
+    try {
+      expect(await queue.readHostActivity(host)).toEqual({
+        active: 0,
+        queued: 0,
+        uncertain: 0,
+      });
+      expect(
+        await runtime.mutate(
+          f.context,
+          f.a,
+          randomUUID(),
+          { operation: 'create', objective },
+          signal,
+          line,
+        ),
+      ).toMatchObject({ result: { kind: 'success' } });
+      if (!guestFixture) throw Error('Goal Guest was not started');
+      const { agent, ctx, lifecycle, native, session } = guestFixture;
+      const goal = ctx.goals.get(agent)!;
+      lifecycle.status = 'running';
+      session.append('turn/start', { turn: 1 });
+      const message = createUserMessage({
+        content: [{ type: 'text', text: goal.objective }],
+        source: {
+          kind: 'goal',
+          goalId: goal.id,
+          revision: goal.revision,
+          round: 1,
+        },
+      });
+      native.emit('agent/inbox/claimed', { message, turn: 1 });
+      await ctx.agents.withInitiator(agent, () =>
+        ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
+      );
+      expect(
+        await native.waterfall(
+          'agent/pre-step',
+          { messages: [message], turn: 1, step: 1, signal },
+          async () => ({ kind: 'enter', messages: [message] }),
+        ),
+      ).toMatchObject({ kind: 'enter' });
+      const input = session.append('user/message', message, {
+        surfaceOp: 'append',
+      });
+      const result = await ctx.agents.withInitiator(agent, () =>
+        ctx.tools.execute({
+          agent,
+          name: 'update_goal',
+          callId: ToolCallId(randomUUID()),
+          arguments: {
+            goal_id: goal.id,
+            revision: goal.revision,
+            action: 'complete',
+          },
+          signal,
+        }),
+      );
+      expect(result.isError).toBe(false);
+      const marker = 'GOAL_COMPLETED_' + randomUUID();
+      const reply = createAssistantMessage({
+        content: [{ type: 'text', text: marker }],
+        source: { provider: 'openai-codex', model: 'fixture' },
+      });
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: reply, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      lifecycle.status = 'idle';
+      expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
+      await runtime.observe(signal, true);
+
+      const [row] = await db`
+        select source,state,native_receipt_id,native_message_id,native_cursor,claim_id
+        from allrice_d_entry_task_queue
+        where id=${guestFixture.scope.executionId}`;
+      expect(row).toEqual({
+        source: 'goal',
+        state: 'succeeded',
+        native_receipt_id: expect.any(String),
+        native_message_id: message.id,
+        native_cursor: String(input.seq),
+        claim_id: null,
+      });
+      expect(session.snapshotEvents()).toContainEqual(
+        expect.objectContaining({
+          type: 'assistant/message',
+          data: expect.objectContaining({ message: reply }),
+        }),
+      );
+    } finally {
+      await guestFixture?.ctx.fiber.dispose();
+    }
+  });
 
   it('Goal arms one exact slot, binds native rounds and denies new attempts on an earlier round', async () => {
     const f = await setup();
