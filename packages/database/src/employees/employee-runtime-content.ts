@@ -582,15 +582,18 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       assistant_message_id: string | null;
       user_message_id: string | null;
       reference_message_id: string | null;
+      legacy_taint: boolean;
     }[]
   >`
     with recursive scoped_runs as (
-      select er.run_id, er.user_message_id, er.assistant_message_id,
+      select er.run_id, er.user_message_id, er.assistant_message_id, er.created_at,
         er.execution_snapshot->'modules' as modules, er.execution_snapshot ? 'moduleInvocation' as module_invocation,
         er.prompt_snapshot->'sessionReferences' as session_references
       from allrice_employee_runs er
       where er.session_id=${scope.sessionId} and er.organization_id=${scope.organizationId}
         and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
+    ), current_run as (
+      select created_at from scoped_runs where run_id=${scope.runId}
     ), reference_lineage(run_id, reference_id, message_id, session_id) as (
       select r.run_id, item.id, item.id, ref."sessionId"
       from scoped_runs r
@@ -615,7 +618,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       join allrice_messages m on m.id=lineage.message_id and m.session_id=lineage.session_id
         and m.organization_id=${scope.organizationId} and m.workspace_id=${scope.workspaceId}
     ), orphaned_module_inputs as (
-      select m.id,m.session_id
+      select m.id,m.session_id,message.created_at
       from source_messages m
       join allrice_chat_input_requests input on input.user_message_id=m.id and input.kind='queue_next'
       join allrice_messages message on message.id=m.id
@@ -645,17 +648,20 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
     )
     select er.assistant_message_id,
       case when er.module_invocation then er.user_message_id end user_message_id,
-      null::uuid reference_message_id
+      null::uuid reference_message_id,
+      er.created_at <= (select created_at from current_run) legacy_taint
     from scoped_runs er
     where er.run_id<>${scope.runId}
       and er.modules @> ${sql.json(brandMediaModuleMatch)}
       and not (${module ? sql`er.modules @> ${sql.json([module])}` : sql`false`})
     union
-    select null, orphan.id, null from orphaned_module_inputs orphan
+    select null, orphan.id, null, orphan.created_at <= (select created_at from current_run)
+    from orphaned_module_inputs orphan
     where orphan.session_id=${scope.sessionId}
     union
     select case when receiving.run_id<>${scope.runId} then receiving.assistant_message_id end,
-      null, case when receiving.run_id=${scope.runId} then blocked.reference_id end
+      null, case when receiving.run_id=${scope.runId} then blocked.reference_id end,
+      receiving.created_at <= (select created_at from current_run)
     from blocked_references blocked
     join scoped_runs receiving on receiving.run_id=blocked.run_id`;
   return {
@@ -664,7 +670,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       : prior.length
         ? 'brand-media-off'
         : undefined,
-    legacyHistoryMatches: prior.length === 0,
+    legacyHistoryMatches: prior.every((row) => !row.legacy_taint),
     excludedMessageIds: prior
       .flatMap(({ assistant_message_id, user_message_id }) => [
         assistant_message_id,
