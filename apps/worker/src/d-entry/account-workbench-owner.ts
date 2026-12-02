@@ -22,6 +22,7 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
@@ -81,6 +82,16 @@ export function routeDEntryAccountWorkbenchRpc(
 
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
+
+function accountHostNeedsPreparation(error: unknown) {
+  return (
+    accountNeedsPreparation(error) ||
+    // A Worker can read the persisted binding before its local gateway has
+    // been restored. Only preparation may recover it; existing writes still
+    // require the active gateway and exact admitted Host.
+    (error instanceof EgressError && error.code === 'STALE_BINDING')
+  );
+}
 
 /** Real business-side producer of the A6 documents. The injected carrier must
  * come from the joined authenticated Guest and A4/A5, never the old page mux. */
@@ -151,7 +162,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     } catch (error) {
       signal.throwIfAborted();
       if (
-        !accountNeedsPreparation(error) ||
+        !accountHostNeedsPreparation(error) ||
         !(await input.resumeRunningVm?.(context, signal, identity))
       )
         throw error;
@@ -170,7 +181,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return true;
       } catch (error) {
         lifetime.throwIfAborted();
-        if (!accountNeedsPreparation(error)) throw error;
+        if (!accountHostNeedsPreparation(error)) throw error;
         return false;
       }
     }
@@ -337,7 +348,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return { state: 'ready' };
       } catch (error) {
         caller.throwIfAborted();
-        if (!accountNeedsPreparation(error)) throw error;
+        if (!accountHostNeedsPreparation(error)) throw error;
       }
       const prior = preparations.get(key);
       if (prior?.state === 'preparing') return { state: 'preparing' };

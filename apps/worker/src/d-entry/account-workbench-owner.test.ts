@@ -6,6 +6,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
@@ -423,7 +424,7 @@ it.each(['ready', 'failed'] as const)(
         >
       >();
     const f = await fixture(wait, resume);
-    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
     vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
       f.identity,
     );
