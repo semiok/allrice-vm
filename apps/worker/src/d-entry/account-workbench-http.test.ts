@@ -438,7 +438,7 @@ it('only renews recently lost documents for the original authenticated login', a
   expect((await f.post('status', request)).status).toBe(404);
 });
 
-it.each([false, true])(
+it.for([false, true])(
   'rechecks cutover on an in-flight settings write after Host loss (frozen=%s)',
   async (frozen, t) => {
     const f = await fixture(t);
