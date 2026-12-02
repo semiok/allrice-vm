@@ -132,6 +132,24 @@ export async function captureNewSessionGuide(
   browserVersion: string,
   variant: 'single' | 'double' | 'guide' | 'apps' | 'team',
 ) {
+  const guide = blankSessionGuide(page);
+  const detail = variant !== 'single' && variant !== 'double';
+  if (detail) {
+    const detailPage = variant === 'team' ? 'apps' : variant;
+    await guide.locator(`[data-guide-detail="${detailPage}"]`).waitFor();
+    expect(await guide.locator('img').count()).toBe(0);
+    expect(
+      await guide
+        .locator('svg[data-guide-illustration]')
+        .evaluateAll((nodes) =>
+          nodes.map((node) => node.getAttribute('data-guide-illustration')),
+        ),
+    ).toEqual(
+      variant === 'guide'
+        ? ['files', 'materials', 'experience', 'skills', 'schedules']
+        : [variant === 'apps' ? 'brand' : 'team'],
+    );
+  }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
   if (!enabled && !parent) return;
@@ -147,14 +165,8 @@ export async function captureNewSessionGuide(
       ? ('reduce' as const)
       : ('no-preference' as const),
   }));
-  const guide = blankSessionGuide(page);
-  const detail = variant !== 'single' && variant !== 'double';
   try {
-    if (detail) {
-      const detailPage = variant === 'team' ? 'apps' : variant;
-      await guide.locator(`[data-guide-detail="${detailPage}"]`).waitFor();
-      expect(await guide.locator('img').count()).toBe(0);
-    } else
+    if (!detail)
       await guide
         .getByText(
           variant === 'single'
@@ -217,22 +229,38 @@ export async function captureNewSessionGuide(
         });
       }
     }
-    const card = detail
-      ? guide
-          .getByRole('button')
-          .filter({ has: page.locator('[data-guide-illustration]') })
-          .first()
-      : guide.locator('[data-guide-page="guide"]');
-    const parts = card.locator(
-      detail ? '[data-guide-illustration]' : 'svg[viewBox] g',
-    );
     await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const drawings = guide
+      .getByRole('button')
+      .filter({ has: page.locator('[data-guide-illustration]') });
+    if (detail) {
+      for (const drawing of await drawings.all()) {
+        await page.mouse.move(0, 0);
+        const moving = drawing.locator('[data-guide-part]');
+        const transforms = () =>
+          moving.evaluateAll((nodes) =>
+            nodes.map((node) => getComputedStyle(node).transform),
+          );
+        const resting = await transforms();
+        expect(resting.length).toBeGreaterThan(1);
+        await drawing.hover();
+        await expect.poll(transforms).not.toEqual(resting);
+      }
+    }
+    const card = detail
+      ? drawings.first()
+      : guide.locator('[data-guide-page="guide"]');
+    const parts = card.locator(detail ? '[data-guide-part]' : 'svg[viewBox] g');
     await card.hover();
     expect(
-      await parts.evaluateAll((groups) =>
-        groups.some(
-          (group) => getComputedStyle(group).transitionDuration === '0.8s',
-        ),
+      await parts.evaluateAll(
+        (groups, duration) =>
+          groups.some((group) =>
+            getComputedStyle(group)
+              .transitionDuration.split(', ')
+              .includes(duration),
+          ),
+        detail ? '0.62s' : '0.8s',
       ),
     ).toBe(true);
     await page.emulateMedia({ reducedMotion: 'reduce' });

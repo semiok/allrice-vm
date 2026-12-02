@@ -1,12 +1,7 @@
 import {
   Button,
-  IconArchiveOutlineRegular,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
-  IconClockOutlineRegular,
-  IconFolderOpenOutlineRegular,
-  IconSettingsOutlineRegular,
-  IconSparkleRegular,
   Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
@@ -30,6 +25,7 @@ import {
   GuideArt,
   IndustryArt,
 } from './employee-new-session-guide-art';
+import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
 import {
   canShowNewSessionGuide,
   newSessionGuidePages,
@@ -69,7 +65,6 @@ const guide = [
     id: 'files',
     title: '交付资料',
     action: '打开交付成果',
-    Icon: IconArchiveOutlineRegular,
     description: '查看员工交付的文件和你上传、收藏的资料。',
     example: '请把这次的讨论整理成一份交付文档，列出结论、待办和负责人。',
   },
@@ -77,7 +72,6 @@ const guide = [
     id: 'materials',
     title: '企业资料',
     action: '打开企业资料',
-    Icon: IconFolderOpenOutlineRegular,
     description: '找到公司、部门或个人资料，引用到当前对话。',
     example: '请根据我引用的企业资料整理要点，并标明每条信息来自哪里。',
   },
@@ -85,7 +79,6 @@ const guide = [
     id: 'experience',
     title: '记忆',
     action: '打开记忆',
-    Icon: IconSparkleRegular,
     description: '查看员工在工作中积累的知识和偏好。',
     example: '请先看看已有记忆里关于周报格式的偏好，再列出这次周报的提纲。',
   },
@@ -93,7 +86,6 @@ const guide = [
     id: 'skills',
     title: '职业能力',
     action: '打开职业技能',
-    Icon: IconSettingsOutlineRegular,
     description: '浏览员工可用的职业技能和应用插件。',
     example: '请看看有哪些职业技能适合完成这项工作，并说明准备怎样使用。',
   },
@@ -101,7 +93,6 @@ const guide = [
     id: 'schedules',
     title: '定时任务',
     action: '打开自动化任务',
-    Icon: IconClockOutlineRegular,
     description: '在自动化任务里查看、调整和管理定时工作。',
     example: '请每个工作日早上九点提醒我检查当天的日程。',
   },
@@ -132,18 +123,6 @@ const teamExample: Example = {
   example:
     '请让团队分工整理我提供的资料，一位梳理证据，一位核对关键结论，最后汇总分歧。',
 };
-
-function GuidePreview({ Icon }: { Icon: GuideItem['Icon'] }) {
-  return (
-    <span className={css.preview} aria-hidden="true">
-      <span className={css.previewSheet}>
-        <span className={css.icon} data-guide-illustration="">
-          <Icon size={26} />
-        </span>
-      </span>
-    </span>
-  );
-}
 
 export function bindEmployeeNewSessionGuide(
   ctx: Context,
@@ -495,7 +474,7 @@ function NewSessionGuide({
           )}
           {shownPage === 'guide' && (
             <div className={css.list}>
-              {guide.map(({ id, title, description, example, Icon }) => (
+              {guide.map(({ id, title, description, example }) => (
                 <Button
                   key={id}
                   className={css.row}
@@ -504,7 +483,7 @@ function NewSessionGuide({
                     showExample({ kind: id, title, description, example })
                   }
                 >
-                  <GuidePreview Icon={Icon} />
+                  <NewSessionGuideDetailArt kind={id} />
                   <span className={css.rowCopy}>
                     <span className={css.rowTitle}>
                       <strong>{title}</strong>
@@ -526,17 +505,15 @@ function NewSessionGuide({
                       key: 'brand',
                       available: brandMedia,
                       example: brandExample,
-                      Icon: IconSparkleRegular,
                     },
                     {
                       key: 'team',
                       available: teamTasks,
                       example: teamExample,
-                      Icon: IconSettingsOutlineRegular,
                     },
                   ] as const
                 ).map(
-                  ({ key, available, example, Icon }) =>
+                  ({ key, available, example }) =>
                     available && (
                       <Button
                         key={key}
@@ -545,7 +522,7 @@ function NewSessionGuide({
                         variant="outline"
                         onClick={() => showExample(example)}
                       >
-                        <GuidePreview Icon={Icon} />
+                        <NewSessionGuideDetailArt kind={key} />
                         <span className={css.rowCopy}>
                           <span className={css.rowTitle}>
                             <strong>{example.title}</strong>
