@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { requestTeamTaskPlugin } from './employee-team-task-plugin-http';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
+import styles from './employee-team-task-plugin.module.css';
 
 type Dialog = 'details' | TeamTaskPluginChange['operation'];
 
@@ -170,6 +171,8 @@ export function EmployeeTeamTaskPlugin({
           open
           closeLabel="关闭"
           title={title}
+          className={dialog === 'details' ? styles.modal : undefined}
+          contentClassName={styles.content}
           onClose={() => {
             if (!saving) setDialog(undefined);
           }}
@@ -235,7 +238,7 @@ export function EmployeeTeamTaskPlugin({
               <p>
                 为员工启用后，在该员工的会话输入框点亮「团队任务」，再发出任务。协作过程可以在顶部的「智能体团队」里查看。
               </p>
-              <dl>
+              <dl className={styles.features}>
                 <dt>任务看板</dt>
                 <dd>查看哪些任务待领取、正在进行或已完成。</dd>
                 <dt>参与成员</dt>

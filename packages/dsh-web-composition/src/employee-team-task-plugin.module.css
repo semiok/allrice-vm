@@ -1,0 +1,28 @@
+.modal[role='dialog'] {
+  inline-size: min(560px, 100%);
+}
+
+.content {
+  font: var(--ar-font-body);
+  overflow-wrap: anywhere;
+}
+
+.content > p {
+  margin-block: 0 var(--ar-space-3);
+}
+
+.features {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--ar-space-2) var(--ar-space-4);
+  margin: 0;
+}
+
+.features dt {
+  font-weight: 600;
+}
+
+.features dd {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
