@@ -107,7 +107,10 @@ export function EmployeeTeamTaskPlugin({
       (next) => {
         if (!active.aborted) {
           observe(next);
-          setError((previous) => (previous === loadError ? '' : previous));
+          setError((previous) => {
+            // r1-exempt(display): clear this component's own load error after a successful GET
+            return previous === loadError ? '' : previous;
+          });
         }
       },
       () => {
