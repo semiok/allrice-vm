@@ -3335,6 +3335,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
           await expectRenamedAccountSession(page, renamedTitle);
+          // The first employee proved uninstall. Prepare a fresh grant for
+          // the second employee before checking the reconnected header slot.
+          expect(await antToggle.count()).toBe(0);
+          await openTeamCatalog();
+          await teamCard
+            .getByRole('button', { name: '打开', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('switch', { name: '数据分析', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('button', { name: '安装并启用', exact: true })
+            .click();
+          await teamDialog
+            .getByRole('button', { name: '打开', exact: true })
+            .click();
           await antToggle.click();
           await nativeTeam.waitFor();
           expect(await cornerTeam.count()).toBe(0);
