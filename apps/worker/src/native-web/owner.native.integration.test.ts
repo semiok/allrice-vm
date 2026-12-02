@@ -570,7 +570,7 @@ it.skipIf(!cli)(
                 recipient: body.recipient,
                 nativeAttemptId: attempt!.id,
                 cursor: attempt!.cursor,
-                turn: attempt!.turn,
+                turn: occurrence!.turn,
                 occurrence: occurrence!,
               };
               await expect(
@@ -779,7 +779,7 @@ it.skipIf(!cli)(
         },
         signal,
       );
-      receipts.push(uploaded.receiptId);
+      receipts.push(uploaded.value.receiptId);
     }
     selected.refs = catalog.skills.find(
       ({ name }) => name === 'business-reconciliation',

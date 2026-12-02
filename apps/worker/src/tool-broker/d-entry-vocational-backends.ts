@@ -367,19 +367,25 @@ export async function prepareDEntryVocationalBackend(
         return vocationalOperationStatus(result.operationId, result.status);
       const { finalUrl, title, text, actions, capturedAt } = result.result;
       const excerpt = text.slice(0, 12_000);
-      return {
+      const receipt = {
         operationId: result.operationId,
         status: 'succeeded',
         capturedAt,
         artifacts,
-        contentTruncated: excerpt.length !== text.length,
-        content: managedBrowserUntrustedContent({
-          url: finalUrl,
-          title,
-          text: excerpt,
-          actions,
-        }),
       };
+      const content = managedBrowserUntrustedContent({
+        url: finalUrl,
+        title,
+        text: excerpt,
+        actions,
+      });
+      return Buffer.byteLength(JSON.stringify(content)) <= 100_000
+        ? {
+            ...receipt,
+            content,
+            contentTruncated: excerpt.length !== text.length,
+          }
+        : { ...receipt, contentTruncated: true };
     };
   }
   if (claim.tool === 'browser.workspace') {

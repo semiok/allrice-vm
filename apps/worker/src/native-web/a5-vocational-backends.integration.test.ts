@@ -35,6 +35,7 @@ import {
   manageOfficialVocationalSkill,
   markStorageReady,
   publishDEntryReconciliationExport,
+  publishDEntryVocationalInputs,
   projectServicePreviewTarget,
   readActiveOfficialSkills,
   recordDEntryBusinessRunOrigin,
@@ -265,6 +266,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
     ['reconciliation', 'completed'],
+    ['reconciliation', 'native_upload'],
     ['reconciliation', 'render_failed'],
     ['project', 'completed'],
     ['project', 'preview'],
@@ -328,16 +330,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     type: 'text',
                     text: [
                       '请在已授权的云端沙箱执行。',
-                      ...reconciliationInputs.map(
-                        ({ path, objectId, checksum }) =>
-                          encodeEmployeeFileMention({
-                            threadId: f.a.threadId,
-                            label: path,
-                            pin: { kind: 'deliverable', objectId, checksum },
-                          }),
+                      ...(outcome !== 'native_upload'
+                        ? reconciliationInputs
+                        : []
+                      ).map(({ path, objectId, checksum }) =>
+                        encodeEmployeeFileMention({
+                          threadId: f.a.threadId,
+                          label: path,
+                          pin: { kind: 'deliverable', objectId, checksum },
+                        }),
                       ),
                     ].join('\n'),
                   },
+                  ...(outcome === 'native_upload'
+                    ? reconciliationInputs.map(() => ({
+                        type: 'file',
+                        receiptId: randomUUID(),
+                      }))
+                    : []),
                 ],
               },
             },
@@ -478,6 +488,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             checksum,
             objectId,
           } of reconciliationInputs) {
+            if (outcome === 'native_upload') {
+              inputs.push({
+                path,
+                checksum,
+                objectId: cloudStableId(
+                  JSON.stringify([
+                    'dsh-native-vocational-attachment-v1',
+                    runId,
+                    queued.id,
+                    accepted.messageId,
+                    checksum,
+                  ]),
+                ),
+              });
+              continue;
+            }
             const pending = await createStorageMetadata(f.context, {
               id: objectId,
               workspaceId,
@@ -523,11 +549,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               }),
             ),
           ).rejects.toThrow('cloud_input_not_authorized');
-          await expect(
-            db.begin((tx) =>
-              readDEntryRunInputFile(tx, runId, sourceScope, inputs[0]!),
-            ),
-          ).resolves.toMatchObject({ id: inputs[0]!.objectId });
+          if (outcome !== 'native_upload')
+            await expect(
+              db.begin((tx) =>
+                readDEntryRunInputFile(tx, runId, sourceScope, inputs[0]!),
+              ),
+            ).resolves.toMatchObject({ id: inputs[0]!.objectId });
           reconciliationArgs = {
             frozenScript: {
               skill: 'business-reconciliation',
@@ -824,6 +851,46 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }),
           ).rejects.toThrow();
           return;
+        }
+        if (outcome === 'native_upload') {
+          const exact = {
+            session: f.a,
+            taskId: queued.id,
+            taskClaimId: reserved.claimId,
+            runId,
+            messageId: accepted.messageId,
+            requestId,
+            signal,
+            files: reconciliationInputs.map(({ path, checksum, bytes }) => ({
+              name: path,
+              checksum,
+              data: bytes.toString('base64'),
+            })),
+          };
+          const publish = (intent: typeof exact) =>
+            publishDEntryVocationalInputs(
+              intent,
+              storage,
+              (tx, active, work) =>
+                withDEntryBusinessAuthority(
+                  { address: f.a, host: f.initial, source },
+                  active,
+                  () => work(),
+                  (use) => use(tx),
+                ),
+              db,
+            );
+          await expect(
+            publish({ ...exact, messageId: randomUUID() }),
+          ).rejects.toThrow('d_entry_vocational_input_unavailable');
+          const locators = await publish(exact);
+          expect(locators).toEqual(
+            reconciliationArgs!.inputs.map(({ path, ...pin }) => ({
+              name: path,
+              ...pin,
+            })),
+          );
+          expect(await publish(exact)).toEqual(locators);
         }
         const {
           executionId: eventId,
