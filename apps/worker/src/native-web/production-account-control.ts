@@ -1,7 +1,4 @@
-import {
-  readTeamTaskPluginGrant,
-  withTeamTaskSessionMutation,
-} from '@allrice/database/team-task-plugin';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import {
   createHash,
   createHmac,
@@ -15,6 +12,7 @@ import {
   resolveAccountModelRoute,
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import {
   BrandMediaToolReadSchema,
   DEntryEmployeeSessionBindingSchema,
@@ -22,7 +20,7 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
   type DEntryGoalMutation,
-  accountAntCollabStateSchema,
+  type accountAntCollabStateSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   vocationalManagedTools,
@@ -2658,55 +2656,16 @@ export function createProductionStageAAccountControl(input: {
           state: z.infer<typeof accountAntCollabStateSchema> | undefined,
           signal: AbortSignal,
         ) {
-          await assertCurrent(context, signal);
-          const verify = () =>
-            withAccountSessionAuthority(
-              entry,
-              context,
-              rootSessionId,
-              signal,
-              async ({ origin }, tx) => {
-                if (origin.session.parentNativeSessionId !== null)
-                  throw denied();
-                await assertDEntryA2WriteOpen(tx, origin.session);
-                const grant = await readTeamTaskPluginGrant(
-                  tx,
-                  origin.session,
-                  true,
-                );
-                if (!grant) throw denied();
-                return grant;
-              },
-            );
-          const epoch = await verify();
-          if (state && state.grantEpoch !== epoch) throw denied();
-          const invoke = () =>
-            call(
-              entry,
-              state ? 'set-ant-collab' : 'read-ant-collab',
-              {
-                id: rootSessionId,
-                grantEpoch: epoch,
-                ...(state && {
-                  state: { enabled: state.enabled, revision: state.revision },
-                }),
-              },
-              signal,
-              owner,
-            );
-          const reply = state
-            ? await withTeamTaskSessionMutation(
-                entry.host,
-                rootSessionId,
-                signal,
-                invoke,
-              )
-            : await invoke();
-          if ((await verify()) !== epoch) throw denied();
-          await assertCurrent(context, signal);
-          return accountAntCollabStateSchema.parse({
-            ...(reply as object),
-            grantEpoch: epoch,
+          return runAccountTeamTaskControl({
+            host: entry.host,
+            store: input.store,
+            context,
+            rootSessionId,
+            state,
+            signal,
+            assertCurrent: () => assertCurrent(context, signal),
+            invoke: (command, args) =>
+              call(entry, command, args, signal, owner),
           });
         },
         async listWorkspaceDirectory(

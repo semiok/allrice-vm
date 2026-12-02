@@ -149,6 +149,16 @@ export async function serveAccountBrandMedia(
   return true;
 }
 
+type CaptureAccountBrandMedia = (
+  state:
+    | 'empty'
+    | 'installed'
+    | 'workspace'
+    | 'vocational'
+    | 'brand-topic'
+    | 'brand-topic-details',
+) => Promise<void>;
+
 export async function exerciseAccountBrandMedia({
   page,
   editor,
@@ -162,10 +172,8 @@ export async function exerciseAccountBrandMedia({
   editor: Locator;
   instanceId: string;
   title: string;
-  capture: (
-    state: 'empty' | 'installed' | 'workspace' | 'vocational',
-  ) => Promise<void>;
-  openFromCatalog: (capture: () => Promise<void>) => Promise<void>;
+  capture: CaptureAccountBrandMedia;
+  openFromCatalog: (capture: CaptureAccountBrandMedia) => Promise<void>;
   revoke: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
@@ -203,7 +211,7 @@ export async function exerciseAccountBrandMedia({
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
   await capture('installed');
-  await openFromCatalog(() => capture('vocational'));
+  await openFromCatalog(capture);
   await workspace.getByRole('tab', { name: '选题库' }).click();
   const topic = workspace.getByRole('button', {
     name: '创建稿件',

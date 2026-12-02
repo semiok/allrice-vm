@@ -613,13 +613,13 @@ suite('browser Skill source preview and confirmation', () => {
       const items = (await response.json()).official.map((o: unknown) =>
         OfficialSkillViewSchema.parse(o),
       ) as ReturnType<typeof OfficialSkillViewSchema.parse>[];
-      expect(items).toHaveLength(31);
+      expect(items).toHaveLength(32);
       expect(items.filter(({ state }) => state === 'builtin')).toHaveLength(3);
       expect(items.filter(({ state }) => state === 'installed')).toHaveLength(
         6,
       );
       expect(items.filter(({ state }) => state === 'uninstalled')).toHaveLength(
-        22,
+        23,
       );
       const find = (name: string) =>
         items.find((skill) => skill.name === name)!;
@@ -673,6 +673,38 @@ suite('browser Skill source preview and confirmation', () => {
         expect(changed.status).toBe(200);
         return OfficialSkillViewSchema.parse((await changed.json()).official);
       };
+      const brand = find('brand-topic');
+      expect(brand).toMatchObject({
+        title: '品牌选题',
+        category: '工作流程',
+        tier: 'market',
+        state: 'uninstalled',
+        enabledEmployeeIds: [],
+      });
+      const activeBrand = async (employeeId: string) => {
+        const { skills, read } = await active(employeeId);
+        const pack = skills.find(({ source }) => source.id === brand.id);
+        return pack && readOfficialSkillBody(pack.source, read);
+      };
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+      const brandInstalled = await perform(input(brand, 'install'));
+      expect(brandInstalled).toMatchObject({
+        state: 'installed',
+        enabledEmployeeIds: [],
+      });
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+      const brandEnabled = await perform(
+        input(brandInstalled, 'enable', s.assigned.id),
+      );
+      expect(brandEnabled.enabledEmployeeIds).toEqual([s.assigned.id]);
+      const brandBody = await activeBrand(s.assigned.id);
+      expect(brandBody).toContain('默认给三个彼此不同的方向');
+      expect(brandBody).toContain('发布由用户执行');
+      expect(brandBody).toContain('# 发布前检查与交接');
+      expect(await activeBrand(sibling.id)).toBeUndefined();
+      await perform(input(brandEnabled, 'disable', s.assigned.id));
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+
       expect(
         (
           await POST(

@@ -943,6 +943,72 @@
         }
       ],
       "directory": "skills/vocational/alphaear-stock"
+    },
+    {
+      "id": "33180eaf-3bdc-5806-ace9-89adc5d6ffd9",
+      "name": "brand-topic",
+      "title": "品牌选题",
+      "shortDescription": "从品牌资料出发做选题、写稿、改稿、准备发布交接，并用实际数据复盘。",
+      "details": {
+        "whatItDoes": "把品牌事实和受众需求整理成可选方向，按你确认的方向写稿，接着处理修改、发布交接和复盘。",
+        "howToUse": [
+          "提供已有品牌资料、受众与目标，说明这次做到哪一步。",
+          "从三个候选选题里选一个，或给出已有方向，再一起写稿和修改。",
+          "确认文案与素材后拿到发布交接清单，有实际数据时再复盘。"
+        ],
+        "exampleTasks": [
+          "根据这份产品资料，为公众号给我三个选题，分别说明适合的读者。",
+          "把我选中的第二个方向写成小红书草稿，再按这三条反馈修改。",
+          "整理这份定稿的发布交接清单，用我提供的上周数据给出下轮建议。"
+        ],
+        "workflowSteps": [
+          {
+            "text": "理清品牌事实、受众、目标和表达边界。",
+            "confirmation": "if-unclear"
+          },
+          {
+            "text": "默认给出三个选题方向，等你选定一个。",
+            "confirmation": "required"
+          },
+          { "text": "按选定方向写标题和完整草稿，附事实出处。" },
+          { "text": "按你的反馈修改，交付新版全文和改动说明。" },
+          {
+            "text": "确认文案和素材后，整理发布交接清单。",
+            "confirmation": "required"
+          },
+          { "text": "有真实数据再复盘，给出下一轮调整建议。" }
+        ]
+      },
+      "category": "工作流程",
+      "tags": ["品牌内容", "选题", "自媒体", "复盘"],
+      "tier": "market",
+      "version": "1.1.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:c82419b655f424e4e3861c279b823d336a6be310104e5bc7eedab95c7a27e462",
+      "contentChecksum": "sha256:179f7a40a525f48c9555022c04af675d17742afc5810c945b6f68d6e3b3dbe80",
+      "resources": [
+        {
+          "path": "references/brand-brief.md",
+          "bytes": 1560,
+          "checksum": "sha256:0acfd9c5dc7b0448ba5c9436f58ba71286481729a98314836294b2a74d91cb7c"
+        },
+        {
+          "path": "references/output-contract.md",
+          "bytes": 1557,
+          "checksum": "sha256:e7a1fa5f5c10d2b1a27300ea02e0b38257e5083229ea0e9c9ff6443f9abc739a"
+        },
+        {
+          "path": "references/publish-checklist.md",
+          "bytes": 1560,
+          "checksum": "sha256:6b4a2ad75c63cf4ede4c95dd9b51a9563a9ce2edc9f62ee96fe6e8fc586c85dd"
+        },
+        {
+          "path": "references/retrospective.md",
+          "bytes": 1235,
+          "checksum": "sha256:3407bc39b3502141d4d5ba00c8262cb27de7c3031ca565bb80a44c96a3893cd3"
+        }
+      ],
+      "directory": "skills/vocational/brand-topic"
     }
   ]
 }
