@@ -74,6 +74,7 @@ async function scenario({
   settle = true,
   cancel = false,
   contentCallsAllowed,
+  checkPhysicalRequests = false,
   compact = false,
   progressPause = false,
   accounting = false,
@@ -90,7 +91,8 @@ async function scenario({
   let serverError, compactionError, accountingCloseError;
   let adoptionAttempts = 0,
     personalDirectoryReads = 0;
-  let contentCalls = 0,
+  let checksAtFirstPost,
+    contentCalls = 0,
     compactionRejected = false,
     progressChecks = 0,
     progressContinued = false;
@@ -103,6 +105,7 @@ async function scenario({
         req.headers['content-encoding'] === 'zstd'
           ? zstdDecompressSync(raw)
           : raw;
+      checksAtFirstPost ??= contentCalls;
       requests.push(JSON.parse(decoded.toString()));
       expect(req.headers.authorization).toBe(`Bearer ${syntheticToken}`);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -218,12 +221,15 @@ async function scenario({
       resolve(import.meta.dirname, 'allrice-restricted.cordis.yml'),
       'utf8',
     );
+    const profile = source.replace(
+      '      openai-codex:\n',
+      `      openai-codex:\n        baseURL: ${baseURL}\n`,
+    );
     await writeFile(
       join(root, 'profile.yml'),
-      source.replace(
-        '      openai-codex:\n',
-        `      openai-codex:\n        baseURL: ${baseURL}\n        transport: sse\n`,
-      ),
+      checkPhysicalRequests
+        ? profile
+        : profile.replace(/^        transport: .*$/m, '        transport: sse'),
     );
     await writeFile(
       join(root, 'credentials.yaml'),
@@ -252,6 +258,9 @@ async function scenario({
         environment: {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
           ALLRICE_PROGRESS_GUARD_ENABLED: '1',
+          ...(checkPhysicalRequests
+            ? { ALLRICE_BRAND_MEDIA_AUTHORITY: '1' }
+            : {}),
           DSH_CORDIS_CONFIG: join(root, 'profile.yml'),
           DSH_DISTRIBUTION_VERSION: DSH_DISTRIBUTION_CURRENT_VERSION,
           DSH_SESSION_ROOT: join(root, 'sessions'),
@@ -535,6 +544,7 @@ async function scenario({
       bridgeCalls,
       toolCalls,
       contentCalls,
+      checksAtFirstPost,
       compactionRejected,
       compactionError,
       connections,
@@ -548,6 +558,17 @@ async function scenario({
     await rm(root, { recursive: true, force: true });
   }
 }
+
+it('guards the actual pinned Codex POST after public DSH stream admission', async () => {
+  const ordinary = await scenario({ contentCallsAllowed: 50 });
+  expect(ordinary.requests).toHaveLength(1);
+  const guarded = await scenario({
+    contentCallsAllowed: ordinary.checksAtFirstPost,
+    checkPhysicalRequests: true,
+  });
+  expect(guarded.requests).toHaveLength(0);
+  expect(guarded.contentCalls).toBeGreaterThan(ordinary.checksAtFirstPost);
+}, 45_000);
 
 describe('content authorization uses actual DSH dispatch and compaction', () => {
   it(`rechecks content after a native progress pause before the provider request`, async () => {

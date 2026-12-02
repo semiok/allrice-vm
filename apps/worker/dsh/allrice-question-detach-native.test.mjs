@@ -181,10 +181,12 @@ async function fixture({
   expect(source).toContain(askLine);
   await writeFile(
     join(root, 'profile.yml'),
-    source.replace(
-      '      openai-codex:\n',
-      `      openai-codex:\n        baseURL: ${baseURL}\n        transport: sse\n`,
-    ) +
+    source
+      .replace(
+        '      openai-codex:\n',
+        `      openai-codex:\n        baseURL: ${baseURL}\n`,
+      )
+      .replace(/^        transport: .*$/m, '        transport: sse') +
       (child
         ? `
 - name: '@deepseek-ai/dsh-user-approval'

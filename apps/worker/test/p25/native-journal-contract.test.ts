@@ -121,6 +121,7 @@ const pins: [file: string, ...prefixes: string[]][] = [
   ],
   [
     'apps/worker/src/harness/dsh-adapter.ts',
+    'const historyScope =',
     'const expectedThreadId =',
     'const scope =',
   ],
