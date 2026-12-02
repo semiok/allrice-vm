@@ -3577,6 +3577,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await selectDraftRange(draft, 0, 1);
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              const guideText = [
+                brandGuide.getByText('当前协作员工', { exact: true }),
+                brandGuide.getByText('试试这样说', { exact: true }),
+                brandGuide.getByRole('button', { name: '填示例到对话' }),
+                brandGuide.getByRole('button', { name: '打开品牌自媒体' }),
+              ];
+              expect(
+                await Promise.all(
+                  guideText.map((item) =>
+                    item.evaluate(
+                      (element) => getComputedStyle(element).fontSize,
+                    ),
+                  ),
+                ),
+              ).toEqual(['14px', '14px', '14px', '14px']);
               const refreshedGrant = page.waitForResponse(
                 (reply) =>
                   heldDirectory.test(reply.url()) &&

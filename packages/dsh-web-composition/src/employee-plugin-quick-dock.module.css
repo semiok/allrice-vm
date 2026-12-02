@@ -20,8 +20,7 @@
   margin-block-end: var(--ar-space-1);
 }
 
-.sectionHeader h2,
-.caption {
+.sectionHeader h2 {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
   font-size: var(--dsw-font-xxs-12-font-size);
@@ -213,6 +212,13 @@
   padding: var(--ar-space-4);
 }
 
+.caption {
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--dsw-font-s-14-font-size);
+  line-height: var(--dsw-font-s-14-line-height);
+  font-weight: 600;
+}
+
 .employee {
   --ar-collaborator-tone: var(--dsw-alias-brand-primary);
   --ar-collaborator-on-tone: var(--dsw-alias-label-primary-foreground);
@@ -289,10 +295,6 @@
   border-block-start: 1px solid var(--dsw-alias-border-l3);
   padding: var(--ar-space-3) var(--ar-space-4);
   background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.footer > button {
-  min-block-size: 32px;
 }
 
 .primary {

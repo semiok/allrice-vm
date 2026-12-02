@@ -524,7 +524,7 @@ export function bindEmployeePluginQuickDock(
                 {shown.plugin.kind === 'workspace' ? (
                   <>
                     <Button
-                      size="sm"
+                      size="md"
                       variant="outline"
                       disabled={working}
                       onClick={() => void useShortcut(false)}
@@ -532,7 +532,7 @@ export function bindEmployeePluginQuickDock(
                       填示例到对话
                     </Button>
                     <Button
-                      size="sm"
+                      size="md"
                       variant="primary"
                       className={css.primary}
                       disabled={working}
@@ -543,7 +543,7 @@ export function bindEmployeePluginQuickDock(
                   </>
                 ) : teamState?.enabled === undefined && !teamState?.busy ? (
                   <Button
-                    size="sm"
+                    size="md"
                     variant="outline"
                     onClick={() => teamDock?.retry(shown.root)}
                   >
@@ -551,7 +551,7 @@ export function bindEmployeePluginQuickDock(
                   </Button>
                 ) : (
                   <Button
-                    size="sm"
+                    size="md"
                     variant="primary"
                     className={css.primary}
                     disabled={teamState?.busy || working}
