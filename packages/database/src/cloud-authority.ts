@@ -584,7 +584,7 @@ async function readCloudBindingGrant(
   return profile;
 }
 
-const frozenScriptRequest = z
+export const dEntryFrozenCloudCommandArguments = z
   .object({
     frozenScript: z.strictObject({
       skill: z.literal('business-reconciliation'),
@@ -607,15 +607,14 @@ export async function resolveDEntryCloudCommandArguments(input: {
 }) {
   if (input.tool === 'python.execute') {
     const args = PythonExecuteArgsSchema.parse(input.arguments);
-    if (args.location === 'local')
+    if (args.location === 'local' || args.network || args.execution)
       throw new RuntimePolicyError('cloud_input_not_authorized');
     return normalizeCloudPythonArguments(input.arguments, input.defaults);
   }
   if (input.tool !== 'cloud.process.execute')
     throw new RuntimePolicyError('cloud_frozen_tool_not_allowed');
-  const { frozenScript, inputs, outputs } = frozenScriptRequest.parse(
-    input.arguments,
-  );
+  const { frozenScript, inputs, outputs } =
+    dEntryFrozenCloudCommandArguments.parse(input.arguments);
   const source = input.sources.find(({ name }) => name === frozenScript.skill);
   const resource = source?.resources.find(
     ({ path }) => path === frozenScript.path,

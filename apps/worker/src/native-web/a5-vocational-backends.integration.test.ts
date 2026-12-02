@@ -40,6 +40,7 @@ import {
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
   reserveDEntryBrowserRun,
+  readDEntryRunInputFile,
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
@@ -264,6 +265,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
     ['reconciliation', 'completed'],
+    ['reconciliation', 'render_failed'],
     ['project', 'completed'],
     ['project', 'preview'],
     ['export', 'completed'],
@@ -492,6 +494,39 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               values(${organizationId},${workspaceId},${threadId},${personId},${pending.object.id},${path})`;
             inputs.push({ path, objectId: pending.object.id, checksum });
           }
+          const historical = await createStorageMetadata(f.context, {
+            id: randomUUID(),
+            workspaceId,
+            category: 'uploads',
+            mediaType: 'text/csv',
+            sizeBytes: 4,
+            checksum:
+              'sha256:' + createHash('sha256').update('old\n').digest('hex'),
+            visibility: 'private',
+            immutable: true,
+            retentionUntil: null,
+          });
+          await storage.put(historical.object, new Blob(['old\n']).stream());
+          await markStorageReady(f.context, historical.object.id);
+          await db`insert into allrice_file_references(organization_id,workspace_id,session_id,owner_id,object_id,file_name)
+            values(${organizationId},${workspaceId},${threadId},${personId},${historical.object.id},'historical.csv')`;
+          const sourceScope = {
+            session: f.a,
+            taskId: queued.id,
+            taskClaimId: reserved.claimId,
+          };
+          await expect(
+            db.begin((tx) =>
+              readDEntryRunInputFile(tx, runId, sourceScope, {
+                objectId: historical.object.id,
+              }),
+            ),
+          ).rejects.toThrow('cloud_input_not_authorized');
+          await expect(
+            db.begin((tx) =>
+              readDEntryRunInputFile(tx, runId, sourceScope, inputs[0]!),
+            ),
+          ).resolves.toMatchObject({ id: inputs[0]!.objectId });
           reconciliationArgs = {
             frozenScript: {
               skill: 'business-reconciliation',
@@ -1651,13 +1686,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             release.resolve();
             await dispatched;
           }
+          const status =
+            outcome === 'revoked'
+              ? 'canceled'
+              : outcome === 'prelaunch_failure'
+                ? 'failed'
+                : 'succeeded';
           expect(await dispatched).toMatchObject({
-            status:
-              outcome === 'revoked'
-                ? 'canceled'
-                : outcome === 'prelaunch_failure'
-                  ? 'failed'
-                  : 'succeeded',
+            status,
             physicallyStopped: true,
             ...(outcome === 'completed' && {
               result: { text: 'Isolated evidence' },
@@ -1665,9 +1701,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           });
           expect(
             await db`select status from allrice_managed_browser_tasks where id=${created.taskId}`,
-          ).toEqual([
-            { status: outcome === 'revoked' ? 'canceled' : 'succeeded' },
-          ]);
+          ).toEqual([{ status }]);
           expect(capture).toHaveBeenCalledOnce();
           await expectMeter(1);
           return;
@@ -1994,6 +2028,33 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             plan({ ...exportArguments, artifactId: randomUUID() }),
           ).rejects.toThrow('reconciliation_source_unavailable');
           const planned = await plan(exportArguments);
+          if (outcome === 'render_failed') {
+            await expect(
+              publishDEntryReconciliationExport(
+                planned,
+                storage,
+                async () => {
+                  throw Error('fixture renderer failed before write');
+                },
+                db,
+              ),
+            ).rejects.toThrow('fixture renderer failed before write');
+            const { attempt, task } = planned.snapshot.binding;
+            expect(
+              await planned.ledger.readOperation(
+                task.scope,
+                attempt.operationId,
+              ),
+            ).toMatchObject({
+              status: 'failed',
+              result: { effects: 'none' },
+            });
+            expect(
+              await db`select settled_amount::int from allrice_runtime_reservations
+              where operation_id=${attempt.operationId} and metric='tool_calls'`,
+            ).toEqual([{ settled_amount: 0 }]);
+            return;
+          }
           const workbook = await publishDEntryReconciliationExport(
             planned,
             storage,

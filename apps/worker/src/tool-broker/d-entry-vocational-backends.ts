@@ -14,7 +14,11 @@ import {
   withDEntryDataAction,
 } from '@allrice/database';
 import {
+  BrowserActionSchema,
+  CloudCommandInputSchema,
   ProjectWorkspaceCommandSchema,
+  ProjectExecuteInputSchema,
+  ProjectServiceStartInputSchema,
   ProjectServiceControlInputSchema,
   UuidSchema,
 } from '@allrice/contracts';
@@ -44,6 +48,49 @@ import { managedBrowserUntrustedContent } from './managed-browser-input.js';
 import { executeResearchTool } from './handlers/research.js';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
 import { z } from 'zod';
+
+export const dEntryPythonArguments = z.strictObject({
+  script: CloudCommandInputSchema.shape.script,
+  inputs: CloudCommandInputSchema.shape.inputs,
+  outputs: CloudCommandInputSchema.shape.outputs,
+  limits: CloudCommandInputSchema.shape.limits,
+  language: z.literal('python').optional(),
+  location: z.enum(['auto', 'cloud']).optional(),
+});
+const [
+  profilesWorkspace,
+  verifyWorkspace,
+  openWorkspace,
+  closeWorkspace,
+  actWorkspace,
+] = BrowserWorkspaceToolInputSchema.options;
+export const dEntryBrowserWorkspaceArguments = z.discriminatedUnion('command', [
+  profilesWorkspace,
+  verifyWorkspace.extend({ location: z.enum(['auto', 'cloud']).optional() }),
+  openWorkspace.extend({
+    location: z.enum(['auto', 'cloud']).optional(),
+    requireLocalInputs: z.literal(false).optional(),
+  }),
+  closeWorkspace,
+  actWorkspace.extend({
+    action: z.union([
+      BrowserActionSchema.options[0],
+      BrowserActionSchema.options[1],
+      BrowserActionSchema.options[2],
+    ]),
+  }),
+]);
+export const dEntryProjectArguments = z.union([
+  ProjectWorkspaceCommandSchema,
+  ProjectServiceControlInputSchema,
+  z
+    .strictObject(ProjectExecuteInputSchema.shape)
+    .omit({ network: true, execution: true })
+    .extend({ location: z.enum(['auto', 'cloud']).optional() }),
+  ProjectServiceStartInputSchema.safeExtend({
+    location: z.enum(['auto', 'cloud']).optional(),
+  }),
+]);
 
 export const dEntryDocumentReadArguments = z.strictObject({
   objectId: UuidSchema,
@@ -317,7 +364,7 @@ export async function prepareDEntryVocationalBackend(
     };
   }
   if (claim.tool === 'browser.workspace') {
-    const args = BrowserWorkspaceToolInputSchema.parse(input.arguments);
+    const args = dEntryBrowserWorkspaceArguments.parse(input.arguments);
     if (args.command === 'verify') {
       const created = await createDEntryBrowserRun(input, db);
       return () =>
