@@ -101,6 +101,7 @@ export async function readNativeProfileActivity(
   read: NativeActivityReads,
   signal: AbortSignal,
   root?: SessionId,
+  purpose?: 'task-settlement',
 ): Promise<NativeProfileActivity> {
   signal.throwIfAborted();
   const scoped = root
@@ -109,7 +110,10 @@ export async function readNativeProfileActivity(
   if (scoped === null) return { work: new Set(), complete: false };
   const terminalScope =
     scoped && new Set(scoped.map(({ sessionId }) => sessionId));
-  if (read.holdsTerminal?.(terminalScope)) {
+  // Page principals own interactive PTYs independently of native task Jobs.
+  // They are physical stop/recovery guards even after a model turn ends.
+  const checkPageTerminals = !root || purpose !== 'task-settlement';
+  if (checkPageTerminals && read.holdsTerminal?.(terminalScope)) {
     await read.reconcileTerminals?.(signal, terminalScope);
     if (read.holdsTerminal(terminalScope))
       return { work: new Set(['job']), complete: false };
@@ -200,6 +204,7 @@ export async function readNativeProfileActivity(
     }
     complete = complete && previous.size === 0 && work.size === 0;
   }
-  if (read.holdsTerminal?.(terminalScope)) work.add('job');
+  if (checkPageTerminals && read.holdsTerminal?.(terminalScope))
+    work.add('job');
   return { work, complete: complete && work.size === 0 };
 }

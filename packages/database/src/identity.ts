@@ -651,6 +651,7 @@ export async function revokeSession(token: string) {
 async function readCurrentWorkspaceWriters(
   context: RequestContext,
   workspaceIdInput: string,
+  sql: postgres.Sql | postgres.TransactionSql = getDatabase(),
 ) {
   const workspaceId = UuidSchema.parse(workspaceIdInput);
   if (
@@ -658,7 +659,7 @@ async function readCurrentWorkspaceWriters(
     (context.workspaceId !== null && context.workspaceId !== workspaceId)
   )
     throw new IdentityError('authorization_denied');
-  const memberships = await getDatabase()<
+  const memberships = await sql<
     (MembershipRow & { authenticated_at: Date })[]
   >`select m.id, m.user_id, m.organization_id, m.workspace_id, m.role, m.active,
       s.created_at as authenticated_at
@@ -690,9 +691,10 @@ export async function requireCurrentWorkspaceWriteAuthority(
 export async function readCurrentWorkspaceWriteContext(
   context: RequestContext,
   workspaceIdInput: string,
+  sql?: postgres.TransactionSql,
 ): Promise<RequestContext> {
   const { workspaceId, current, memberships } =
-    await readCurrentWorkspaceWriters(context, workspaceIdInput);
+    await readCurrentWorkspaceWriters(context, workspaceIdInput, sql);
   return {
     ...context,
     workspaceId,

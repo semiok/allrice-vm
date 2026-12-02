@@ -79,6 +79,7 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
     key: DEntryAccountHostKey;
     guest: AccountNativeModelGuest;
     sessions: DEntryEmployeeSessionNativePort;
+    openAiSolHigh?(): boolean;
     readAcceptedMessage(
       nativeSessionId: string,
       messageId: string,
@@ -140,8 +141,14 @@ export function createProductionAccountModel(
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
   ) {
-    const { key, guest, sessions, readAcceptedMessage, readGoalAttempt } =
-      await owner.currentModel(binding, caller);
+    const {
+      key,
+      guest,
+      sessions,
+      openAiSolHigh,
+      readAcceptedMessage,
+      readGoalAttempt,
+    } = await owner.currentModel(binding, caller);
     if (
       !sameDEntryAccountVm(key, binding) ||
       guest.modelAdapterId !== wanted.adapterId
@@ -630,6 +637,7 @@ export function createProductionAccountModel(
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
       guest,
+      openAiSolHigh,
       attempt,
       messages,
       scheduleTurn,

@@ -275,6 +275,8 @@ export type ModelAttemptReceipt = ModelAttemptStart &
     terminal: 'completed' | 'failed' | 'incomplete' | null;
     /** Explicit wire reason only. Older/unknown receipts omit this fact. */
     terminalReason?: 'max_output_tokens' | null;
+    /** Distinct completed search actions observed on this hosted OpenAI attempt. */
+    hostedWebSearchCallsObserved?: number;
     /** unknown closure does not erase independently observed wire facts. */
     outcome: 'closed' | 'failed' | 'canceled' | 'unknown';
     usage: ModelUsage;
