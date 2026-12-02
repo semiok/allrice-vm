@@ -1,7 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { on, once } from 'node:events';
-import { watch } from 'node:fs';
+import { once } from 'node:events';
 import {
   access,
   cp,
@@ -19,6 +18,7 @@ import { createServer } from 'node:net';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { expect, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
@@ -70,27 +70,21 @@ async function releaseNativeStartup(
   authPath: string,
   signal: AbortSignal,
 ) {
-  signal.throwIfAborted();
-  const file = watch(eventsPath);
-  const changes = on(file, 'change', { signal });
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const events = (await readFile(eventsPath, 'utf8')).split('\n');
-      if (events.includes('before-app-ready')) {
-        await expect(access(authPath)).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
-        if (events.includes('reader-enoent')) {
-          await writeFile(releasePath, '', { flag: 'wx' });
-          return;
-        }
+  for (;;) {
+    signal.throwIfAborted();
+    const events = (await readFile(eventsPath, 'utf8')).split('\n');
+    if (events.includes('before-app-ready')) {
+      await expect(access(authPath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      if (events.includes('reader-enoent')) {
+        await writeFile(releasePath, '', { flag: 'wx' });
+        return;
       }
-      await changes.next();
     }
-  } finally {
-    file.close();
-    await changes.return?.();
+    // Directory notifications can coalesce under load. Wait for the
+    // persisted witness within the owner's original startup deadline.
+    await delay(20, undefined, { signal });
   }
 }
 
@@ -553,7 +547,7 @@ export async function setupNativeWebFixture(
     await writeFile(
       bootGate,
       `
-      import { appendFileSync, existsSync, watch } from 'node:fs';
+      import { appendFileSync, existsSync } from 'node:fs';
       export { inject } from ${JSON.stringify(pathToFileURL(join(dshHome, 'native-web/owner.mjs')).href)};
       export async function apply(ctx) {
         const { fiber: owner } = await new Promise(resolve => {
@@ -576,13 +570,13 @@ export async function setupNativeWebFixture(
           const base = ${JSON.stringify(eventPrefix)} + '.' + process.pid;
           await new Promise(resolve => {
             const stop = () => {
-              changes.close();
+              clearInterval(check);
               process.off('SIGTERM', stop);
               resolve();
             };
-            const changes = watch(${JSON.stringify(root)}, () => {
+            const check = setInterval(() => {
               if (existsSync(base + '.release')) stop();
-            });
+            }, 20);
             process.once('SIGTERM', stop);
             appendFileSync(base + '.events', 'before-app-ready\\n');
           });
