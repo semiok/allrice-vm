@@ -322,11 +322,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'seal',
             );
             expect(document).toEqual(expect.any(String));
-            const [{ sealed }] = await db<{ sealed: number }[]>`
+            const [memoryRoot] = await db<{ sealed: number }[]>`
               select count(*)::int as sealed from allrice_run_events
               where run_id=${modelCall.execution.runId} and event_type='harness.native'
                 and payload->>'kind'='memory-root'`;
-            expect(sealed).toBe(1);
+            expect(memoryRoot?.sealed).toBe(1);
             turn.frames++;
             const seen = (body.tools ?? [])
               .map(({ name }: { name: string }) => name)
