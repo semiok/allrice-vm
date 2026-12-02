@@ -355,7 +355,7 @@ export async function setupNativeWebFixture(
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
-          if (isolated.nativeMemoryEnabled) {
+          if (isolated.nativeMemoryEnabled || managedModel?.webSearchEnabled) {
             // This fixture does not provision employee presets on macOS.
             // Use the production tool roster for its stock stand-in preset.
             const standard = composed.find(
@@ -456,8 +456,8 @@ export async function setupNativeWebFixture(
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions'];
        export async function apply(ctx, config) {
-         const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
-         if (${isolated.nativeMemoryEnabled === true}) {
+         const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
+         if (${isolated.nativeMemoryEnabled === true} || config.webSearchEnabled) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
@@ -466,6 +466,7 @@ export async function setupNativeWebFixture(
            ctx.on('dispose', () => lifetime.abort());
            const admitMemoryTools = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
+             webSearchEnabled: config.webSearchEnabled,
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
              async readCurrent(agent) {

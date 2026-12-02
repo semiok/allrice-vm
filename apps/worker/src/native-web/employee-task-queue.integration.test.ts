@@ -2912,10 +2912,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const scopeId = randomUUID();
       let nativeTurn = 1;
       let attemptId = randomUUID();
+      const closeSearchProof = vi.fn(async () => {});
       const guest = {
         modelAdapterId: 'd'.repeat(64),
         nativeInstanceId: randomUUID(),
         revoked: lifetime.signal,
+        async observeNativeSearchCallFor() {
+          if (!promptMessage) throw Error('Missing real prompt receipt');
+          return {
+            proof: {
+              sessionId: f.a.nativeSessionId,
+              rootSessionId: f.a.nativeSessionId,
+              callId: 'native-search-call',
+              cursor: 44,
+              turn: 1,
+              claims: [
+                {
+                  messageId: promptMessage.messageId,
+                  sessionId: f.a.nativeSessionId,
+                  requestId,
+                  scopeId,
+                  turn: 1,
+                },
+              ],
+            },
+            signal: lifetime.signal,
+            close: closeSearchProof,
+          };
+        },
         readNativeAttemptFor: vi.fn(async () => ({
           kind: 'assistant' as const,
           id: attemptId,
@@ -2972,6 +2996,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return issue(active);
       };
       const issueCall = vi.fn(async () => 'fixture-reference');
+      const bindSearch =
+        vi.fn<NonNullable<Parameters<Attach>[1]['webSearch']>['bind']>();
       const fallback = { provider: 'deepseek' as const, model: 'fixture' };
       const connectionId = human
         ? (await readPlatformModelSettings(isolated.db)).configuration
@@ -3024,6 +3050,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           issueCall,
           confirmTransportStopped: vi.fn(),
           readModelMetadata: vi.fn(),
+          ...(human && {
+            webSearch: { provider: { search: vi.fn() }, bind: bindSearch },
+          }),
           ...(connectionId && {
             scoped: {
               accountModelSelection: { connectionId, reasoningEffort: 'high' },
@@ -3038,6 +3067,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }),
         },
       );
+
+      async function verifySearch(nativeSessionId = f.a.nativeSessionId) {
+        const service = attached.references?.find(
+          ({ path }) => path === '/v1/web/search',
+        );
+        if (!service?.resolve) throw Error('Missing account search ingress');
+        const bytes = Buffer.from(
+          JSON.stringify({
+            adapterId: guest.modelAdapterId,
+            sessionId: nativeSessionId,
+            ticket: randomUUID(),
+            query: 'Find an IANA reserved domain',
+            maxResults: 2,
+          }),
+        );
+        const request = Object.assign(Readable.from([bytes]), {
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(bytes.length),
+          },
+        }) as IncomingMessage;
+        const resolved = await service.resolve(
+          request,
+          f.initial,
+          signal,
+          () => {},
+        );
+        try {
+          const bound = bindSearch.mock.lastCall!;
+          expect(bound[0]).toBe(resolved.context);
+          expect(bound[0].sessionId).toBe(f.context.sessionId);
+          await bound[3](signal);
+        } finally {
+          await resolved.close?.();
+        }
+      }
 
       async function issue(
         route: { provider: string; model: string } = selection,
@@ -3071,6 +3136,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       try {
         // The first native receipt alone must not open a paid call.
+        if (human) await expect(verifySearch()).rejects.toBeDefined();
         await expect(issue()).rejects.toMatchObject({
           code: 'AUTHORIZATION_DENIED',
         });
@@ -3099,6 +3165,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const modelCall = reserveNativeModelCall.mock.calls[0]![0];
         const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        if (human) {
+          await expect(verifySearch()).resolves.toBeUndefined();
+          await expect(verifySearch(f.b.nativeSessionId)).rejects.toMatchObject(
+            { code: 'DENIED' },
+          );
+          expect(closeSearchProof).toHaveBeenCalledTimes(3);
+        }
         const redeemed = new AbortController();
         attached.redeem!(modelCall, redeemed.signal);
         try {

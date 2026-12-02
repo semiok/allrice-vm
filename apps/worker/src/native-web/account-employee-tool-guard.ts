@@ -39,6 +39,7 @@ const nativeTools = [
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
   ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
+  ['@deepseek-ai/dsh-tool-web', ['web_search']],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];
 
@@ -78,6 +79,7 @@ export type AccountEmployeeToolModules = {
 
 export async function loadAccountEmployeeToolModules(
   cliPath: string,
+  webSearchEnabled = false,
 ): Promise<AccountEmployeeToolModules> {
   const cliRequire = createRequire(cliPath);
   const webRequire = createRequire(
@@ -96,6 +98,7 @@ export async function loadAccountEmployeeToolModules(
   ).default as ShellExecutorClass;
   const tools = new Map<NativeToolPackage, CordisPlugin>();
   for (const [name] of nativeTools) {
+    if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
@@ -360,7 +363,7 @@ type ReadCurrent = (
 const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
-async function superviseToolAuthority(
+export async function superviseToolAuthority(
   assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
@@ -371,6 +374,7 @@ async function superviseToolAuthority(
       // Count from the start of the previous read. A slow response cannot
       // extend the lease, and a hung renewal still stops the execution.
       const expiresAt = checkedAt + authorityLeaseMs;
+      if (performance.now() >= expiresAt) throw Error(unavailable);
       const expiry = setTimeout(
         () => retiring.abort(Error(unavailable)),
         Math.max(0, expiresAt - performance.now()),
@@ -487,7 +491,7 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const observed = shell || access.ant;
+      const observed = shell || access.ant || exec.name === 'web_search';
       const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
@@ -560,6 +564,7 @@ export async function installAccountEmployeeTools(
   ctx: Context,
   input: {
     modules: AccountEmployeeToolModules;
+    webSearchEnabled?: boolean;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
@@ -608,7 +613,9 @@ export async function installAccountEmployeeTools(
             enableRunInBackground: false,
             promoteOnTimeout: false,
           }
-        : source.config,
+        : pkg === '@deepseek-ai/dsh-tool-web'
+          ? { ...source.config, search: true, fetch: false }
+          : source.config,
     );
     for (const name of names) {
       const actual = ctx.tools.get(name);
@@ -620,6 +627,8 @@ export async function installAccountEmployeeTools(
     });
   }
   for (const [pkg, names] of nativeTools) {
+    if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
+      continue;
     if (pkg === '@deepseek-ai/dsh-tool-schedule') {
       // Its native service follows account-ready publication. Keep rc.2's
       // dynamic service subscription so the dependency cannot deadlock startup.

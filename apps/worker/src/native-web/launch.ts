@@ -334,6 +334,7 @@ export async function prepareNativeWebLaunch(
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        ...(modelAdapter.webSearchEnabled && { webSearchEnabled: true }),
         ...(goalEnabled && { goalEnabled: true }),
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,

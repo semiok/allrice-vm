@@ -261,6 +261,7 @@ function fixture(claimed = () => true) {
     const seq = session.events.length;
     const event = { seq, type, data };
     session.events.push(event);
+    session.seq = seq + 1;
     callbacks.get('session/event')(session, event);
   }
   function input(agent, message, turn) {
@@ -1209,6 +1210,7 @@ it('derives Search authority from the exact running turn and native child lineag
   expect(f.searchOrigin('root').proof).toEqual({
     rootSessionId: 'root',
     turn: 1,
+    cursor: root.session.events.length - 1,
     claims: [
       {
         sessionId: 'root',
@@ -1224,6 +1226,7 @@ it('derives Search authority from the exact running turn and native child lineag
   expect(f.searchOrigin('child').proof).toEqual({
     rootSessionId: 'root',
     turn: 1,
+    cursor: root.session.events.length - 1,
     claims: [
       {
         sessionId: 'root',
@@ -1265,6 +1268,7 @@ it('permits a native fork to search from its own adopted prompt and not from see
   expect(f.searchOrigin('fork')?.proof).toEqual({
     rootSessionId: 'fork',
     turn: 2,
+    cursor: fork.session.events.length - 1,
     claims: [
       {
         sessionId: 'fork',

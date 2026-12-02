@@ -41,6 +41,7 @@ import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import { readGuestSearch } from '../person-vm/production-web-search.js';
 import * as SkillSource from './skill-source.js';
 import {
   waitForPromptFact,
@@ -211,6 +212,175 @@ function observeSinglePrompt(signal: AbortSignal) {
   };
   return { beforePrompt, observed: observed.promise };
 }
+
+it.skipIf(!cli)(
+  'runs the managed web_search definition in a genuine rc.2 account Host',
+  { tags: [tag], timeout: 45_000 },
+  async () => {
+    const signal = AbortSignal.timeout(40_000);
+    const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    const completed = deferred();
+    void completed.promise.catch(() => {});
+    const capability = randomBytes(32).toString('base64url');
+    const requestId = randomUUID();
+    const callId = randomUUID();
+    const query = 'IANA reserved example domains';
+    const url = 'https://www.iana.org/domains/reserved';
+    const references = new Map<string, number>();
+    let attempts = 0;
+    const observed = vi.fn();
+    const server = createServer((request, response) => {
+      void (async () => {
+        const f = await ready.promise;
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url === '/v1/web/search') {
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(query);
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof).toMatchObject({
+              callId,
+              sessionId: wanted.sessionId,
+              rootSessionId: wanted.sessionId,
+              claims: [{ requestId, sessionId: wanted.sessionId }],
+              cursor: expect.any(Number),
+            });
+            expect(watch.proof.cursor).toBeGreaterThan(0);
+            await expect(
+              f.owner.observeNativeSearchCallFor(f.context, wanted, signal),
+            ).rejects.toBeDefined();
+            observed();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(
+              JSON.stringify({
+                sources: [{ url, title: 'IANA domains' }],
+                truncated: false,
+              }),
+            );
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          references.set(
+            reference,
+            request.url === '/v1/reference' ? ++attempts : 0,
+          );
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const step = references.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        expect(step).toBeDefined();
+        if (step === 1) {
+          const payload = Buffer.concat(bytes).toString('utf8');
+          expect(payload).toContain('"name":"web_search"');
+          expect(payload).not.toContain('"name":"web_fetch"');
+        }
+        if (step === 2) {
+          expect(Buffer.concat(bytes).toString('utf8')).toContain(url);
+          completed.resolve();
+        }
+        const chunk =
+          step === 1
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: callId,
+                name: 'web_search',
+                argumentsDelta: JSON.stringify({ queries: [query] }),
+              }
+            : { type: 'text-delta', index: 0, text: 'IANA citation checked.' };
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            chunk,
+            {
+              type: 'finish',
+              reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((value) => JSON.stringify(value) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        completed.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const { beforePrompt } = observeSinglePrompt(signal);
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        webSearchEnabled: true,
+      },
+      beforePrompt,
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    const { activity, issue, scope } = await openPromptScope(
+      f,
+      sessionId,
+      signal,
+    );
+    try {
+      expect(
+        await scope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: issue.scopeId,
+            args: {
+              request: {
+                sessionId,
+                requestId,
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Search the web to confirm the IANA reserved example domains.',
+                  },
+                ],
+                mode: 'queue',
+              },
+            },
+          },
+          signal,
+        ),
+      ).toMatchObject({ value: { accepted: true } });
+      await waitForPromptFact(completed.promise, signal);
+      expect(observed).toHaveBeenCalledOnce();
+    } finally {
+      await activity.close();
+    }
+  },
+);
 
 it.skipIf(!cli)(
   'reattaches a lost account connection to the same native Host and original session',

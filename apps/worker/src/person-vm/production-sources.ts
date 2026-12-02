@@ -22,6 +22,8 @@ import {
   type ProductionModelRouting,
 } from './production-model-routing.js';
 import { createHostSearchProvider } from './production-web-search.js';
+import { searchCodexHostedWeb } from '../codex-search-broker.js';
+import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import type { ProductionPersonVmHostSources } from './production-host.js';
 import { createProductionScheduledWakeSource } from './production-scheduled-wake.js';
 import {
@@ -218,7 +220,16 @@ export function createProductionPersonVmSources(
           modelRoute: routing.matches,
           lifetime,
         });
-        const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
+        const deepSeek = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
+        const provider = host.account
+          ? selectAccountSearchProvider(
+              deepSeek,
+              'readSearchSlot' in modelRuntime
+                ? modelRuntime.readSearchSlot
+                : undefined,
+              searchCodexHostedWeb,
+            )
+          : deepSeek;
         native = await execution.attach(host, {
           route: modelRuntime.route,
           routeRevoked: modelLifetime,

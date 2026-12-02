@@ -8,6 +8,7 @@ import type {
   NativeModelBusinessAdmission,
 } from './production-dentry-business.js';
 import { createProductionAccountModel } from './production-account-model.js';
+import { createProductionAccountSearchAuthority } from './production-account-search-authority.js';
 import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
@@ -680,6 +681,10 @@ export function createProductionNativeModelExecution(
       if (installed) return reject();
       const authorizeAccount =
         host.account && createProductionAccountModel(host.account);
+      const authorizeAccountSearch =
+        input.webSearch &&
+        host.account &&
+        createProductionAccountSearchAuthority(host.account);
       const stopped = new AbortController();
       const live = AbortSignal.any([
         host.lifetime,
@@ -1056,7 +1061,8 @@ export function createProductionNativeModelExecution(
           model: input.route.model,
           ...modelMetadata,
           webSearchEnabled:
-            !authorizeAccount && !scoped && input.webSearch !== undefined,
+            input.webSearch !== undefined &&
+            (authorizeAccount !== undefined || !scoped),
         };
       };
       const uninstall = authorizeAccount
@@ -2317,7 +2323,7 @@ export function createProductionNativeModelExecution(
 
       const webSearch = input.webSearch;
       function searchService(): ManagedHostService[] {
-        if (!webSearch || authorizeAccount) return [];
+        if (!webSearch) return [];
         const { provider, bind } = webSearch;
         const dispatchSearch = createHostSearch({
           provider,
@@ -2333,7 +2339,7 @@ export function createProductionNativeModelExecution(
             timeoutMs: webSearchTimeoutMs,
             admissionOwner: 'service',
             async resolve(request, binding, signal, assertNoCapability) {
-              if (input.scoped?.applies(binding))
+              if (!authorizeAccountSearch && input.scoped?.applies(binding))
                 throw new EgressError('DENIED');
               return run(signal, async (active) => {
                 const reading = AbortSignal.any([
@@ -2343,6 +2349,30 @@ export function createProductionNativeModelExecution(
                 const wanted = await readGuestSearch(request, reading);
                 if (!assertNoCapability) throw new EgressError('DENIED');
                 assertNoCapability(wanted.query);
+                if (authorizeAccountSearch) {
+                  const authority = await authorizeAccountSearch(
+                    binding,
+                    wanted,
+                    active,
+                  );
+                  try {
+                    bind(
+                      authority.context,
+                      binding,
+                      signal,
+                      authority.assertCurrent,
+                    );
+                    return {
+                      context: authority.context,
+                      close: authority.closeProof,
+                      dispatch: (response, caller) =>
+                        dispatchSearch(authority, wanted, response, caller),
+                    };
+                  } catch (error) {
+                    await authority.closeProof();
+                    throw error;
+                  }
+                }
                 const checked = new Set<string>();
                 for (const { scope: probe, observation } of selected.values()) {
                   if (

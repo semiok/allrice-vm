@@ -8,6 +8,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  assertDEntryBusinessRunOrigin,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   readCurrentWorkspaceWriteContext,
@@ -23,16 +24,8 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
 import type { GuestSearchRequest } from './production-web-search.js';
 
-type SearchWatch = Awaited<
-  ReturnType<NativeWebOwner['observeNativeSearchCallFor']>
->;
-type AccountSearchGuest = Pick<NativeWebOwner, 'modelAdapterId' | 'revoked'> & {
-  observeNativeSearchCallFor?(
-    ...args: Parameters<NativeWebOwner['observeNativeSearchCallFor']>
-  ): Promise<
-    SearchWatch & { proof: SearchWatch['proof'] & { cursor?: number } }
-  >;
-};
+type AccountSearchGuest = Pick<NativeWebOwner, 'modelAdapterId' | 'revoked'> &
+  Partial<Pick<NativeWebOwner, 'observeNativeSearchCallFor'>>;
 
 type AccountSearchOwner = {
   currentModel(
@@ -148,6 +141,7 @@ export function createProductionAccountSearchAuthority(
         rootBinding.workspaceId,
       );
       const gate = createDEntryEmployeeSessionGate(sessions);
+      const source = { kind: 'human' as const, context };
       async function assertCurrent(current: AbortSignal) {
         const active = AbortSignal.any([current, signal]);
         active.throwIfAborted();
@@ -159,10 +153,10 @@ export function createProductionAccountSearchAuthority(
           {
             address: rootBinding,
             host: binding,
-            source: { kind: 'human', context },
+            source,
           },
           active,
-          async (_business, tx, verifying) => {
+          async (business, tx, verifying) => {
             await assertDEntryAccountHostWriter(tx, key, true);
             const leaf = await readDEntryEmployeeSessionOrigin(address, tx);
             const renewed = await queue.readModelAdmission(
@@ -181,6 +175,7 @@ export function createProductionAccountSearchAuthority(
               renewed.requestId !== nativeRequestId
             )
               throw deny();
+            await assertDEntryBusinessRunOrigin(tx, business, taskId, source);
             verifying.throwIfAborted();
           },
         );
@@ -192,6 +187,7 @@ export function createProductionAccountSearchAuthority(
         signal,
         assertCurrent,
         closeProof: watch.close,
+        renewWhileRunning: true,
       };
     } catch (error) {
       await watch.close();

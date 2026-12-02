@@ -102,6 +102,7 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  webSearchEnabled?: true;
   goalEnabled?: true;
 };
 
@@ -644,8 +645,12 @@ export async function apply(ctx: Context, config: Configuration) {
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
     goalDefinition: goal?.toolDefinition,
-    modules: await loadAccountEmployeeToolModules(config.cliPath),
+    modules: await loadAccountEmployeeToolModules(
+      config.cliPath,
+      config.webSearchEnabled,
+    ),
     plugins: config.plugins,
+    webSearchEnabled: config.webSearchEnabled,
     linux: goal ? { run: goal.runLinux } : guest.linux,
     writes: {
       register(id, operationId, signal) {

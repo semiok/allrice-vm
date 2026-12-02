@@ -19,6 +19,7 @@ import {
 } from '@deepseek-ai/dsh-web-search-deepseek';
 import type { WebSearchProvider } from '@deepseek-ai/dsh-web';
 import { z } from 'zod';
+import { superviseToolAuthority } from '../native-web/account-employee-tool-guard.js';
 
 export const webSearchRoute = 'web-search';
 export const webSearchPath = '/v1/web/search';
@@ -120,7 +121,37 @@ type SearchAuthority = {
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
   closeProof(): Promise<void>;
+  renewWhileRunning?: boolean;
 };
+
+async function searchWhileAuthorized(
+  provider: JoinedSearchProvider,
+  request: Parameters<JoinedSearchProvider['search']>[0],
+  signal: AbortSignal,
+  assertCurrent: SearchAuthority['assertCurrent'],
+  checkedAt: number,
+): ReturnType<JoinedSearchProvider['search']> {
+  const joined = new AbortController();
+  const retiring = new AbortController();
+  const active = AbortSignal.any([signal, retiring.signal]);
+  const watching = AbortSignal.any([active, joined.signal]);
+  const ready = superviseToolAuthority(
+    () => assertCurrent(watching),
+    checkedAt,
+    watching,
+    retiring,
+  );
+  try {
+    if (active.aborted) return { ok: false, error: active.reason };
+    const result = await provider.search(request, active);
+    return retiring.signal.aborted
+      ? { ok: false, error: retiring.signal.reason }
+      : result;
+  } finally {
+    joined.abort();
+    await ready;
+  }
+}
 
 export function createHostSearch({
   provider,
@@ -152,7 +183,14 @@ export function createHostSearch({
     quota.set(personId, used + 1);
   }
   return async function dispatch(
-    { context, binding, signal, assertCurrent, closeProof }: SearchAuthority,
+    {
+      context,
+      binding,
+      signal,
+      assertCurrent,
+      closeProof,
+      renewWhileRunning,
+    }: SearchAuthority,
     { query, maxResults }: GuestSearchRequest,
     response: ServerResponse,
     caller: AbortSignal,
@@ -187,15 +225,21 @@ export function createHostSearch({
                 ]);
                 let transportJoined = true;
                 try {
+                  const checkedAt = performance.now();
                   await assertCurrent(current);
                   await vm.assertAdmissionBinding(context, binding, current);
                   current.throwIfAborted();
                   spend(binding.personId);
                   transportJoined = false;
-                  const upstream = await provider.search(
-                    { query, maxResults },
-                    current,
-                  );
+                  const upstream = renewWhileRunning
+                    ? await searchWhileAuthorized(
+                        provider,
+                        { query, maxResults },
+                        current,
+                        assertCurrent,
+                        checkedAt,
+                      )
+                    : await provider.search({ query, maxResults }, current);
                   transportJoined = true;
                   if (!upstream.ok) throw new EgressError('UNAVAILABLE');
                   const result = upstream.value;

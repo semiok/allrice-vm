@@ -13,6 +13,7 @@ const database = vi.hoisted(() => ({
   login: vi.fn(),
   business: vi.fn(),
   writer: vi.fn(),
+  run: vi.fn(),
 }));
 vi.mock('@allrice/database', () => ({
   createDEntryAccountHostStore: () => ({}),
@@ -20,6 +21,7 @@ vi.mock('@allrice/database', () => ({
   readDEntryEmployeeSessionOrigin: database.origin,
   readCurrentWorkspaceWriteContext: database.login,
   assertDEntryAccountHostWriter: database.writer,
+  assertDEntryBusinessRunOrigin: database.run,
   withDEntryBusinessAuthority: database.business,
 }));
 

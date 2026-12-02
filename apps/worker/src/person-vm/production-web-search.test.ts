@@ -245,6 +245,31 @@ it('joins a revoked pre-activation error without retaining an unsafe permit', as
   expect(persisted.size).toBe(0);
 });
 
+it('renews account authority and joins a canceled upstream before returning the permit', async () => {
+  const f = fixture();
+  const withdrawn = new Error('login revoked');
+  f.authority.assertCurrent
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(withdrawn);
+  let providerJoined = false;
+  f.search.mockImplementationOnce(async (_query, signal) => {
+    if (!signal.aborted) await once(signal, 'abort');
+    providerJoined = true;
+    return { ok: false, error: signal.reason };
+  });
+  await expect(
+    f.dispatch(
+      { ...f.authority, renewWhileRunning: true },
+      wire,
+      {} as ServerResponse,
+      new AbortController().signal,
+    ),
+  ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  expect(f.authority.assertCurrent).toHaveBeenCalledTimes(2);
+  expect(providerJoined).toBe(true);
+  expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
+});
+
 it('leaves transport closure failures unknown instead of certifying the activation joined', async () => {
   const f = fixture();
   const failure = new Error('dispatcher closure unknown');
