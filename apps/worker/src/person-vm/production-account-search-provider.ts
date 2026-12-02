@@ -59,26 +59,51 @@ export function selectAccountSearchProvider(
 ): JoinedSearchProvider | undefined {
   if (deepSeek || !resolveSlot) return deepSeek;
   return {
-    async search({ query, maxResults }, signal, withRequestWrite) {
+    async search(
+      { query, maxResults },
+      signal,
+      withRequestWrite,
+      reportFailure,
+    ) {
       // The child broker has no callback for a completed outbound write.
       // Queries carrying BrandMedia authority require that exact fence.
-      if (withRequestWrite)
-        return { ok: false, error: new EgressError('DENIED') };
+      if (withRequestWrite) {
+        const error = new EgressError('DENIED');
+        reportFailure?.({
+          stage: 'slot_resolve',
+          error,
+          aborted: signal.aborted,
+        });
+        return { ok: false, error };
+      }
+      let stage: 'slot_resolve' | 'slot_renew' | 'codex_broker' =
+        'slot_resolve';
+      let revoked: AbortSignal | undefined;
+      let renewalFailure: { error: unknown; aborted: boolean } | undefined;
       try {
         signal.throwIfAborted();
         const checkedAt = performance.now();
         const selected = await resolveSlot(signal);
+        revoked = selected.revoked;
         const active = AbortSignal.any([signal, selected.revoked]);
+        stage = 'slot_renew';
         active.throwIfAborted();
+        async function assertCurrent(current: AbortSignal) {
+          try {
+            await selected.assertCurrent(current);
+          } catch (error) {
+            if (!current.aborted) renewalFailure = { error, aborted: false };
+            throw error;
+          }
+        }
+        stage = 'codex_broker';
         return await searchWhileAuthorized(
           async (running) => {
-            const result = await searchCodex(
-              query,
-              maxResults ?? 10,
-              running,
-              selected,
-            );
-            await selected.assertCurrent(running);
+            const result = await searchCodex(query, maxResults ?? 10, running, {
+              ...selected,
+              assertCurrent,
+            });
+            await assertCurrent(running);
             running.throwIfAborted();
             const sources = result.results.flatMap((value) => {
               const source = sourceFromCodex(value);
@@ -97,8 +122,18 @@ export function selectAccountSearchProvider(
           active,
           selected.assertCurrent,
           checkedAt,
+          (error) => {
+            renewalFailure = { error, aborted: true };
+          },
         );
       } catch (error) {
+        if (renewalFailure || revoked?.aborted) stage = 'slot_renew';
+        reportFailure?.({
+          stage,
+          error: renewalFailure?.error ?? error,
+          aborted:
+            signal.aborted || !!revoked?.aborted || !!renewalFailure?.aborted,
+        });
         if (error instanceof DshClientCleanupError) throw error;
         return { ok: false, error };
       }

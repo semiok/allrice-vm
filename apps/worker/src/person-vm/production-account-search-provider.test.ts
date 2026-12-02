@@ -11,7 +11,7 @@ function fixture() {
     revoked: slot.signal,
     assertCurrent,
   }));
-  const call = vi.fn(
+  const call = vi.fn<Parameters<typeof selectAccountSearchProvider>[2]>(
     async (_query: string, _limit: number, signal: AbortSignal) => {
       signal.throwIfAborted();
       return {
@@ -81,10 +81,45 @@ it('projects real search text and only portable citation fields from the pinned 
     'IANA example domains',
     3,
     expect.any(AbortSignal),
-    expect.objectContaining({ slot: 2, model: 'gpt-6.2-sol', assertCurrent }),
+    expect.objectContaining({
+      slot: 2,
+      model: 'gpt-6.2-sol',
+      assertCurrent: expect.any(Function),
+    }),
   );
   expect(assertCurrent).toHaveBeenCalledOnce();
 });
+
+it.each(['slot_resolve', 'slot_renew', 'codex_broker'] as const)(
+  'reports the original error at %s',
+  async (stage) => {
+    const { route, resolve, call, assertCurrent } = fixture();
+    const error = Error('internal details');
+    const report = vi.fn();
+    if (stage === 'slot_resolve') resolve.mockRejectedValueOnce(error);
+    if (stage === 'slot_renew') {
+      assertCurrent.mockRejectedValueOnce(error);
+      call.mockImplementationOnce(async (_query, _max, signal, selection) => {
+        await selection.assertCurrent(signal);
+        throw Error('unexpected success');
+      });
+    }
+    if (stage === 'codex_broker') call.mockRejectedValueOnce(error);
+    await expect(
+      route.search(
+        { query: 'public' },
+        new AbortController().signal,
+        undefined,
+        report,
+      ),
+    ).resolves.toEqual({ ok: false, error });
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      stage,
+      error,
+      aborted: false,
+    });
+  },
+);
 
 it('does not start Codex when the search requires a BrandMedia request write fence', async () => {
   const { route, resolve, call } = fixture();

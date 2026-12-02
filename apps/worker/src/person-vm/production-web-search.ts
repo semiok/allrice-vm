@@ -19,6 +19,8 @@ import {
 } from '@deepseek-ai/dsh-web-search-deepseek';
 import type { WebSearchProvider } from '@deepseek-ai/dsh-web';
 import { z } from 'zod';
+import { awaitAccountAuthorityRead } from '../d-entry/account-stream-authority.js';
+import { HandlerError } from '../errors.js';
 import { superviseToolAuthority } from '../native-web/account-employee-tool-guard.js';
 
 export const webSearchRoute = 'web-search';
@@ -85,12 +87,85 @@ export type GuestSearchRequest = z.infer<typeof wireSearch>;
 type SearchRequestWrite = NonNullable<
   Parameters<typeof runWithOwnedNativeFetch>[4]
 >;
+type SearchFailureStage =
+  | 'authority_init'
+  | 'authority_renew'
+  | 'slot_resolve'
+  | 'slot_renew'
+  | 'codex_broker'
+  | 'deliver';
+type SearchFailure = Readonly<{
+  stage: SearchFailureStage;
+  error: unknown;
+  aborted: boolean;
+}>;
+
+const diagnosticCodes = new Set([
+  'ADMISSION_CLOSED',
+  'AUTHORIZATION_DENIED',
+  'BINDING_INVALID',
+  'DENIED',
+  'LIMIT_EXCEEDED',
+  'PROVIDER_FAILED',
+  'STALE_BINDING',
+  'UNAVAILABLE',
+  'authorization_denied',
+  'authentication_required',
+  'not_found',
+  'DSH_CLIENT_CLEANUP_UNCONFIRMED',
+  'DSH_PROTOCOL_MISMATCH',
+  'DSH_REQUEST_FAILED',
+  'DSH_REQUEST_TIMEOUT',
+  'DSH_RUNTIME_CLOSED',
+  'DSH_RUNTIME_UNAVAILABLE',
+  'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+  'D_ENTRY_ACCOUNT_HOST_FENCE',
+  'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+  'ABORT_ERR',
+  'AbortError',
+  'TimeoutError',
+  '55P03',
+  '57014',
+]);
+
+function logSearchFailure(
+  { stage, error, aborted }: SearchFailure,
+  started: number,
+) {
+  let errorCode = 'UNKNOWN';
+  let httpStatus: number | undefined;
+  for (
+    let cause = error, depth = 0;
+    cause instanceof Error && depth < 4;
+    cause = cause.cause, depth++
+  ) {
+    if (cause instanceof HandlerError && cause.code === 'DSH_REQUEST_FAILED') {
+      // The RPC error preserves the broker's fixed HTTP status message.
+      const status = /^Codex search failed with HTTP ([1-5][0-9]{2})$/.exec(
+        cause.message,
+      );
+      if (status) httpStatus = Number(status[1]);
+    }
+    const code = 'code' in cause ? cause.code : cause.message;
+    if (typeof code === 'string' && diagnosticCodes.has(code)) errorCode = code;
+    if (cause instanceof DOMException && diagnosticCodes.has(cause.name))
+      errorCode = cause.name;
+  }
+  console.warn('[person-vm.web-search] failed', {
+    stage,
+    errorCode,
+    ...(httpStatus !== undefined && { httpStatus }),
+    elapsedMs: Math.round(performance.now() - started),
+    aborted,
+  });
+}
 
 export type JoinedSearchProvider = {
   search(
     request: Parameters<WebSearchProvider['search']>[0],
     signal: AbortSignal,
     withRequestWrite?: SearchRequestWrite,
+    reportFailure?: (failure: SearchFailure) => void,
   ): Promise<
     | {
         ok: true;
@@ -145,13 +220,26 @@ export async function searchWhileAuthorized<T>(
   signal: AbortSignal,
   assertCurrent: SearchAuthority['assertCurrent'],
   checkedAt: number,
+  onRenewalFailure?: (error: unknown) => void,
 ): Promise<T> {
   const joined = new AbortController();
   const retiring = new AbortController();
   const active = AbortSignal.any([signal, retiring.signal]);
   const watching = AbortSignal.any([active, joined.signal]);
+  let lastReadError: unknown;
   const ready = superviseToolAuthority(
-    () => assertCurrent(watching),
+    // A temporary read failure can recover within the original proof lease.
+    // Retirement aborts the retry at the same deadline as the running search.
+    () =>
+      awaitAccountAuthorityRead(watching, async () => {
+        try {
+          await assertCurrent(watching);
+          lastReadError = undefined;
+        } catch (error) {
+          if (!watching.aborted) lastReadError = error;
+          throw error;
+        }
+      }),
     checkedAt,
     watching,
     retiring,
@@ -161,6 +249,10 @@ export async function searchWhileAuthorized<T>(
     const result = await search(active);
     active.throwIfAborted();
     return result;
+  } catch (error) {
+    if (retiring.signal.aborted && !signal.aborted)
+      onRenewalFailure?.(lastReadError ?? retiring.signal.reason);
+    throw error;
   } finally {
     joined.abort();
     await ready;
@@ -210,6 +302,7 @@ export function createHostSearch({
     response: ServerResponse,
     caller: AbortSignal,
   ) {
+    const started = performance.now();
     const active = AbortSignal.any([caller, signal]);
     active.throwIfAborted();
     const permit = await admission.admit(
@@ -239,21 +332,36 @@ export function createHostSearch({
                   owned,
                 ]);
                 let transportJoined = true;
+                let stage: SearchFailureStage = 'authority_init';
+                let failure: SearchFailure | undefined;
                 try {
                   const checkedAt = performance.now();
                   await assertCurrent(current);
                   await vm.assertAdmissionBinding(context, binding, current);
                   current.throwIfAborted();
                   spend(binding.personId);
+                  stage = 'deliver';
                   const searchAndDeliver = async (active: AbortSignal) => {
                     active.throwIfAborted();
                     transportJoined = false;
                     const request = { query, maxResults };
-                    const upstream = withRequestWrite
-                      ? await provider.search(request, active, withRequestWrite)
-                      : await provider.search(request, active);
+                    const upstream = await provider.search(
+                      request,
+                      active,
+                      withRequestWrite,
+                      (diagnostic) => {
+                        failure = diagnostic;
+                      },
+                    );
                     transportJoined = true;
-                    if (!upstream.ok) throw new EgressError('UNAVAILABLE');
+                    if (!upstream.ok) {
+                      failure ??= {
+                        stage,
+                        error: upstream.error,
+                        aborted: active.aborted,
+                      };
+                      throw new EgressError('UNAVAILABLE');
+                    }
                     const result = upstream.value;
                     const sources = result.sources.slice(0, maxResults ?? 20);
                     const body = Buffer.from(
@@ -283,12 +391,21 @@ export function createHostSearch({
                         upstream.authority.revoked,
                       ]);
                       const checkedAt = performance.now();
+                      stage = 'slot_renew';
                       await upstream.authority.assertCurrent(pinned);
+                      stage = 'deliver';
                       await searchWhileAuthorized(
                         deliver,
                         pinned,
                         upstream.authority.assertCurrent,
                         checkedAt,
+                        (error) => {
+                          failure = {
+                            stage: 'slot_renew',
+                            error,
+                            aborted: true,
+                          };
+                        },
                       );
                     } else await deliver(active);
                   };
@@ -298,10 +415,21 @@ export function createHostSearch({
                       current,
                       assertCurrent,
                       checkedAt,
+                      (error) => {
+                        failure = {
+                          stage: 'authority_renew',
+                          error,
+                          aborted: true,
+                        };
+                      },
                     );
                   else await searchAndDeliver(current);
                   return { ok: true as const };
                 } catch (error) {
+                  logSearchFailure(
+                    failure ?? { stage, error, aborted: current.aborted },
+                    started,
+                  );
                   if (!transportJoined) throw error;
                   return { ok: false as const, error };
                 }

@@ -6,6 +6,7 @@ import {
 } from 'node:http';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
 import { EgressError } from '@allrice/egress-gateway';
 import type {
@@ -13,9 +14,12 @@ import type {
   PersonVmBinding,
 } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
+import { HandlerError } from '../errors.js';
+import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import {
   createHostSearch,
   readGuestSearch,
+  searchWhileAuthorized,
   type JoinedSearchProvider,
 } from './production-web-search.js';
 
@@ -54,7 +58,7 @@ it('gates query shape and never accepts a guest-selected credential or URL', asy
   ).rejects.toMatchObject({ code: 'DENIED' });
 });
 
-function fixture(limit = 1) {
+function fixture(limit = 1, provider?: JoinedSearchProvider) {
   const stop = new AbortController();
   const binding: PersonVmBinding = {
     vmId: randomUUID(),
@@ -97,7 +101,7 @@ function fixture(limit = 1) {
   const checkBinding = vi.fn(async () => {});
   const assertCurrent = vi.fn(async () => {});
   const dispatch = createHostSearch({
-    provider: { search },
+    provider: provider ?? { search },
     vm: { assertAdmissionBinding: checkBinding },
     admission,
     requestsPerPersonPerMinute: limit,
@@ -270,6 +274,25 @@ it('renews account authority and joins a canceled upstream before returning the 
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
 
+it('expires the original lease when a temporary renewal failure persists', async () => {
+  const busy = Object.assign(Error('SQL lock wait'), { code: '55P03' });
+  const refresh = vi.fn(async () => {
+    throw busy;
+  });
+  const expired = vi.fn();
+  await expect(
+    searchWhileAuthorized(
+      (active) => delay(10_000, undefined, { signal: active }),
+      new AbortController().signal,
+      refresh,
+      performance.now(),
+      expired,
+    ),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(refresh.mock.calls.length).toBeGreaterThan(1);
+  expect(expired).toHaveBeenCalledExactlyOnceWith(busy);
+});
+
 it('withholds an already joined result if the pinned slot changes during final binding verification', async () => {
   const f = fixture();
   const slot = new AbortController();
@@ -345,3 +368,49 @@ it('closes the native proof before the admitted permit is finished', async () =>
   ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
+
+it.each([429, 503, undefined])(
+  'logs one redacted broker failure with upstream status %s',
+  async (status) => {
+    const signal = new AbortController().signal;
+    const provider = selectAccountSearchProvider(
+      undefined,
+      async () => ({
+        slot: 1,
+        model: 'gpt-6.2-sol',
+        revoked: signal,
+        async assertCurrent() {},
+      }),
+      async () => {
+        throw status
+          ? new HandlerError(
+              'DSH_REQUEST_FAILED',
+              `Codex search failed with HTTP ${status}`,
+              true,
+            )
+          : Object.assign(Error('query, cookie and token must never appear'), {
+              code: 'SYNTHETIC_PRIVATE_VALUE',
+            });
+      },
+    );
+    const f = fixture(1, provider);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(
+        f.dispatch(f.authority, wire, {} as ServerResponse, signal),
+      ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+      expect(warning).toHaveBeenCalledExactlyOnceWith(
+        '[person-vm.web-search] failed',
+        {
+          stage: 'codex_broker',
+          errorCode: status ? 'DSH_REQUEST_FAILED' : 'UNKNOWN',
+          ...(status && { httpStatus: status }),
+          elapsedMs: expect.any(Number),
+          aborted: false,
+        },
+      );
+    } finally {
+      warning.mockRestore();
+    }
+  },
+);

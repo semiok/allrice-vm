@@ -6,6 +6,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryEmployeeSessionBinding,
   DEntryGoalCloseReceipt,
@@ -81,6 +82,7 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
@@ -3484,6 +3486,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it.each(['schedule', 'mixed'] as const)(
     'admits every accepted schedule contributor on one A4 slot for a %s turn',
+    { timeout: 30_000 },
     async (mode) => {
       const f = await setup();
       await openModelGate();
@@ -3733,7 +3736,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       );
 
-      async function verifySearch(nativeSessionId = f.a.nativeSessionId) {
+      async function verifySearch(
+        nativeSessionId = f.a.nativeSessionId,
+        sustain = false,
+      ) {
         const service = attached.references?.find(
           ({ path }) => path === '/v1/web/search',
         );
@@ -3763,7 +3769,43 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           const bound = bindSearch.mock.lastCall!;
           expect(bound[0]).toBe(resolved.context);
           expect(bound[0].sessionId).toBe(f.context.sessionId);
+          const checkedAt = performance.now();
           await bound[3](signal);
+          if (!sustain) return;
+
+          const locked = deferred();
+          const release = deferred();
+          const transient: unknown[] = [];
+          let renewed = 0;
+          const locker = isolated.db.begin(async (tx) => {
+            await tx`select id from allrice_chat_sessions
+              where id=${f.a.threadId} for update`;
+            locked.resolve();
+            await release.promise;
+          });
+          try {
+            await locked.promise;
+            await searchWhileAuthorized(
+              (active) => delay(7_000, undefined, { signal: active }),
+              signal,
+              async (active) => {
+                try {
+                  await bound[3](active);
+                  renewed++;
+                } catch (error) {
+                  if (!active.aborted) transient.push(error);
+                  release.resolve();
+                  throw error;
+                }
+              },
+              checkedAt,
+            );
+            expect(transient).toMatchObject([{ code: '55P03' }]);
+            expect(renewed).toBeGreaterThanOrEqual(5);
+          } finally {
+            release.resolve();
+            await locker;
+          }
         } finally {
           await resolved.close?.();
         }
@@ -3832,7 +3874,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
         if (human) {
-          await expect(verifySearch()).resolves.toBeUndefined();
+          await expect(
+            verifySearch(f.a.nativeSessionId, true),
+          ).resolves.toBeUndefined();
           await expect(verifySearch(f.b.nativeSessionId)).rejects.toMatchObject(
             { code: 'DENIED' },
           );
