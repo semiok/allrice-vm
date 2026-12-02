@@ -17,6 +17,7 @@ import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   accountEmployeePresetTools,
+  accountEmployeeToolPromptProof,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
@@ -714,6 +715,7 @@ export async function apply(ctx: Context, config: Configuration) {
     prove: async () => ({
       host,
       ...(goal && { goalEnabled: true }),
+      toolPrompt: accountEmployeeToolPromptProof,
       providers:
         readAntBusy &&
         hasAccountTerminalProvider(ctx) &&

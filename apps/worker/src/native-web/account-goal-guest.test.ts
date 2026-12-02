@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { Writable } from 'node:stream';
@@ -7,7 +8,11 @@ import type {
   DEntryGoalScope,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, {
+  agentEvents,
+  assembleContextFor,
+  type Agent,
+} from '@deepseek-ai/dsh-agent';
 import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop';
 import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
@@ -23,6 +28,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
 import {
   guardAccountGoalService,
   installAccountGoalGuest,
@@ -177,6 +183,24 @@ async function fixture(
     }),
     ...overrides,
   });
+  if (withTools) {
+    await ctx.plugin({
+      inject: ['tools'],
+      apply(scope) {
+        installAccountEmployeeToolGuard(scope, {
+          admitted: () => new Map(),
+          delegationDepthOf: () => 0,
+          goalDefinition: guest.toolDefinition,
+          async readCurrent(candidate) {
+            if (candidate !== agent) throw Error('foreign employee');
+            return { binding, revoked: signal };
+          },
+          current: new AsyncLocalStorage(),
+          lifetime: signal,
+        });
+      },
+    });
+  }
   const native = agentEvents(ctx, agent);
   return {
     ctx,
@@ -233,7 +257,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     });
     const assemble = () =>
       ctx.agents.withInitiator(agent, () =>
-        ctx.systemPrompt.assemble({ scope: agent, signal }),
+        ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
       );
     native.emit('agent/inbox/claimed', { message, turn: 1 });
     native.emit('agent/inbox/claimed', {
@@ -259,9 +283,16 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
 
     native.emit('agent/inbox/claimed', { message, turn: 1 });
     const assembly = await assemble();
-    expect(assembly.tools.map(({ name }) => name)).toEqual(
-      expect.arrayContaining(['get_goal', 'update_goal']),
-    );
+    expect(assembly.tools.map(({ name }) => name).sort()).toEqual([
+      'get_goal',
+      'update_goal',
+    ]);
+    const foreign = { ...agent } as Agent;
+    const mismatched = await ctx.systemPrompt.assemble({
+      ...assembleContextFor(agent, signal),
+      agent: foreign,
+    });
+    expect(mismatched.tools).toEqual([]);
     const admitted = await native.waterfall(
       'agent/pre-step',
       { messages: [message], turn: 1, step: 1, signal },
