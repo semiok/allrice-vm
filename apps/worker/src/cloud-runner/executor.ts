@@ -15,6 +15,7 @@ import {
   executionResourceObserver,
   dEntryOperationResourceObserver,
   requestRuntimeActionApproval,
+  subscribeDEntryScopedChanges,
   getDatabase,
   runtimePolicyDigest,
   taskDeadlineOpen,
@@ -352,7 +353,43 @@ export async function runCloudCommandOperation(
       select pg_try_advisory_lock(15,hashtext(${id})) as locked`;
     locked = lock?.locked === true;
     if (!locked) throw Error('CLOUD_OPERATION_BUSY');
-    return await executeLeasedCloudOperation(created, options);
+    const revoked = new AbortController();
+    const lifetime = options.signal
+      ? AbortSignal.any([options.signal, revoked.signal])
+      : revoked.signal;
+    lifetime.throwIfAborted();
+    const pending = new Set<Promise<void>>();
+    const stop = () => revoked.abort(Error('CLOUD_EXECUTION_REVOKED'));
+    const { binding } = created.snapshot;
+    const recheck = inFlightHeartbeat(async () => {
+      const current = await created.ledger.readOperation(
+        binding.task.scope,
+        id,
+      );
+      if (current.cancelRequestId || current.status === 'canceled') stop();
+    });
+    const subscription = await subscribeDEntryScopedChanges(
+      created.watchIdentity,
+      created.loginId,
+      lifetime,
+      () => {
+        const check = recheck().catch(stop);
+        pending.add(check);
+        void check.finally(() => pending.delete(check));
+      },
+      stop,
+      created.watchIdentity.threadId,
+      true,
+    );
+    try {
+      return await executeLeasedCloudOperation(created, {
+        ...options,
+        signal: lifetime,
+      });
+    } finally {
+      subscription.close();
+      await Promise.all(pending);
+    }
   } finally {
     try {
       if (locked)

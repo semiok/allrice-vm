@@ -535,6 +535,8 @@ export async function createDEntryCloudOperation(
     return {
       source: 'd-entry-a5' as const,
       workerId,
+      watchIdentity: claim.session,
+      loginId: claim.loginSessionId,
       principal,
       ledger,
       snapshot,
