@@ -9,6 +9,7 @@ import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { createAccountGoalGuestFixture as fixture } from '../../test/account-goal-guest.fixture.js';
+import type { installAccountGoalGuest } from './account-goal-guest.js';
 
 function gate() {
   let open!: () => void;
