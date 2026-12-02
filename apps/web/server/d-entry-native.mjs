@@ -362,7 +362,16 @@ export function createDEntryNativeGateway({
               }
             };
             const [, downlink] = await Promise.allSettled([
-              forward(messages(peer), worker).finally(stop),
+              forward(messages(peer), worker).finally(() => {
+                // The Worker can close while an uplink is in flight. Let the
+                // account downlink finish delivering its typed Host close.
+                if (
+                  !account ||
+                  worker.readyState < WebSocket.CLOSING ||
+                  peer.readyState !== WebSocket.OPEN
+                )
+                  stop();
+              }),
               forward(accountDownlink ?? messages(worker), peer)
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;

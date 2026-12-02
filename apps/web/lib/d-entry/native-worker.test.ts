@@ -114,6 +114,34 @@ describe('Web original-cookie to fixed Worker adapters', () => {
     },
   );
 
+  it.each(['status', 'rpc', 'select'] as const)(
+    'returns an explicit %s stale-document receipt to the browser',
+    async (operation) => {
+      const renewal = Response.json(
+        { state: 'renew' },
+        { status: 409, headers: { 'x-allrice-account-renew': '1' } },
+      );
+      const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(renewal);
+      vi.stubGlobal('fetch', fetch);
+      const result = await requestAccountWorkbench(
+        { token: ports.token, context, signal: new AbortController().signal },
+        operation,
+        {},
+      );
+      expect(result).toBe(renewal);
+      fetch.mockResolvedValueOnce(
+        Response.json({ state: 'renew' }, { status: 409 }),
+      );
+      await expect(
+        requestAccountWorkbench(
+          { token: ports.token, context, signal: new AbortController().signal },
+          operation,
+          {},
+        ),
+      ).rejects.toThrow();
+    },
+  );
+
   it('submits an authenticated wake even when the document has already disconnected', async () => {
     const cancel = vi.fn();
     const fetch = vi

@@ -761,7 +761,8 @@ export function createProductionStageAAccountControl(input: {
   }
 
   function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
-    if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
+    if (entry.reattaching) return entry.reattaching;
+    if (Date.now() < (entry.nextAttachAt ?? 0)) return;
     const oldOwner = entry.owner;
     if (
       oldOwner &&
@@ -799,6 +800,7 @@ export function createProductionStageAAccountControl(input: {
       .finally(() => {
         if (entry.reattaching === attempt) entry.reattaching = undefined;
       });
+    return attempt;
   }
 
   async function retire(
@@ -1120,6 +1122,28 @@ export function createProductionStageAAccountControl(input: {
         if (previousOwners.get(host.personId) === recover)
           previousOwners.delete(host.personId);
       }
+    },
+    async reattachExisting(host, jobId, signal) {
+      const entry = entries.get(host.personId);
+      if (
+        !entry?.job ||
+        !entry.owner ||
+        entry.job.jobId !== jobId ||
+        !sameDEntryAccountHost(entry.host, host) ||
+        entry.owner.jobExited.aborted ||
+        entry.stop.signal.aborted
+      )
+        return false;
+      await assertExact(entry, signal);
+      if (!entry.guest?.revoked?.aborted) return Boolean(entry.guest);
+      if (entry.failure) throw entry.failure;
+      // Foreground preparation and the supervisor share the same reopen.
+      // Acquiring a physical start lease here would invalidate that reopen.
+      const attempt = requestAttachment(entry, entry.job);
+      if (!attempt) throw unavailable();
+      await attempt;
+      await assertExact(entry, signal);
+      return Boolean(entry.guest && !entry.guest.revoked?.aborted);
     },
     async get(host, jobId, signal) {
       const entry = entries.get(host.personId);

@@ -28,6 +28,7 @@ import {
 } from './account-workbench-wire';
 import {
   DEntryWorkerProblem,
+  accountRenewal,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -68,6 +69,18 @@ function assertDirectoryIdentity(
     )
   )
     throw new DataAccessError('authorization_denied');
+}
+
+function renewedDocument(upstream: Response) {
+  return reply(
+    new Response(upstream.body, {
+      status: upstream.status,
+      headers: {
+        'content-type': 'application/json',
+        'x-allrice-account-renew': '1',
+      },
+    }),
+  );
 }
 
 const privateHeaders = {
@@ -215,8 +228,14 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
+        );
+        if (accountRenewal(upstream)) return renewedDocument(upstream);
         const directory = await readDEntryWorkerJson(
-          await requestAccountWorkbench(input, operation, fields),
+          upstream,
           accountDirectorySchema.parse,
         );
         assertDirectoryIdentity(input, directory, fields.workspaceId);
@@ -229,8 +248,14 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
+        );
+        if (accountRenewal(upstream)) return renewedDocument(upstream);
         const receipt = await readDEntryWorkerJson(
-          await requestAccountWorkbench(input, operation, fields),
+          upstream,
           accountSelectReceiptSchema.parse,
         );
         assertDirectoryIdentity(
@@ -264,6 +289,8 @@ export async function controlAccountWorkbench(
                 operation === 'rpc'
                   ? (upstream.headers.get('content-type') ?? 'application/json')
                   : 'application/javascript',
+              ...(operation === 'rpc' &&
+                accountRenewal(upstream) && { 'x-allrice-account-renew': '1' }),
             },
           }),
         );

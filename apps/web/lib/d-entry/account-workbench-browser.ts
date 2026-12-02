@@ -100,6 +100,11 @@ export function createAccountWorkbenchBrowser(
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
     if (reply.status === 410) cancel('denied');
+    if (
+      reply.status === 409 &&
+      reply.headers.get('x-allrice-account-renew') === '1'
+    )
+      cancel('renew');
     active.throwIfAborted();
     return reply;
   }
@@ -486,6 +491,7 @@ export function createAccountWorkbenchBrowser(
             (event) => {
               if (event.code === 4401) cancel('sign-in');
               else if (event.code === 4403) cancel('denied');
+              else if (event.code === 1012) cancel('renew');
               else if (socket === connecting) void revalidate();
               resolve();
             },

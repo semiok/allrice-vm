@@ -89,6 +89,20 @@ export function accountNeedsPreparation(error: unknown) {
   );
 }
 
+export function accountCarrierLost(reason: unknown) {
+  return (
+    accountNeedsPreparation(reason) ||
+    (reason instanceof PersonVmError && reason.code === 'PROVIDER_FAILED')
+  );
+}
+
+class AccountDocumentRenewal extends Error {}
+
+type DocumentAddress = Pick<
+  DEntryAccountDocument,
+  'scope' | 'personId' | 'loginSessionId'
+>;
+
 type MaybeAsync<T> = T | Promise<T>;
 
 /** Host-owned document on one exact A3 generation. The native port supplies
@@ -164,6 +178,7 @@ export interface DEntryAccountWorkbenchOwner {
     signal: AbortSignal,
   ): Promise<DEntryAccountBootstrap>;
   lookup(id: string): MaybeAsync<DEntryAccountDocument | undefined>;
+  expired?(id: string): DocumentAddress | undefined;
 }
 
 let activeOwner: DEntryAccountWorkbenchOwner | undefined;
@@ -311,10 +326,36 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     id: string,
     signal: AbortSignal,
-    options?: { observe: true },
+    options?: { observe?: true; renew?: true },
   ) {
-    const login = await context(token, org, undefined, signal, options);
+    const observation = options?.observe
+      ? { observe: true as const }
+      : undefined;
+    const login = await context(token, org, undefined, signal, observation);
     const document = await owner.lookup(id);
+    if (!document && options?.renew) {
+      const expired = owner.expired?.(id);
+      if (
+        expired?.scope.accountId === id &&
+        expired.scope.organizationId === org &&
+        expired.loginSessionId === login.sessionId &&
+        expired.personId === login.actor.id
+      ) {
+        await dependencies.assertOpen();
+        const current = await context(
+          token,
+          org,
+          expired.scope.workspaceId,
+          signal,
+        );
+        if (
+          current.sessionId !== login.sessionId ||
+          current.actor.id !== login.actor.id
+        )
+          throw denied();
+        throw new AccountDocumentRenewal();
+      }
+    }
     if (
       !document ||
       document.scope.accountId !== id ||
@@ -365,6 +406,9 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       return false;
     const attachmentRequestId = upload ? randomUUID() : undefined;
+    const renewable =
+      operation === 'rpc' || operation === 'status' || operation === 'select';
+    let admittedDocument: DEntryAccountDocument | undefined;
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
@@ -567,7 +611,9 @@ export function createDEntryAccountWorkbenchHandlers(
         organizationId,
         accountId,
         operationSignal,
+        renewable ? { renew: true } : undefined,
       );
+      admittedDocument = document;
       const login = await current(active);
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
@@ -673,7 +719,20 @@ export function createDEntryAccountWorkbenchHandlers(
           .end(Buffer.from(bytes));
       }
     } catch (error) {
-      if (!attachmentRequestId) {
+      if (
+        renewable &&
+        !response.destroyed &&
+        !response.headersSent &&
+        dEntryHttpProblem(error).status !== 401 &&
+        (error instanceof AccountDocumentRenewal ||
+          (admittedDocument?.revoked.aborted &&
+            accountCarrierLost(admittedDocument.revoked.reason)))
+      ) {
+        // A document can be lost between authentication and a native reply.
+        // Ask the original login to bootstrap again; never replay the write.
+        response.setHeader('x-allrice-account-renew', '1');
+        json(response, { state: 'renew' }, 409);
+      } else if (!attachmentRequestId) {
         sendDEntryHttpProblem(response, error);
       } else {
         if (!request.complete && !response.headersSent)
@@ -699,12 +758,7 @@ export function createDEntryAccountWorkbenchHandlers(
   function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
     if (status === 401) peer.close(4401);
-    else if (
-      revoked?.aborted &&
-      (accountNeedsPreparation(revoked.reason) ||
-        (revoked.reason instanceof PersonVmError &&
-          revoked.reason.code === 'PROVIDER_FAILED'))
-    ) {
+    else if (revoked?.aborted && accountCarrierLost(revoked.reason)) {
       // The exact document is fenced. Recheck the login and obtain a new
       // document on a live Host without presenting a permission rejection.
       peer.close(1012);

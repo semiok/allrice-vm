@@ -151,6 +151,34 @@ export function createProductionAccountWorkbench(input: {
       const restore = () => restoreEgress(binding, signal);
       if (input.vm.diskPool) await input.vm.diskPool.inForeground(restore);
       else await restore();
+      if (
+        row.egressReceipt &&
+        input.control.reattachExisting &&
+        row.nativeCreated &&
+        row.diskRetained &&
+        !row.leaseOwner
+      ) {
+        const host = await input.store.read(binding.personId);
+        if (
+          host?.phase === 'running' &&
+          host.jobId &&
+          sameDEntryAccountVm(host.key, binding)
+        ) {
+          await assertAuthority(signal);
+          await runtime.service.assertCurrentBinding(context, binding, signal);
+          if (
+            await input.control.reattachExisting(host.key, host.jobId, signal)
+          ) {
+            await runtime.service.assertCurrentBinding(
+              context,
+              binding,
+              signal,
+            );
+            await assertAuthority(signal);
+            return;
+          }
+        }
+      }
     }
     if (!row || isUnfinishedPersonVmCreate(row)) {
       signal.throwIfAborted();

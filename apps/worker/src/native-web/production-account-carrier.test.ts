@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { DEntryAccountDirectory } from '@allrice/contracts';
-import { projectAccountCatalog } from './production-account-carrier.js';
+import {
+  projectAccountCatalog,
+  projectAccountJobRows,
+} from './production-account-carrier.js';
 
 const root = {
   organizationId: 'org',
@@ -148,5 +151,33 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+});
+
+it('projects native Job rows only for the authorized session with no private spill path', () => {
+  const job = {
+    id: 'example-job',
+    kind: 'bash',
+    label: 'Owned command',
+    owner: root.nativeSessionId,
+    status: 'running',
+    startedAt: 1,
+    output: { earliest: 0, total: 1, spillPaths: ['/private/log'] },
+  };
+  const wire = {
+    type: 'rows',
+    jobs: [
+      job,
+      { ...job, id: 'global', owner: undefined },
+      { ...job, id: 'foreign', owner: foreignId },
+    ],
+  };
+  expect(projectAccountJobRows(wire, root.nativeSessionId)).toEqual({
+    type: 'rows',
+    jobs: [{ ...job, output: { earliest: 0, total: 1 } }],
+  });
+  expect(projectAccountJobRows(wire, 'other-empty-session')).toEqual({
+    type: 'rows',
+    jobs: [],
   });
 });

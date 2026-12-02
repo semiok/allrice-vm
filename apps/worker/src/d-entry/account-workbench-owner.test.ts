@@ -165,6 +165,11 @@ it.each(['replacement', 'shutdown'] as const)(
           f.document.assertCurrent(f.context, f.lifetime),
         ).rejects.toBeInstanceOf(DEntryNativeUnavailable);
         expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+        expect(f.owner.expired?.(f.accountId)).toMatchObject({
+          personId: f.context.actor.id,
+          loginSessionId: f.context.sessionId,
+          scope: f.document.scope,
+        });
       } else {
         f.ownerLifetime.abort();
         expect(() => f.owner.lookup(f.accountId)).toThrow(

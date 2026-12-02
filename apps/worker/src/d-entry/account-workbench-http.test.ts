@@ -175,6 +175,7 @@ async function fixture(t: {
   }
   return {
     owner,
+    original,
     scope,
     directory,
     revoke,
@@ -389,11 +390,80 @@ it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
     f.revoke.abort(new PersonVmError(code));
     expect((await closed)[0]).toBe(1012);
     expect(frames).not.toHaveBeenCalled();
-    expect(
-      (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
-    ).toBe(503);
+    const refresh = await f.post('status', {
+      workspaceId: f.scope.workspaceId,
+    });
+    expect(refresh.status).toBe(409);
+    expect(refresh.headers.get('x-allrice-account-renew')).toBe('1');
   },
 );
+
+it('only renews recently lost documents for the original authenticated login', async (t) => {
+  const f = await fixture(t);
+  f.owner.lookup = () => undefined;
+  f.owner.expired = (id) =>
+    id === f.scope.accountId
+      ? {
+          scope: f.scope,
+          loginSessionId: f.original.sessionId,
+          personId: f.original.actor.id,
+        }
+      : undefined;
+  const request = { workspaceId: f.scope.workspaceId };
+  const status = await f.post('status', request);
+  expect(status.status).toBe(409);
+  expect(await status.json()).toEqual({ state: 'renew' });
+  const settings = await f.post('rpc', {
+    endpoint: 'settings/describe',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/describe',
+      rpcId: 'test',
+      payload: { args: {} },
+    }),
+  });
+  expect(settings.status).toBe(409);
+  expect(settings.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(f.rpc).not.toHaveBeenCalled();
+  expect(
+    (await f.post('status', request, 'Bearer another-web-session')).status,
+  ).toBe(404);
+  expect(
+    (await f.post('status', { ...request, accountId: randomUUID() })).status,
+  ).toBe(404);
+  f.freeze();
+  expect((await f.post('status', request)).status).toBe(404);
+});
+
+it('returns a renewal for a settings write whose admitted Host is lost in flight', async (t) => {
+  const f = await fixture(t);
+  const admitted = deferred();
+  f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+    admitted.resolve();
+    await once(signal, 'abort');
+    signal.throwIfAborted();
+    return Response.json({ ok: true });
+  });
+  const writing = f.post('rpc', {
+    endpoint: 'settings/mutate',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/mutate',
+      rpcId: 'test',
+      payload: {
+        args: {
+          ns: 'ui-theme',
+          ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+        },
+      },
+    }),
+  });
+  await admitted.promise;
+  f.revoke.abort(new PersonVmError('PROVIDER_FAILED'));
+  const response = await writing;
+  expect(response.status).toBe(409);
+  expect(f.rpc).toHaveBeenCalledOnce();
+});
 
 it('reads terminal uplink in order without a login activity write per key', async (t) => {
   const f = await fixture(t);

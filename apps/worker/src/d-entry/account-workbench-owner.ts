@@ -27,6 +27,7 @@ import { joinsAccountPresentationWrite } from '../native-web/account-presentatio
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import {
+  accountCarrierLost,
   accountNeedsPreparation,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
@@ -96,6 +97,12 @@ export function createStageAAccountWorkbenchOwner(input: {
   if (input.lifetime.aborted) shutdown();
   const lifetime = closing.signal;
   const documents = new Map<string, DEntryAccountDocument>();
+  const expired = new Map<
+    string,
+    Pick<DEntryAccountDocument, 'scope' | 'personId' | 'loginSessionId'> & {
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
   const setups = new Map<
@@ -371,7 +378,21 @@ export function createStageAAccountWorkbenchOwner(input: {
         carrier.revoked.removeEventListener('abort', revokeCarrier);
         clearTimeout(detachTimer);
         detachTimer = undefined;
-        documents.delete(accountId);
+        if (
+          documents.delete(accountId) &&
+          accountCarrierLost(revoked.reason) &&
+          !lifetime.aborted
+        ) {
+          expired.set(accountId, {
+            scope,
+            personId: identity.personId,
+            loginSessionId: context.sessionId,
+            timer: setTimeout(
+              () => expired.delete(accountId),
+              reconnectGraceMs,
+            ).unref(),
+          });
+        }
         if (!pendingClose) {
           pendingClose = Promise.allSettled([...writes]).then(() =>
             carrier.close(),
@@ -654,6 +675,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       if (lifetime.aborted) throw new DEntryNativeUnavailable();
       return documents.get(id);
     },
+    expired: (id) => expired.get(id),
   };
 
   return Object.assign(owner, {
@@ -663,6 +685,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       await Promise.all([...joined]);
       setups.clear();
       preparations.clear();
+      for (const { timer } of expired.values()) clearTimeout(timer);
+      expired.clear();
     },
   });
 }

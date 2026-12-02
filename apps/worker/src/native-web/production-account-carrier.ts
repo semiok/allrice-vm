@@ -26,6 +26,7 @@ import {
   isRemoteEventClientId,
   REMOTE_EVENT_STREAM_PAYLOAD,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import { TYPERT_REMOTE as JOB_REMOTE } from '@deepseek-ai/dsh-api-job-controller/remote';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
@@ -82,6 +83,9 @@ const denied = () => new DataAccessError('authorization_denied');
 const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
+const jobList = JOB_REMOTE.methods['job/list'];
+const jobListArgs = jobList.input({ strict: true }).create();
+const jobListResult = jobList.result.create();
 const noArgs = z.strictObject({ args: z.strictObject({}) });
 const commandCatalogArgs = z.strictObject({
   agentId: z.string().min(1).max(256),
@@ -122,6 +126,26 @@ const sessionEvents = new Set([
   'api-session/activity',
   'api-session/error',
 ]);
+
+export function projectAccountJobRows(value: unknown, sessionId: string) {
+  const { jobs } = jobListResult.parse(value);
+  return {
+    type: 'rows',
+    jobs: jobs.flatMap((job) =>
+      job.owner === sessionId
+        ? [
+            {
+              ...job,
+              output: {
+                total: job.output.total,
+                earliest: job.output.earliest,
+              },
+            },
+          ]
+        : [],
+    ),
+  };
+}
 
 /** A native Workspace directory is Host-wide. Project it against active A1
  * origins and the current browser's AllRice workspace on every disclosure. */
@@ -1520,6 +1544,55 @@ export function createProductionAccountCarrier(
                         details: { path },
                       },
                     });
+                    return;
+                  }
+                  if (endpoint === 'job/list') {
+                    const { args } =
+                      DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                    const request = jobListArgs.parse(args);
+                    const sessionId = request.request.sessionId;
+                    const context = await socket.current(child);
+                    const target = await authorize(context, sessionId, child);
+                    await use(
+                      context,
+                      target.proof,
+                      child,
+                      async (scope, scopeId, active) => {
+                        let previous: string | undefined;
+                        const rows = scope.streamPage(
+                          { kind: 'page', scopeId, endpoint, args: request },
+                          active,
+                        );
+                        for await (const item of rows) {
+                          if (item.scopeId !== scopeId) throw denied();
+                          const value = projectAccountJobRows(
+                            item.value,
+                            sessionId,
+                          );
+                          const projected = JSON.stringify(value);
+                          if (projected === previous) continue;
+                          const current = await socket.current(active, {
+                            observe: true,
+                          });
+                          const fresh = await authorize(
+                            current,
+                            sessionId,
+                            active,
+                          );
+                          if (
+                            fresh.bindingRef !== target.bindingRef ||
+                            fresh.rootNativeSessionId !==
+                              target.rootNativeSessionId
+                          )
+                            throw denied();
+                          active.throwIfAborted();
+                          await send({ type: 'item', streamId, value });
+                          previous = projected;
+                        }
+                        active.throwIfAborted();
+                      },
+                    );
+                    await send({ type: 'end', streamId });
                     return;
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();

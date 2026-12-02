@@ -1,5 +1,6 @@
 import { PersonVmDiskPool } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { requireDEntryNativeIdentity } from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 
@@ -8,12 +9,19 @@ const fixture = vi.hoisted(() => ({
   create: vi.fn(),
   start: vi.fn(),
   owner: vi.fn(),
+  readHost: vi.fn(),
+  attach: vi.fn(),
+  assertCurrentBinding: vi.fn(),
   withCurrentSelection: vi.fn(),
 }));
 
 vi.mock('../native-web/account-runtime.js', () => ({
   createStageAAccountPersonVm: () => ({
-    service: { create: fixture.create, start: fixture.start },
+    service: {
+      create: fixture.create,
+      start: fixture.start,
+      assertCurrentBinding: fixture.assertCurrentBinding,
+    },
   }),
 }));
 vi.mock('../d-entry/account-workbench-owner.js', () => ({
@@ -23,8 +31,22 @@ vi.mock('../d-entry/business-schedule-retirement.js', () => ({
   createAccountScheduleRetirementOwner: vi.fn(),
 }));
 
-const context = { actor: { id: 'person' } };
-const identity = { personId: 'person' };
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  assertDEntryCutoverOpen: vi.fn(),
+  requireDEntryNativeIdentity: vi.fn(),
+}));
+
+const context = { actor: { id: 'person' }, organizationId: 'organization' };
+const identity = {
+  personId: 'person',
+  organizationId: 'organization',
+  employeeInstanceId: 'employee',
+  workspaceId: 'workspace',
+  threadId: 'thread',
+  employeeRevision: 1,
+  employeeVersionId: 'version',
+};
 
 function startVm(
   diskPool?: PersonVmDiskPool,
@@ -37,6 +59,8 @@ function startVm(
     providers: { native: { requireAccountLaunchProfile: vi.fn() } },
     vm: { store: { read: fixture.read }, diskPool },
     restoreEgress,
+    store: { read: fixture.readHost },
+    control: { reattachExisting: fixture.attach },
     authority: { withCurrentSelection: fixture.withCurrentSelection },
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
@@ -130,6 +154,41 @@ describe('production account workbench physical startup', () => {
     }
     await pool.refill(new AbortController().signal);
     expect(withLock).toHaveBeenCalledOnce();
+  });
+
+  it('joins recovery of the exact live Host without taking a physical start lease', async () => {
+    const binding = {
+      personId: 'person',
+      organizationId: 'organization',
+      vmId: 'vm',
+      instanceId: 'instance',
+      leaseEpoch: 2,
+    };
+    const host = { ...binding, generation: 'host' };
+    fixture.read.mockResolvedValue({
+      ...binding,
+      phase: 'running',
+      egressReceipt: {},
+      nativeCreated: true,
+      diskRetained: true,
+    });
+    fixture.readHost.mockResolvedValue({
+      key: host,
+      phase: 'running',
+      jobId: 'exact-job',
+    });
+    fixture.attach.mockResolvedValue(true);
+    vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+    const restore = vi.fn(async () => {});
+    await startVm(undefined, restore)();
+    expect(fixture.attach).toHaveBeenCalledExactlyOnceWith(
+      host,
+      'exact-job',
+      expect.any(AbortSignal),
+    );
+    expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(2);
+    expect(fixture.start).not.toHaveBeenCalled();
+    expect(fixture.create).not.toHaveBeenCalled();
   });
 
   it('does not start when disk reservation fails', async () => {
