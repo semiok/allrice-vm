@@ -1010,14 +1010,9 @@ export function isDEntryNativeRunJournalCurrent(
   owner: DEntryNativeRunJournalOwner,
   signal: AbortSignal,
   leaseOwner?: string,
+  sql = getDatabase(),
 ) {
-  return checkCurrentRunJournal(
-    getDatabase(),
-    candidate,
-    owner,
-    signal,
-    leaseOwner,
-  );
+  return checkCurrentRunJournal(sql, candidate, owner, signal, leaseOwner);
 }
 
 /** Live present uses the original login or an authorized schedule occurrence.
@@ -1132,6 +1127,7 @@ export async function publishDEntryNativeRunTerminal(
     leaseOwner?: string;
     retiredGoalReader?: DEntryRetiredGoalJournalReader;
   },
+  sql = getDatabase(),
 ) {
   const end = DEntryNativeTurnEndSchema.parse(terminal);
   const { runId, executionId, organizationId, workspaceId, ownerId } =
@@ -1159,7 +1155,7 @@ export async function publishDEntryNativeRunTerminal(
     return false;
   signal.throwIfAborted();
   const { state, event } = outcomes[end.reason];
-  return getDatabase().begin(async (tx) => {
+  return sql.begin(async (tx) => {
     const current = authority.retiredGoalReader
       ? await checkRetiredGoalJournal(
           tx,
