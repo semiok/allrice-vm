@@ -863,6 +863,8 @@ it.skipIf(!cli)(
     const reads = vi.fn();
     const grants = vi.fn();
     const searches = vi.fn();
+    const vocationalDispatch = vi.fn();
+    const forbiddenCallId = 'unannounced-vocational';
     let enabled = true;
     let step = 0;
     void answer.promise.catch(() => {});
@@ -918,6 +920,28 @@ it.skipIf(!cli)(
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         if (request.url?.startsWith('/v1/reference')) {
           const reference = randomBytes(32).toString('base64url');
+          if (request.url === '/v1/reference' && step === 3) {
+            const f = await ready.promise;
+            const attempt = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(body.sessionId) },
+              signal,
+            );
+            expect(attempt?.recipient).toBe(body.recipient);
+            const [occurrence] = attempt!.prompts;
+            const observer = await f.owner.accountMemoryPrompt(
+              occurrence!,
+              signal,
+            );
+            expect(observer).not.toBeNull();
+            observer!.register(attempt!.id, async () => {
+              vocationalDispatch();
+              return {
+                outcome: 'result',
+                text: 'unexpected vocational dispatch',
+              };
+            });
+          }
           references.set(reference, {
             assistant: request.url === '/v1/reference',
             grant: body.brandMediaGrant,
@@ -997,19 +1021,29 @@ it.skipIf(!cli)(
           expect(projected).not.toContain('allrice:brand-media');
           expect(skills).not.toContain(skillName);
         }
-        const tool = step <= 3;
+        if (step === 5) expect(projected).toContain(forbiddenCallId);
+        const tool = step <= 4;
         const chunk = tool
           ? {
               type: 'tool-call-delta',
               index: 0,
-              id: 'call-0',
-              name: step === 1 ? 'skill' : step === 2 ? wire : 'web_search',
+              id: step === 4 ? forbiddenCallId : 'call-0',
+              name:
+                step === 1
+                  ? 'skill'
+                  : step === 2
+                    ? wire
+                    : step === 3
+                      ? 'web_search'
+                      : vocational.name,
               argumentsDelta:
                 step === 1
                   ? JSON.stringify({ name: skillName })
                   : step === 2
                     ? '{"view":"topics"}'
-                    : JSON.stringify({ queries: [marker] }),
+                    : step === 3
+                      ? JSON.stringify({ queries: [marker] })
+                      : JSON.stringify({ query: marker }),
             }
           : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
         respond(chunk, tool ? 'tool-calls' : 'stop');
@@ -1099,12 +1133,13 @@ it.skipIf(!cli)(
       }
     }
     await prompt('看看品牌自媒体选题。');
-    expect(step).toBe(4);
+    expect(step).toBe(5);
     expect(reads).toHaveBeenCalledOnce();
     expect(searches).toHaveBeenCalledOnce();
+    expect(vocationalDispatch).not.toHaveBeenCalled();
     enabled = false;
     await prompt('接下来整理今天的待办。');
-    expect(step).toBe(5);
+    expect(step).toBe(6);
     expect(reads).toHaveBeenCalledOnce();
   },
 );
