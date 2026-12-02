@@ -277,8 +277,12 @@ type Activation = {
   mutationCursor?: number;
   acceptedMutation?: DEntryGoalMutationReceipt;
   activationView?: GoalView;
-  tools?: Map<string, ToolDefinition>;
-  removeTools?: () => Promise<void>;
+  tools?: {
+    turn: number;
+    definitions: Map<string, ToolDefinition>;
+    close(): Promise<void>;
+  };
+  toolDisposal?: Promise<void>;
   closeValue?: GoalView;
   closeCommandResult?: CommandExecution;
   pause?: PauseIntent;
@@ -629,14 +633,27 @@ export function installAccountGoalGuest(
     return goal;
   }
 
-  async function mountTools(state: Activation, agent: Agent) {
+  function releaseTools(state: Activation, turn?: number) {
+    const installed = state.tools;
+    if (installed && (turn === undefined || turn === installed.turn)) {
+      state.tools = undefined;
+      state.toolDisposal = installed.close();
+      void state.toolDisposal.catch(() => {
+        state.joinUnconfirmed = true;
+      });
+    }
+    return state.toolDisposal;
+  }
+
+  async function mountTools(state: Activation, agent: Agent, turn: number) {
     const native = input.tools;
     if (!native) return;
+    await releaseTools(state);
     const install = new Map<string, ToolDefinition>();
     const toolScope = native.toolScope(agent);
-    state.tools = install;
-    state.removeTools = async () => {
-      install.clear();
+    const unregister: (() => void)[] = [];
+    const close = async () => {
+      for (const remove of unregister.splice(0).reverse()) remove();
       await toolScope.dispose();
     };
     const finishArgs = {
@@ -707,13 +724,16 @@ export function installAccountGoalGuest(
       if (!registry) throw denied();
       for (const tool of [read, update]) {
         if (registry.get(tool.name, agent)) throw denied();
-        registry.register(tool);
+        unregister.push(registry.register(tool));
         const installed = registry.get(tool.name, agent);
         if (!installed) throw denied();
         install.set(tool.name, installed);
       }
+      state.tools = { turn, definitions: install, close };
     } catch (error) {
-      await state.removeTools();
+      await close().catch(() => {
+        state.joinUnconfirmed = true;
+      });
       throw error;
     }
   }
@@ -884,6 +904,16 @@ export function installAccountGoalGuest(
     { id: SessionId; parent: Agent; activation?: Activation }
   >();
   ctx.on(
+    'session/event',
+    (session, event) => {
+      if (event.type !== 'turn/end') return;
+      const state = currentActivation(session.id);
+      if (state?.agent?.session === session)
+        void releaseTools(state, event.data.turn);
+    },
+    global,
+  );
+  ctx.on(
     'agent/created',
     ({ agent }) => {
       const state = family(agent);
@@ -1025,12 +1055,14 @@ export function installAccountGoalGuest(
       )
         return refuse();
       try {
-        if (!state.tools) await mountTools(state, agent);
+        await mountTools(state, agent, turn);
       } catch {
         return refuse();
       }
-      if (active.aborted || currentActivation(agent.id) !== state)
+      if (active.aborted || currentActivation(agent.id) !== state) {
+        await releaseTools(state, turn)?.catch(() => {});
         return refuse();
+      }
       state.candidates.set(turn, {
         messageId: message.id,
         round: message.source.round,
@@ -1520,7 +1552,7 @@ export function installAccountGoalGuest(
           commandResult: retiring.closeCommandResult,
         }),
       };
-      await retiring.removeTools?.();
+      await releaseTools(retiring);
       // Keep only the exact receipt for retransmission. The original Agent,
       // its effects and live round candidates leave the activation map here.
       activations.set(scope.nativeSessionId, {
@@ -1548,7 +1580,7 @@ export function installAccountGoalGuest(
     toolDefinition(agent: Agent, name: string) {
       const state = currentActivation(agent.id);
       return state?.agent === agent && !state.stop.signal.aborted
-        ? state.tools?.get(name)
+        ? state.tools?.definitions.get(name)
         : undefined;
     },
     async clear(

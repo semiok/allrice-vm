@@ -986,15 +986,15 @@ export function createProductionAccountCarrier(
                   line.length > 4_096 ||
                   target.rootNativeSessionId !== agentId ||
                   currentRoot.nativeSessionId !== agentId ||
-                  selection !== currentRoot
+                  selected.aborted
                 )
                   throw denied();
                 const plan = goalCommandPlan.parse(
                   await goals.command(context, agentId, line, signal, 'plan'),
                 );
-                if (selection !== currentRoot) throw denied();
+                selected.throwIfAborted();
                 const approve = (value: JsonValue) => {
-                  if (selection !== currentRoot) throw denied();
+                  selected.throwIfAborted();
                   wire.result.create().parse(value);
                 };
                 const result =
@@ -1034,8 +1034,7 @@ export function createProductionAccountCarrier(
                             approve,
                           );
                 await native.assertCurrent(context, signal);
-                if (plan.kind === 'native-result' && selection !== currentRoot)
-                  throw denied();
+                if (plan.kind === 'native-result') selected.throwIfAborted();
                 const value = wire.result.create().parse(result);
                 return encodeResult(
                   rpcId,
@@ -1074,11 +1073,11 @@ export function createProductionAccountCarrier(
                 if (
                   target.rootNativeSessionId !== id ||
                   currentRoot.nativeSessionId !== id ||
-                  selection !== currentRoot
+                  selected.aborted
                 )
                   throw denied();
                 const approve = (value: unknown) => {
-                  if (selection !== currentRoot) throw denied();
+                  selected.throwIfAborted();
                   wire.result.create().parse(value);
                 };
                 const created = (value: unknown) => {
@@ -1138,8 +1137,7 @@ export function createProductionAccountCarrier(
                         );
                 }
                 await native.assertCurrent(context, signal);
-                if (method === 'goals/get' && selection !== currentRoot)
-                  throw denied();
+                if (method === 'goals/get') selected.throwIfAborted();
                 const value = wire.result.create().parse(result);
                 return encodeResult(
                   rpcId,

@@ -271,6 +271,13 @@ describe('sealed account Goal RPC', () => {
     const agentId = root.nativeSessionId;
     const line = '/goal Check progress';
     const result = { commandId: 'goal-command', result: { kind: 'success' } };
+    command.mockImplementationOnce(async () => {
+      carrier.setSelection?.({ ...root });
+      return {
+        kind: 'mutation',
+        mutation: { operation: 'create', objective: 'Check progress' },
+      };
+    });
     mutate.mockResolvedValueOnce(result);
     try {
       expect(

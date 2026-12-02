@@ -270,6 +270,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     });
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     lifecycle.status = 'idle';
+    expect(guest.toolDefinition(agent, 'update_goal')).toBeUndefined();
     await expect(
       guest.close({ scope, disposition: 'natural' }),
     ).resolves.toMatchObject({
