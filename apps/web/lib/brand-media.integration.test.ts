@@ -2883,6 +2883,26 @@ suite(
       expect(await readBrandMediaConversationHistory(scope(off))).toEqual(
         after,
       );
+      await execution(a, off);
+      await finish(off.run.id);
+      const [oldContinuation] = await f.db<{ assistant_message_id: string }[]>`
+        select assistant_message_id from allrice_employee_runs where run_id=${off.run.id}`;
+      await f.db`update allrice_employee_runs set prompt_snapshot=jsonb_set(prompt_snapshot,'{conversation}',
+        ${f.db.json([{ id: injected.userMessage.id, role: 'user', text: '合成的已撤权插件输入' }])})
+        where run_id=${off.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
+        content=${f.db.json({ text: '旧普通聊天转述的合成答复。' })}
+        where id=${oldContinuation!.assistant_message_id}`;
+      const clean = await ordinary(a, aSession.id, '现在继续普通对话。');
+      const cleanHistory = await readBrandMediaConversationHistory(
+        scope(clean),
+      );
+      expect(cleanHistory.excludedMessageIds).toContain(
+        oldContinuation!.assistant_message_id,
+      );
+      expect(cleanHistory.excludedMessageIds).not.toContain(off.userMessage.id);
+      await execution(a, clean);
+      await finish(clean.run.id);
       const other = await ordinary(b, bSession.id, '继续处理我的选题。', [
         aSession.id,
       ]);
@@ -2892,7 +2912,11 @@ suite(
       );
       expect(otherHistory.nativeKey).not.toBe(after.nativeKey);
       expect(otherHistory.excludedReferenceMessageIds).toEqual(
-        expect.arrayContaining([injected.userMessage.id, orphanMessage!.id]),
+        expect.arrayContaining([
+          injected.userMessage.id,
+          orphanMessage!.id,
+          oldContinuation!.assistant_message_id,
+        ]),
       );
       expect(otherHistory.excludedReferenceMessageIds).not.toContain(
         admitted.userMessage.id,

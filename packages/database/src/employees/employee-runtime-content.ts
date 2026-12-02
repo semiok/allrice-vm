@@ -588,25 +588,40 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
     with recursive scoped_runs as (
       select er.run_id, er.user_message_id, er.assistant_message_id, er.created_at,
         er.execution_snapshot->'modules' as modules, er.execution_snapshot ? 'moduleInvocation' as module_invocation,
-        er.prompt_snapshot->'sessionReferences' as session_references
+        er.prompt_snapshot->'sessionReferences' as session_references,
+        er.prompt_snapshot->'conversation' as conversation
       from allrice_employee_runs er
       where er.session_id=${scope.sessionId} and er.organization_id=${scope.organizationId}
         and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
     ), current_run as (
       select created_at from scoped_runs where run_id=${scope.runId}
-    ), reference_lineage(run_id, reference_id, message_id, session_id) as (
-      select r.run_id, item.id, item.id, ref."sessionId"
-      from scoped_runs r
-      cross join lateral jsonb_to_recordset(r.session_references) ref("sessionId" uuid, messages jsonb)
-      cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+    ), reference_lineage(run_id, reference_id, message_id, session_id, explicit) as (
+      (
+        select r.run_id, item.id, item.id, ref."sessionId", true
+        from scoped_runs r
+        cross join lateral jsonb_to_recordset(r.session_references) ref("sessionId" uuid, messages jsonb)
+        cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+        union
+        select r.run_id, item.id, item.id, ${scope.sessionId}::uuid, false
+        from scoped_runs r
+        cross join lateral jsonb_to_recordset(r.conversation) item(id uuid)
+        where r.run_id<>${scope.runId} and item.id is not null
+      )
       union
-      select lineage.run_id, lineage.reference_id, item.id, ref."sessionId"
+      select lineage.run_id, lineage.reference_id, source.id, source.session_id, lineage.explicit
       from reference_lineage lineage
       join allrice_employee_runs origin on origin.session_id=lineage.session_id
         and origin.assistant_message_id=lineage.message_id
         and origin.organization_id=${scope.organizationId} and origin.workspace_id=${scope.workspaceId}
-      cross join lateral jsonb_to_recordset(origin.prompt_snapshot->'sessionReferences') ref("sessionId" uuid, messages jsonb)
-      cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+      cross join lateral (
+        select item.id,ref."sessionId" as session_id
+        from jsonb_to_recordset(origin.prompt_snapshot->'sessionReferences') ref("sessionId" uuid, messages jsonb)
+        cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+        union
+        select item.id,origin.session_id
+        from jsonb_to_recordset(origin.prompt_snapshot->'conversation') item(id uuid)
+        where item.id is not null
+      ) source
     ), source_messages as (
       select m.id,m.organization_id,m.workspace_id,m.owner_id,m.session_id
       from allrice_messages m
@@ -631,7 +646,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
           and er.workspace_id=m.workspace_id and er.owner_id=m.owner_id and er.user_message_id=m.id
       )
     ), blocked_references as (
-      select distinct lineage.run_id,lineage.reference_id
+      select distinct lineage.run_id,lineage.reference_id,lineage.explicit
       from reference_lineage lineage
       join source_messages source on source.id=lineage.message_id and source.session_id=lineage.session_id
       where exists (
@@ -660,7 +675,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
     where orphan.session_id=${scope.sessionId}
     union
     select case when receiving.run_id<>${scope.runId} then receiving.assistant_message_id end,
-      null, case when receiving.run_id=${scope.runId} then blocked.reference_id end,
+      null, case when receiving.run_id=${scope.runId} and blocked.explicit then blocked.reference_id end,
       receiving.created_at <= (select created_at from current_run)
     from blocked_references blocked
     join scoped_runs receiving on receiving.run_id=blocked.run_id`;
