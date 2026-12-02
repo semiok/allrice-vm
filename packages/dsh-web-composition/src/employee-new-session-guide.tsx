@@ -1,0 +1,537 @@
+import {
+  Button,
+  IconArchiveOutlineRegular,
+  IconChevronLeftOutlineRegular,
+  IconChevronRightOutlineRegular,
+  IconClockOutlineRegular,
+  IconFolderOpenOutlineRegular,
+  IconSettingsOutlineRegular,
+  IconSparkleRegular,
+  Modal,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
+import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
+} from './employee-account-workbench';
+import {
+  AppsArt,
+  GuideArt,
+  IndustryArt,
+} from './employee-new-session-guide-art';
+import {
+  canShowNewSessionGuide,
+  newSessionGuidePages,
+  watchGuideBrandMedia,
+  type IndustryPackGuide,
+  type NewSessionGuidePage,
+  type NewSessionGuideSources,
+} from './employee-new-session-guide-catalog';
+import {
+  assertEmployeePanelSession,
+  employeePanelKinds,
+  employeePanelsSnapshot,
+} from './employee-panels-model';
+import { vocationalSkillsPanel } from './employee-vocational-skills';
+import css from './employee-new-session-guide.module.css';
+
+const cards = {
+  industry: {
+    title: '行业技能包',
+    caption: 'industry',
+    description: '查看当前员工可用的行业技能包。',
+    Art: IndustryArt,
+  },
+  apps: {
+    title: '应用插件',
+    caption: 'apps',
+    description: '用当前员工已启用的插件开展工作。',
+    Art: AppsArt,
+  },
+  guide: {
+    title: '使用指南',
+    caption: 'guide',
+    description: '了解怎样使用资料、记忆、技能和定时任务。',
+    Art: GuideArt,
+  },
+} satisfies Record<NewSessionGuidePage, object>;
+
+const guide = [
+  {
+    id: 'files',
+    title: '交付资料',
+    action: '打开交付成果',
+    Icon: IconArchiveOutlineRegular,
+    description: '查看员工交付的文件和你上传、收藏的资料。',
+    example: '请把这次的讨论整理成一份交付文档，列出结论、待办和负责人。',
+  },
+  {
+    id: 'materials',
+    title: '企业资料',
+    action: '打开企业资料',
+    Icon: IconFolderOpenOutlineRegular,
+    description: '找到公司、部门或个人资料，引用到当前对话。',
+    example: '请根据我引用的企业资料整理要点，并标明每条信息来自哪里。',
+  },
+  {
+    id: 'experience',
+    title: '记忆',
+    action: '打开记忆',
+    Icon: IconSparkleRegular,
+    description: '查看员工在工作中积累的知识和偏好。',
+    example: '请先看看已有记忆里关于周报格式的偏好，再列出这次周报的提纲。',
+  },
+  {
+    id: 'skills',
+    title: '职业能力',
+    action: '打开职业技能',
+    Icon: IconSettingsOutlineRegular,
+    description: '浏览员工可用的职业技能和应用插件。',
+    example: '请看看有哪些职业技能适合完成这项工作，并说明准备怎样使用。',
+  },
+  {
+    id: 'schedules',
+    title: '定时任务',
+    action: '打开自动化任务',
+    Icon: IconClockOutlineRegular,
+    description: '在自动化任务里查看、调整和管理定时工作。',
+    example: '请每个工作日早上九点提醒我检查当天的日程。',
+  },
+] as const;
+
+type GuideItem = (typeof guide)[number];
+type InputDock = PropsRuntime<'conversation.input.dock'>;
+type Insertion = ReturnType<InputDock['inputActions']['captureInsertion']>;
+type Example = {
+  title: string;
+  description: string;
+  example: string;
+  kind: GuideItem['id'] | 'brand' | 'team';
+};
+
+const brandExample: Example = {
+  kind: 'brand',
+  title: brandMediaModule.displayName,
+  description: '用品牌自媒体整理选题、撰写内容和安排发布。',
+  example:
+    '请从我提供的活动资料里提取三个品牌选题，给出适合的发布渠道和内容提纲。',
+};
+const teamExample: Example = {
+  kind: 'team',
+  title: '团队任务',
+  description: '在对话输入框下方开启团队开关，再把工作交给团队。',
+  example:
+    '请让团队分工整理我提供的资料，一位梳理证据，一位核对关键结论，最后汇总分歧。',
+};
+
+export function bindEmployeeNewSessionGuide(
+  ctx: Context,
+  selection: EmployeeAccountSelection,
+  sources: NewSessionGuideSources = {},
+) {
+  const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
+  let lastOwnerKey = 0;
+  return ctx.slots.inject('conversation.input.dock', () =>
+    ctx.slots.register(
+      { name: 'conversation.input.dock', id: 'allrice-new-session-guide' },
+      (props: InputDock) => {
+        const root = useSyncExternalStore(
+          selection.subscribe,
+          selection.getSnapshot,
+        );
+        const hasTargets = props.useConversation(
+          (value) => value.activeTargets.size > 0,
+        );
+        if (
+          !root ||
+          root.signal.aborted ||
+          root.root.target.nativeSessionId !== props.sessionId ||
+          !canShowNewSessionGuide(props.session, props.input, hasTargets)
+        )
+          return null;
+        let key = ownerKeys.get(root);
+        if (key === undefined) {
+          key = ++lastOwnerKey;
+          ownerKeys.set(root, key);
+        }
+        return (
+          <NewSessionGuide
+            key={key}
+            ctx={ctx}
+            root={root}
+            selection={selection}
+            sources={sources}
+            {...props}
+          />
+        );
+      },
+    ),
+  );
+}
+
+function NewSessionGuide({
+  ctx,
+  root,
+  selection,
+  sources,
+  sessionId,
+  inputActions,
+}: InputDock & {
+  ctx: Context;
+  root: EmployeeAccountActiveRoot;
+  selection: EmployeeAccountSelection;
+  sources: NewSessionGuideSources;
+}) {
+  const [industry, setIndustry] = useState<readonly IndustryPackGuide[]>([]);
+  const [brandMedia, setBrandMedia] = useState(false);
+  const [teamTasks, setTeamTasks] = useState(false);
+  const [page, setPage] = useState<NewSessionGuidePage>();
+  const [detail, setDetail] = useState<Example>();
+  const [opening, setOpening] = useState(false);
+  const [notice, setNotice] = useState('');
+  const draftSpan = useRef<Insertion>(undefined);
+  const returnTo = useRef<NewSessionGuidePage>(undefined);
+  const cardButtons = useRef(new Map<NewSessionGuidePage, HTMLButtonElement>());
+  const backButton = useRef<HTMLButtonElement>(null);
+  const alive = useRef(false);
+
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([root.signal, controller.signal]);
+    const scope = root.root.target;
+    setIndustry([]);
+    setBrandMedia(false);
+    setTeamTasks(false);
+    watchGuideBrandMedia(scope, signal, setBrandMedia);
+    sources.watchIndustry?.(scope, signal, (packs) => {
+      if (!signal.aborted) setIndustry(packs);
+    });
+    sources.watchTeamTasks?.(scope, signal, (enabled) => {
+      if (!signal.aborted) setTeamTasks(enabled);
+    });
+    return () => controller.abort();
+  }, [root, sources]);
+
+  const pages = newSessionGuidePages(industry, brandMedia, teamTasks);
+  const shownPage = page && pages.includes(page) ? page : undefined;
+  const shownDetail =
+    shownPage &&
+    (detail?.kind !== 'brand' || brandMedia) &&
+    (detail?.kind !== 'team' || teamTasks)
+      ? detail
+      : undefined;
+
+  useLayoutEffect(() => {
+    if (shownPage) backButton.current?.focus();
+    else if (returnTo.current)
+      (
+        cardButtons.current.get(returnTo.current) ??
+        cardButtons.current.get('guide')
+      )?.focus();
+  }, [shownPage]);
+
+  useEffect(() => {
+    if (page && !shownPage) setPage(undefined);
+    if (detail && !shownDetail) setDetail(undefined);
+  }, [detail, page, shownDetail, shownPage]);
+
+  function current() {
+    if (
+      !alive.current ||
+      root.signal.aborted ||
+      selection.getSnapshot() !== root ||
+      ctx.layout.panelInfo.getSnapshot().activePanelId !== null ||
+      ctx.sidebarRight.mounted.getSnapshot() !== sessionId
+    )
+      return;
+    return ctx.sessions.binding(sessionId);
+  }
+
+  function capture() {
+    draftSpan.current = inputActions.captureInsertion();
+  }
+
+  function showPage(next: NewSessionGuidePage) {
+    if (!current()) return;
+    if (!draftSpan.current) capture();
+    setNotice('');
+    returnTo.current = next;
+    setPage(next);
+  }
+
+  function showExample(example: Example) {
+    if (!current()) return;
+    const span = inputActions.captureInsertion();
+    if (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
+      draftSpan.current = span;
+    setNotice('');
+    setDetail(example);
+  }
+
+  function insertExample(example: Example) {
+    const binding = current();
+    const span = draftSpan.current;
+    if (
+      !binding ||
+      !span ||
+      !inputActions.insertText(example.example, { ...span, start: span.end })
+    ) {
+      setNotice('草稿已变化或对话已切换，请重新打开示例。');
+      draftSpan.current = undefined;
+      setDetail(undefined);
+      return;
+    }
+    draftSpan.current = undefined;
+    setDetail(undefined);
+    requestAnimationFrame(() => {
+      if (current() === binding)
+        ctx.conversation.input.for(binding.ctx).focus();
+    });
+  }
+
+  function openGuideItem(id: GuideItem['id']) {
+    if (!current()) return;
+    if (id === 'skills' || id === 'schedules') {
+      ctx.layout.selectPanel(
+        id === 'skills' ? vocationalSkillsPanel : ('schedules' as MainPanelId),
+      );
+      return;
+    }
+    const binding = ctx.get('allriceEmployeePanels');
+    if (!binding) return;
+    assertEmployeePanelSession(ctx, sessionId);
+    const snapshot = employeePanelsSnapshot(binding, sessionId);
+    if (!snapshot?.[id]) {
+      setDetail(undefined);
+      setNotice('当前对话暂时无法打开此面板。');
+      return;
+    }
+    ctx.sidebarRight.openTab(employeePanelKinds[id]);
+    setDetail(undefined);
+  }
+
+  async function openBrandMedia() {
+    if (!current() || !brandMedia || opening) return;
+    setOpening(true);
+    setNotice('');
+    try {
+      await ctx.allriceEmployeePluginCarrier.open(
+        brandMediaRelease.moduleId,
+        undefined,
+        root.signal,
+      );
+    } catch {
+      if (current()) {
+        setDetail(undefined);
+        setNotice('暂时无法打开品牌自媒体，请核对当前员工的权限。');
+      }
+    } finally {
+      if (alive.current) setOpening(false);
+    }
+  }
+
+  const actionItem = guide.find(({ id }) => id === shownDetail?.kind);
+  return (
+    <section
+      className={css.shell}
+      aria-label="新建对话引导"
+      onKeyDown={(event) => {
+        if (
+          event.key !== 'Escape' ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          shownDetail ||
+          !shownPage
+        )
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        setPage(undefined);
+      }}
+    >
+      {notice && (
+        <p className={css.notice} role="alert">
+          {notice}
+        </p>
+      )}
+      {shownPage ? (
+        <div className={css.details}>
+          <Button
+            ref={backButton}
+            size="sm"
+            variant="ghost"
+            icon={<IconChevronLeftOutlineRegular />}
+            onClick={() => setPage(undefined)}
+          >
+            返回
+          </Button>
+          <h2>{cards[shownPage].title}</h2>
+          {shownPage === 'guide' && (
+            <div className={css.list}>
+              {guide.map(({ id, title, description, example, Icon }) => (
+                <Button
+                  key={id}
+                  className={css.row}
+                  variant="outline"
+                  onClick={() =>
+                    showExample({ kind: id, title, description, example })
+                  }
+                >
+                  <span className={css.icon}>
+                    <Icon size={18} />
+                  </span>
+                  <span className={css.rowCopy}>
+                    <strong>{title}</strong>
+                    <span>{description}</span>
+                  </span>
+                  <IconChevronRightOutlineRegular size={16} />
+                </Button>
+              ))}
+            </div>
+          )}
+          {shownPage === 'apps' && (
+            <div className={css.list}>
+              {brandMedia && (
+                <Button
+                  className={css.row}
+                  variant="outline"
+                  onClick={() => showExample(brandExample)}
+                >
+                  <span className={css.rowCopy}>
+                    <strong>{brandExample.title}</strong>
+                    <span>{brandExample.description}</span>
+                  </span>
+                  <IconChevronRightOutlineRegular size={16} />
+                </Button>
+              )}
+              {teamTasks && (
+                <Button
+                  className={css.row}
+                  variant="outline"
+                  onClick={() => showExample(teamExample)}
+                >
+                  <span className={css.rowCopy}>
+                    <strong>{teamExample.title}</strong>
+                    <span>{teamExample.description}</span>
+                  </span>
+                  <IconChevronRightOutlineRegular size={16} />
+                </Button>
+              )}
+            </div>
+          )}
+          {shownPage === 'industry' && (
+            <div className={css.list}>
+              {industry.map((pack) => (
+                <Button
+                  key={pack.id}
+                  className={css.row}
+                  variant="outline"
+                  onClick={() => {
+                    if (current()) pack.open(root.signal);
+                  }}
+                >
+                  <span className={css.rowCopy}>
+                    <strong>{pack.title}</strong>
+                    <span>{pack.description}</span>
+                  </span>
+                  <IconChevronRightOutlineRegular size={16} />
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className={css.grid} data-guide-pages={pages.length}>
+          {pages.map((item) => {
+            const { title, caption, description, Art } = cards[item];
+            return (
+              <Button
+                key={item}
+                ref={(node) => {
+                  if (node) cardButtons.current.set(item, node);
+                  else cardButtons.current.delete(item);
+                }}
+                className={css.card}
+                variant="outline"
+                data-guide-page={item}
+                onPointerDown={capture}
+                onClick={() => showPage(item)}
+              >
+                <span className={css.copy}>
+                  <span className={css.title}>
+                    <strong>{title}</strong>
+                    <span aria-hidden="true">{caption}</span>
+                  </span>
+                  <span className={css.description}>{description}</span>
+                </span>
+                <span className={css.arrow}>
+                  <IconChevronRightOutlineRegular size={20} />
+                </span>
+                <Art />
+              </Button>
+            );
+          })}
+        </div>
+      )}
+      {shownDetail && (
+        <Modal
+          open
+          title={shownDetail.title}
+          closeLabel="关闭示例"
+          className={css.dialog}
+          onClose={() => setDetail(undefined)}
+          footer={
+            <>
+              {actionItem && (
+                <Button
+                  variant="outline"
+                  onClick={() => openGuideItem(actionItem.id)}
+                >
+                  {actionItem.action}
+                </Button>
+              )}
+              {shownDetail.kind === 'brand' && (
+                <Button
+                  variant="outline"
+                  disabled={opening}
+                  onClick={() => void openBrandMedia()}
+                >
+                  打开品牌自媒体
+                </Button>
+              )}
+              <Button
+                variant="primary"
+                onClick={() => insertExample(shownDetail)}
+              >
+                用这个示例
+              </Button>
+            </>
+          }
+        >
+          <div className={css.example}>
+            <p>{shownDetail.description}</p>
+            <blockquote>{shownDetail.example}</blockquote>
+          </div>
+        </Modal>
+      )}
+    </section>
+  );
+}

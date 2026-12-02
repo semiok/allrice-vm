@@ -22,7 +22,10 @@ import {
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
-import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
+import {
+  employeePluginDirectoryChanged,
+  readEmployeePluginDirectory,
+} from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
   EmployeeBrandMediaWorkspace,
@@ -272,6 +275,9 @@ export function EmployeeBrandMediaLauncher({
         close={() => {
           setPluginLayer(null);
           setAttempt((previous) => previous + 1);
+          window.dispatchEvent(
+            new Event(employeePluginDirectoryChanged(selection.scope)),
+          );
         }}
       />,
     );

@@ -21,6 +21,16 @@ const directory = z.object({
   ),
 });
 
+/** A browser event invalidates a read only. It carries no grant. */
+export function employeePluginDirectoryChanged({
+  organizationId,
+  workspaceId,
+  personId,
+  employeeInstanceId,
+}: EmployeePluginScope) {
+  return `allrice:employee-plugins:${organizationId}:${workspaceId}:${personId}:${employeeInstanceId}`;
+}
+
 /** Same authenticated module directory used by the capability panel. */
 export async function readEmployeePluginDirectory(
   scope: EmployeePluginScope,

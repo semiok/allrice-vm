@@ -1,0 +1,463 @@
+.shell {
+  inline-size: 100%;
+  min-inline-size: 0;
+  container: new-session-guide / inline-size;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.grid[data-guide-pages='1'] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='industry'] {
+  grid-row: 1 / span 2;
+}
+
+.grid .card {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  overflow: hidden;
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: auto;
+  min-block-size: clamp(154px, 25vh, 218px);
+  padding: 23px 25px;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--dsw-radius-panel);
+  background: var(--ar-surface-subtle);
+  text-align: start;
+  white-space: normal;
+  transition: background-color 0.2s ease;
+  --guide-glide: 0.8s cubic-bezier(0.22, 0.8, 0.24, 1);
+  --guide-spring: 0.95s cubic-bezier(0.34, 1.5, 0.5, 1);
+}
+
+.grid .card:is(:hover, :focus-visible) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+:global(body[data-ds-dark-theme]) .grid .card:is(:hover, :focus-visible) {
+  background: color-mix(
+    in srgb,
+    var(--ar-surface-subtle) 72%,
+    var(--ar-surface-raised)
+  );
+}
+
+.copy {
+  position: absolute;
+  inset: 23px 45px auto 25px;
+  z-index: 1;
+  display: grid;
+  justify-items: start;
+  gap: 7px;
+}
+
+.title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  min-inline-size: 0;
+  gap: 9px;
+}
+
+.title strong {
+  color: var(--ar-text);
+  font: var(--ar-font-title);
+}
+
+.title > span {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+  letter-spacing: 0.135em;
+  text-transform: uppercase;
+}
+
+.description {
+  max-inline-size: 32ch;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-body);
+  text-wrap: pretty;
+}
+
+.arrow {
+  position: absolute;
+  inset: 23px 22px auto auto;
+  display: flex;
+  color: var(--ar-text-secondary);
+}
+
+.art {
+  position: absolute;
+  inset: auto 18px 9px auto;
+  inline-size: min(59%, 244px);
+  block-size: auto;
+  max-block-size: 65%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.55px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.artPortfolio {
+  inset: auto 13px 13px auto;
+  inline-size: min(86%, 412px);
+  max-block-size: 74%;
+  --ar-guide-art-accent: var(--dsw-alias-state-success-primary);
+}
+
+.artCompass {
+  --ar-guide-art-accent: color-mix(
+    in oklch,
+    var(--dsw-alias-state-error-primary) 63%,
+    var(--dsw-alias-state-success-primary)
+  );
+}
+
+.artContinue {
+  --ar-guide-art-accent: var(--dsw-alias-state-business-primary);
+}
+
+.art {
+  color: color-mix(in srgb, var(--ar-guide-art-accent) 55%, var(--ar-text));
+}
+
+:global(body[data-ds-dark-theme]) .art {
+  color: color-mix(in srgb, var(--ar-guide-art-accent) 35%, var(--ar-text));
+}
+
+.art .paper {
+  fill: color-mix(in srgb, currentColor 6%, var(--ar-surface-raised));
+}
+
+.art .tint {
+  fill: color-mix(in srgb, currentColor 18%, var(--ar-surface-raised));
+}
+
+:global(body[data-ds-dark-theme]) .art .paper {
+  fill: color-mix(in srgb, currentColor 12%, var(--ar-surface-raised));
+}
+
+:global(body[data-ds-dark-theme]) .art .tint {
+  fill: color-mix(in srgb, currentColor 32%, var(--ar-surface-raised));
+}
+
+.details {
+  display: grid;
+  justify-items: start;
+  gap: 11px;
+  max-block-size: 44vh;
+  overflow: auto;
+  padding: 2px;
+}
+
+.details h2 {
+  margin: 0;
+  color: var(--ar-text);
+  font: var(--ar-font-title);
+}
+
+.list {
+  display: grid;
+  gap: 11px;
+  inline-size: min(100%, 750px);
+}
+
+.list .row {
+  justify-content: flex-start;
+  block-size: auto;
+  min-block-size: 72px;
+  border-radius: var(--dsw-radius-md);
+  padding: 12px;
+  gap: 13px;
+  text-align: start;
+  white-space: normal;
+}
+
+.row svg {
+  flex: none;
+}
+
+.rowCopy {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.rowCopy strong {
+  font: var(--ar-font-heading);
+}
+.rowCopy > span {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-body);
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 38px;
+  block-size: 38px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--ar-surface-subtle);
+  color: var(--ar-text-secondary);
+}
+
+.dialog:global([role='dialog']) {
+  inline-size: min(576px, 100%);
+}
+
+.example {
+  display: grid;
+  gap: 13px;
+  font: var(--ar-font-reading);
+  overflow-wrap: anywhere;
+}
+
+.example p,
+.example blockquote {
+  margin: 0;
+}
+
+.example blockquote {
+  padding: 12px;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--dsw-radius-md);
+  background: var(--ar-surface-subtle);
+}
+
+.notice {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+@media (max-height: 800px) {
+  .grid .card {
+    min-block-size: min(24vh, 185px);
+  }
+}
+
+@container new-session-guide (max-width: 560px) {
+  .grid,
+  .grid[data-guide-pages='3'] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+  }
+  .grid[data-guide-pages='3'] [data-guide-page='industry'] {
+    grid-row: auto;
+  }
+  .grid .card {
+    min-block-size: 124px;
+    border-radius: var(--dsw-radius-lg);
+  }
+  .copy {
+    inset: 13px min(39%, 140px) auto 14px;
+    gap: 4px;
+  }
+  .title {
+    column-gap: 6px;
+    row-gap: 0;
+  }
+  .title strong {
+    font: var(--ar-font-heading);
+  }
+  .description {
+    font: var(--ar-font-caption);
+  }
+  .arrow {
+    inset: 12px 13px auto auto;
+  }
+  .art {
+    inset: auto 7px 5px auto;
+    inline-size: 148px;
+    max-inline-size: 43%;
+    max-block-size: 83%;
+  }
+  .artPortfolio {
+    inline-size: 155px;
+  }
+}
+
+/* Moving groups and timing from the approved illustration. */
+.art .artQuiet {
+  opacity: 0.46;
+}
+.art .motion {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: translate(var(--rest-x, 0px), var(--rest-y, 0px))
+    rotate(var(--rest-r, 0deg)) scale(var(--rest-scale, 1));
+  transition: transform var(--guide-glide) var(--delay, 0ms);
+}
+.art .rebound {
+  transition: transform var(--guide-spring) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .motion {
+  transform: translate(var(--active-x, 0px), var(--active-y, 0px))
+    rotate(var(--active-r, 0deg)) scale(var(--active-scale, 1));
+}
+.art .fade {
+  opacity: var(--rest-opacity, 0);
+  transition: opacity 0.5s ease var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .fade {
+  opacity: var(--active-opacity, 1);
+}
+.art .growth {
+  transform: scaleX(var(--rest-scale-x, 0));
+  transform-box: fill-box;
+  transform-origin: left center;
+  transition: transform 0.5s var(--ds-ease-in-out) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .growth {
+  transform: scaleX(var(--active-scale-x, 1));
+}
+.art .traced {
+  stroke-dasharray: 1;
+  stroke-dashoffset: var(--rest-draw, 1);
+  transition: stroke-dashoffset 0.9s var(--ds-ease-in-out) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .traced {
+  stroke-dashoffset: var(--active-draw, 0);
+}
+.art .folioSlip {
+  --rest-r: -9deg;
+  --rest-y: 13px;
+  --active-y: -8px;
+  --active-x: 9px;
+  --active-r: 5deg;
+  --delay: 45ms;
+}
+.art .folioLeft {
+  --rest-r: -1deg;
+  --active-r: -5deg;
+  --active-x: -5px;
+  --active-y: -2px;
+}
+.art .folioRight {
+  --rest-r: 1deg;
+  --active-r: 4deg;
+  --active-x: 3px;
+  --active-y: -4px;
+  --delay: 70ms;
+}
+.art .folioBars {
+  --delay: 175ms;
+}
+.art .folioSparks {
+  --delay: 0.18s;
+}
+.art .guideBase {
+  --rest-x: 2px;
+  --active-x: -3px;
+  --active-y: 2px;
+  --delay: 70ms;
+}
+.art .guideDial {
+  --rest-r: -4deg;
+  --active-r: 4deg;
+  --active-y: -5px;
+}
+.art .guideNeedle {
+  --rest-r: -32deg;
+  --active-r: 30deg;
+  --delay: 115ms;
+}
+.art .guideKey {
+  --rest-r: -9deg;
+  --rest-y: 4px;
+  --active-r: 5deg;
+  --active-x: 3px;
+  --active-y: -5px;
+  --delay: 75ms;
+}
+.art .guideTicks {
+  --rest-opacity: 0.2;
+  --active-opacity: 0.8;
+  --delay: 0.15s;
+}
+.art .guideSparks {
+  --delay: 0.21s;
+}
+.art .guideTrack {
+  --delay: 90ms;
+}
+.art .continueWindow {
+  --rest-r: 1deg;
+  --active-r: -1deg;
+  --active-x: 3px;
+  --active-y: -2px;
+  --delay: 115ms;
+}
+.art .continueTray {
+  --rest-r: -1deg;
+  --active-r: -3deg;
+  --active-x: -2px;
+  --active-y: 1px;
+  --delay: 75ms;
+}
+.art .continueFile {
+  --rest-r: -12deg;
+  --active-x: 119px;
+  --active-y: -1px;
+  --active-r: -2deg;
+  --active-scale: 0.86;
+}
+.art .continueLines {
+  --delay: 435ms;
+}
+.art .continueSparks {
+  --delay: 0.24s;
+}
+.art .continueRoute {
+  --delay: 30ms;
+}
+.card:is(:hover, :focus-visible) .continueFile {
+  animation: file-into-window 0.95s cubic-bezier(0.34, 1.5, 0.5, 1) 0ms 1
+    backwards;
+}
+@keyframes file-into-window {
+  0% {
+    transform: translate(var(--rest-x, 0px), var(--rest-y, 0px))
+      rotate(var(--rest-r));
+  }
+  35% {
+    transform: translate(43px, -54px) rotate(14deg);
+  }
+  69% {
+    transform: translate(94px, -38px) rotate(-5deg) scale(0.93);
+  }
+  88% {
+    transform: translate(122px, 2px) rotate(1deg) scale(0.86);
+  }
+  to {
+    transform: translate(var(--active-x), var(--active-y))
+      rotate(var(--active-r)) scale(var(--active-scale));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grid .card,
+  .art .motion,
+  .art .fade,
+  .art .growth,
+  .art .traced {
+    transition: none;
+  }
+
+  .card:is(:hover, :focus-visible) .continueFile {
+    animation: none;
+  }
+}

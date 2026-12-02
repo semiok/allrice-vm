@@ -75,6 +75,12 @@ import {
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
+  blankSessionGuide,
+  captureBlankGuide,
+  exerciseGuideDraft,
+  installGuideBrandMedia,
+} from './new-session-guide.browser-cases';
+import {
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
@@ -2336,6 +2342,50 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '团队任务',
             exact: true,
           });
+          await exerciseGuideDraft(page, editor(roots[0]!));
+          expect(
+            calls.filter(({ method }) => method === 'session/prompt'),
+          ).toEqual([]);
+          await captureBlankGuide(page, browser.version(), 'single');
+          const guide = blankSessionGuide(page);
+          const appsCard = guide.getByRole('button', { name: /^应用插件/ });
+          const brandEvents = page.waitForResponse(
+            (reply) =>
+              new URL(reply.url()).pathname.endsWith(
+                '/brand-media/workspace/events',
+              ) && reply.status() === 200,
+          );
+          await installGuideBrandMedia(page, employeeInstanceId);
+          await brandEvents;
+          await appsCard.waitFor();
+          await captureBlankGuide(page, browser.version(), 'double');
+          await appsCard.click();
+          await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
+          const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
+          await brandExample
+            .getByRole('button', { name: '打开品牌自媒体' })
+            .click();
+          const brandWorkspace = page.getByRole('main', {
+            name: '品牌自媒体工作区',
+          });
+          await brandWorkspace
+            .getByRole('button', { name: '返回聊天' })
+            .click();
+          await appsCard.waitFor();
+          await appsCard.click();
+          await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
+          await brandExample.waitFor();
+          expect(
+            await db`update allrice_employee_module_bindings
+            set revoked_at=clock_timestamp(),revision=revision+1
+            where organization_id=${organizationId} and workspace_id=${workspaceId}
+              and owner_id=${viewerId} and instance_id=${employeeInstanceId}
+              and module_id=${brandMediaRelease.moduleId}
+            returning revision`,
+          ).toEqual([{ revision: 2 }]);
+          await brandExample.waitFor({ state: 'hidden' });
+          await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+          expect(await appsCard.count()).toBe(0);
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
