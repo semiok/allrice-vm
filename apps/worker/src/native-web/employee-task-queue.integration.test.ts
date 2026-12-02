@@ -438,143 +438,177 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
   }
 
-  it('settles the first native /goal as succeeded after its completed reply', async () => {
-    const f = await setup();
-    const { db } = isolated;
-    const host = f.initial;
-    const queue = createDEntryTaskQueue(db, f.hostStore);
-    const objective = 'Return the Goal settlement marker and complete the Goal';
-    const line = '/goal ' + objective;
-    let guestFixture:
-      Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
-    const runtime: ReturnType<typeof createAccountGoalRuntime> =
-      createAccountGoalRuntime({
-        host,
-        queue,
-        lifetime: signal,
-        async invoke(command, args, active) {
-          const scope = DEntryGoalScopeSchema.parse(Reflect.get(args, 'scope'));
-          if (command === 'goal-mutate') {
-            guestFixture = await createAccountGoalGuestFixture(
-              {
-                authorize: (request, current) =>
-                  runtime.authorize(request.scope, request.mutation, current),
-                authorizeRound: runtime.authorizeRound,
-                recordMutation: (receipt, current) =>
-                  runtime.recordMutation(receipt.scope, receipt, current),
-              },
-              true,
-              { scope, binding: f.a },
+  it.each([
+    { reason: { kind: 'completed' }, state: 'succeeded' },
+    { reason: { kind: 'aborted', reason: { kind: 'user' } }, state: 'failed' },
+  ] as const)(
+    'settles the first native /goal as $state after a $reason.kind turn',
+    async ({ reason, state }) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const objective =
+        'Return the Goal settlement marker and complete the Goal';
+      const line = '/goal ' + objective;
+      let guestFixture:
+        Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
+      const runtime: ReturnType<typeof createAccountGoalRuntime> =
+        createAccountGoalRuntime({
+          host,
+          queue,
+          lifetime: signal,
+          async invoke(command, args, active) {
+            const scope = DEntryGoalScopeSchema.parse(
+              Reflect.get(args, 'scope'),
             );
-            const mutation = DEntryGoalMutationSchema.parse(
-              Reflect.get(args, 'mutation'),
-            );
-            expect(args).toMatchObject({ scope, mutation, line });
-            return guestFixture.guest.mutate({ scope, mutation, line }, active);
-          }
-          if (command === 'goal-close' && guestFixture) {
-            expect(args).toEqual({ scope, disposition: 'natural' });
-            return guestFixture.guest.close({ scope, disposition: 'natural' });
-          }
-          throw Error(`Unexpected Goal command ${command}`);
-        },
-      });
-
-    try {
-      expect(await queue.readHostActivity(host)).toEqual({
-        active: 0,
-        queued: 0,
-        uncertain: 0,
-      });
-      expect(
-        await runtime.mutate(
-          f.context,
-          f.a,
-          randomUUID(),
-          { operation: 'create', objective },
-          signal,
-          line,
-        ),
-      ).toMatchObject({ result: { kind: 'success' } });
-      if (!guestFixture) throw Error('Goal Guest was not started');
-      const { agent, ctx, lifecycle, native, session } = guestFixture;
-      const goal = ctx.goals.get(agent)!;
-      lifecycle.status = 'running';
-      session.append('turn/start', { turn: 1 });
-      const message = createUserMessage({
-        content: [{ type: 'text', text: goal.objective }],
-        source: {
-          kind: 'goal',
-          goalId: goal.id,
-          revision: goal.revision,
-          round: 1,
-        },
-      });
-      native.emit('agent/inbox/claimed', { message, turn: 1 });
-      await ctx.agents.withInitiator(agent, () =>
-        ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
-      );
-      expect(
-        await native.waterfall(
-          'agent/pre-step',
-          { messages: [message], turn: 1, step: 1, signal },
-          async () => ({ kind: 'enter', messages: [message] }),
-        ),
-      ).toMatchObject({ kind: 'enter' });
-      const input = session.append('user/message', message, {
-        surfaceOp: 'append',
-      });
-      const result = await ctx.agents.withInitiator(agent, () =>
-        ctx.tools.execute({
-          agent,
-          name: 'update_goal',
-          callId: ToolCallId(randomUUID()),
-          arguments: {
-            goal_id: goal.id,
-            revision: goal.revision,
-            action: 'complete',
+            if (command === 'goal-mutate') {
+              guestFixture = await createAccountGoalGuestFixture(
+                {
+                  authorize: (request, current) =>
+                    runtime.authorize(request.scope, request.mutation, current),
+                  authorizeRound: runtime.authorizeRound,
+                  recordMutation: (receipt, current) =>
+                    runtime.recordMutation(receipt.scope, receipt, current),
+                },
+                true,
+                { scope, binding: f.a },
+              );
+              const mutation = DEntryGoalMutationSchema.parse(
+                Reflect.get(args, 'mutation'),
+              );
+              expect(args).toMatchObject({ scope, mutation, line });
+              return guestFixture.guest.mutate(
+                { scope, mutation, line },
+                active,
+              );
+            }
+            if (command === 'goal-close' && guestFixture) {
+              expect(args).toEqual({ scope, disposition: 'natural' });
+              return guestFixture.guest.close({
+                scope,
+                disposition: 'natural',
+              });
+            }
+            throw Error(`Unexpected Goal command ${command}`);
           },
-          signal,
-        }),
-      );
-      expect(result.isError).toBe(false);
-      const marker = 'GOAL_COMPLETED_' + randomUUID();
-      const reply = createAssistantMessage({
-        content: [{ type: 'text', text: marker }],
-        source: { provider: 'openai-codex', model: 'fixture' },
-      });
-      session.append(
-        'assistant/message',
-        { turn: 1, step: 2, message: reply, stream: [] },
-        { surfaceOp: 'append' },
-      );
-      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
-      lifecycle.status = 'idle';
-      expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
-      await runtime.observe(signal, true);
+        });
 
-      const [row] = await db`
+      try {
+        expect(await queue.readHostActivity(host)).toEqual({
+          active: 0,
+          queued: 0,
+          uncertain: 0,
+        });
+        expect(
+          await runtime.mutate(
+            f.context,
+            f.a,
+            randomUUID(),
+            { operation: 'create', objective },
+            signal,
+            line,
+          ),
+        ).toMatchObject({ result: { kind: 'success' } });
+        if (!guestFixture) throw Error('Goal Guest was not started');
+        const { agent, ctx, lifecycle, native, session } = guestFixture;
+        const goal = ctx.goals.get(agent)!;
+        lifecycle.status = 'running';
+        session.append('turn/start', { turn: 1 });
+        const message = createUserMessage({
+          content: [{ type: 'text', text: goal.objective }],
+          source: {
+            kind: 'goal',
+            goalId: goal.id,
+            revision: goal.revision,
+            round: 1,
+          },
+        });
+        native.emit('agent/inbox/claimed', { message, turn: 1 });
+        await ctx.agents.withInitiator(agent, () =>
+          ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
+        );
+        expect(
+          await native.waterfall(
+            'agent/pre-step',
+            { messages: [message], turn: 1, step: 1, signal },
+            async () => ({ kind: 'enter', messages: [message] }),
+          ),
+        ).toMatchObject({ kind: 'enter' });
+        const input = session.append('user/message', message, {
+          surfaceOp: 'append',
+        });
+        const result = await ctx.agents.withInitiator(agent, () =>
+          ctx.tools.execute({
+            agent,
+            name: 'update_goal',
+            callId: ToolCallId(randomUUID()),
+            arguments: {
+              goal_id: goal.id,
+              revision: goal.revision,
+              action: 'complete',
+            },
+            signal,
+          }),
+        );
+        expect(result.isError).toBe(false);
+        const marker = 'GOAL_COMPLETED_' + randomUUID();
+        const reply = createAssistantMessage({
+          content: [{ type: 'text', text: marker }],
+          source: { provider: 'openai-codex', model: 'fixture' },
+        });
+        session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 2,
+            message: reply,
+            stream: [],
+            ...(reason.kind === 'aborted' && { interrupted: true as const }),
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append('turn/end', { turn: 1, reason });
+        lifecycle.status = 'idle';
+        expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
+        const [activation] = await queue.listGoalActivations(host);
+        await runtime.observe(signal, true);
+        const joined = await guestFixture.guest.close({
+          scope: guestFixture.scope,
+          disposition: 'natural',
+        });
+        expect(joined?.receipt.completion).toEqual(
+          state === 'succeeded'
+            ? { goalId: goal.id, revision: goal.revision + 1, nativeTurn: 1 }
+            : undefined,
+        );
+        expect(
+          await queue.settleGoal(host, activation!, joined!.receipt, 'natural'),
+        ).toBe('settled');
+
+        const [row] = await db`
         select source,state,native_receipt_id,native_message_id,native_cursor,claim_id
         from allrice_d_entry_task_queue
         where id=${guestFixture.scope.executionId}`;
-      expect(row).toEqual({
-        source: 'goal',
-        state: 'succeeded',
-        native_receipt_id: expect.any(String),
-        native_message_id: message.id,
-        native_cursor: String(input.seq),
-        claim_id: null,
-      });
-      expect(session.snapshotEvents()).toContainEqual(
-        expect.objectContaining({
-          type: 'assistant/message',
-          data: expect.objectContaining({ message: reply }),
-        }),
-      );
-    } finally {
-      await guestFixture?.ctx.fiber.dispose();
-    }
-  });
+        expect(row).toEqual({
+          source: 'goal',
+          state,
+          native_receipt_id: expect.any(String),
+          native_message_id: message.id,
+          native_cursor: String(input.seq),
+          claim_id: null,
+        });
+        expect(session.snapshotEvents()).toContainEqual(
+          expect.objectContaining({
+            type: 'assistant/message',
+            data: expect.objectContaining({ message: reply }),
+          }),
+        );
+      } finally {
+        await guestFixture?.ctx.fiber.dispose();
+      }
+    },
+  );
 
   it('Goal arms one exact slot, binds native rounds and denies new attempts on an earlier round', async () => {
     const f = await setup();
@@ -714,6 +748,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       }),
     ).toBe('unverified');
+    expect(
+      await queue.settleGoal(host, activation, {
+        ...close,
+        completion: {
+          goalId: mutation.goalId,
+          revision: mutation.revision + 1,
+          nativeTurn: first.nativeTurn,
+        },
+      }),
+    ).toBe('unverified');
     expect(await queue.settleGoal(host, activation, close)).toBe('settled');
     expect(await queue.settleGoal(host, activation, close)).toBe('settled');
     expect(await reserve()).toBeNull();
@@ -840,59 +884,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).toBe('settled');
   });
 
-  it('Goal durably accounts for an input racing close and retains its slot until A2 and A5 are settled', async () => {
-    const f = await setup();
-    const { db } = isolated;
-    const host = f.initial;
-    const queue = createDEntryTaskQueue(db, f.hostStore);
-    const activation = (await queue.reserveGoal(
-      host,
-      f.context,
-      f.a,
-      goalRequest(),
-      signal,
-    ))!;
-    const mutation = goalMutation(activation);
-    const first = goalRound(mutation, 1);
-    const second = goalRound(mutation, 2);
-    await queue.recordGoalMutation(host, activation, mutation);
-    await queue.recordGoalRound(host, activation, first);
-    const jobId = (await f.hostStore.read(host.personId))!.jobId!;
-    const operationId = randomUUID();
-    await f.hostStore.withWriter(host, ({ tx }) =>
-      recordDEntryA2Write(tx, host, jobId, f.a, operationId),
-    );
-    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+  it.each([false, true])(
+    'Goal keeps the close outcome and slot until A2 and A5 are settled (complete: %s)',
+    async (complete) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const activation = (await queue.reserveGoal(
+        host,
+        f.context,
+        f.a,
+        goalRequest(),
+        signal,
+      ))!;
+      const mutation = goalMutation(activation);
+      const first = goalRound(mutation, 1);
+      const second = goalRound(mutation, 2);
+      await queue.recordGoalMutation(host, activation, mutation);
+      await queue.recordGoalRound(host, activation, first);
+      const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+      const operationId = randomUUID();
+      await f.hostStore.withWriter(host, ({ tx }) =>
+        recordDEntryA2Write(tx, host, jobId, f.a, operationId),
+      );
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
       values (${first.runId},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
-    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
       values (${first.runId},${db.json({ employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId } })})`;
-    await queue.fenceGoalClose(host, activation);
-    expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
-    const close: DEntryGoalCloseReceipt = {
-      scope: activation.scope,
-      mutation,
-      acceptance: { kind: 'accepted', receipts: [first, second] },
-      join: { receiptId: randomUUID(), joined: true },
-    };
-    expect(await queue.settleGoal(host, activation, close)).toBe('pending');
-    expect((await queue.listGoalActivations(host))[0]?.rounds).toEqual([
-      first,
-      second,
-    ]);
-    expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
-    await db`update allrice_runs set state='succeeded' where id=${first.runId}`;
-    expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
-    await db.begin((tx) =>
-      finishDEntryA2Write(tx, host, jobId, f.a.nativeSessionId, operationId),
-    );
-    expect(await queue.settleRetiredGoals(host, signal)).toBe(1);
-    expect(await queue.readHostActivity(host)).toEqual({
-      active: 0,
-      queued: 0,
-      uncertain: 0,
-    });
-    expect(await f.state(activation.scope.executionId)).toBe('failed');
-  });
+      await queue.fenceGoalClose(host, activation);
+      expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
+      const close: DEntryGoalCloseReceipt = {
+        scope: activation.scope,
+        mutation,
+        acceptance: { kind: 'accepted', receipts: [first, second] },
+        join: { receiptId: randomUUID(), joined: true },
+        ...(complete && {
+          completion: {
+            goalId: mutation.goalId,
+            revision: mutation.revision + 1,
+            nativeTurn: second.nativeTurn,
+          },
+        }),
+      };
+      expect(await queue.settleGoal(host, activation, close)).toBe('pending');
+      expect((await queue.listGoalActivations(host))[0]?.rounds).toEqual([
+        first,
+        second,
+      ]);
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+      await db`update allrice_runs set state='succeeded' where id=${first.runId}`;
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+      await db.begin((tx) =>
+        finishDEntryA2Write(tx, host, jobId, f.a.nativeSessionId, operationId),
+      );
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(1);
+      expect(await queue.readHostActivity(host)).toEqual({
+        active: 0,
+        queued: 0,
+        uncertain: 0,
+      });
+      expect(await f.state(activation.scope.executionId)).toBe(
+        complete ? 'succeeded' : 'failed',
+      );
+    },
+  );
 
   it('Goal holds unknown predecessor work and uses exact A3 job join to settle without replay', async () => {
     const unknown = await setup();
