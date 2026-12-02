@@ -103,7 +103,8 @@ export const generateImage: RiceToolHandler = async ({
       leaseToken: input.managedBrowserJobLeaseToken,
     },
   };
-  const module = await authorizeBrandMediaImage(moduleCall, input.call.name);
+  const authority = await authorizeBrandMediaImage(moduleCall, input.call.name);
+  const module = authority?.invocation ? authority : undefined;
   let source;
   if (args.source) {
     const file = await getToolBrokerFile(input.context, args.source.objectId);
@@ -165,11 +166,11 @@ export const generateImage: RiceToolHandler = async ({
     const receipt = await requestCodexImage({
       configuration: claimed.configuration,
       prompt: args.prompt,
-      ...(module
+      ...(authority
         ? {
             dispatchBrandMedia: (send: () => Promise<void>) =>
               getDatabase().begin(async (tx) => {
-                await module.beforeCommit(tx, true);
+                await authority.beforeCommit(tx, true);
                 await send();
               }),
           }

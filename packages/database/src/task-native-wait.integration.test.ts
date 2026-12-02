@@ -786,7 +786,7 @@ suite('MET153 durable native waits and queue authority', () => {
     expect(
       await f.db`select state,input_kind from allrice_conversation_commands where session_id=${f.session} order by created_at,id`,
     ).toEqual([
-      { state: 'pending', input_kind: 'steer_current' },
+      { state: 'rejected', input_kind: 'steer_current' },
       { state: 'pending', input_kind: 'ask_user' },
     ]);
     const replacement = randomUUID(),
@@ -820,6 +820,10 @@ suite('MET153 durable native waits and queue authority', () => {
       compactThresholdTokens: 40000,
     });
     expect(await readNativeQuestionWait(next)).toEqual(checkpoint);
+    // Model an already persisted older command still at the head when this
+    // Worker starts recovery. The regular drain owns it, not the answer claim.
+    await f.db`update allrice_conversation_commands set state='pending',error_code=null
+      where session_id=${f.session} and input_kind='steer_current'`;
     const command = await claimConversationSteer({
       organizationId: f.org,
       workspaceId: f.workspace,

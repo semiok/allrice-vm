@@ -1085,7 +1085,7 @@ export async function authorizeBrandMediaTool(
 ) {
   const tool = brandMediaTools.find((entry) => entry.canonicalName === name);
   const imageTool =
-    name === 'image.generate'
+    name === 'image.generate' || name === 'image.edit'
       ? allRiceToolManifest.find((entry) => entry.canonicalName === name)
       : undefined;
   const readingSkill = name === 'workspace.skill.read';
@@ -1143,7 +1143,10 @@ export async function authorizeBrandMediaTool(
       checkTarget &&
         (name === 'workspace.brand_media.article.submit' || !!imageTool),
     );
-    if (tool?.risk === 'managed_write' || imageTool) {
+    if (
+      tool?.risk === 'managed_write' ||
+      (imageTool && snapshot.moduleInvocation)
+    ) {
       const invocation = live.snapshot.moduleInvocation;
       if (
         !invocation ||
@@ -1170,33 +1173,38 @@ export async function authorizeBrandMediaTool(
     beforeCommit,
   };
 }
-/** Only a real frozen module invocation activates the additional gate. Ordinary
- * image generation/editing keeps the original native authority and semantics. */
+/** Any Run with the frozen module can pass workbench output to the image tool.
+ * Only explicit module requests have a fixed image intent and artifact policy. */
 export async function authorizeBrandMediaImage(
   call: EmployeeChatCall,
   name: string,
 ) {
   const { context } = call;
-  const [row] = await getDatabase()<{ invocation: unknown }[]>`
-    select execution_snapshot->'moduleInvocation' invocation from allrice_employee_runs
+  const sql = getDatabase();
+  const [row] = await sql<{ invocation: unknown; has_brand_media: boolean }[]>`
+    select execution_snapshot->'moduleInvocation' invocation,
+      execution_snapshot->'modules' @> ${sql.json([{ release: { moduleId: brandMediaModule.id } }])} as has_brand_media
+    from allrice_employee_runs
     where run_id=${context.runId} and organization_id=${context.organizationId}
       and workspace_id=${context.workspaceId!} and owner_id=${context.policySnapshot.subjectId}`;
-  if (!row?.invocation) return undefined;
+  if (!row?.invocation && !row?.has_brand_media) return undefined;
   if (
     !call.userMessageId ||
     !Number.isSafeInteger(call.worker.attempt) ||
     call.worker.attempt < 0
   )
     throw new DataAccessError('authorization_denied');
-  const { intent } = BrandMediaInvocationSchema.parse(row.invocation);
-  const args = call.arguments as { prompt?: unknown; source?: unknown };
-  if (
-    intent.operation !== 'image' ||
-    name !== 'image.generate' ||
-    args.prompt !== intent.description ||
-    args.source !== undefined
-  )
-    throw new DataAccessError('authorization_denied');
+  if (row.invocation) {
+    const { intent } = BrandMediaInvocationSchema.parse(row.invocation);
+    const args = call.arguments as { prompt?: unknown; source?: unknown };
+    if (
+      intent.operation !== 'image' ||
+      name !== 'image.generate' ||
+      args.prompt !== intent.description ||
+      args.source !== undefined
+    )
+      throw new DataAccessError('authorization_denied');
+  }
   return authorizeBrandMediaTool(call, name);
 }
 export async function readBrandMediaTool(

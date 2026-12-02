@@ -4443,6 +4443,44 @@ suite(
         expect(imageProvider.generate).not.toHaveBeenCalled();
       });
 
+      it('blocks the physical image send in ordinary chat when its frozen BrandMedia binding is revoked', async () => {
+        const a = await generationActor();
+        const session = await createChatSession(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          title: '普通聊天图片',
+        });
+        const sent = await sendChatMessage(
+          a.context,
+          a.scope.workspaceId,
+          session.id,
+          {
+            text: '请根据品牌资料画一张图。',
+            clientMessageId: randomUUID(),
+          },
+        );
+        const run = await execution(a, sent);
+        const send = vi.fn(async () => {});
+        imageProvider.generate.mockImplementationOnce(
+          async (input: {
+            dispatchBrandMedia?: (write: () => Promise<void>) => Promise<void>;
+          }) => {
+            expect(input.dispatchBrandMedia).toBeTypeOf('function');
+            await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(), revision=revision+1
+            where instance_id=${a.scope.instanceId}`;
+            await input.dispatchBrandMedia!(send);
+            return providerReceipt;
+          },
+        );
+        await expect(
+          broker(run, 'image.generate', imageArgs),
+        ).rejects.toMatchObject({
+          code: 'module_unavailable',
+        });
+        expect(imageProvider.generate).toHaveBeenCalledOnce();
+        expect(send).not.toHaveBeenCalled();
+      });
+
       it('serializes the original Run claim while the provider is pending, refuses altered images/edit/source, and requires real human message/attempt/lease', async () => {
         const a = await generationActor(),
           article = await draft(a),
