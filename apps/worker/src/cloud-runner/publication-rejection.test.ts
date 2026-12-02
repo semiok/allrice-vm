@@ -300,18 +300,19 @@ function fixture({
     }
     if (query.startsWith('select r.accounting_id'))
       return [structuredClone(meter)];
-    if (
-      query.startsWith(
-        'update allrice_cloud_execution_attempts set cleanup_confirmed_at',
-      )
-    ) {
-      if (query.endsWith('returning operation_id')) {
-        if (values[0] !== operationId || values[1] !== journal.lease_token)
-          return [];
-      }
+    const ordinaryCleanup =
+      query ===
+      'update allrice_cloud_execution_attempts set cleanup_confirmed_at=clock_timestamp() where operation_id=? and cleanup_confirmed_at is null';
+    const recoveryCleanup =
+      query ===
+      'update allrice_cloud_execution_attempts set cleanup_confirmed_at=coalesce(cleanup_confirmed_at,clock_timestamp()) where operation_id=? and lease_token=? returning operation_id';
+    if (ordinaryCleanup || recoveryCleanup) {
+      if (values[0] !== operationId) return [];
+      if (ordinaryCleanup && journal.cleanup_confirmed_at) return [];
+      if (recoveryCleanup && values[1] !== journal.lease_token) return [];
       journal.cleanup_confirmed_at = new Date();
       if (state.confirmError) throw state.confirmError;
-      return [{ operation_id: operationId }];
+      return recoveryCleanup ? [{ operation_id: operationId }] : [];
     }
     throw Error(
       'Unexpected SQL in isolated executor test: ' + query.slice(0, 100),
