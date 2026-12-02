@@ -1500,17 +1500,30 @@ export function createProductionAccountCarrier(
                             { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
+                          const delivery = stream.failed
+                            ? AbortSignal.any([active, stream.failed])
+                            : active;
                           if (record.uplink) {
                             record.input = async (frame) => {
-                              await socket.current(active, { observe: true });
-                              await authority.deliver(
-                                async (assertObserved) => {
-                                  active.throwIfAborted();
-                                  assertObserved();
-                                  stream.send(frame);
-                                },
-                                active,
-                              );
+                              try {
+                                await socket.current(delivery, {
+                                  observe: true,
+                                });
+                                await authority.deliver(
+                                  async (assertObserved) => {
+                                    assertObserved();
+                                    stream.send(frame);
+                                  },
+                                  delivery,
+                                );
+                              } catch (error) {
+                                if (
+                                  stream.failed?.aborted &&
+                                  error === stream.failed.reason
+                                )
+                                  record.reportLoss = true;
+                                throw error;
+                              }
                             };
                           }
                           for await (const item of stream) {
@@ -1525,7 +1538,7 @@ export function createProductionAccountCarrier(
                                   { type: 'item', streamId, value: item.value },
                                   assertObserved,
                                 ),
-                              active,
+                              delivery,
                             );
                           }
                         } finally {
@@ -1734,6 +1747,15 @@ export function createProductionAccountCarrier(
                               },
                               active,
                             );
+                      const delivery = AbortSignal.any([
+                        active,
+                        ...('revoked' in stream && stream.revoked
+                          ? [stream.revoked]
+                          : []),
+                        ...('failed' in stream && stream.failed
+                          ? [stream.failed]
+                          : []),
+                      ]);
                       let refresh = Promise.resolve();
                       const publishModels = async (
                         sessionId = selection.nativeSessionId,
@@ -1918,10 +1940,6 @@ export function createProductionAccountCarrier(
                           if (authority) {
                             if (!confirm) throw denied();
                             value = z.json().parse(item.value);
-                            const delivery =
-                              'revoked' in stream && stream.revoked
-                                ? AbortSignal.any([active, stream.revoked])
-                                : active;
                             await authority.deliver(async (guard) => {
                               // A frame can wait on the Guest transport even
                               // when the Worker did not see a buffered item.

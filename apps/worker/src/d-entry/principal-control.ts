@@ -990,11 +990,12 @@ export function createDEntryPrincipalControl(
                   stop,
                 };
                 const child = stream(call, current);
+                const delivery = AbortSignal.any([current, child.failed]);
                 const finishCheck = () => {
-                  follow?.check?.reject(current.reason ?? unknown());
+                  follow?.check?.reject(delivery.reason ?? unknown());
                 };
                 const confirm = async () => {
-                  current.throwIfAborted();
+                  delivery.throwIfAborted();
                   if (!follow || !followId || follow.check) throw unknown();
                   const check = deferred<void>();
                   follow.check = check;
@@ -1007,7 +1008,7 @@ export function createDEntryPrincipalControl(
                 };
                 if (followId && follow) {
                   follows.set(followId, follow);
-                  current.addEventListener('abort', finishCheck, {
+                  delivery.addEventListener('abort', finishCheck, {
                     once: true,
                   });
                 }
@@ -1041,7 +1042,7 @@ export function createDEntryPrincipalControl(
                       if (failure) throw failure;
                     } finally {
                       if (followId) follows.delete(followId);
-                      current.removeEventListener('abort', finishCheck);
+                      delivery.removeEventListener('abort', finishCheck);
                       finishCheck();
                     }
                   },
