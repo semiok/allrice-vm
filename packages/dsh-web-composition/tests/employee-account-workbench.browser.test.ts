@@ -2542,6 +2542,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
               .toBe(true);
             await cornerTeam.waitFor();
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-capsule-on.png'),
+                animations: 'disabled',
+              });
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
@@ -2653,6 +2658,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await capsule.click();
             await nativeTeam.waitFor({ state: 'hidden' });
             await capsule.waitFor({ state: 'hidden' });
+            if (dockEvidence)
+              await page.screenshot({
+                path: join(dockEvidence, 'team-capsule-off.png'),
+                animations: 'disabled',
+              });
             await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await teamShortcut.getAttribute('data-active')).toBeNull();
@@ -2682,6 +2692,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               calls.filter(({ method }) => method === 'session/prompt'),
             ).toHaveLength(sends);
+            await expect
+              .poll(() =>
+                draft.evaluate((element) => element === document.activeElement),
+              )
+              .toBe(true);
             await draft.fill('');
             await nativeTeam.waitFor();
             await openTeamCatalog();
@@ -3550,6 +3565,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog
                 .getByText('当前员工暂无已发布的工作流程。')
                 .waitFor();
+              await catalog
+                .getByRole('tab', { name: '应用插件', exact: true })
+                .click();
+              // The main-slot catalog has unmounted the composer. A shortcut
+              // still returns to the retained conversation and safely fills it.
+              await brandShortcut.click();
+              await brandGuide
+                .getByRole('button', { name: '填示例到对话' })
+                .click();
+              await brandGuide.waitFor({ state: 'hidden' });
+              await catalog.waitFor({ state: 'hidden' });
+              expect(await draft.innerText()).toContain(original);
+              expect(await draft.innerText()).toContain('帮我基于本月热点');
+              await draft.fill(original);
+              await navigation.click();
               await catalog
                 .getByRole('tab', { name: '应用插件', exact: true })
                 .click();

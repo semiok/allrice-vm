@@ -57,7 +57,7 @@ const team = {
   id: teamTaskPlugin.id,
   name: '团队任务',
   title: '团队任务',
-  description: '让当前员工邀请同事分工，把复杂任务一起做完。',
+  description: '邀请同事分工，协作完成复杂任务。',
   example:
     '请组建一个 3 人协作小组（竞品调研、内容主笔、视觉审查），分工完成 Q3 新品发布会方案并汇总成可审阅文档。',
   color: 'blue',
@@ -109,7 +109,7 @@ function SelectedEmployee({ employee }: { employee: Employee }) {
         <div className={css.caption}>当前协作员工</div>
         <strong>{name}</strong>
       </div>
-      <p>在侧栏切换员工，可由另一位员工接力。</p>
+      <p>切换员工即可接力</p>
     </div>
   );
 }
@@ -121,12 +121,48 @@ export function bindEmployeePluginQuickDock(
   teamDock?: EmployeeTeamTaskDock,
 ) {
   const editors = new Map<InputDock['sessionId'], Editor>();
+  const onEditorMount = new Set<
+    (id: InputDock['sessionId'], actions: Editor) => void
+  >();
+  function waitForEditor(id: InputDock['sessionId'], signal: AbortSignal) {
+    signal.throwIfAborted();
+    const mounted = editors.get(id);
+    if (mounted) return Promise.resolve(mounted);
+    return new Promise<Editor>((resolve, reject) => {
+      const cleanup = () => {
+        signal.removeEventListener('abort', failed);
+        onEditorMount.delete(ready);
+      };
+      function failed() {
+        cleanup();
+        reject(signal.reason);
+      }
+      function ready(sessionId: InputDock['sessionId'], actions: Editor) {
+        if (sessionId !== id) return;
+        cleanup();
+        resolve(actions);
+      }
+      signal.addEventListener('abort', failed, { once: true });
+      onEditorMount.add(ready);
+    });
+  }
+  let focusInput: ((id: InputDock['sessionId']) => void) | undefined;
+  ctx.inject(['conversation'], (native) => {
+    focusInput = (id) => {
+      const binding = native.sessions.binding(id);
+      if (binding) native.conversation.input.for(binding.ctx).focus();
+    };
+    native.effect(() => () => {
+      focusInput = undefined;
+    });
+  });
   ctx.slots.inject(dockSlot, () =>
     ctx.slots.register(
       { name: dockSlot, id: 'allrice-plugin-example-input' },
       function CaptureComposer({ sessionId, inputActions }: InputDock) {
         useLayoutEffect(() => {
           editors.set(sessionId, inputActions);
+          onEditorMount.forEach((ready) => ready(sessionId, inputActions));
           return () => {
             if (editors.get(sessionId) === inputActions)
               editors.delete(sessionId);
@@ -267,13 +303,7 @@ export function bindEmployeePluginQuickDock(
         guideLifetime.current.signal,
       ]);
       const current = () => !signal.aborted && selection.getSnapshot() === owns;
-      function editor() {
-        const binding = ctx.sessions.binding(
-          target.nativeSessionId as InputDock['sessionId'],
-        );
-        const actions = binding && editors.get(binding.sessionId);
-        return binding && actions ? { binding, actions } : undefined;
-      }
+      const id = target.nativeSessionId as InputDock['sessionId'];
       if (!current()) return;
 
       setWorking(true);
@@ -293,12 +323,17 @@ export function bindEmployeePluginQuickDock(
           }
           return;
         }
-        // The native editor keeps its selection while the sidebar and guide own
-        // focus. Keep the insertion in this exact draft revision during writes.
-        const input = editor();
-        if (!input) throw Error('Missing draft editor');
+        // Main panels can unmount the composer. Return to the retained
+        // conversation and wait for that exact editor before claiming a range.
+        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
+          ctx.layout.selectPanel(null);
+        const actions = await waitForEditor(
+          id,
+          AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        );
+        if (!current()) return;
         const { span, text } = exampleInsertion(
-          input.actions.captureInsertion(),
+          actions.captureInsertion(),
           shown.plugin.example,
         );
         if (
@@ -308,18 +343,13 @@ export function bindEmployeePluginQuickDock(
         )
           throw Error('Team task state unavailable');
         if (!current()) return;
-        if (
-          editor()?.actions !== input.actions ||
-          !input.actions.insertText(text, span)
-        )
+        if (editors.get(id) !== actions || !actions.insertText(text, span))
           throw Error('Draft changed before insertion');
-        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
-          ctx.layout.selectPanel(null);
         close();
         closeMobile();
         requestAnimationFrame(() => {
           if (selection.getSnapshot() === owns && !owns.signal.aborted)
-            ctx.conversation.input.for(input.binding.ctx).focus();
+            focusInput?.(id);
         });
       } catch {
         if (current())
@@ -446,7 +476,7 @@ export function bindEmployeePluginQuickDock(
                 </div>
                 <div className={css.headerActions}>
                   {shown.plugin.kind === 'conversation' && (
-                    <div className={css.switchGroup}>
+                    <div className={css.switchGroup} data-on={teamEnabled}>
                       <span>{teamEnabled ? '已开启' : '未开启'}</span>
                       <Switch
                         className={css.switch}

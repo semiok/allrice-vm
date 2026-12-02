@@ -4,6 +4,8 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { employeeColorPalette } from '@allrice/contracts';
+import type { CSSProperties } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ConversationHeaderActionOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
@@ -401,6 +403,11 @@ export function bindEmployeeAntCollab(
           <div className={styles.status}>
             <Button
               className={styles.capsule}
+              style={
+                {
+                  '--ar-team-task-tone': employeeColorPalette.blue.value,
+                } as CSSProperties
+              }
               variant="outline"
               size="sm"
               disabled={active.busy}

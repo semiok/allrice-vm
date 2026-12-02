@@ -47,13 +47,20 @@
 
 .shortcut {
   min-inline-size: 0;
-  min-block-size: 38px;
+  min-block-size: 39px;
   justify-content: flex-start;
-  gap: var(--ar-space-1);
-  padding-inline: var(--ar-space-1);
+  gap: var(--ar-space-2);
+  padding-inline: var(--ar-space-2);
+  background: var(--dsw-alias-bg-layer-2);
+  font-weight: 600;
 }
 
 .shortcut[data-active='true'] {
+  color: color-mix(
+    in srgb,
+    var(--ar-plugin-tone) 56%,
+    var(--dsw-alias-label-primary)
+  );
   background: color-mix(
     in srgb,
     var(--ar-plugin-tone) 13%,
@@ -64,6 +71,11 @@
     var(--ar-plugin-tone) 45%,
     var(--dsw-alias-border-l3)
   );
+}
+
+.shortcut[data-active='true'] .icon {
+  color: var(--ar-plugin-on-tone);
+  background: var(--ar-plugin-tone);
 }
 
 .shortcutName {
@@ -136,6 +148,7 @@
 .heading h2 {
   margin: 0;
   font: var(--dsw-font-m-18);
+  font-weight: 600;
 }
 
 .heading p,
@@ -158,13 +171,36 @@
 }
 
 .switchGroup {
+  padding: var(--ar-space-1) var(--ar-space-2);
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
   white-space: nowrap;
+}
+
+.switchGroup[data-on='true'] {
+  border-color: color-mix(
+    in srgb,
+    var(--ar-plugin-tone) 45%,
+    var(--dsw-alias-border-l3)
+  );
+  background: color-mix(
+    in srgb,
+    var(--ar-plugin-tone) 12%,
+    var(--dsw-alias-bg-layer-2)
+  );
+  color: color-mix(
+    in srgb,
+    var(--ar-plugin-tone) 60%,
+    var(--dsw-alias-label-primary)
+  );
 }
 
 .switch {
   --dsw-alias-brand-primary: var(--ar-plugin-tone);
-  --dsw-alias-label-primary-foreground: var(--ar-plugin-on-tone);
+  --dsw-alias-label-primary-foreground: var(--dsw-static-neutral-00);
 }
 
 .close {
@@ -182,7 +218,7 @@
   --ar-collaborator-on-tone: var(--dsw-alias-label-primary-foreground);
 
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--ar-space-1) var(--ar-space-2);
   padding: var(--ar-space-3);
@@ -196,11 +232,14 @@
 }
 
 .employee p {
-  grid-column: 2;
   margin: 0;
 }
 
 .employeeIdentity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ar-space-1) var(--ar-space-2);
   min-inline-size: 0;
 }
 
@@ -210,11 +249,10 @@
 }
 
 .avatar {
-  grid-row: span 2;
   display: grid;
   place-items: center;
-  inline-size: 40px;
-  block-size: 40px;
+  inline-size: 32px;
+  block-size: 32px;
   border-radius: var(--dsw-radius-md);
   background: var(--ar-collaborator-tone);
   color: var(--ar-collaborator-on-tone);
@@ -230,6 +268,7 @@
 
 .example {
   padding: var(--ar-space-3);
+  border: 1px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-interactive-bg-hover);
 }
@@ -248,6 +287,11 @@
   gap: var(--ar-space-2);
   border-block-start: 1px solid var(--dsw-alias-border-l3);
   padding: var(--ar-space-3) var(--ar-space-4);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.footer > button {
+  min-block-size: 32px;
 }
 
 .primary {
@@ -268,6 +312,22 @@
   .guideHeader > .icon {
     inline-size: 30px;
     block-size: 30px;
+  }
+
+  .employee {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .employee p {
+    grid-column: 2;
+  }
+
+  .avatar {
+    grid-row: span 2;
+  }
+
+  .switchGroup {
+    padding-inline: var(--ar-space-1);
   }
 
   .guideBody,
