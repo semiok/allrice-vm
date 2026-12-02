@@ -10,8 +10,9 @@ export function blankSessionGuide(page: Page) {
 }
 
 export async function clearGuideDraft(editor: Locator) {
-  await editor.press('ControlOrMeta+a');
-  await editor.press('Backspace');
+  // Cleanup uses the test fixture's public input facade so it is independent
+  // of the simulated OS shortcuts and the modal's final focus restoration.
+  await editor.evaluate(() => window.__a6Observed!.clearDraft());
   await expect.poll(async () => (await editor.innerText()).trim()).toBe('');
 }
 

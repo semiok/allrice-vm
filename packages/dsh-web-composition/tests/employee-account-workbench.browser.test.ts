@@ -134,6 +134,7 @@ declare global {
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
+      clearDraft(): void;
       openMain(): void;
       openFiles(): void;
       openTerminal(): void;

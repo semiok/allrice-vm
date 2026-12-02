@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
       'workspaces',
       'sidebarRight',
       'connection',
+      'conversation',
     ],
     apply(ctx) {
       const React = require('react');
@@ -52,6 +53,12 @@ window.__ModuleLoader__.load({
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          clearDraft() {
+            const id = ctx.sidebarRight.mounted.getSnapshot();
+            const binding = id && ctx.sessions.binding(id);
+            if (!binding) throw Error('Could not resolve the visible composer');
+            ctx.conversation.input.for(binding.ctx).setDraft('');
+          },
           openMain: () => ctx.layout.selectPanel(id),
           openFiles() {
             const target = ctx.sidebarRight.commandTarget(
