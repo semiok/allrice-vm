@@ -53,6 +53,12 @@ it('opens and persists team preferences in the released DSH JSON storage domain'
     const first = await openAccountAntCollabPreferences(ctx, z);
     expect(first.table('sessions').get('lead-a')).toBeUndefined();
     await first.table('sessions').put('lead-a', { enabled: true, revision: 1 });
+    const grantEpoch = randomUUID();
+    await first.table('sessions').put('lead-c', {
+      enabled: true,
+      revision: 2,
+      grantEpoch,
+    });
     await first.close();
 
     const reopened = await openAccountAntCollabPreferences(ctx, z);
@@ -61,6 +67,11 @@ it('opens and persists team preferences in the released DSH JSON storage domain'
       revision: 1,
     });
     expect(reopened.table('sessions').get('lead-b')).toBeUndefined();
+    expect(reopened.table('sessions').get('lead-c')).toEqual({
+      enabled: true,
+      revision: 2,
+      grantEpoch,
+    });
     await reopened.close();
   } finally {
     await ctx.fiber.dispose();
@@ -466,7 +477,7 @@ it('removes native Team prompt policy, identity, and tools before provider dispa
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(ToolRuntime, {});
-  await ctx.plugin(LlmRuntime, {});
+  await ctx.plugin(LlmRuntime);
   const member = { id: 'native-team-root' } as unknown as Agent;
   await ctx.plugin({
     inject: ['systemPrompt', 'tools'],

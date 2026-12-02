@@ -1730,9 +1730,10 @@ export function createProductionStageAAccountControl(input: {
           if (body.command === 'read-ant-collab-grant') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();
-            const epoch = await getDatabase().begin((tx) =>
-              readTeamTaskPluginGrant(tx, origin.binding),
-            );
+            const epoch = await getDatabase().begin(async (tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.binding);
+              return readTeamTaskPluginGrant(tx, origin.binding);
+            });
             await verify(active);
             response.writeHead(200, {
               'content-type': 'application/json',
