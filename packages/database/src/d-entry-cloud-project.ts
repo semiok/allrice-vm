@@ -117,7 +117,7 @@ function command(
       args: args.args,
       path: args.path,
       projectPreparation: spec,
-      outputs: args.outputs,
+      ...(args.outputs ? { outputs: args.outputs } : {}),
       limits: args.limits,
       imageDigest,
       files: document.files.map(({ path, sha256 }) => ({ path, sha256 })),

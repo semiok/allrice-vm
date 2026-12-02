@@ -402,7 +402,18 @@ export async function runCloudCommandOperation(
       subscription.close();
       await Promise.all(pending);
     }
-    if (result.status === 'succeeded') lifetime.throwIfAborted();
+    if (lifetime.aborted) {
+      if (result.status === 'succeeded') lifetime.throwIfAborted();
+      return {
+        ...result,
+        artifacts: [],
+        output: '',
+        ...('resolution' in result && { resolution: undefined }),
+        ...('projectPreparation' in result && {
+          projectPreparation: undefined,
+        }),
+      };
+    }
     return result;
   } finally {
     try {
