@@ -1,4 +1,4 @@
-import { PersonVmDiskPool } from '@allrice/person-vm';
+import { PersonVmDiskPool, PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { requireDEntryNativeIdentity } from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -161,41 +161,63 @@ describe('production account workbench physical startup', () => {
     expect(withLock).toHaveBeenCalledOnce();
   });
 
-  it('joins recovery of the exact live Host without taking a physical start lease', async () => {
-    const binding = {
-      personId: 'person',
-      organizationId: 'organization',
-      vmId: 'vm',
-      instanceId: 'instance',
-      leaseEpoch: 2,
-    };
-    const host = { ...binding, generation: 'host' };
-    fixture.read.mockResolvedValue({
-      ...binding,
-      phase: 'running',
-      egressReceipt: {},
-      nativeCreated: true,
-      diskRetained: true,
-    });
-    fixture.readHost.mockResolvedValue({
-      key: host,
-      phase: 'running',
-      jobId: 'exact-job',
-    });
-    fixture.activate.mockResolvedValue(undefined);
-    vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
-    const restore = vi.fn(async () => {});
-    await startVm(undefined, restore)();
-    expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining(binding),
-      expect.any(Function),
-      expect.any(AbortSignal),
-      context,
-    );
-    expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(2);
-    expect(fixture.start).not.toHaveBeenCalled();
-    expect(fixture.create).not.toHaveBeenCalled();
-  });
+  it.each([
+    { cause: undefined, expected: undefined },
+    { cause: new PersonVmError('PROVIDER_FAILED'), expected: 'LEASE_CONFLICT' },
+    {
+      cause: new DOMException('Native proof deadline', 'TimeoutError'),
+      expected: 'LEASE_CONFLICT',
+    },
+    {
+      cause: new PersonVmError('AUTHORIZATION_DENIED'),
+      expected: 'AUTHORIZATION_DENIED',
+    },
+    {
+      cause: new PersonVmError('CLEANUP_INCOMPLETE'),
+      expected: 'CLEANUP_INCOMPLETE',
+    },
+  ])(
+    'joins the live Host supervisor without a physical start lease ($expected)',
+    async ({ cause, expected }) => {
+      const binding = {
+        personId: 'person',
+        organizationId: 'organization',
+        vmId: 'vm',
+        instanceId: 'instance',
+        leaseEpoch: 2,
+      };
+      const host = { ...binding, generation: 'host' };
+      fixture.read.mockResolvedValue({
+        ...binding,
+        phase: 'running',
+        egressReceipt: {},
+        nativeCreated: true,
+        diskRetained: true,
+      });
+      fixture.readHost.mockResolvedValue({
+        key: host,
+        phase: 'running',
+        jobId: 'exact-job',
+      });
+      if (cause) fixture.activate.mockRejectedValue(cause);
+      else fixture.activate.mockResolvedValue(undefined);
+      vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+      const restore = vi.fn(async () => {});
+      const opening = startVm(undefined, restore)();
+      if (expected)
+        await expect(opening).rejects.toMatchObject({ code: expected });
+      else await opening;
+      expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(binding),
+        expect.any(Function),
+        expect.any(AbortSignal),
+        context,
+      );
+      expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(cause ? 1 : 2);
+      expect(fixture.start).not.toHaveBeenCalled();
+      expect(fixture.create).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not start when disk reservation fails', async () => {
     fixture.read.mockResolvedValue(null);
