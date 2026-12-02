@@ -137,4 +137,63 @@ describe('Research Tool Broker handlers', () => {
     expect(result.summary).toBe('已读取公众号文章《AllRice 公众号文章》');
     expect(JSON.parse(result.modelContent)).toMatchObject({ content: '正文' });
   });
+
+  it.each([
+    ['wechat.article.search', { query: 'Lease revocation fixture' }],
+    ['wechat.article.read', { url: 'https://mp.weixin.qq.com/s/revocation' }],
+    ['market.quote', { symbol: 'AMD' }],
+    ['market.history', { symbol: 'AMD' }],
+  ] as const)(
+    'aborts the in-flight provider request for %s',
+    async (name, args) => {
+      const controller = new AbortController();
+      const revoked = Error('employee tool authority revoked');
+      const entered = Promise.withResolvers<AbortSignal>();
+      const request = vi.fn((_url: unknown, init?: RequestInit) => {
+        const signal = init?.signal;
+        if (!signal) throw Error('missing provider signal');
+        entered.resolve(signal);
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        });
+      });
+      vi.stubGlobal('fetch', request);
+      try {
+        const result = executeResearchTool({
+          name,
+          arguments: args,
+          signal: controller.signal,
+        });
+        const refusal = expect(result).rejects.toBe(revoked);
+        const wire = await entered.promise;
+        expect(wire.aborted).toBe(false);
+        controller.abort(revoked);
+        await refusal;
+        expect(wire.reason).toBe(revoked);
+        expect(request).toHaveBeenCalledOnce();
+      } finally {
+        controller.abort(revoked);
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('withholds a result that arrives after its caller was revoked', async () => {
+    const controller = new AbortController();
+    const revoked = Error('employee tool authority revoked');
+    const result = executeResearchTool({
+      name: 'wechat.article.search',
+      arguments: { query: 'Statement provenance' },
+      signal: controller.signal,
+      overrides: {
+        async wechatSearch() {
+          controller.abort(revoked);
+          return [];
+        },
+      },
+    });
+    await expect(result).rejects.toBe(revoked);
+  });
 });

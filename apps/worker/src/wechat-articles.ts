@@ -189,13 +189,17 @@ async function requestWithRedirects(input: {
   hosts: Set<string>;
   headers: Record<string, string>;
   request: WechatHttpRequest;
+  signal?: AbortSignal;
 }) {
   let url = input.url;
   for (let redirect = 0; redirect <= maximumRedirects; redirect += 1) {
+    input.signal?.throwIfAborted();
     const response = await input.request(url.toString(), {
       method: 'GET',
       headers: input.headers,
+      signal: input.signal,
     });
+    input.signal?.throwIfAborted();
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('location');
       if (!location || redirect === maximumRedirects) {
@@ -315,8 +319,10 @@ export function parseSogouWechatResults(html: string) {
 export async function searchWechatArticles(
   queryInput: string,
   limitInput = 5,
-  options: { request?: WechatHttpRequest } = {},
+  options: { request?: WechatHttpRequest; signal?: AbortSignal } = {},
 ): Promise<WechatArticleSearchResult[]> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const query = normalizeText(queryInput);
   if (!query || query.length > 200) {
     throw new HandlerError(
@@ -335,7 +341,9 @@ export async function searchWechatArticles(
   const cookieResponse = await request(cookieEndpoint, {
     method: 'GET',
     headers: browserHeaders(),
+    signal,
   });
+  signal?.throwIfAborted();
   const snuid = parseSetCookie(cookieResponse.headers, 'SNUID');
   const searchUrl = allowedUrl(searchEndpoint, searchHosts, '搜索');
   searchUrl.searchParams.set('type', '2');
@@ -346,6 +354,7 @@ export async function searchWechatArticles(
     hosts: searchHosts,
     headers: browserHeaders(snuid ? `SNUID=${snuid}` : undefined),
     request,
+    signal,
   });
   const candidates = parseSogouWechatResults(response.body).slice(0, limit);
   const resolved = await Promise.all(
@@ -356,6 +365,7 @@ export async function searchWechatArticles(
           hosts: searchHosts,
           headers: browserHeaders(snuid ? `SNUID=${snuid}` : undefined),
           request,
+          signal,
         });
         const url = sogouArticleUrl(redirect.body);
         return url ? { ...candidate, url } : null;
@@ -364,6 +374,7 @@ export async function searchWechatArticles(
       }
     }),
   );
+  signal?.throwIfAborted();
   const results = resolved
     .filter((item): item is NonNullable<typeof item> => Boolean(item))
     .map((item) => ({
@@ -470,8 +481,9 @@ export function parseWechatArticle(
 
 export async function readWechatArticle(
   urlInput: string,
-  options: { request?: WechatHttpRequest } = {},
+  options: { request?: WechatHttpRequest; signal?: AbortSignal } = {},
 ) {
+  options.signal?.throwIfAborted();
   const url = validateWechatArticleUrl(urlInput);
   const cacheKey = url.toString();
   const cached = cacheGet(articleCache, cacheKey);
@@ -481,6 +493,7 @@ export async function readWechatArticle(
     hosts: articleHosts,
     headers: browserHeaders(),
     request: options.request ?? defaultHttpRequest,
+    signal: options.signal,
   });
   const article = parseWechatArticle(response.body, response.url);
   cacheSet(articleCache, cacheKey, article, articleCacheTtlMs);
