@@ -158,7 +158,12 @@ async function now(tx: Tx): Promise<Date> {
   return row!.now;
 }
 
-async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
+async function lockRoot(
+  tx: Tx,
+  scopeInput: RuntimeScope,
+  rootRunId: string,
+  noWait = false,
+) {
   const scope = RuntimeScopeSchema.parse(scopeInput);
   UuidSchema.parse(rootRunId);
   const [root] = await tx<RootRow[]>`
@@ -166,7 +171,7 @@ async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
     where root_run_id = ${rootRunId}
       and organization_id = ${scope.organizationId}
       and workspace_id = ${scope.workspaceId}
-    for update
+    for update ${noWait ? tx`nowait` : tx``}
   `;
   if (!root || !matchesRuntimeScope(root.task.scope, scope))
     throw new RuntimeLedgerError('scope_mismatch');
@@ -175,7 +180,12 @@ async function lockRoot(tx: Tx, scopeInput: RuntimeScope, rootRunId: string) {
   return root;
 }
 
-async function lockOperation(tx: Tx, scope: RuntimeScope, operationId: string) {
+async function lockOperation(
+  tx: Tx,
+  scope: RuntimeScope,
+  operationId: string,
+  noWait = false,
+) {
   RuntimeScopeSchema.parse(scope);
   UuidSchema.parse(operationId);
   // Discovery is not a lock: all mutations lock root before operation.
@@ -185,9 +195,10 @@ async function lockOperation(tx: Tx, scope: RuntimeScope, operationId: string) {
       and workspace_id = ${scope.workspaceId}
   `;
   if (!reference) throw new RuntimeLedgerError('scope_mismatch');
-  const root = await lockRoot(tx, scope, reference.root_run_id);
+  const root = await lockRoot(tx, scope, reference.root_run_id, noWait);
   const [row] = await tx<OperationRow[]>`
-    select * from allrice_runtime_operations where id = ${operationId} for update
+    select * from allrice_runtime_operations where id = ${operationId}
+    for update ${noWait ? tx`nowait` : tx``}
   `;
   if (!row || !matchesRuntimeScope(row.snapshot.binding.task.scope, scope))
     throw new RuntimeLedgerError('scope_mismatch');
@@ -354,6 +365,80 @@ export async function cancelRuntimeAgentOperationsTransaction(
   // Explicit cancellation also stops a service detached after successful Run
   // completion. Only normal completion/deadline accounting may retain it.
   return cancelOperationRows(tx, rows, requestId);
+}
+
+/** Runs inside the existing Skill-selection transaction. Dispatch takes the
+ * root first, then reads selections. NOWAIT lets the selection writer retry
+ * its whole transaction instead of deadlocking or leaving a half revocation. */
+export async function cancelDEntryToolOperationsForSkill(
+  tx: Tx,
+  input: Readonly<{
+    organizationId: string;
+    personId: string;
+    employee?: { workspaceId: string; instanceId: string };
+    skillId: string;
+    requestId: string;
+  }>,
+  stillPermitted: (source: {
+    workspaceId: string;
+    instanceId: string;
+    tool: string;
+    skillPins: unknown;
+  }) => Promise<boolean>,
+) {
+  const candidates = await tx<
+    {
+      id: string;
+      workspace_id: string;
+      instance_id: string;
+      tool: string;
+      skill_pins: unknown;
+      scope: RuntimeScope;
+    }[]
+  >`
+    select o.id,o.workspace_id,event.payload#>>'{session,employeeInstanceId}' as instance_id,
+      event.payload->>'tool' as tool,event.payload->'skillPins' as skill_pins,
+      o.snapshot#>'{binding,task,scope}' as scope
+    from allrice_runtime_operations o
+    join allrice_run_events event on event.id::text=o.snapshot#>>'{binding,policy,snapshotId}'
+      and event.run_id=o.run_id and event.organization_id=o.organization_id
+      and event.workspace_id=o.workspace_id
+    where o.organization_id=${input.organizationId}
+      and o.snapshot#>>'{binding,requestedBy,id}'=${input.personId}
+      and o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and o.snapshot->>'status' in
+        ('planned','waiting_user','waiting_dependency','waiting_device','ready','dispatched','running','unknown')
+      and o.snapshot->>'cancelRequestId' is null
+      and event.event_type='harness.native'
+      and event.payload->>'source'='dsh-native-tool-operation-v1' and event.payload->>'kind'='claim'
+      and event.payload#>>'{session,personId}'=${input.personId}
+      and event.payload#>>'{session,workspaceId}'=o.workspace_id::text
+      and event.payload->'skillPins' @> ${json(tx, [{ id: input.skillId }])}
+      ${
+        input.employee
+          ? tx`and o.workspace_id=${input.employee.workspaceId}
+        and event.payload#>>'{session,employeeInstanceId}'=${input.employee.instanceId}`
+          : tx``
+      }
+    order by o.root_run_id,o.id`;
+  for (const candidate of candidates) {
+    if (
+      await stillPermitted({
+        workspaceId: candidate.workspace_id,
+        instanceId: candidate.instance_id,
+        tool: candidate.tool,
+        skillPins: candidate.skill_pins,
+      })
+    )
+      continue;
+    const { row } = await lockOperation(
+      tx,
+      candidate.scope,
+      candidate.id,
+      true,
+    );
+    await cancelOperationRows(tx, [row], input.requestId);
+  }
 }
 
 async function cancelOperationRows(

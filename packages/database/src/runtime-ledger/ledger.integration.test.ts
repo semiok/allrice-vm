@@ -11,6 +11,7 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  cancelDEntryToolOperationsForSkill,
   createRuntimeOperationLedger,
   runtimeLedgerInputDigest,
 } from './ledger.ts';
@@ -432,6 +433,120 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         leaseMs: 60_000,
       }),
     ).resolves.toBeDefined();
+  });
+
+  it('revokes only operations that lost their last pinned Skill in the selected employee', async () => {
+    const f = await fixture();
+    const first = randomUUID();
+    const sibling = randomUUID();
+    const removed = randomUUID();
+    const retained = randomUUID();
+    const tool = 'workspace.document.read';
+    let sequence = 0;
+    async function createOperation(employeeInstanceId: string, ids: string[]) {
+      const input = f.make();
+      const { binding } = input.snapshot;
+      binding.policy = { ...binding.policy, source: 'd-entry-a5' };
+      const claim = {
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'claim',
+        callKey: runtimeLedgerInputDigest(binding.attempt),
+        session: {
+          employeeInstanceId,
+          workspaceId: f.ids.workspaceId,
+          personId: f.ids.userId,
+        },
+        tool,
+        skillPins: ids.map((id) => ({ id, revision: digest })),
+      };
+      await db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${binding.policy.snapshotId},${f.ids.organizationId},${f.ids.workspaceId},
+          ${f.ids.runId},${sequence++},'harness.native',${db.json(claim)})`;
+      await ledger().createOperation(input);
+      return binding.attempt.operationId;
+    }
+    const active = await createOperation(first, [removed]);
+    const queued = await createOperation(first, [removed]);
+    const shared = await createOperation(first, [removed, retained]);
+    const other = await createOperation(sibling, [removed]);
+    const unrelated = await createOperation(first, [retained]);
+    const lease = await ledger().dispatch({
+      scope: f.scope,
+      operationId: active,
+      leaseOwner: randomUUID(),
+      leaseMs: 60_000,
+    });
+    const revoke = (
+      skillId: string,
+      employee: { workspaceId: string; instanceId: string } | undefined,
+      kept: string | null,
+    ) =>
+      db.begin(async (tx) => {
+        await cancelDEntryToolOperationsForSkill(
+          tx,
+          {
+            organizationId: f.ids.organizationId,
+            personId: f.ids.userId,
+            ...(employee && { employee }),
+            skillId,
+            requestId: randomUUID(),
+          },
+          async ({ skillPins }) =>
+            Array.isArray(skillPins) && skillPins.some(({ id }) => id === kept),
+        );
+      });
+    let unlock!: () => void;
+    let announce!: () => void;
+    const locked = new Promise<void>((resolve) => (announce = resolve));
+    const released = new Promise<void>((resolve) => (unlock = resolve));
+    const held = db.begin(async (tx) => {
+      await tx`select root_run_id from allrice_runtime_roots
+        where root_run_id=${f.ids.runId} for update`;
+      announce();
+      await released;
+    });
+    const employee = { workspaceId: f.ids.workspaceId, instanceId: first };
+    try {
+      await locked;
+      await expect(revoke(removed, employee, retained)).rejects.toMatchObject({
+        code: '55P03',
+      });
+    } finally {
+      unlock();
+      await held;
+    }
+    await revoke(removed, employee, retained);
+    const status = async (id: string) =>
+      (await ledger().readOperation(f.scope, id)).status;
+    expect(await status(active)).toBe('cancel_requested');
+    expect(await status(queued)).toBe('canceled');
+    expect(await status(shared)).toBe('ready');
+    expect(await status(other)).toBe('ready');
+    expect(await status(unrelated)).toBe('ready');
+
+    await revoke(removed, undefined, retained);
+    expect(await status(shared)).toBe('ready');
+    expect(await status(other)).toBe('canceled');
+    await revoke(retained, employee, null);
+    expect(await status(shared)).toBe('canceled');
+    expect(await status(unrelated)).toBe('canceled');
+    expect(await status(active)).toBe('cancel_requested');
+    expect(
+      (
+        await ledger().recordReceipt(
+          receipt(lease, {
+            type: 'operation.stopped',
+            effects: 'none',
+            evidence: {
+              id: randomUUID(),
+              recordedAt: new Date().toISOString(),
+              digest,
+            },
+          }),
+        )
+      ).snapshot.status,
+    ).toBe('canceled');
   });
 
   it('stores immutable root configuration and rejects changing an existing root budget', async () => {

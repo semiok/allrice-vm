@@ -1,9 +1,12 @@
 import {
+  ChecksumSchema,
   OfficialSkillWriteSchema,
   OfficialSkillViewSchema,
+  UuidSchema,
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
+import { z } from 'zod';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
@@ -19,7 +22,8 @@ import {
   readOfficialSkillSources,
   verifyOfficialSkillPackage,
 } from '../platform-content/vocational-skill-sources.ts';
-import { runtimePolicyDigest } from '../runtime-policy.ts';
+import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
+import { cancelDEntryToolOperationsForSkill } from '../runtime-ledger/ledger.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import {
   getEmployeeInstance,
@@ -177,6 +181,61 @@ export async function readActiveOfficialSkills(
   };
 }
 
+const skillPins = z
+  .array(z.strictObject({ id: UuidSchema, revision: ChecksumSchema }))
+  .min(1)
+  .max(32);
+
+async function cancelRemovedOfficialOperations(
+  tx: ContentTx,
+  context: RequestContext,
+  args: Pick<
+    z.infer<typeof OfficialSkillWriteSchema>,
+    'instanceId' | 'workspaceId' | 'installationId' | 'requestId'
+  >,
+) {
+  const active = new Map<
+    string,
+    Awaited<ReturnType<typeof readActiveOfficialSkills>>
+  >();
+  await cancelDEntryToolOperationsForSkill(
+    tx,
+    {
+      organizationId: context.organizationId,
+      personId: owner(context),
+      ...(args.instanceId && {
+        employee: {
+          workspaceId: args.workspaceId,
+          instanceId: args.instanceId,
+        },
+      }),
+      skillId: args.installationId,
+      requestId: args.requestId,
+    },
+    async ({ workspaceId, instanceId, tool, skillPins: pins }) => {
+      const proof = skillPins.safeParse(pins);
+      if (!proof.success) return false;
+      const key = workspaceId + ':' + instanceId;
+      const candidates =
+        active.get(key) ??
+        (await readActiveOfficialSkills(
+          { ...context, workspaceId },
+          instanceId,
+          AbortSignal.timeout(3_000),
+          tx,
+        ));
+      active.set(key, candidates);
+      return candidates.skills.some(
+        ({ source, revision }) =>
+          source.requiredToolRefs.some((name) => name === tool) &&
+          proof.data.some(
+            (pin) => pin.id === source.id && pin.revision === revision,
+          ),
+      );
+    },
+  );
+}
+
 export async function manageOfficialVocationalSkill(
   context: RequestContext,
   input: unknown,
@@ -254,6 +313,8 @@ export async function manageOfficialVocationalSkill(
       values ('user',${personId},${userKey(context)},${tx.json(states)},${personId})
       on conflict(scope_type,scope_id,key) do update
         set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`;
+    if (args.operation === 'disable' || args.operation === 'uninstall')
+      await cancelRemovedOfficialOperations(tx, context, args);
     const result = project(source, next, await employeeSkillNames(context, tx));
     await tx`
       insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)
