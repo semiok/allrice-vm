@@ -1494,6 +1494,13 @@ export function createProductionStageAAccountControl(input: {
           try {
             const scope = await instance.run(signal);
             const memory = input.configuration.nativeMemoryEnabled;
+            // An accepted inbox splice can precede the actual native claim.
+            // Search needs the same source observer even with memory disabled.
+            const retainPrompt =
+              memory ||
+              (input.accountWebSearchEnabled?.() ??
+                entry.adapter?.webSearchEnabled ??
+                false);
             const observer = owner.observeAccountPrompt(
               {
                 adapterId: owner.modelAdapterId,
@@ -1501,7 +1508,7 @@ export function createProductionStageAAccountControl(input: {
                 requestId: task.requestId,
                 sessionId: binding.nativeSessionId,
               },
-              memory ? owner.revoked : signal,
+              retainPrompt ? owner.revoked : signal,
               memory,
             );
             try {
@@ -1546,7 +1553,7 @@ export function createProductionStageAAccountControl(input: {
               };
               return receipt;
             } finally {
-              if (!receipt || !memory) await observer.close();
+              if (!receipt || !retainPrompt) await observer.close();
             }
           } finally {
             await instance.close();

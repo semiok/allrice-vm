@@ -219,6 +219,8 @@ it.skipIf(!cli)(
   async () => {
     const signal = AbortSignal.timeout(40_000);
     const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    const firstModelStarted = deferred();
+    const releaseFirstModel = deferred();
     const completed = deferred();
     void completed.promise.catch(() => {});
     const capability = randomBytes(32).toString('base64url');
@@ -284,16 +286,20 @@ it.skipIf(!cli)(
         );
         expect(step).toBeDefined();
         if (step === 1) {
+          firstModelStarted.resolve();
+          await waitForPromptFact(releaseFirstModel.promise, signal);
+        }
+        if (step === 2) {
           const payload = Buffer.concat(bytes).toString('utf8');
           expect(payload).toContain('"name":"web_search"');
           expect(payload).not.toContain('"name":"web_fetch"');
         }
-        if (step === 2) {
+        if (step === 3) {
           expect(Buffer.concat(bytes).toString('utf8')).toContain(url);
           completed.resolve();
         }
         const chunk =
-          step === 1
+          step === 2
             ? {
                 type: 'tool-call-delta',
                 index: 0,
@@ -308,7 +314,7 @@ it.skipIf(!cli)(
             chunk,
             {
               type: 'finish',
-              reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+              reason: { kind: step === 2 ? 'tool-calls' : 'stop' },
             },
           ]
             .map((value) => JSON.stringify(value) + '\n')
@@ -320,8 +326,10 @@ it.skipIf(!cli)(
       });
     });
     const origin = await listen(server);
-    cleanup.push(() => closeServer(server));
-    const { beforePrompt } = observeSinglePrompt(signal);
+    cleanup.push(async () => {
+      releaseFirstModel.resolve();
+      await closeServer(server);
+    });
     const f = await setupNativeWebFixture(
       cli,
       roots,
@@ -340,36 +348,29 @@ it.skipIf(!cli)(
         },
         webSearchEnabled: true,
       },
-      beforePrompt,
     );
     ready.resolve(f);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     const { sessionId } = root.value;
-    const { activity, issue, scope } = await openPromptScope(
-      f,
-      sessionId,
-      signal,
-    );
-    try {
+    async function enqueue(
+      principal: Awaited<ReturnType<typeof openPromptScope>>,
+      id: string,
+      content: string,
+    ) {
       expect(
-        await scope.invoke(
+        await principal.scope.invoke(
           {
             endpoint: 'session/prompt',
-            scopeId: issue.scopeId,
+            scopeId: principal.issue.scopeId,
             args: NATIVE_REMOTE.methods['session/prompt']
               .input({ strict: true })
               .create()
               .parse({
                 request: {
                   sessionId,
-                  requestId,
-                  content: [
-                    {
-                      type: 'text',
-                      text: 'Search the web to confirm the IANA reserved example domains.',
-                    },
-                  ],
+                  requestId: id,
+                  content: [{ type: 'text', text: content }],
                   mode: 'queue',
                 },
               }),
@@ -377,10 +378,46 @@ it.skipIf(!cli)(
           signal,
         ),
       ).toMatchObject({ value: { accepted: true } });
+    }
+    const first = await openPromptScope(f, sessionId, signal);
+    cleanup.push(() => first.activity.close());
+    await enqueue(
+      first,
+      randomUUID(),
+      'Keep this turn active until I queue another prompt.',
+    );
+    await waitForPromptFact(firstModelStarted.promise, signal);
+    const second = await openPromptScope(f, sessionId, signal);
+    cleanup.push(() => second.activity.close());
+    // Match the accepted A4 task lifetime. Memory is disabled in this Host.
+    const proof = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: second.issue.scopeId,
+      },
+      f.owner.revoked,
+    );
+    try {
+      await waitForPromptFact(proof.ready, signal);
+      await enqueue(
+        second,
+        requestId,
+        'Search the web to confirm the IANA reserved example domains.',
+      );
+      expect(await proof.readInsertedMessageId(signal)).toBeTruthy();
+      await second.activity.close();
+      // The queued prompt cannot be claimed until this prior turn ends.
+      releaseFirstModel.resolve();
       await waitForPromptFact(completed.promise, signal);
       expect(observed).toHaveBeenCalledOnce();
+      await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
+        'ended',
+      );
     } finally {
-      await activity.close();
+      releaseFirstModel.resolve();
+      await proof.close();
     }
   },
 );
