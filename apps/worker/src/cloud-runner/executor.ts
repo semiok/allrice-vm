@@ -1071,6 +1071,7 @@ export async function stopCloudProjectServices() {
 type InterruptedCloudAttempt = {
   operation_id: string;
   lease_token: string;
+  container_id: string | null;
   snapshot: unknown;
   payload: unknown;
   outcome: CloudRunResult | null;
@@ -1078,7 +1079,7 @@ type InterruptedCloudAttempt = {
 };
 
 function interruptedCloudAttempts(db: Db) {
-  return db`select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome,
+  return db`select a.operation_id,a.lease_token,a.container_id,o.snapshot,i.payload,a.outcome,
       (i.a5_call_id is null and o.snapshot#>>'{binding,policy,source}' is null
         or i.a5_call_id is not null
           and o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
@@ -1199,6 +1200,65 @@ export async function recoverCloudCommandOperations(
       // have an in-flight create request. Keep its journal and work volume for
       // the next recovery; neither absence nor deadline authorizes replay.
       if (!container && !current.outcome) continue;
+      if (
+        binding.policy.source === 'd-entry-a5' &&
+        ['unknown', 'canceled'].includes(snapshot.status) &&
+        current.container_id &&
+        current.outcome?.containerId === current.container_id &&
+        current.outcome.stopped === true &&
+        current.outcome.reason === 'canceled' &&
+        current.outcome.imageDigest === payload.imageDigest &&
+        !unconfirmedCloudNetworkOutcome(payload, current.outcome)
+      ) {
+        const stopped = current.outcome;
+        const receipt: CloudReceipt = {
+          scope: binding.task.scope,
+          operationId: row.operation_id,
+          leaseToken: current.lease_token,
+          attempt: binding.attempt,
+        };
+        await assertNoPublishedCloudArtifacts(db, receipt, binding, stopped);
+        if (snapshot.status === 'unknown') {
+          const receiptId = cloudStableId(`${row.operation_id}:cold-stopped`);
+          const result = await ledger.recordReceipt({
+            ...receipt,
+            receiptId,
+            signal: {
+              type: 'operation.stopped',
+              effects: 'none',
+              evidence: {
+                id: cloudStableId(`${row.operation_id}:cold-stopped-evidence`),
+                recordedAt: new Date().toISOString(),
+                digest: runtimePolicyDigest(stopped),
+              },
+            },
+            evidence: {
+              stopped: true,
+              reason: stopped.reason,
+              exitCode: stopped.exitCode,
+              artifacts: [],
+              imageDigest: stopped.imageDigest,
+              ...(stopped.errorCode && { errorCode: stopped.errorCode }),
+              ...(stopped.projectPreparation && {
+                projectPreparation: stopped.projectPreparation,
+              }),
+              ...(stopped.resolution && {
+                resolution: projectResolutionReceiptSummary(stopped.resolution),
+              }),
+              ...(stopped.network && { network: stopped.network }),
+              ...(stopped.executionBudget && {
+                executionBudget: stopped.executionBudget,
+              }),
+              ...(stopped.serviceStopReason && {
+                serviceStopReason: stopped.serviceStopReason,
+              }),
+            },
+          });
+          if (result.snapshot.status !== 'canceled')
+            throw Error('CLOUD_ATTEMPT_STOP_UNCONFIRMED');
+        }
+        await settleCloudToolCall(db, ledger, receipt, binding);
+      }
       if (
         snapshot.status === 'failed' &&
         outcome &&
