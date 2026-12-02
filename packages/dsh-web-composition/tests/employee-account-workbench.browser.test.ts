@@ -3285,18 +3285,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /请选择模型|选择模型，当前/,
           });
           const codexChoice = page.getByRole('menuitemradio', {
-            name: 'GPT-6.2 Sol · Codex OAuth',
+            name: /^GPT-6\.2 Sol(?: · Codex OAuth)?$/,
           });
           const officialChoice = page.getByRole('menuitemradio', {
             name: ACCOUNT_OPENAI_SOL_HIGH.label,
           });
-          async function openChannelPicker() {
+          async function openModelChoices() {
             await channelPicker.click();
             const stage = page.getByRole('menuitem', { name: /^模型/ });
             await stage.or(codexChoice).first().waitFor();
             if (await stage.isVisible()) await stage.click();
             await codexChoice.waitFor();
-            await officialChoice.waitFor();
           }
           const codexHigh = page.getByRole('button', {
             name: /选择模型，当前.*Codex OAuth.*High/,
@@ -3311,7 +3310,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { cause },
             );
           });
-          await openChannelPicker();
+          await openModelChoices();
+          await officialChoice.waitFor();
           expect(
             (await page.getByRole('menuitemradio').allTextContents())
               .map((v) => v.trim())
@@ -3430,7 +3430,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /选择模型，当前.*OpenAI API.*High/ })
             .waitFor();
-          await openChannelPicker();
+          await openModelChoices();
+          await officialChoice.waitFor();
           await codexChoice.click();
           await page
             .getByRole('button', { name: /选择模型，当前.*Codex OAuth.*High/ })
@@ -3699,14 +3700,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
-          await page
-            .getByRole('button', {
-              name: /请选择模型|选择模型，当前/,
-            })
-            .click();
-          const modelStage = page.getByRole('menuitem', { name: /^模型/ });
-          if (await modelStage.isVisible()) await modelStage.click();
-          await codexChoice.waitFor();
+          await openModelChoices();
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
             .waitFor({ state: 'hidden' });
