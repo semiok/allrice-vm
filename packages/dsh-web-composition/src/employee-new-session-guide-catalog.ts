@@ -60,7 +60,7 @@ export interface NewSessionGuideSources {
     verify(
       root: EmployeeAccountActiveRoot,
       signal: AbortSignal,
-    ): Promise<boolean>;
+    ): Promise<boolean | undefined>;
   };
   readonly watchIndustry?: WatchCapability<readonly IndustryPackGuide[]>;
 }

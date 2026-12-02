@@ -439,14 +439,13 @@ export function bindEmployeeAntCollab(
         !owner ||
         signal.aborted ||
         root.signal.aborted ||
-        snapshot.root !== root ||
-        !snapshot.granted
+        snapshot.root !== root
       )
-        return false;
+        return;
+      if (!snapshot.granted) return false;
+      const lifetime = AbortSignal.any([signal, root.signal, owner.signal]);
       const request = AbortSignal.any([
-        signal,
-        root.signal,
-        owner.signal,
+        lifetime,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const plugin = await requestTeamTaskPlugin(
@@ -454,13 +453,12 @@ export function bindEmployeeAntCollab(
         request,
       ).catch(() => null);
       if (
-        request.aborted ||
+        lifetime.aborted ||
         snapshot.root !== root ||
-        !snapshot.granted ||
-        state?.grantEpoch !== grantEpoch ||
-        !plugin
+        state?.grantEpoch !== grantEpoch
       )
-        return false;
+        return;
+      if (request.aborted || !snapshot.granted || !plugin) return false;
       if (hasGrant(plugin, root)) return true;
       reloadEntitlement();
       return false;

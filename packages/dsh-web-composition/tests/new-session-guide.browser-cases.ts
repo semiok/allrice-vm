@@ -130,7 +130,7 @@ export async function installGuideBrandMedia(
 export async function captureNewSessionGuide(
   page: Page,
   browserVersion: string,
-  variant: 'single' | 'double' | 'guide' | 'apps',
+  variant: 'single' | 'double' | 'guide' | 'apps' | 'team',
 ) {
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
@@ -148,10 +148,11 @@ export async function captureNewSessionGuide(
       : ('no-preference' as const),
   }));
   const guide = blankSessionGuide(page);
-  const detail = variant === 'guide' || variant === 'apps';
+  const detail = variant !== 'single' && variant !== 'double';
   try {
     if (detail) {
-      await guide.locator(`[data-guide-detail="${variant}"]`).waitFor();
+      const detailPage = variant === 'team' ? 'apps' : variant;
+      await guide.locator(`[data-guide-detail="${detailPage}"]`).waitFor();
       expect(await guide.locator('img').count()).toBe(0);
     } else
       await guide

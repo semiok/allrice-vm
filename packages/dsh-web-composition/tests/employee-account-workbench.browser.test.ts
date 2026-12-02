@@ -1476,6 +1476,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           >();
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
+          let holdTeamRenewal: Promise<void> | undefined;
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1505,6 +1506,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       | undefined,
                     signal: AbortSignal,
                   ) {
+                    signal.throwIfAborted();
+                    if (!state && holdTeamRenewal) await holdTeamRenewal;
                     signal.throwIfAborted();
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
@@ -2534,6 +2537,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .and(page.locator(':enabled'))
               .waitFor();
             await appsCard.click();
+            await captureNewSessionGuide(page, browser.version(), 'team');
             await guide.getByRole('button', { name: /^团队任务/ }).click();
             const teamGuide = page.getByRole('dialog', {
               name: '团队任务',
@@ -2557,6 +2561,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { workspaceId, employeeInstanceId },
               db,
             );
+            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
             async function setGuideTeamGrant(enabled: boolean) {
               const plugin = await readTeamTaskPlugin(
                 context,
@@ -2579,34 +2584,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             async function restoreGuideTeamGrant() {
               await setGuideTeamGrant(true);
-              await page.evaluate(() =>
-                document.dispatchEvent(new Event('visibilitychange')),
+              await page.evaluate(
+                (topic) => window.dispatchEvent(new Event(topic)),
+                teamPluginTopic,
               );
               await appsCard.waitFor();
               await antToggle.waitFor();
             }
             await appsCard.click();
             await guide.getByRole('button', { name: /^团队任务/ }).click();
-            const recheck = page.waitForResponse((response) =>
-              new URL(response.url()).pathname.endsWith('/team-task-plugin'),
-            );
-            await page.route(
-              '**/team-task-plugin?**',
-              async (route) => {
-                // Another client withdraws the real PostgreSQL grant just before
-                // the example action reads it, with no local notification.
-                await setGuideTeamGrant(false);
-                await route.continue();
-              },
-              { times: 1 },
-            );
-            await teamGuide.getByRole('button', { name: '用这个示例' }).click();
-            expect(await (await recheck).json()).toMatchObject({
-              enabledEmployeeIds: [],
-            });
-            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
-            expect(await appsCard.count()).toBe(0);
-            expect((await editor(roots[0]!).innerText()).trim()).toBe('');
+            const renewal = Promise.withResolvers<void>();
+            holdTeamRenewal = renewal.promise;
+            try {
+              const isPluginRead = (url: URL) =>
+                url.pathname.endsWith('/team-task-plugin');
+              await page.route(
+                isPluginRead,
+                async (route) => {
+                  // Another client withdraws the real PostgreSQL grant just before
+                  // the example action reads it, with no local notification.
+                  await setGuideTeamGrant(false);
+                  await route.continue();
+                },
+                { times: 1 },
+              );
+              const [recheck] = await Promise.all([
+                page.waitForResponse((response) =>
+                  isPluginRead(new URL(response.url())),
+                ),
+                teamGuide.getByRole('button', { name: '用这个示例' }).click(),
+              ]);
+              expect(await recheck.json()).toMatchObject({
+                enabledEmployeeIds: [],
+              });
+              await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+              expect(await appsCard.count()).toBe(0);
+              expect((await editor(roots[0]!).innerText()).trim()).toBe('');
+            } finally {
+              holdTeamRenewal = undefined;
+              renewal.resolve();
+            }
             await restoreGuideTeamGrant();
 
             await appsCard.click();
@@ -2689,7 +2706,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active,
               db,
             );
-            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
             const rereadForOtherEmployee = await page.evaluate(
               ({ topic, workspaceId, employeeId }) => {
                 const fetch = window.fetch;

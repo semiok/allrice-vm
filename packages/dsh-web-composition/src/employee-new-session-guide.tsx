@@ -369,7 +369,12 @@ function NewSessionGuide({
       setOpening(true);
       try {
         const allowed = await sources.teamTasks?.verify(root, operation.signal);
-        if (operation.signal.aborted || current() !== binding) return;
+        if (
+          operation.signal.aborted ||
+          current() !== binding ||
+          allowed === undefined
+        )
+          return;
         if (!allowed) {
           setDetail(undefined);
           setNotice('当前员工暂时无法使用团队任务。');
