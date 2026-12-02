@@ -499,6 +499,32 @@ async function cancelOperationRows(
       };
       await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
         values(${randomUUID()},${row.id},${json(tx, payload)},'applied')`;
+      const { binding } = row.snapshot;
+      if (
+        binding.policy.source === 'd-entry-a5' &&
+        binding.action === 'cloud.browser.act'
+      ) {
+        // These entries were reserved with the A5 claim, before any lease
+        // could launch Chromium. Close only the original unopened workspace.
+        const { organizationId, workspaceId } = binding.task.scope;
+        const [closed] = await tx<{ task_id: string }[]>`
+          update allrice_browser_workspaces w
+          set state='closed',desired_control='closed',stopped_at=clock_timestamp()
+          from allrice_browser_operation_inputs i
+          where i.operation_id=${row.id} and i.browser_workspace_id=w.id
+            and i.binding=${json(tx, binding)} and i.lease_token is null and i.started_at is null
+            and w.a5_call_id=${binding.policy.snapshotId} and w.run_id=${binding.task.runId}
+            and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
+            and w.state='starting' and w.stopped_at is null
+          returning w.task_id`;
+        if (closed)
+          await tx`update allrice_managed_browser_tasks
+            set status='canceled',completed_at=clock_timestamp()
+            where id=${closed.task_id} and run_id=${binding.task.runId}
+              and a5_call_id=${binding.policy.snapshotId}
+              and organization_id=${organizationId} and workspace_id=${workspaceId}
+              and status='queued'`;
+      }
       if (
         row.snapshot.agentInstanceId !== null ||
         row.snapshot.binding.policy.source === 'd-entry-a5'

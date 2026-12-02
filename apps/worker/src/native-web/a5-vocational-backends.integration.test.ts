@@ -240,6 +240,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['cloud', 'recover'],
     ['browser', 'completed'],
     ['browser', 'revoked'],
+    ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
     ['reconciliation', 'completed'],
     ['project', 'completed'],
@@ -916,6 +917,42 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             job_id: null,
             a5_call_id: created.snapshot.binding.policy.snapshotId,
           });
+          if (outcome === 'revoked_before_dispatch') {
+            const { binding } = created.snapshot;
+            const scope = binding.task.scope;
+            const operationId = binding.attempt.operationId;
+            expect(
+              await created.ledger.cancelDEntryOperation(
+                scope,
+                operationId,
+                randomUUID(),
+              ),
+            ).toMatchObject({ status: 'canceled' });
+            expect(
+              await db`
+              select w.state, t.status, w.stopped_at is not null as stopped, i.lease_token
+              from allrice_browser_workspaces w
+              join allrice_managed_browser_tasks t on t.id=w.task_id
+              join allrice_browser_operation_inputs i on i.browser_workspace_id=w.id
+              where w.id=${created.workspaceId}`,
+            ).toEqual([
+              {
+                state: 'closed',
+                status: 'canceled',
+                stopped: true,
+                lease_token: null,
+              },
+            ]);
+            await expect(
+              created.ledger.dispatch({
+                scope,
+                operationId,
+                leaseOwner: created.workerId,
+                leaseMs: 15_000,
+              }),
+            ).rejects.toThrow();
+            return;
+          }
           if (outcome === 'late_grant_revoked') {
             const { binding } = created.snapshot;
             const scope = binding.task.scope;
