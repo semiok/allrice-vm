@@ -82,9 +82,7 @@ export function bindEmployeeAntCollab(
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const target = owns.root.target;
     const wanted =
-      write && state
-        ? { enabled: !state.enabled, revision: state.revision }
-        : undefined;
+      write && state ? { ...state, enabled: !state.enabled } : undefined;
     busy = true;
     publish();
     let checkedGrant = false;

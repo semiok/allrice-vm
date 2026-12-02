@@ -2323,16 +2323,26 @@ export function createProductionStageAAccountControl(input: {
               },
             );
           const epoch = await verify();
+          if (state && state.grantEpoch !== epoch) throw denied();
           const reply = await call(
             entry,
             state ? 'set-ant-collab' : 'read-ant-collab',
-            { id: rootSessionId, ...(state && { state, grantEpoch: epoch }) },
+            {
+              id: rootSessionId,
+              ...(state && {
+                state: { enabled: state.enabled, revision: state.revision },
+                grantEpoch: epoch,
+              }),
+            },
             signal,
             owner,
           );
           if ((await verify()) !== epoch) throw denied();
           await assertCurrent(context, signal);
-          return accountAntCollabStateSchema.parse(reply);
+          return accountAntCollabStateSchema.parse({
+            ...(reply as object),
+            grantEpoch: epoch,
+          });
         },
         async listWorkspaceDirectory(
           context: RequestContext,

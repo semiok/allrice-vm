@@ -1482,7 +1482,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   async antCollab(
                     _login: typeof context,
                     id: string,
-                    state: { enabled: boolean; revision: number } | undefined,
+                    state:
+                      | {
+                          enabled: boolean;
+                          revision: number;
+                          grantEpoch: string;
+                        }
+                      | undefined,
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
@@ -1510,9 +1516,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         failTeamRead = false;
                         throw Error('Team preference read failed');
                       }
-                      return current;
+                      return { ...current, grantEpoch: epoch };
                     }
-                    if (current.revision !== state.revision)
+                    if (
+                      current.revision !== state.revision ||
+                      state.grantEpoch !== epoch
+                    )
                       throw Error('Stale collaboration option');
                     const next = {
                       enabled: state.enabled,
@@ -1520,7 +1529,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     };
                     antPreferences.set(id, next);
                     antEpochs.set(id, epoch);
-                    return next;
+                    return { ...next, grantEpoch: epoch };
                   },
                   async listWorkspaceDirectory(
                     _login: typeof context,
@@ -3159,6 +3168,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('tab', { name: '应用插件', exact: true })
                 .click();
               await catalog
+                .getByRole('article')
+                .filter({
+                  has: page.getByRole('heading', {
+                    name: '品牌自媒体',
+                    exact: true,
+                  }),
+                })
                 .getByRole('button', { name: '打开', exact: true })
                 .click();
             },

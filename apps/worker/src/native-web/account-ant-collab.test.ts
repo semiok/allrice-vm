@@ -5,15 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
-import LlmRuntime, {
-  LlmAdapter,
-  type GenerateOptions,
-} from '@deepseek-ai/dsh-llm';
-import { createScope } from '@deepseek-ai/dsh-scope';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm';
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt, {
-  renderContextSnapshot,
-  renderPrompt,
+  joinContextSections,
 } from '@deepseek-ai/dsh-system-prompt';
+import {
+  GatewayLlmAdapter,
+  type GatewayModelInput,
+} from '@allrice/model-gateway';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import Storage from '@deepseek-ai/dsh-storage';
@@ -460,7 +464,7 @@ describe('scoped native Ant Collaboration composition', () => {
   });
 });
 
-it('removes native Team prompt policy, identity, and tools before provider dispatch', async () => {
+it('revokes Team from a continuing rc.2 agent loop at the actual model request boundary', async () => {
   const composition = createRequire(
     new URL(
       '../../../../packages/dsh-web-composition/package.json',
@@ -475,131 +479,207 @@ it('removes native Team prompt policy, identity, and tools before provider dispa
       .href
   );
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  await ctx.plugin(LlmRuntime);
-  const member = { id: 'native-team-root' } as unknown as Agent;
-  await ctx.plugin({
-    inject: ['systemPrompt', 'tools'],
-    apply(scope) {
-      Object.assign(member, { ctx: createScope(scope, member).ctx });
-    },
-  });
-  ctx.provide('agents', {
-    list: () => [member],
-    get: (id: string) => (id === member.id ? member : undefined),
-  } as unknown as Context['agents']);
-  ctx.provide('agentTeams', {
-    tryMembership: (agent: Agent) =>
-      agent === member
-        ? { root: member, role: 'lead', name: 'lead' }
-        : undefined,
-  } as unknown as Context['agentTeams']);
-  const calls: GenerateOptions[] = [];
-  class RecordingProvider extends LlmAdapter {
-    async *stream(options: GenerateOptions) {
-      calls.push(options);
-    }
-  }
-  ctx.llm.registerAdapter(['fixture'], new RecordingProvider());
+  const path = await mkdtemp(join(tmpdir(), 'allrice-account-team-loop-'));
   const lifetime = new AbortController();
-  const records = new Map<string, ReturnType<AntCollabStore['get']>>();
-  const epoch = randomUUID();
-  let grant: string | null = epoch;
-  const team = createAccountAntCollab(
-    ctx,
-    teamTools,
-    {
-      get: (id) => records.get(id),
-      async reconcile() {},
-      async compareAndSet(id, revision, state) {
-        expect(records.get(id)?.revision ?? 0).toBe(revision);
-        records.set(id, state);
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    const memberId = SessionId(randomUUID());
+    ctx.provide('agentTeams', {
+      tryMembership: (agent: Agent) =>
+        agent.id === memberId
+          ? { root: agent, role: 'lead', name: 'lead' }
+          : undefined,
+    } as unknown as Context['agentTeams']);
+    const records = new Map<string, ReturnType<AntCollabStore['get']>>();
+    const epoch = randomUUID();
+    let grant: string | null = epoch;
+    let failRead = false;
+    const team = createAccountAntCollab(
+      ctx,
+      teamTools,
+      {
+        get: (id) => records.get(id),
+        async reconcile() {},
+        async compareAndSet(id, revision, state) {
+          expect(records.get(id)?.revision ?? 0).toBe(revision);
+          records.set(id, state);
+        },
       },
-    },
-    {
-      signal: lifetime.signal,
-      readGrant: async () => grant,
-      assertExecution: async () => {
+      {
+        signal: lifetime.signal,
+        async readGrant() {
+          if (failRead) {
+            failRead = false;
+            throw Error('Authority unavailable');
+          }
+          return grant;
+        },
+        assertExecution: async () => {
+          throw Error('No execution permitted in this test');
+        },
+      },
+    );
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      antCollab: team,
+      joinContextSections,
+      readCurrent: async () => {
         throw Error('No execution permitted in this test');
       },
-    },
-  );
-  installAccountEmployeeToolGuard(ctx, {
-    admitted: () => new Map(),
-    delegationDepthOf: () => 0,
-    antCollab: team,
-    readCurrent: async () => {
-      throw Error('No execution permitted in this test');
-    },
-    current: new AsyncLocalStorage(),
-    lifetime: lifetime.signal,
-  });
-  async function request(): Promise<GenerateOptions> {
-    const assembled = await ctx.systemPrompt.assemble({
-      scope: member,
-      agent: member,
-      signal: lifetime.signal,
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
     });
-    const refreshed = ctx.systemPrompt.refreshContext(assembled, {
-      scope: member,
-      agent: member,
-    });
-    return {
-      provider: 'fixture',
-      model: 'fixture',
-      sessionId: member.id,
-      messages: [
-        {
-          role: 'user',
-          content: [{ type: 'text', text: renderContextSnapshot(refreshed) }],
-        },
-      ],
-      system: renderPrompt(assembled),
-      tools: assembled.tools,
-      signal: lifetime.signal,
-    };
-  }
-  async function send(options: GenerateOptions) {
-    for await (const _ of ctx.llm.stream(options)) {
-      // The fixture records the provider boundary, without an external model.
-    }
-  }
-  try {
-    await team.set(member.id, { enabled: true, revision: 0 }, epoch);
-    const active = await request();
-    expect(
-      active.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-    ).toHaveLength(9);
-    expect(active.system).toContain('Team');
-    expect(active.messages[0]?.content).toEqual([
-      expect.objectContaining({
-        text: expect.stringContaining('You are the Team Lead'),
+    const referenceStarted = Promise.withResolvers<void>();
+    const releaseReference = Promise.withResolvers<void>();
+    let holdReference = false;
+    const epochs: (string | undefined)[] = [];
+    const calls: GatewayModelInput[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        const blocks = [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'text-delta', index: 0, text: '本轮完成。' },
+          {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: '本轮完成。' },
+          },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ];
+        return new Response(
+          blocks.map((item) => JSON.stringify(item)).join('\n') + '\n',
+        );
       }),
-    ]);
-    await send(active);
-    expect(calls).toHaveLength(1);
-
-    grant = null;
-    await send(await request());
-    expect(calls[1]?.tools).toEqual([]);
-    expect(calls[1]?.system).not.toContain('Team');
-    expect(JSON.stringify(calls[1]?.messages)).not.toContain(
-      'You are the Team Lead',
     );
-
-    grant = randomUUID();
-    await team.set(member.id, { enabled: true, revision: 1 }, grant);
-    const delayed = await request();
-    expect(delayed.tools).toHaveLength(9);
-    grant = null;
-    await expect(send(delayed)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+    const adapter = new GatewayLlmAdapter(
+      'http://fixture.invalid/v1/stream',
+      'test',
+      {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+          systemPromptUpdate: 'in-history',
+        },
+        prepareTeamModelRequest,
+        async resolveCallReference(wanted) {
+          epochs.push(wanted.teamGrantEpoch);
+          if (holdReference) {
+            referenceStarted.resolve();
+            await releaseReference.promise;
+          }
+          return 'a'.repeat(43);
+        },
+      },
     );
-    expect(calls).toHaveLength(2);
+    ctx.llm.registerAdapter(['fixture'], adapter);
+    const handle = await ctx.agents.create({
+      sessionId: memberId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+      setup(agentCtx) {
+        agentCtx.systemPrompt.context({
+          name: 'fixture:context',
+          order: 0,
+          text: '这段普通上下文需要继续提供给模型。',
+        });
+      },
+    });
+    const { agent } = handle;
+    function send(text: string) {
+      agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user' },
+        }),
+        'next-turn',
+        true,
+      );
+      return agent.whenIdle();
+    }
+    try {
+      await team.set(memberId, { enabled: true, revision: 0 }, epoch);
+      await send('请团队帮我整理调研材料。');
+      expect(calls).toHaveLength(1);
+      expect(
+        calls[0]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
+      ).toHaveLength(9);
+      expect(epochs).toEqual([epoch]);
+      expect(JSON.stringify(calls[0]?.messages)).toContain(
+        'You are the Team Lead',
+      );
+
+      failRead = true;
+      await send('继续说明材料的来源。');
+      expect(calls).toHaveLength(2);
+      expect(
+        calls[1]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ??
+          [],
+      ).toEqual([]);
+      expect(JSON.stringify(calls[1]?.messages)).not.toContain(
+        'You are the Team Lead',
+      );
+      await send('再核对一次。');
+      expect(
+        calls[2]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
+      ).toHaveLength(9);
+
+      holdReference = true;
+      const pending = send('请继续同样的工作。');
+      await referenceStarted.promise;
+      grant = randomUUID();
+      await team.set(memberId, { enabled: true, revision: 1 }, grant);
+      releaseReference.resolve();
+      await pending;
+      expect(calls).toHaveLength(3);
+      holdReference = false;
+
+      grant = null;
+      await send('现在只总结已经收到的材料。');
+      expect(calls).toHaveLength(4);
+      const last = calls[3]!;
+      expect(epochs.at(-1)).toBeUndefined();
+      expect(
+        last.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ?? [],
+      ).toEqual([]);
+      expect(JSON.stringify(last.toolHistory)).not.toContain('spawn_teammate');
+      expect(JSON.stringify(last.messages)).not.toContain(
+        'You are the Team Lead',
+      );
+      expect(JSON.stringify(last.messages)).not.toContain(
+        'Agent Teams is available',
+      );
+      expect(JSON.stringify(last.messages)).not.toContain('spawn_teammate');
+      expect(JSON.stringify(last.messages)).toContain(
+        '请团队帮我整理调研材料。',
+      );
+      expect(JSON.stringify(last.messages)).toContain(
+        '这段普通上下文需要继续提供给模型。',
+      );
+      expect(JSON.stringify(agent.session.deriveMessages())).toContain(
+        'You are the Team Lead',
+      );
+    } finally {
+      releaseReference.resolve();
+      await team.close();
+      await handle.dispose();
+    }
   } finally {
+    vi.unstubAllGlobals();
     lifetime.abort();
-    await team.close();
     await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
   }
 });

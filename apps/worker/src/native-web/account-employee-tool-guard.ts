@@ -3,7 +3,7 @@ import {
   type createAccountAntCollab,
 } from './account-ant-collab.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,6 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type {} from '@deepseek-ai/dsh-agent-loop';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type {
@@ -21,14 +22,15 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
-import type { ToolSchema } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, ToolSchema } from '@deepseek-ai/dsh-llm';
+import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v2';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v3';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -408,6 +410,114 @@ function matchesSchema(schema: ToolSchema, definition: ToolDefinition) {
   );
 }
 
+// rc.2 system messages retain whole rendered prompts without section names.
+// Match the complete stock Team policy (with and without interrupt) only in
+// model system input. The journal and user-authored messages are untouched.
+const teamPolicyDigests = new Set([
+  '037bf24c517d841f5f0b8d33498a88b20486e112c635f1fbb58ec02daa62c756',
+  '5bd4afc3ff159a0c3ea7b39e800215b5f3f1be3d5151e19f9729aad363b78580',
+]);
+
+function withoutTeamPolicy(text: string) {
+  const start = 'Agent Teams is available in this session';
+  if (!text.includes(start)) return text;
+  const sections = text.split('\n\n');
+  for (let i = sections.length - 4; i >= 0; i--) {
+    if (sections[i] !== start) continue;
+    const candidate = sections.slice(i, i + 4).join('\n\n');
+    if (
+      teamPolicyDigests.has(
+        createHash('sha256').update(candidate).digest('hex'),
+      )
+    )
+      sections.splice(i, 4);
+  }
+  return sections.join('\n\n');
+}
+
+function projectTeamModelRequest(
+  request: GenerateOptions,
+  active: readonly ToolSchema[],
+  join: typeof joinContextSections,
+) {
+  const keep = ({ name }: ToolSchema) => !isAccountAntCollabTool(name);
+  const latestContext = active.length
+    ? request.messages.findLast(
+        (message) =>
+          message.source?.kind === 'runtime-context' &&
+          message.source.form === 'snapshot' &&
+          message.source.sections.some(({ name }) => name === 'team:identity'),
+      )
+    : undefined;
+  const removedUpdates = new Set<string>();
+  const messages = request.messages.flatMap(
+    (message): GenerateOptions['messages'] => {
+      if (
+        message.source?.kind === 'runtime-context' &&
+        message.source.form === 'snapshot'
+      ) {
+        const source = message.source;
+        if (
+          message === latestContext ||
+          !source.sections.some(({ name }) => name === 'team:identity')
+        )
+          return [message];
+        const sections = source.sections.filter(
+          ({ name }) => name !== 'team:identity',
+        );
+        return sections.length
+          ? [
+              {
+                ...message,
+                source: { ...source, sections },
+                content: [{ type: 'text', text: join(sections) }],
+              },
+            ]
+          : [];
+      }
+      if (message.role === 'system' && !active.length) {
+        const content = message.content.flatMap((block) => {
+          if (block.type !== 'text') return [block];
+          const text = withoutTeamPolicy(block.text);
+          return text ? [{ ...block, text }] : [];
+        });
+        return content.length ? [{ ...message, content }] : [];
+      }
+      if (
+        message.role !== 'developer' ||
+        message.source.kind !== 'tool-registry'
+      )
+        return [message];
+      const content = message.content.filter(
+        (block) =>
+          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+          !isAccountAntCollabTool(block.toolName),
+      );
+      if (!content.length) removedUpdates.add(message.id);
+      return content.length ? [{ ...message, content }] : [];
+    },
+  );
+  const history = request.toolHistory;
+  return {
+    ...request,
+    messages,
+    ...(request.system &&
+      !active.length && { system: withoutTeamPolicy(request.system) }),
+    ...(request.tools && { tools: [...request.tools.filter(keep), ...active] }),
+    ...(history && {
+      toolHistory: {
+        tools: [...history.tools.filter(keep), ...active],
+        updates: history.updates
+          .filter(({ messageId }) => !removedUpdates.has(messageId))
+          .map((update) => ({
+            ...update,
+            additions: update.additions.filter(keep),
+          })),
+      },
+    }),
+  };
+}
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
@@ -415,8 +525,13 @@ export function installAccountEmployeeToolGuard(
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'liveDefinitions' | 'executeTool'
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'executeTool'
     >;
+    joinContextSections?: typeof joinContextSections;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -435,19 +550,43 @@ export function installAccountEmployeeToolGuard(
     approved(agent, name) ? undefined : unavailable,
   );
   if (!options) return;
+  const assemblies = new WeakMap<
+    AbortSignal,
+    {
+      agent: Agent;
+      epoch: string;
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
+  const dispatches = new WeakMap<
+    AbortSignal,
+    {
+      epoch: string;
+      agent: Agent;
+      tools: ToolSchema[];
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
   // DSH publishes registered schemas before it runs execution guards. Keep
   // model-facing tools aligned with the definitions this account can execute.
   ctx.on(
     'system-prompt/assemble',
     async (_assembly, { agent, signal }, next) => {
+      const before = agent && options.antCollab?.definitions(agent);
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
       const admitted = options.admitted();
-      const team = await options.antCollab?.liveDefinitions(
+      const live = await options.antCollab?.liveGrant(
         agent,
         signal ?? options.lifetime,
       );
+      const grant = before === live?.definitions ? live : undefined;
+      const team = grant?.definitions;
+      if (signal) {
+        if (grant) assemblies.set(signal, { agent, ...grant });
+        else assemblies.delete(signal);
+      }
       return {
         ...prompt,
         ...(options.antCollab &&
@@ -488,24 +627,44 @@ export function installAccountEmployeeToolGuard(
           const ordinary = options.admitted().get(schema.name);
           return !ordinary || !matchesSchema(schema, ordinary);
         });
-        if (candidates?.length) {
-          const agent = request.sessionId && ctx.agents.get(request.sessionId);
-          if (!agent) throw Error(unavailable);
-          const live = await team.liveDefinitions(
-            agent,
-            request.signal ?? options.lifetime,
-          );
-          for (const schema of candidates) {
-            const definition = live?.get(schema.name);
-            if (
-              !definition ||
-              ctx.tools.get(schema.name, agent) !== definition ||
-              !matchesSchema(schema, definition)
-            )
-              throw Error(unavailable);
-          }
+        if (!candidates?.length) {
+          yield* next();
+          return;
         }
-        yield* next();
+        if (!request.signal || request.purpose) throw Error(unavailable);
+        const proof = assemblies.get(request.signal);
+        if (
+          !proof ||
+          proof.agent.id !== request.sessionId ||
+          dispatches.has(request.signal)
+        )
+          throw Error(unavailable);
+        const grant = await team.liveGrant(proof.agent, request.signal);
+        if (
+          grant?.epoch !== proof.epoch ||
+          grant.definitions !== proof.definitions
+        )
+          throw Error(unavailable);
+        for (const schema of candidates) {
+          const definition = grant.definitions.get(schema.name);
+          if (
+            !definition ||
+            ctx.tools.get(schema.name, proof.agent) !== definition ||
+            !matchesSchema(schema, definition)
+          )
+            throw Error(unavailable);
+        }
+        dispatches.set(request.signal, {
+          epoch: proof.epoch,
+          agent: proof.agent,
+          tools: candidates,
+          definitions: proof.definitions,
+        });
+        try {
+          yield* next();
+        } finally {
+          dispatches.delete(request.signal);
+        }
       },
       { prepend: true },
     );
@@ -601,12 +760,38 @@ export function installAccountEmployeeToolGuard(
       unwatch();
     }
   });
+
+  return function prepareTeamModelRequest(request: GenerateOptions) {
+    if (!options.joinContextSections || !options.antCollab) return;
+    const proof =
+      !request.purpose && request.signal && dispatches.get(request.signal);
+    if (proof && proof.agent.id !== request.sessionId) throw Error(unavailable);
+    const projected = projectTeamModelRequest(
+      request,
+      proof ? proof.tools : [],
+      options.joinContextSections,
+    );
+    return {
+      request: projected,
+      ...(proof && {
+        grantEpoch: proof.epoch,
+        async assertCurrent(signal: AbortSignal) {
+          const current = await options.antCollab!.liveGrant(
+            proof.agent,
+            signal,
+          );
+          if (current?.epoch !== proof.epoch) throw Error(unavailable);
+        },
+      }),
+    };
+  };
 }
 
 export async function installAccountEmployeeTools(
   ctx: Context,
   input: {
     modules: AccountEmployeeToolModules;
+    joinContextSections?: typeof joinContextSections;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
@@ -614,14 +799,19 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'liveDefinitions' | 'executeTool'
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'executeTool'
     >;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const admitted = new Map<string, ToolDefinition>();
-  installAccountEmployeeToolGuard(ctx, {
+  const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    joinContextSections: input.joinContextSections,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
@@ -671,7 +861,7 @@ export async function installAccountEmployeeTools(
       ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
     } else await mount(ctx, pkg, names);
   }
-  return function admitMemoryTools(tools: readonly ToolDefinition[]) {
+  function admitMemoryTools(tools: readonly ToolDefinition[]) {
     const names = [
       'mcp__allrice__memory_read',
       'mcp__allrice__memory_remember',
@@ -689,5 +879,6 @@ export async function installAccountEmployeeTools(
     )
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
-  };
+  }
+  return { admitMemoryTools, prepareTeamModelRequest };
 }

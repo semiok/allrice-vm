@@ -2507,6 +2507,7 @@ export function applyNativeWebOwner(
                     : {}),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareTeamModelRequest: account?.prepareTeamModelRequest,
                 },
               }),
             );

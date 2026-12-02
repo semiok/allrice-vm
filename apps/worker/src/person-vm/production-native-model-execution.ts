@@ -444,6 +444,7 @@ const wireSelection = z
     model: z.string().min(1).max(128),
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    teamGrantEpoch: z.uuid().optional(),
   })
   .strict();
 
@@ -2379,6 +2380,11 @@ export function createProductionNativeModelExecution(
         async resolve(request, binding, signal) {
           return run(signal, async (active) => {
             const wanted = await readSelection(request, active);
+            if (
+              wanted.teamGrantEpoch &&
+              (!authorizeAccount || kind !== 'assistant')
+            )
+              return reject();
             if (
               !(authorizeAccount && input.scoped?.accountModelSelection) &&
               !input.scoped?.applies(binding) &&

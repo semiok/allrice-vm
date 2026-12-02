@@ -21,7 +21,7 @@ const employeeChanges = z
 export const TeamTaskPluginViewSchema = z.strictObject({
   revision,
   installed: z.boolean(),
-  enabledEmployeeIds: employeeIds,
+  enabledEmployeeIds: z.array(employeeId),
 });
 export type TeamTaskPluginView = z.infer<typeof TeamTaskPluginViewSchema>;
 

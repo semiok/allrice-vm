@@ -23,6 +23,13 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  prepareTeamModelRequest?(request: GenerateOptions):
+    | {
+        request: GenerateOptions;
+        grantEpoch?: string;
+        assertCurrent?(signal: AbortSignal): Promise<void>;
+      }
+    | undefined;
   /** The authorized native invocation delivers a reference for this call
    * before the adapter sends its first request. The adapter never mints one. */
   resolveCallReference(
@@ -30,6 +37,7 @@ type ManagedGuestModelCall = {
       provider: string;
       model: string;
       sessionId: NonNullable<GenerateOptions['sessionId']>;
+      teamGrantEpoch?: string;
     }>,
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
@@ -208,7 +216,14 @@ export class GatewayLlmAdapter extends LlmAdapter {
         )
           throw new ModelGatewayError('BINDING_INVALID');
         signal.throwIfAborted();
-        const selection = { provider, model, sessionId };
+        const team = this.managed.prepareTeamModelRequest?.(options);
+        if (team) options = team.request;
+        const selection = {
+          provider,
+          model,
+          sessionId,
+          ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+        };
         const issued = options.purpose
           ? await this.managed.resolveCallReference(
               selection,
@@ -221,6 +236,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
           release = issued.release;
           recipient = issued.recipient;
         }
+        await team?.assertCurrent?.(signal);
         signal.throwIfAborted();
         if (!isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');

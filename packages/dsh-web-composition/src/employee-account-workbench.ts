@@ -66,9 +66,10 @@ export interface EmployeeAccountWorkbenchPort {
   ): Promise<string>;
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
-    wanted: { enabled: boolean; revision: number } | undefined,
+    wanted:
+      { enabled: boolean; revision: number; grantEpoch: string } | undefined,
     signal: AbortSignal,
-  ): Promise<{ enabled: boolean; revision: number }>;
+  ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,

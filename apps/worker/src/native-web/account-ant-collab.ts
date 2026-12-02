@@ -38,6 +38,7 @@ export function openAccountAntCollabPreferences(
 
 type ToolAuthority = Readonly<{
   readGrant(rootId: string, signal: AbortSignal): Promise<string | null>;
+  waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
   assertExecution(
     member: Agent,
     lead: Agent,
@@ -136,7 +137,13 @@ function attachAntTools(
   }
   const access = {
     tryMembership: observeInstall,
-    membership: requireMember,
+    // The native required context asks for identity while a fiber is mounting
+    // or retiring. The model boundary checks whether to disclose it.
+    membership(agent: Agent) {
+      const found = team.tryMembership(agent);
+      if (found?.root.id !== rootId) throw unavailable();
+      return found;
+    },
     ...Object.fromEntries(
       operationNames.map((name) => [
         name,
@@ -343,6 +350,9 @@ export function createAccountAntCollab(
 
   async function mount(rootId: string, epoch: string, signal: AbortSignal) {
     await draining.get(rootId)?.joined;
+    await active.waitForPreviousGrant?.(rootId, epoch);
+    signal.throwIfAborted();
+    if ((await active.readGrant(rootId, signal)) !== epoch) throw unavailable();
     signal.throwIfAborted();
     const scope = attachAntTools(
       ctx,
@@ -369,8 +379,9 @@ export function createAccountAntCollab(
     try {
       return await active.readGrant(rootId, signal);
     } catch {
-      // A failed authority read may never make a stored opt-in effective.
-      return null;
+      // An unavailable read grants nothing. Keep its distinction from a
+      // confirmed deletion so the next request can recheck the same opt-in.
+      return undefined;
     }
   }
 
@@ -388,6 +399,7 @@ export function createAccountAntCollab(
       const grant = await presentGrant(rootId, signal);
       signal.throwIfAborted();
       const owner = mounted.get(rootId);
+      if (grant === undefined) return;
       if (grant !== stored.grantEpoch) {
         if (owner) await retire(rootId, owner)?.removed;
       } else if (!owner) {
@@ -410,14 +422,16 @@ export function createAccountAntCollab(
       const grant = await presentGrant(rootId, signal);
       signal.throwIfAborted();
       let owner = mounted.get(rootId);
-      if (owner && owner.epoch !== grant) {
+      if (owner && grant !== undefined && owner.epoch !== grant) {
         retire(rootId, owner);
         owner = undefined;
       }
       if (!grant || grant !== permittedEpoch) throw unavailable();
       const enabled = current.enabled && current.grantEpoch === grant;
-      if (wanted.enabled && !owner) owner = await mount(rootId, grant, signal);
-      if (enabled === wanted.enabled) return read(rootId);
+      if (enabled === wanted.enabled) {
+        if (wanted.enabled && !owner) await mount(rootId, grant, signal);
+        return read(rootId);
+      }
 
       const next = {
         enabled: wanted.enabled,
@@ -434,6 +448,7 @@ export function createAccountAntCollab(
         if (owner) await retire(rootId, owner)?.joined;
         throw error;
       }
+      if (next.enabled && !owner) await mount(rootId, grant, signal);
       if (!next.enabled && owner) await retire(rootId, owner)?.joined;
       signal.throwIfAborted();
       return read(rootId);
@@ -450,7 +465,7 @@ export function createAccountAntCollab(
     return mountedFor(agent)?.scope.definitions(agent);
   }
 
-  async function liveDefinitions(agent: Agent, caller: AbortSignal) {
+  async function liveGrant(agent: Agent, caller: AbortSignal) {
     if (!mounted.size && !draining.size) return;
     const root = ctx.agentTeams.tryMembership(agent)?.root;
     if (!root) return;
@@ -459,9 +474,12 @@ export function createAccountAntCollab(
       const signal = AbortSignal.any([caller, active.signal]);
       const grant = await presentGrant(root.id, signal);
       signal.throwIfAborted();
+      if (grant === undefined) return;
       if (grant !== owner.epoch) retire(root.id, owner);
-      else if (mounted.get(root.id) === owner)
-        return owner.scope.definitions(agent);
+      else if (mounted.get(root.id) === owner) {
+        const definitions = owner.scope.definitions(agent);
+        if (definitions?.size) return { epoch: grant, definitions };
+      }
     }
     await draining.get(root.id)?.removed;
   }
@@ -470,7 +488,10 @@ export function createAccountAntCollab(
     read,
     set,
     restore,
-    liveDefinitions,
+    liveGrant,
+    async liveDefinitions(agent: Agent, caller: AbortSignal) {
+      return (await liveGrant(agent, caller))?.definitions;
+    },
     isRelay(sender: string, recipient: string) {
       const proof = relay.getStore();
       return (

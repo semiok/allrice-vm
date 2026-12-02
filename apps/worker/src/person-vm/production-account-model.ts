@@ -20,6 +20,7 @@ import {
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -110,7 +111,12 @@ export function createProductionAccountModel(
 
   return async function authorize(
     binding: PersonVmBinding,
-    wanted: { sessionId: string; adapterId: string; recipient: string },
+    wanted: {
+      sessionId: string;
+      adapterId: string;
+      recipient: string;
+      teamGrantEpoch?: string;
+    },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
   ) {
@@ -406,12 +412,24 @@ export function createProductionAccountModel(
         return denied();
       signal.throwIfAborted();
     }
+    const teamEmployee = root.binding;
+    async function assertTeamGrant(tx?: BusinessTransaction) {
+      if (!wanted.teamGrantEpoch) return;
+      const grant = tx
+        ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
+        : await getDatabase().begin((read) =>
+            readTeamTaskPluginGrant(read, teamEmployee),
+          );
+      if (grant !== wanted.teamGrantEpoch) return denied();
+    }
+    await assertTeamGrant();
     async function assertAdmission(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx);
+      await assertTeamGrant(tx);
     }
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       // The live proof already authenticated this carrier. The installed
@@ -421,6 +439,7 @@ export function createProductionAccountModel(
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
+      await assertTeamGrant(tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,

@@ -391,17 +391,22 @@ export async function apply(ctx: Context, config: Configuration) {
     },
   });
   const nativeRequire = createRequire(config.cliPath);
-  const teamTools = await import(
-    pathToFileURL(
-      nativeRequire.resolve('@deepseek-ai/dsh-experimental-tool-agent-team'),
-    ).href
+  const teamToolEntry = nativeRequire.resolve(
+    '@deepseek-ai/dsh-experimental-tool-agent-team',
   );
+  const teamTools = await import(pathToFileURL(teamToolEntry).href);
+  const { joinContextSections } = (await import(
+    pathToFileURL(
+      createRequire(teamToolEntry).resolve('@deepseek-ai/dsh-system-prompt'),
+    ).href
+  )) as typeof import('@deepseek-ai/dsh-system-prompt');
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   async function readAntGrant(id: string, caller: AbortSignal) {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
     const response = await reverse('read-ant-collab-grant', { id }, signal);
     if (!response.ok) {
       await response.body?.cancel();
+      if (response.status === 403 || response.status === 404) return null;
       throw Error('ANT_COLLAB_ADMISSION_REFUSED');
     }
     const { epoch } = z
@@ -441,7 +446,14 @@ export async function apply(ctx: Context, config: Configuration) {
         drain: (ids: readonly SessionId[]) => Promise<void>,
       ) => Promise<void>)
     | undefined;
-  const families = new Map<string, Set<() => Promise<void>>>();
+  const families = new Map<
+    string,
+    {
+      epoch: string;
+      receipts: Set<() => Promise<void>>;
+      joined: Promise<void>;
+    }
+  >();
   const pendingFamilyJoins = new Set<Promise<void>>();
 
   async function finishFamily(
@@ -457,45 +469,46 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     const owned = families.get(lead.id);
     if (owned) {
-      owned.add(finish);
+      if (owned.epoch !== grantEpoch)
+        throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+      owned.receipts.add(finish);
       return;
     }
     const receipts = new Set([finish]);
-    families.set(lead.id, receipts);
     const join = (async () => {
       let withdrawing = false;
-      try {
-        for (;;) {
-          if (!readAntChildren || !readAntBusy || !drainAntChildren)
+      for (;;) {
+        if (!readAntChildren || !readAntBusy || !drainAntChildren)
+          throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+        const children = readAntChildren(lead.id);
+        if (!children.length) {
+          if (readAntBusy(lead.id).busy)
             throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-          const children = readAntChildren(lead.id);
-          if (!children.length) {
-            if (readAntBusy(lead.id).busy)
-              throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-            break;
-          }
-          if (!withdrawing) {
-            const allowed =
-              !closing.signal.aborted &&
-              (await readAntGrant(lead.id, AbortSignal.timeout(700)).catch(
-                () => null,
-              )) === grantEpoch;
-            withdrawing = !allowed;
-          }
-          if (withdrawing) {
-            // Rejection cannot settle a receipt, even if the native
-            // registry stops showing the activation afterward.
-            await drainAntChildren(lead.id, (ids) =>
-              ctx.subagents.drainChildren(lead, ids),
-            );
-          }
-          await delay(250, undefined, { ref: false });
+          break;
         }
-      } finally {
-        families.delete(lead.id);
+        if (!withdrawing) {
+          const allowed =
+            !closing.signal.aborted &&
+            (await readAntGrant(lead.id, AbortSignal.timeout(700)).catch(
+              () => null,
+            )) === grantEpoch;
+          withdrawing = !allowed;
+        }
+        if (withdrawing) {
+          // Rejection cannot settle a receipt, even if the native
+          // registry stops showing the activation afterward.
+          await drainAntChildren(lead.id, (ids) =>
+            ctx.subagents.drainChildren(lead, ids),
+          );
+        }
+        await delay(250, undefined, { ref: false });
       }
+      // The native family is already idle. A later activation has its own
+      // drain while these receipts finish on their original operation IDs.
+      families.delete(lead.id);
       await Promise.allSettled([...receipts].map((complete) => complete()));
     })();
+    families.set(lead.id, { epoch: grantEpoch, receipts, joined: join });
     pendingFamilyJoins.add(join);
     void join
       .catch(() => ctx.logger.warn('Native Team activation join unconfirmed'))
@@ -532,6 +545,10 @@ export async function apply(ctx: Context, config: Configuration) {
     {
       signal: closing.signal,
       readGrant: readAntGrant,
+      async waitForPreviousGrant(rootId, epoch) {
+        const previous = families.get(rootId);
+        if (previous && previous.epoch !== epoch) await previous.joined;
+      },
       async assertExecution(member, lead, signal, name, grantEpoch) {
         const proof = readAntOrigin?.(member.id);
         if (!proof || proof.rootSessionId !== lead.id)
@@ -591,30 +608,33 @@ export async function apply(ctx: Context, config: Configuration) {
     await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
-  const admitMemoryTools = await installAccountEmployeeTools(ctx, {
-    antCollab: ant,
-    modules: await loadAccountEmployeeToolModules(config.cliPath),
-    plugins: config.plugins,
-    linux: guest.linux,
-    writes: {
-      register(id, operationId, signal) {
-        return observeWrite('begin-a2-write', id, operationId, signal);
+  const { admitMemoryTools, prepareTeamModelRequest } =
+    await installAccountEmployeeTools(ctx, {
+      antCollab: ant,
+      joinContextSections,
+      modules: await loadAccountEmployeeToolModules(config.cliPath),
+      plugins: config.plugins,
+      linux: guest.linux,
+      writes: {
+        register(id, operationId, signal) {
+          return observeWrite('begin-a2-write', id, operationId, signal);
+        },
+        finish(id, operationId) {
+          return submitAccountWriteReceipt(
+            (signal) =>
+              observeWrite('finish-a2-write', id, operationId, signal),
+            closing.signal,
+          );
+        },
       },
-      finish(id, operationId) {
-        return submitAccountWriteReceipt(
-          (signal) => observeWrite('finish-a2-write', id, operationId, signal),
-          closing.signal,
-        );
+      lifetime: closing.signal,
+      async readCurrent(agent, active) {
+        const current = await readSession(agent.id, active);
+        if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        assertNativeEmployeeAgent(ctx, agent, current.binding);
+        return current;
       },
-    },
-    lifetime: closing.signal,
-    async readCurrent(agent, active) {
-      const current = await readSession(agent.id, active);
-      if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-      assertNativeEmployeeAgent(ctx, agent, current.binding);
-      return current;
-    },
-  });
+    });
   for (const preset of config.presets)
     await guest.sessions.ensurePreset(preset);
 
@@ -1230,6 +1250,7 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    prepareTeamModelRequest,
     isAntRelay: ant.isRelay,
     setAntProof(
       read: NonNullable<typeof readAntOrigin>,
