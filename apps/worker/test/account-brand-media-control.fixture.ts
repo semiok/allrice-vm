@@ -172,7 +172,24 @@ export async function openBrandMediaControlFixture(
     material.mockRestore();
     seal.mockRestore();
   }
+  const controlSecret = secret;
+  if (!controlSecret) throw Error('Missing staged account control secret');
   return {
+    capability: access.capability,
+    secret: controlSecret,
+    async handle(request: IncomingMessage, response: ServerResponse) {
+      if (request.headers.authorization !== 'Bearer ' + access.capability)
+        throw Error('Incorrect account egress capability');
+      const disconnected = new AbortController();
+      response.once('close', () => disconnected.abort());
+      const active = AbortSignal.any([lifetime.signal, disconnected.signal]);
+      const resolved = await control.service.resolve(request, host, active);
+      try {
+        await resolved.dispatch(response, active);
+      } finally {
+        await resolved.close?.();
+      }
+    },
     async request(
       command: 'read-brand-media-grant' | 'brand-media',
       args: object,
@@ -181,7 +198,7 @@ export async function openBrandMediaControlFixture(
         JSON.stringify({ generation: host.generation, command, args }),
       );
       const request = new IncomingMessage(new Socket());
-      request.headers['x-allrice-account-control'] = secret;
+      request.headers['x-allrice-account-control'] = controlSecret;
       request.method = 'POST';
       request.url = '/v1/account-control';
       request.push(body);

@@ -897,23 +897,30 @@ it.skipIf(!cli)(
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify(value));
         }
-        if (request.url === '/fixture/brand-media-grant') {
-          grants();
-          json(enabled ? grant : null);
-          return;
-        }
         if (request.url === '/fixture-vocational-grants') {
           json({ tools: [vocational.ref] });
           return;
         }
-        if (request.url === '/fixture/brand-media-read') {
+        if (request.url === '/v1/account-control') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          if (body.command === 'read-brand-media-grant') {
+            grants();
+            json({ grant: enabled ? grant : null });
+            return;
+          }
+          expect(body.command).toBe('brand-media');
           expect(enabled).toBe(true);
-          expect(body).toMatchObject({ grant, input: { view: 'topics' } });
+          expect(body.args.read).toMatchObject({
+            grant,
+            input: { view: 'topics' },
+          });
           reads();
           json({
-            view: 'topics',
-            items: [{ title: marker }],
-            nextCursor: null,
+            result: {
+              view: 'topics',
+              items: [{ title: marker }],
+              nextCursor: null,
+            },
           });
           return;
         }

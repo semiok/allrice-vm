@@ -37,6 +37,7 @@ export async function openBrandMediaNativeFixture(input: {
   const { identity, context, relay, signal, title } = input;
   const sessionId = SessionId(input.sessionId);
   const readTool = accountBrandMediaDescriptor.readTool.name;
+  const skillName = accountBrandMediaDescriptor.skillName;
   const roots: string[] = [];
   const cleanup: (() => Promise<void>)[] = [];
   type Turn = {
@@ -50,6 +51,10 @@ export async function openBrandMediaNativeFixture(input: {
   const server = createServer((request, response) => {
     const current = turn;
     void (async () => {
+      if (request.url === '/v1/account-control') {
+        await relay.handle(request, response);
+        return;
+      }
       const chunks: Buffer[] = [];
       for await (const bytes of request) chunks.push(Buffer.from(bytes));
       const payload: unknown = JSON.parse(
@@ -58,39 +63,6 @@ export async function openBrandMediaNativeFixture(input: {
       function json(value: unknown, status = 200) {
         response.writeHead(status, { 'content-type': 'application/json' });
         response.end(JSON.stringify(value));
-      }
-      if (request.url === '/fixture/brand-media-grant') {
-        const args = z.object({ id: z.literal(sessionId) }).parse(payload);
-        const receipt = await relay.request('read-brand-media-grant', args);
-        expect(receipt.status).toBe(200);
-        json(
-          z.object({ grant: z.string().nullable() }).parse(receipt.body).grant,
-        );
-        return;
-      }
-      if (request.url === '/fixture/brand-media-read') {
-        expect(current?.enabled).toBe(true);
-        const { grant, input, ...source } = z
-          .strictObject({
-            grant: z.string(),
-            input: z.unknown(),
-            id: z.literal(sessionId),
-            requestId: z.string(),
-            messageId: z.string(),
-            cursor: z.number().int(),
-          })
-          .parse(payload);
-        const receipt = await relay.request('brand-media', {
-          ...source,
-          read: { grant, input },
-        });
-        expect(receipt.status).toBe(200);
-        const { result } = z
-          .object({ result: z.unknown() })
-          .parse(receipt.body);
-        expect(JSON.stringify(result)).toContain(title);
-        json(result);
-        return;
       }
       if (request.url?.startsWith('/v1/reference')) {
         if (request.url === '/v1/reference') {
@@ -112,14 +84,21 @@ export async function openBrandMediaNativeFixture(input: {
       const assistant = body.purpose !== 'session-title';
       if (assistant && !current)
         throw Error('Missing native conversation turn');
-      let callTool = false;
+      let tool: { name: string; argumentsDelta: string } | undefined;
       if (assistant && current) {
         const projected = JSON.stringify(payload);
         const offered =
           body.tools?.some(({ name }) => name === readTool) ?? false;
         expect(offered).toBe(current.enabled);
         if (current.enabled && ++current.rounds === 1) {
-          callTool = true;
+          expect(projected).toContain(skillName);
+          tool = {
+            name: 'skill',
+            argumentsDelta: JSON.stringify({ name: skillName }),
+          };
+        } else if (current.enabled && current.rounds === 2) {
+          expect(projected).toContain('品牌自媒体使用说明');
+          tool = { name: readTool, argumentsDelta: '{"view":"topics"}' };
         } else if (current.enabled) {
           expect(JSON.stringify(body.messages)).toContain(title);
           current.result.resolve();
@@ -133,13 +112,12 @@ export async function openBrandMediaNativeFixture(input: {
           current.result.resolve();
         }
       }
-      const event = callTool
+      const event = tool
         ? {
             type: 'tool-call-delta',
             index: 0,
             id: randomUUID(),
-            name: readTool,
-            argumentsDelta: '{"view":"topics"}',
+            ...tool,
           }
         : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
       response.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -148,7 +126,7 @@ export async function openBrandMediaNativeFixture(input: {
           '\n' +
           JSON.stringify({
             type: 'finish',
-            reason: { kind: callTool ? 'tool-calls' : 'stop' },
+            reason: { kind: tool ? 'tool-calls' : 'stop' },
           }) +
           '\n',
       );
@@ -190,6 +168,7 @@ export async function openBrandMediaNativeFixture(input: {
       {
         accountHost: true,
         accountHostKey: input.host,
+        accountControlSecret: relay.secret,
         accountBrandMedia: 'synthetic',
         identity,
         loginSessionId: context.sessionId,
@@ -197,7 +176,7 @@ export async function openBrandMediaNativeFixture(input: {
       },
       {
         origin,
-        capability: 'q'.repeat(43),
+        capability: relay.capability,
         provider: 'openai-codex',
         model: 'brand-media-fixture',
         modelInfo: {

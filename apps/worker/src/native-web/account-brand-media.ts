@@ -10,6 +10,23 @@ import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
+export function accountBrandMediaUnavailable(
+  stage:
+    | 'tool-registration'
+    | 'tool-execution-scope'
+    | 'tool-model-proof'
+    | 'tool-current-grant'
+    | 'search-current-grant'
+    | 'read-origin'
+    | 'read-http',
+  status?: number,
+) {
+  console.warn('[person-vm] native BrandMedia unavailable', {
+    stage,
+    ...(status !== undefined && { status }),
+  });
+  return Error(unavailable);
+}
 const isVocationalTool = (name: string) =>
   name.startsWith('mcp__allrice__vocational_');
 
@@ -61,11 +78,13 @@ export function createAccountBrandMedia(
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
-    if (ctx.tools.get(readTool.name, agent)) throw Error(unavailable);
+    if (ctx.tools.get(readTool.name, agent))
+      throw accountBrandMediaUnavailable('tool-registration');
     const tools = agent.ctx.get('tools');
     const skills = agent.ctx.get('skills');
     const prompt = agent.ctx.get('systemPrompt');
-    if (!tools || !skills || !prompt) throw Error(unavailable);
+    if (!tools || !skills || !prompt)
+      throw accountBrandMediaUnavailable('tool-registration');
     const definition: ToolDefinition = {
       ...readTool,
       output: {
@@ -75,9 +94,11 @@ export function createAccountBrandMedia(
         },
       },
       async execute(args, execution) {
-        if (execution.agent !== agent) throw Error(unavailable);
+        if (execution.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
         const proof = toolScope.getStore();
-        if (proof?.agent !== agent) throw Error(unavailable);
+        if (proof?.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
         const signal = AbortSignal.any([lifetime, execution.signal]);
         const value = await authority.read(agent, proof.grant, args, signal);
         signal.throwIfAborted();
@@ -169,7 +190,8 @@ export function createAccountBrandMedia(
     searchGrant(agent: Agent, input: string | undefined) {
       const turn = turns.get(agent);
       if (turn?.usedBrandMedia && turn.input === input) {
-        if (turn.grant === null) throw Error(unavailable);
+        if (turn.grant === null)
+          throw accountBrandMediaUnavailable('search-current-grant');
         return turn.grant;
       }
     },
@@ -183,11 +205,10 @@ export function createAccountBrandMedia(
       next: () => Promise<T>,
     ) {
       const proof = permitted.get(assembledSignal);
-      if (
-        proof?.agent !== agent ||
-        (await authority.grant(agent, signal, 'dispatch')) !== proof.grant
-      )
-        throw Error(unavailable);
+      if (proof?.agent !== agent)
+        throw accountBrandMediaUnavailable('tool-model-proof');
+      if ((await authority.grant(agent, signal, 'dispatch')) !== proof.grant)
+        throw accountBrandMediaUnavailable('tool-current-grant');
       signal.throwIfAborted();
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;

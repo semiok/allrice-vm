@@ -35,6 +35,7 @@ import {
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
+  assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
   finishDEntryA2Write,
   getDatabase,
@@ -1834,9 +1835,21 @@ export function createProductionStageAAccountControl(input: {
         if (bytes > 16384) throw denied();
         chunks.push(chunk);
       }
-      const body = reverseRequest.parse(
-        JSON.parse(Buffer.concat(chunks).toString('utf8')),
-      );
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const parsed = reverseRequest.safeParse(raw);
+      if (!parsed.success) {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          'command' in raw &&
+          raw.command === 'brand-media'
+        )
+          console.warn('[person-vm] account BrandMedia read rejected', {
+            stage: 'request-schema',
+          });
+        throw parsed.error;
+      }
+      const body = parsed.data;
       if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
       const job = entry.job;
       if (!job || body.generation !== entry.host.generation) throw denied();
@@ -1893,13 +1906,23 @@ export function createProductionStageAAccountControl(input: {
             return;
           }
           if (body.command === 'brand-media') {
-            if (!origin || origin.binding.parentNativeSessionId !== null)
-              throw denied();
             const wanted = body.args;
             const read = wanted.read;
-            const value = await input.store.withWriter(
-              entry.host,
-              async ({ tx }) => {
+            let stage:
+              'root' | 'host-pin' | 'accepted-prompt' | 'records' | 'delivery' =
+              'root';
+            try {
+              if (!origin || origin.binding.parentNativeSessionId !== null)
+                throw denied();
+              const value = await getDatabase().begin(async (tx) => {
+                // This command never changes the Host. The exact shared
+                // pin can coexist with a concurrent model first write.
+                stage = 'host-pin';
+                await tx`set local lock_timeout='500ms'`;
+                await tx`set local statement_timeout='1500ms'`;
+                await assertDEntryAccountHostWriter(tx, entry.host, true);
+                active.throwIfAborted();
+                stage = 'accepted-prompt';
                 const task = await readLockedDEntryTaskModelAdmission(
                   tx,
                   entry.host,
@@ -1922,6 +1945,7 @@ export function createProductionStageAAccountControl(input: {
                   memberships: [],
                   authenticatedAt: new Date().toISOString(),
                 };
+                stage = 'records';
                 return withDEntryBusinessAuthority(
                   {
                     address: origin.binding,
@@ -1942,14 +1966,29 @@ export function createProductionStageAAccountControl(input: {
                   },
                   (use) => use(tx),
                 );
-              },
-            );
-            await verify(active);
-            response.writeHead(200, {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
-            });
-            response.end(JSON.stringify({ result: value }));
+              });
+              stage = 'delivery';
+              await verify(active);
+              response.writeHead(200, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store',
+              });
+              response.end(JSON.stringify({ result: value }));
+            } catch (error) {
+              const code =
+                error instanceof Error && 'code' in error ? error.code : null;
+              console.warn('[person-vm] account BrandMedia read rejected', {
+                stage,
+                code:
+                  code === 'authorization_denied' ||
+                  code === 'source_unavailable' ||
+                  code === '55P03' ||
+                  code === '57014'
+                    ? code
+                    : 'unavailable',
+              });
+              throw error;
+            }
             return;
           }
           if (body.command === 'read-ant-collab-grant') {
