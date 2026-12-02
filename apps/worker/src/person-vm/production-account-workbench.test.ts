@@ -1,5 +1,11 @@
-import { PersonVmDiskPool } from '@allrice/person-vm';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  PersonVmAccountAttestationFailed,
+  PersonVmDiskPool,
+  PersonVmError,
+} from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { requireDEntryNativeIdentity } from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 
@@ -8,12 +14,20 @@ const fixture = vi.hoisted(() => ({
   create: vi.fn(),
   start: vi.fn(),
   owner: vi.fn(),
+  readHost: vi.fn(),
+  activate: vi.fn(),
+  assertCurrentBinding: vi.fn(),
   withCurrentSelection: vi.fn(),
 }));
 
 vi.mock('../native-web/account-runtime.js', () => ({
   createStageAAccountPersonVm: () => ({
-    service: { create: fixture.create, start: fixture.start },
+    runtime: { afterAccountPhysicalStart: fixture.activate },
+    service: {
+      create: fixture.create,
+      start: fixture.start,
+      assertCurrentBinding: fixture.assertCurrentBinding,
+    },
   }),
 }));
 vi.mock('../d-entry/account-workbench-owner.js', () => ({
@@ -23,25 +37,44 @@ vi.mock('../d-entry/business-schedule-retirement.js', () => ({
   createAccountScheduleRetirementOwner: vi.fn(),
 }));
 
-const context = { actor: { id: 'person' } };
-const identity = { personId: 'person' };
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  assertDEntryCutoverOpen: vi.fn(),
+  requireDEntryNativeIdentity: vi.fn(),
+}));
+
+const context = { actor: { id: 'person' }, organizationId: 'organization' };
+const identity = {
+  personId: 'person',
+  organizationId: 'organization',
+  employeeInstanceId: 'employee',
+  workspaceId: 'workspace',
+  threadId: 'thread',
+  employeeRevision: 1,
+  employeeVersionId: 'version',
+};
 
 function startVm(
   diskPool?: PersonVmDiskPool,
   restoreEgress?: Parameters<
     typeof createProductionAccountWorkbench
   >[0]['restoreEgress'],
+  retainedOnly?: true,
 ) {
   const lifetime = new AbortController();
   createProductionAccountWorkbench({
     providers: { native: { requireAccountLaunchProfile: vi.fn() } },
     vm: { store: { read: fixture.read }, diskPool },
     restoreEgress,
+    store: { read: fixture.readHost },
     authority: { withCurrentSelection: fixture.withCurrentSelection },
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
-  const { startVm: start } = fixture.owner.mock.calls[0]![0];
-  return () => start(context, identity, lifetime.signal);
+  const { startVm: start, resumeRunningVm } = fixture.owner.mock.calls[0]![0];
+  return (signal = lifetime.signal) =>
+    retainedOnly
+      ? resumeRunningVm(context, signal, identity)
+      : start(context, identity, signal);
 }
 
 describe('production account workbench physical startup', () => {
@@ -85,13 +118,65 @@ describe('production account workbench physical startup', () => {
   });
 
   it('starts a retained VM without provisioning a replacement', async () => {
-    fixture.read.mockResolvedValue({ phase: 'stopped', diskRetained: true });
+    fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
+      phase: 'stopped',
+      diskRetained: true,
+    });
 
     await startVm()();
 
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.start).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    'stopped',
+    'wrong job binding',
+    'ready',
+    'attestation failed',
+  ] as const)(
+    'checks only the exact running account before admission (%s)',
+    async (state) => {
+      const binding = {
+        personId: 'person',
+        organizationId: 'organization',
+        vmId: 'vm',
+        instanceId: 'instance',
+        leaseEpoch: 2,
+      };
+      fixture.read.mockResolvedValue({
+        ...binding,
+        phase: state === 'stopped' ? 'stopped' : 'running',
+        egressReceipt: {},
+        nativeCreated: true,
+        diskRetained: true,
+      });
+      fixture.readHost.mockResolvedValue({
+        key: {
+          ...binding,
+          instanceId:
+            state === 'wrong job binding' ? 'prior' : binding.instanceId,
+          generation: 'host',
+        },
+        phase: 'running',
+        jobId: 'confirmed-job',
+      });
+      vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+      const restore = vi.fn(async () => {});
+      const prepare = startVm(undefined, restore, true);
+      const exact = state === 'ready' || state === 'attestation failed';
+      if (state === 'attestation failed') {
+        const error = new PersonVmAccountAttestationFailed();
+        fixture.activate.mockRejectedValueOnce(error);
+        await expect(prepare()).rejects.toBe(error);
+      } else await expect(prepare()).resolves.toBe(exact);
+      expect(restore).toHaveBeenCalledTimes(exact ? 1 : 0);
+      expect(fixture.activate).toHaveBeenCalledTimes(exact ? 1 : 0);
+      expect(fixture.start).not.toHaveBeenCalled();
+      expect(fixture.create).not.toHaveBeenCalled();
+    },
+  );
 
   it('defers background refill while a foreground account open reclaims the live gateway', async () => {
     const observation = vi.fn();
@@ -104,6 +189,7 @@ describe('production account workbench physical startup', () => {
       {} as NonNullable<ConstructorParameters<typeof PersonVmDiskPool>[3]>,
     );
     fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
       phase: 'running',
       instanceId: 'retained',
     });
@@ -132,6 +218,103 @@ describe('production account workbench physical startup', () => {
     expect(withLock).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { cause: undefined, expected: undefined },
+    { cause: new PersonVmError('PROVIDER_FAILED'), expected: 'LEASE_CONFLICT' },
+    {
+      cause: new PersonVmAccountAttestationFailed(),
+      expected: 'PROVIDER_FAILED',
+    },
+    {
+      cause: new DOMException('Native proof deadline', 'TimeoutError'),
+      expected: 'LEASE_CONFLICT',
+    },
+    { cause: 'supervisor-poll-deadline', expected: 'LEASE_CONFLICT' },
+    { cause: 'pre-proof-lease-lost', expected: 'LEASE_CONFLICT' },
+    { cause: 'post-proof-lease-lost', expected: 'LEASE_CONFLICT' },
+    { cause: 'caller-cancelled', expected: undefined },
+    {
+      cause: new PersonVmError('AUTHORIZATION_DENIED'),
+      expected: 'AUTHORIZATION_DENIED',
+    },
+    {
+      cause: new PersonVmError('CLEANUP_INCOMPLETE'),
+      expected: 'CLEANUP_INCOMPLETE',
+    },
+  ])(
+    'joins the live Host supervisor without a physical start lease ($expected)',
+    async ({ cause, expected }) => {
+      const binding = {
+        personId: 'person',
+        organizationId: 'organization',
+        vmId: 'vm',
+        instanceId: 'instance',
+        leaseEpoch: 2,
+      };
+      const host = { ...binding, generation: 'host' };
+      fixture.read.mockResolvedValue({
+        ...binding,
+        phase: 'running',
+        egressReceipt: {},
+        nativeCreated: true,
+        diskRetained: true,
+      });
+      fixture.readHost.mockResolvedValue({
+        key: host,
+        phase: 'running',
+        jobId: 'exact-job',
+      });
+      const caller = new AbortController();
+      const callerReason = Error('Browser preparation ended');
+      if (cause === 'caller-cancelled')
+        fixture.activate.mockImplementationOnce(() => {
+          caller.abort(callerReason);
+          throw new DOMException('Native proof deadline', 'TimeoutError');
+        });
+      else if (
+        cause === 'pre-proof-lease-lost' ||
+        cause === 'post-proof-lease-lost'
+      ) {
+        if (cause === 'post-proof-lease-lost')
+          fixture.assertCurrentBinding.mockResolvedValueOnce(undefined);
+        fixture.assertCurrentBinding.mockRejectedValueOnce(
+          new PersonVmError('LEASE_LOST'),
+        );
+      } else if (cause === 'supervisor-poll-deadline')
+        fixture.activate.mockImplementation(() =>
+          delay(1000, undefined, {
+            signal: AbortSignal.abort(
+              new DOMException('Native proof deadline', 'TimeoutError'),
+            ),
+          }),
+        );
+      else if (cause) fixture.activate.mockRejectedValue(cause);
+      else fixture.activate.mockResolvedValue(undefined);
+      vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+      const restore = vi.fn(async () => {});
+      const opening = startVm(undefined, restore)(caller.signal);
+      if (cause === 'caller-cancelled')
+        await expect(opening).rejects.toBe(callerReason);
+      else if (expected)
+        await expect(opening).rejects.toMatchObject({ code: expected });
+      else await opening;
+      if (cause === 'pre-proof-lease-lost')
+        expect(fixture.activate).not.toHaveBeenCalled();
+      else
+        expect(fixture.activate).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining(binding),
+          expect.any(Function),
+          expect.any(AbortSignal),
+          context,
+        );
+      expect(fixture.assertCurrentBinding).toHaveBeenCalledTimes(
+        !cause || cause === 'post-proof-lease-lost' ? 2 : 1,
+      );
+      expect(fixture.start).not.toHaveBeenCalled();
+      expect(fixture.create).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not start when disk reservation fails', async () => {
     fixture.read.mockResolvedValue(null);
     fixture.create.mockRejectedValue(Error('reservation failed'));
@@ -142,6 +325,7 @@ describe('production account workbench physical startup', () => {
 
   it('resumes an interrupted first disk create before retrying startup', async () => {
     fixture.read.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      organizationId: context.organizationId,
       vmId: 'reserved-vm',
       leaseEpoch: 3,
       prewarmDeletionFence: 'disk-generation',

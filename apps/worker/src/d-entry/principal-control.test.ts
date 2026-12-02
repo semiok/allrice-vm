@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
@@ -13,6 +14,7 @@ import {
   createDEntryPrincipalControl,
   isCertainNativePromptRejection,
 } from './principal-control.js';
+import { openFollowAuthority } from './follow-authority.js';
 
 type Fixture = Awaited<ReturnType<typeof hostFixture>>;
 const fixtures: Fixture[] = [];
@@ -262,6 +264,146 @@ it('releases a certain rc.2 blank prompt rejection without using a generic gatew
 });
 
 describe('Node control uses the real generated issuer over the same native Peer carrier', () => {
+  it('reads a bounded Guest delivery proof after a slow account catalog read', async () => {
+    const f = await setup();
+    f.host.provide('allriceAccountWorkspaceScope', {
+      permits: async () => true,
+    });
+    const issue = { ...f.selected, access: 'page' as const };
+    const signal = AbortSignal.timeout(5_000);
+    const activity = f.control.acquire(issue, signal);
+    try {
+      const scope = await activity.run(signal);
+      const follow = scope.streamPage(
+        {
+          kind: 'page',
+          scopeId: issue.scopeId,
+          endpoint: 'session/follow',
+          followId: randomUUID(),
+          args: {
+            request: { address: { kind: 'session', sessionId: 'root' } },
+          },
+        },
+        signal,
+      );
+      const frames = follow[Symbol.asyncIterator]();
+      expect(await frames.next()).toMatchObject({
+        value: { value: { type: 'snapshot' } },
+      });
+      const reading = deferred();
+      f.catalog.beforeList = async () => {
+        reading.resolve();
+        await delay(700);
+      };
+      f.host.emit(
+        'api-session/removed',
+        SessionId('unrelated-fixture-session'),
+      );
+      await reading.promise;
+      const requested = performance.now();
+      const validUntil = await follow.confirmDelivery?.(true);
+      expect(performance.now() - requested).toBeGreaterThan(650);
+      expect(validUntil).toBeGreaterThan(performance.now());
+      expect(validUntil).toBeLessThanOrEqual(requested + 951);
+      await frames.return?.();
+    } finally {
+      await activity.close();
+      await f.control.close();
+    }
+  });
+
+  it.each(['job/list', 'terminal/attach'] as const)(
+    'cancels a pending %s write on a child failure while the parent remains live',
+    async (endpoint) => {
+      const f = await setup();
+      const bound = { ...f.selected, access: 'page' as const };
+      const signal = AbortSignal.timeout(5_000);
+      const activity = f.control.acquire(bound, signal);
+      const scope = await activity.run(signal);
+      const fail = deferred<void>();
+      const held = deferred<void>();
+      const proving = deferred<void>();
+      const failure = {
+        code: 'gateway/internal',
+        message: 'Native child stream failed',
+        details: {},
+      };
+      const spy = vi
+        .spyOn(f.host.allricePrincipal, 'streamScoped')
+        .mockImplementationOnce(async function* () {
+          yield {
+            type: 'page-item',
+            scopeId: bound.scopeId,
+            value: { type: 'rows', jobs: [] },
+          };
+          await fail.promise;
+          yield { type: 'page-error', scopeId: bound.scopeId, error: failure };
+          yield { type: 'closed', scopeId: bound.scopeId };
+        });
+      let changed!: () => void;
+      const verify = vi
+        .fn(async () => {})
+        .mockImplementationOnce(async () => {})
+        .mockImplementationOnce(async () => {
+          proving.resolve();
+          await held.promise;
+        });
+      const authority = await openFollowAuthority(
+        {
+          subscribe(listener) {
+            changed = listener;
+            return () => {};
+          },
+          async observeThroughCommit() {},
+        },
+        signal,
+        verify,
+        {
+          refreshMs: 650,
+          expiresMs: 950,
+          allowPendingRenewal: true,
+          retryAgedProof: true,
+          lost: vi.fn(),
+        },
+      );
+      try {
+        const source = scope.streamPage(
+          {
+            kind: 'page',
+            scopeId: bound.scopeId,
+            endpoint,
+            args: { request: { sessionId: 'root' } },
+          },
+          signal,
+        );
+        const rows = source[Symbol.asyncIterator]();
+        expect(await rows.next()).toMatchObject({
+          value: { value: { type: 'rows', jobs: [] } },
+        });
+        changed();
+        await proving.promise;
+        expect(source.failed).toBeInstanceOf(AbortSignal);
+        const write = vi.fn(async () => {});
+        const waiting = expect(
+          authority.deliver(write, AbortSignal.any([signal, source.failed!])),
+        ).rejects.toMatchObject(failure);
+        fail.resolve();
+        await waiting;
+        expect(write).not.toHaveBeenCalled();
+        expect(scope.revoked.aborted).toBe(false);
+        expect(authority.signal.aborted).toBe(false);
+        await expect(rows.next()).rejects.toMatchObject(failure);
+        await activity.close();
+      } finally {
+        fail.resolve();
+        held.resolve();
+        spy.mockRestore();
+        await authority.close();
+        await f.control.close();
+      }
+    },
+  );
+
   it('acquires inertly, then opens a real non-owner baseline, dispatches and closes its real child streams', async () => {
     const fixture = await setup();
     const read = vi.spyOn(fixture.catalog, 'list');

@@ -1,9 +1,11 @@
 /* global AbortController, clearInterval, fetch, setInterval */
+import { Buffer } from 'node:buffer';
 import { on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  accountFramePrefix,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryPageMuxQuerySchema,
@@ -15,6 +17,12 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
+
+const accountRevocation = Buffer.from(
+  accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+);
+const isAccountRevocation = (message, binary) =>
+  !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
 
 /** Web transports only to its fixed Worker. The Worker decodes and authorizes
  * EVERY logical Mux open; this is never a browser-to-guest opaque WS tunnel. */
@@ -237,6 +245,12 @@ export function createDEntryNativeGateway({
           // read as the Worker Upgrade, before the browser peer has opened.
           const accountDownlink = account ? messages(worker) : undefined;
           let accountCloseCode = 1000;
+          if (account)
+            worker.on('message', (message, binary) => {
+              // Observe the trusted Worker notice even when an earlier
+              // browser send is still backpressured.
+              if (isAccountRevocation(message, binary)) accountCloseCode = 4403;
+            });
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
           // permits the browser to send the newer commands.
@@ -352,6 +366,16 @@ export function createDEntryNativeGateway({
             }
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
+                // A typed account close retires the remaining downlink. Any
+                // frame already handed off can finish, but queued frames must
+                // never start a browser write after the Worker has fenced it.
+                if (
+                  to === peer &&
+                  accountCloseCode !== 1000 &&
+                  (accountCloseCode !== 4403 ||
+                    !isAccountRevocation(message, binary))
+                )
+                  continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
                 await new Promise((resolve, reject) =>
@@ -362,7 +386,16 @@ export function createDEntryNativeGateway({
               }
             };
             const [, downlink] = await Promise.allSettled([
-              forward(messages(peer), worker).finally(stop),
+              forward(messages(peer), worker).finally(() => {
+                // The Worker can close while an uplink is in flight. Let the
+                // account downlink finish delivering its typed Host close.
+                if (
+                  !account ||
+                  worker.readyState < WebSocket.CLOSING ||
+                  peer.readyState !== WebSocket.OPEN
+                )
+                  stop();
+              }),
               forward(accountDownlink ?? messages(worker), peer)
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;

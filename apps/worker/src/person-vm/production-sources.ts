@@ -172,7 +172,8 @@ export function createProductionPersonVmSources(
                     call.native.scheduledOnly ? undefined : call.context,
                     target,
                     signal,
-                    () => send(transaction),
+                    (assertLoginCurrent) =>
+                      send(transaction, assertLoginCurrent),
                     tx,
                     transaction || call.native.scheduledMessageIds
                       ? undefined

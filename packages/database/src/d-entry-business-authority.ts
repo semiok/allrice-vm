@@ -29,7 +29,12 @@ import {
   readDEntryEmployeeSessionRoot,
 } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostWriter,
+  assertDEntryAccountPhysicalWriter,
+  DEntryAccountHostFenceError,
+  DEntryAccountHostLeaseBusy,
+} from './d-entry-account-host.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
@@ -405,17 +410,19 @@ export async function withDEntryBusinessAuthority<T>(
         where id=${employee.assignmentId} and organization_id=${session.organizationId}
           and workspace_id=${session.workspaceId} and user_id=${session.personId} and active`;
     if (!assignment) return deny();
-    const [vm] = await tx`select vm_id from person_virtual_machines
-      where vm_id=${host.vmId} and organization_id=${host.organizationId}
-      and person_id=${host.personId} and instance_id=${host.instanceId}
-      and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
-      and lease_owner is null for share`;
+    try {
+      await assertDEntryAccountPhysicalWriter(tx, host);
+    } catch (error) {
+      if (error instanceof DEntryAccountHostLeaseBusy) throw error;
+      if (error instanceof DEntryAccountHostFenceError) return deny();
+      throw error;
+    }
     const [thread] = await tx`select id from allrice_chat_sessions
       where id=${session.threadId} and organization_id=${session.organizationId}
       and workspace_id=${session.workspaceId} and owner_id=${session.personId}
       and employee_instance_id=${session.employeeInstanceId} and archived_at is null
       and visibility='private' and execution_generation='4.0' for share`;
-    if (!vm || !thread) return deny();
+    if (!thread) return deny();
     const origin: DEntryEmployeeBusinessOrigin = {
       subject: {
         kind: 'employee',

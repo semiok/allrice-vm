@@ -12,7 +12,11 @@ import {
 import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import {
+  PersonVmAccountAttestationFailed,
+  PersonVmError,
+  type PersonVmBinding,
+} from './contract.ts';
 import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
@@ -263,7 +267,8 @@ export function createReadonlyVolumeResolver(
           signal,
         }))
           checksum.update(chunk);
-        if (checksum.digest('hex') !== sha256) invalid();
+        if (checksum.digest('hex') !== sha256)
+          throw new PersonVmAccountAttestationFailed();
       }
       if (
         diskIdentity(await fd.stat({ bigint: true })) !== identity ||
@@ -311,8 +316,9 @@ export function createReadonlyVolumeResolver(
           workDisk: await verifyWorkDisk(work.receipt, work.binding, signal),
         }),
       });
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof PersonVmAccountAttestationFailed) throw error;
       invalid();
     }
   };
@@ -620,12 +626,13 @@ export function createReadonlyDshDiskVerifier() {
         signal,
         0o444,
       );
+      if (hash(bytes) !== disk.candidateSha256)
+        throw new PersonVmAccountAttestationFailed();
       const receipt = object(JSON.parse(bytes.toString('utf8')));
       const source = object(receipt.source);
       const imageDisk = object(receipt.disk);
       const abi = object(receipt.abi);
       if (
-        hash(bytes) !== disk.candidateSha256 ||
         receipt.schemaVersion !== 1 ||
         receipt.platform !== 'linux/arm64' ||
         image !== BASE ||
@@ -667,7 +674,8 @@ export function createReadonlyDshDiskVerifier() {
       try {
         const stat = await fd.stat({ bigint: true });
         const identity = diskIdentity(stat);
-        if (stat.size !== BigInt(imageDisk.bytes)) invalid();
+        if (stat.size !== BigInt(imageDisk.bytes))
+          throw new PersonVmAccountAttestationFailed();
         const dependency =
           disk.diskPath + ':' + disk.diskSha256 + ':' + identity;
         if (verified !== dependency) {
@@ -677,7 +685,8 @@ export function createReadonlyDshDiskVerifier() {
             signal,
           }))
             checksum.update(chunk);
-          if (checksum.digest('hex') !== disk.diskSha256) invalid();
+          if (checksum.digest('hex') !== disk.diskSha256)
+            throw new PersonVmAccountAttestationFailed();
         }
         if (
           identity !== diskIdentity(await fd.stat({ bigint: true })) ||
@@ -695,8 +704,9 @@ export function createReadonlyDshDiskVerifier() {
         sandboxSha256: source.bubblewrapElfSha256,
         cliSha256: receipt.cliSha256,
       };
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof PersonVmAccountAttestationFailed) throw error;
       invalid();
     }
   };
@@ -729,12 +739,20 @@ async function metadataFile(
       s.size <= 0 ||
       s.size > BigInt(limit)
     )
-      invalid();
+      throw new PersonVmAccountAttestationFailed();
     const bytes = await fd.readFile({ signal });
-    if (bytes.length > limit) invalid();
+    if (bytes.length > limit) throw new PersonVmAccountAttestationFailed();
     return bytes;
   } finally {
     await fd.close();
+  }
+}
+
+function parseReadonlyReference(bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch (cause) {
+    throw new PersonVmAccountAttestationFailed(cause);
   }
 }
 
@@ -762,9 +780,11 @@ export async function verifyReadonlyCommandMemoryDirectory(
           name === 'launch-dsh.sh' ? 0o555 : 0o444,
         ),
       );
-    if (hashCommandMemoryControlFiles(files) !== c.sha256) invalid();
+    if (hashCommandMemoryControlFiles(files) !== c.sha256)
+      throw new PersonVmAccountAttestationFailed();
     signal.throwIfAborted();
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
@@ -810,7 +830,8 @@ async function verifiedSandboxSha256(
     signal,
     0o555,
   );
-  if (hash(executable) !== backend.sha256) invalid();
+  if (hash(executable) !== backend.sha256)
+    throw new PersonVmAccountAttestationFailed();
   return backend.sha256;
 }
 
@@ -832,7 +853,8 @@ export async function verifyReadonlyDshDirectory(
       0o444,
     );
     const sealedHash = hash(bytes);
-    if (sealedHash !== c.sealedManifestSha256) invalid();
+    if (sealedHash !== c.sealedManifestSha256)
+      throw new PersonVmAccountAttestationFailed();
     const descriptor = object(JSON.parse(bytes.toString('utf8')));
     if (
       image !== BASE ||
@@ -854,7 +876,8 @@ export async function verifyReadonlyDshDirectory(
       : undefined;
     signal.throwIfAborted();
     return { descriptorSha256: sealedHash, sandboxSha256 };
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
@@ -874,12 +897,13 @@ export async function selectedReadonlyRuntimeDisk(
       MANIFEST_BYTES,
       signal,
     );
-    const saved = object(JSON.parse(data.toString('utf8')));
+    const saved = object(parseReadonlyReference(data));
     return Object.hasOwn(saved, 'runtimeDiskSha256') ? disk : undefined;
   } catch (error) {
     if (create && (error as NodeJS.ErrnoException).code === 'ENOENT')
       return disk.provision === 'disk' ? disk : undefined;
     signal.throwIfAborted();
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
@@ -952,9 +976,9 @@ export async function readonlyArtifactReference(
   type Reference = ReturnType<typeof reference>;
   async function check(expected: Reference) {
     const raw = await metadataFile(path, MANIFEST_BYTES, signal);
-    const saved = object(JSON.parse(raw.toString('utf8')));
-    keys(saved, Object.keys(expected));
-    if (!isDeepStrictEqual(saved, expected)) invalid();
+    const saved = parseReadonlyReference(raw);
+    if (!isDeepStrictEqual(saved, expected))
+      throw new PersonVmAccountAttestationFailed();
   }
   async function write(
     target: string,
@@ -1016,7 +1040,8 @@ export async function readonlyArtifactReference(
       await syncHome();
     }
     await check(reference(disk));
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }

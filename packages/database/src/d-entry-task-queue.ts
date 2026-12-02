@@ -38,7 +38,10 @@ import {
   assertDEntryA2WriteOpen,
   hasUnfinishedDEntryA2Writes,
 } from './d-entry-a2-write-revocation.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostWriter,
+  DEntryAccountHostLeaseBusy,
+} from './d-entry-account-host.ts';
 import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
@@ -767,7 +770,7 @@ export function createDEntryTaskQueue(
   async function hostTransaction<T>(
     host: DEntryTaskHost,
     fn: (writer: DEntryTaskHostWriter, limit: number) => Promise<T>,
-    assertCommit?: () => void,
+    options?: { assertCommit?: () => void; reportLeaseBusy?: true },
   ) {
     if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
     try {
@@ -780,9 +783,14 @@ export function createDEntryTaskQueue(
           if (result) writer.touch();
           return result;
         },
-        assertCommit,
+        options?.assertCommit,
       );
     } catch (error) {
+      if (
+        options?.reportLeaseBusy &&
+        error instanceof DEntryAccountHostLeaseBusy
+      )
+        throw error;
       if (
         error instanceof Error &&
         error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
@@ -1085,6 +1093,9 @@ export function createDEntryTaskQueue(
         signal.throwIfAborted();
         return Boolean(current);
       } catch (error) {
+        // A temporary physical lease is no evidence that the Goal was revoked.
+        // Let the observer leave this activation alone until its next read.
+        if (error instanceof DEntryAccountHostLeaseBusy) throw error;
         if (
           (error instanceof Error &&
             error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE') ||
@@ -1110,28 +1121,32 @@ export function createDEntryTaskQueue(
         return false;
       signal?.throwIfAborted();
       return Boolean(
-        await hostTransaction(host, async ({ tx }) => {
-          // A mutation may have committed immediately before the login was
-          // revoked. This receipt alone cannot authorize a Goal input or model.
-          const row = await lockGoal(tx, receipt.scope);
-          const evidence = row && goalEvidence.safeParse(row.input.goal).data;
-          if (
-            !row ||
-            !evidence ||
-            !matchesGoalMutation(receipt.scope, evidence.request, receipt)
-          )
-            return false;
-          signal?.throwIfAborted();
-          if (evidence.mutation)
-            return isDeepStrictEqual(evidence.mutation, receipt);
-          if (evidence.close) return false;
-          await writeGoalEvidence(tx, row.id, {
-            ...evidence,
-            mutation: receipt,
-          });
-          signal?.throwIfAborted();
-          return true;
-        }),
+        await hostTransaction(
+          host,
+          async ({ tx }) => {
+            // A mutation may have committed immediately before the login was
+            // revoked. This receipt alone cannot authorize a Goal input or model.
+            const row = await lockGoal(tx, receipt.scope);
+            const evidence = row && goalEvidence.safeParse(row.input.goal).data;
+            if (
+              !row ||
+              !evidence ||
+              !matchesGoalMutation(receipt.scope, evidence.request, receipt)
+            )
+              return false;
+            signal?.throwIfAborted();
+            if (evidence.mutation)
+              return isDeepStrictEqual(evidence.mutation, receipt);
+            if (evidence.close) return false;
+            await writeGoalEvidence(tx, row.id, {
+              ...evidence,
+              mutation: receipt,
+            });
+            signal?.throwIfAborted();
+            return true;
+          },
+          { reportLeaseBusy: true },
+        ),
       );
     },
 
@@ -1287,7 +1302,7 @@ export function createDEntryTaskQueue(
             intentSignal?.throwIfAborted();
             return true;
           },
-          intentSignal ? () => intentSignal.throwIfAborted() : undefined,
+          { assertCommit: () => intentSignal?.throwIfAborted() },
         ),
       );
     },

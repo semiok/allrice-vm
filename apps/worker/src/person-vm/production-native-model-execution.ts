@@ -1,4 +1,8 @@
-import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
 import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
@@ -35,7 +39,7 @@ import {
   requireCurrentPlatformAdmin,
   requireDEntryNativeIdentity,
   readDEntryNativeExecution,
-  readDEntryGoalDispatchDeadline,
+  readDEntryLoginDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
@@ -2181,7 +2185,10 @@ export function createProductionNativeModelExecution(
         });
       }
       async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
-        await readAuthorizedCall(call, signal);
+        const read = () => readAuthorizedCall(call, signal);
+        if (calls.get(call.native.callId)?.account)
+          await awaitAccountAuthorityRead(signal, read);
+        else await read();
       }
 
       const withGoalDispatch: Installed['withGoalDispatch'] = (
@@ -2204,7 +2211,7 @@ export function createProductionNativeModelExecution(
           ]);
           await owned.business.withDispatch(locked, async (tx, current) => {
             if (calls.get(call.native.callId) !== owned) return reject();
-            const deadline = await readDEntryGoalDispatchDeadline(
+            const deadline = await readDEntryLoginDispatchDeadline(
               tx,
               call.context,
             );
@@ -2226,9 +2233,10 @@ export function createProductionNativeModelExecution(
         transaction,
       ) =>
         run(signal, async (active) => {
+          const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
-            active,
+            reading,
             'before-wire',
           );
           if (!owned.scheduled || !owned.delivery) return reject();
@@ -2239,12 +2247,15 @@ export function createProductionNativeModelExecution(
             owned.delivery,
             AbortSignal.timeout(5000),
           ]);
-          const verify = async (current: AbortSignal) => {
+          const verify = async (
+            current: AbortSignal,
+            tx?: BusinessTransaction,
+          ) => {
             current.throwIfAborted();
             owned.scope.assertObservedNow();
             if (owned.account) {
               if (calls.get(call.native.callId) !== owned) return reject();
-              return owned.account.assertHostCurrent(current);
+              return owned.account.assertHostCurrent(current, tx);
             }
             const now = host.startup.catalog(call.vm, call.employeeInstanceId);
             now.revoked.throwIfAborted();
@@ -2255,22 +2266,26 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
-          const verifyAndDispatch = async (current: AbortSignal) => {
+          const verifyAndDispatch = async (
+            current: AbortSignal,
+            tx?: BusinessTransaction,
+          ) => {
+            const observe = (checking: AbortSignal) => verify(checking, tx);
             await assertOwnerSchedule(
               profile.owner,
-              verify,
+              observe,
               call.native.sessionId,
               owned.scheduled!,
               current,
             );
-            await verify(current);
+            await observe(current);
             await dispatch(current);
           };
           if (owned.business) {
             if (transaction && !('savepoint' in transaction)) return reject();
             await owned.business.withDispatch(
               locked,
-              (_tx, current) => verifyAndDispatch(current),
+              (tx, current) => verifyAndDispatch(current, tx),
               transaction as BusinessTransaction | undefined,
             );
             return;
@@ -3295,6 +3310,7 @@ export function createProductionNativeModelExecution(
         openDelivery(call, lifetime) {
           const entry = calls.get(call.native.callId);
           if (!entry?.account) return;
+          const account = entry.account;
           if (
             !entry.delivery ||
             !entry.observationStop ||
@@ -3309,6 +3325,31 @@ export function createProductionNativeModelExecution(
             signal: entry.delivery,
             canDispatch() {
               return entry.canDispatchDelivery?.() ?? false;
+            },
+            retryBeforeDispatch: accountAuthorityTemporarilyUnavailable,
+            async deliver(active, write) {
+              if (!entry.deliveryAuthority) return reject();
+              const proof = await waitForPromptFact(
+                entry.deliveryAuthority,
+                active,
+              );
+              if (!proof) return reject();
+              await proof.deliver(write, active);
+            },
+            async deliverTerminal(active, write) {
+              const proof = await openAccountStreamAuthority(
+                entry.scope.identity,
+                account.loginSessionId,
+                active,
+                (signal) => assertCall(call, signal),
+                undefined,
+                { modelDelivery: true },
+              );
+              try {
+                await proof.deliver((guard) => write(guard, proof.signal));
+              } finally {
+                await proof.close();
+              }
             },
             async close() {
               lifetime.removeEventListener('abort', cancel);
@@ -3357,9 +3398,12 @@ export function createProductionNativeModelExecution(
               if (!delivery.aborted) stop.abort(error);
               throw error;
             });
-            const authority = await entry.deliveryAuthority;
+            const authority = await waitForPromptFact(
+              entry.deliveryAuthority,
+              signal,
+            );
             let pending;
-            while ((pending = authority.pending())) await pending;
+            while ((pending = authority.pending(signal))) await pending;
             signal.throwIfAborted();
             authority.assertCurrent();
             return;

@@ -42,7 +42,10 @@ type Subscription = {
 /** One process-owned notification connection, not a permission cache. The
  * public pg error/end events fence subscribers at disconnect, before reconnect
  * could hide a missed notification. A new request opens a new connection. */
-export function createDEntryAuthorityFeed(databaseUrl: string) {
+export function createDEntryAuthorityFeed(
+  databaseUrl: string,
+  onClosed?: () => void,
+) {
   const listeners = new Set<Subscription>();
   const fences = new Map<string, () => void>();
   const client = new Client({
@@ -54,7 +57,7 @@ export function createDEntryAuthorityFeed(databaseUrl: string) {
   let unavailable: unknown;
   let failed = false;
   let closing: Promise<void> | undefined;
-  const closeConnection = () => (closing ??= client.end());
+  const closeConnection = () => (closing ??= client.end().then(onClosed));
   const lost = (error: unknown) => {
     if (failed) return;
     failed = true;
@@ -174,8 +177,9 @@ function defaultFeed() {
   if (!currentFeed?.available) {
     const url = process.env.DATABASE_URL;
     if (!url) throw Error('DATABASE_URL is required');
-    currentFeed = createDEntryAuthorityFeed(url);
-    feeds.add(currentFeed);
+    const feed: Feed = createDEntryAuthorityFeed(url, () => feeds.delete(feed));
+    currentFeed = feed;
+    feeds.add(feed);
   }
   return currentFeed;
 }

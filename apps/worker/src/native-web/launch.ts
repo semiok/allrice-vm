@@ -518,6 +518,12 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
+                // rc.2 otherwise terminates the private Worker–Guest mux
+                // after two missed 2 s heartbeats, even when the job is alive.
+                {
+                  id: 'typert-gateway',
+                  config: { websocketHeartbeatIntervalMs: 5000 },
+                },
                 // A named rc.2 patch checks the existing package name. It
                 // cannot replace it. Mount the account providers separately.
                 { id: 'subprocess', disabled: true },

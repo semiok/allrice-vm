@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   DEntryGoalCloseReceiptSchema,
@@ -12,6 +13,7 @@ import {
 import {
   type createDEntryTaskQueue,
   DataAccessError,
+  DEntryAccountHostLeaseBusy,
   type DEntryGoalActivation,
 } from '@allrice/database';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -55,6 +57,23 @@ function matchesPauseSuccessor(value: JsonValue, expected: GoalRef) {
     parsed.data.revision === expected.revision + 1
     ? parsed.data.phase
     : undefined;
+}
+
+async function waitForGoalLease<T>(
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+) {
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      const value = await operation();
+      signal.throwIfAborted();
+      return value;
+    } catch (error) {
+      if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
+      await delay(100, undefined, { signal });
+    }
+  }
 }
 
 /** One orchestrator per A3 Host. Network calls never run inside an A3 writer
@@ -272,16 +291,22 @@ export function createAccountGoalRuntime({
             (line !== undefined && result.commandResult === undefined) ||
             !isDeepStrictEqual(result.receipt.scope, scope) ||
             !isDeepStrictEqual(start.receipt, result.receipt) ||
-            !(await queue.recordGoalMutation(
-              host,
-              activation,
-              result.receipt,
-              active,
+            // Only the immutable receipt CAS is retried. The native
+            // mutation above keeps its original one-shot permit.
+            !(await waitForGoalLease(active, () =>
+              queue.recordGoalMutation(
+                host,
+                activation,
+                result.receipt,
+                active,
+              ),
             ))
           )
             throw denied();
           if (
-            !(await queue.readGoalActivationCurrent(host, activation, active))
+            !(await waitForGoalLease(active, () =>
+              queue.readGoalActivationCurrent(host, activation, active),
+            ))
           )
             throw denied();
           approve?.(line === undefined ? result.value : result.commandResult!);
@@ -326,7 +351,7 @@ export function createAccountGoalRuntime({
       receipt: z.infer<typeof DEntryGoalMutationReceiptSchema>,
       signal: AbortSignal,
     ) {
-      await exact(scope, signal);
+      await waitForGoalLease(signal, () => exact(scope, signal));
       if (!isDeepStrictEqual(receipt.scope, scope)) throw denied();
       // The reverse callback proves what the Guest wrote. It cannot admit a
       // round while the creating request is still in flight. After a lost

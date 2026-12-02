@@ -4,7 +4,10 @@ import type {
   DEntryGoalScope,
   RequestContext,
 } from '@allrice/contracts';
-import type { DEntryGoalActivation } from '@allrice/database';
+import {
+  DEntryAccountHostLeaseBusy,
+  type DEntryGoalActivation,
+} from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
@@ -92,6 +95,48 @@ function fixture() {
   }
   return { host, life, queue, invoke, runtime, row, proof, receipt, mutate };
 }
+
+it.each([
+  ['receipt', true],
+  ['readback', true],
+  ['reverse scope', true],
+  ['receipt', false],
+  ['readback', false],
+  ['reverse scope', false],
+] as const)(
+  'waits for Goal lease at %s only when the failure is lease busy (%s)',
+  async (phase, leaseBusy) => {
+    const f = fixture();
+    const failure = leaseBusy
+      ? new DEntryAccountHostLeaseBusy()
+      : Object.assign(Error('fixture PG query canceled'), { code: '57014' });
+    const port =
+      phase === 'receipt'
+        ? f.queue.recordGoalMutation
+        : phase === 'readback'
+          ? f.queue.readGoalActivationCurrent
+          : f.queue.listGoalActivations;
+    port.mockRejectedValueOnce(failure);
+    const nativeMutation = vi.fn(async () => {
+      await f.runtime.recordMutation(f.row.scope, f.receipt, f.life.signal);
+      return { receipt: f.receipt, value: { id: f.receipt.goalId } };
+    });
+    f.invoke.mockImplementationOnce(nativeMutation);
+
+    if (leaseBusy) {
+      await expect(f.mutate(f.life.signal)).resolves.toEqual({
+        id: f.receipt.goalId,
+      });
+      expect(port).toHaveBeenCalledTimes(2);
+      expect(f.queue.fenceGoalClose).not.toHaveBeenCalled();
+    } else {
+      await expect(f.mutate(f.life.signal)).rejects.toBe(failure);
+      expect(port).toHaveBeenCalledOnce();
+      expect(f.queue.fenceGoalClose).toHaveBeenCalledOnce();
+    }
+    expect(nativeMutation).toHaveBeenCalledOnce();
+  },
+);
 
 it('closes a dispatched reservation after a Worker dies before it reaches the Guest', async () => {
   const { host, life, queue, invoke, runtime, row, proof } = fixture();

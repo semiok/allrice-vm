@@ -23,6 +23,7 @@ import {
   createEmployeeInstance,
   createSession,
   DataAccessError,
+  DEntryAccountHostLeaseBusy,
   dEntryGoalRunId,
   dEntryReleasePolicyKey,
   finishDEntryA2Write,
@@ -561,6 +562,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await queue.settleGoal(host, activation, close)).toBe('settled');
     expect(await queue.settleGoal(host, activation, close)).toBe('settled');
     expect(await reserve()).toBeNull();
+  });
+
+  it('distinguishes a temporary physical lease from withdrawal of a Goal activation', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    );
+    if (!activation) throw Error('fixture_goal_reservation');
+
+    const mutation = goalMutation(activation);
+    const leaseOwner = randomUUID();
+    const { db } = isolated;
+    await db`update person_virtual_machines set lease_owner=${leaseOwner},
+      lease_expires_at=clock_timestamp()+interval '1 minute'
+      where person_id=${host.personId}`;
+    try {
+      await expect(
+        queue.readGoalActivationCurrent(host, activation, signal),
+      ).rejects.toBeInstanceOf(DEntryAccountHostLeaseBusy);
+      await expect(
+        queue.recordGoalMutation(host, activation, mutation, signal),
+      ).rejects.toBeInstanceOf(DEntryAccountHostLeaseBusy);
+    } finally {
+      await db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+        where person_id=${host.personId} and lease_owner=${leaseOwner}`;
+    }
+
+    await expect(
+      queue.readGoalActivationCurrent(host, activation, signal),
+    ).resolves.toBe(true);
+    await expect(
+      queue.recordGoalMutation(host, activation, mutation, signal),
+    ).resolves.toBe(true);
+    await revokeSession(f.login.token);
+    await expect(
+      queue.readGoalActivationCurrent(host, activation, signal),
+    ).resolves.toBe(false);
   });
 
   it('Goal preserves an exact mutation receipt after login revocation and settles only explicit no-input join', async () => {
@@ -2612,14 +2656,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         register: vi.fn(),
       })),
     };
+    const currentModel = vi.fn(async () => ({
+      key: f.initial,
+      guest,
+      sessions: f.sessionNative,
+      readAcceptedMessage: async () => null,
+    }));
     const authorize = createProductionAccountModel({
       runJournalOwners: () => [],
-      currentModel: async () => ({
-        key: f.initial,
-        guest,
-        sessions: f.sessionNative,
-        readAcceptedMessage: async () => null,
-      }),
+      currentModel,
     });
     const selector = {
       sessionId: f.a.nativeSessionId,
@@ -2762,6 +2807,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await blocker;
     }
     await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
+    const unlockedReads = currentModel.mock.calls.length;
+    await isolated.db.begin((tx) => admitted.assertAdmission(signal, tx));
+    expect(currentModel).toHaveBeenCalledTimes(unlockedReads);
     const binding = await admitted.bind(
       {
         context: admitted.context,

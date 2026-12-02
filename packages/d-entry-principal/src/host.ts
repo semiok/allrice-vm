@@ -225,8 +225,15 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
-const accountFollowCatalogIntervalMs = 650;
 const accountFollowCatalogMaxAgeMs = 950;
+
+function transientFollowCatalogError(error: unknown) {
+  const reason =
+    error instanceof Error && error.name === 'AbortError' ? error.cause : error;
+  if (reason instanceof DOMException && reason.name === 'TimeoutError')
+    return true;
+  return remoteErrorOf(error)?.code === 'gateway/service-unavailable';
+}
 
 function followAddress(args: unknown) {
   try {
@@ -280,10 +287,16 @@ class Scope implements Projection {
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
-  private readonly notices: Exclude<
-    ScopeFrame,
-    { type: 'closed' | 'opened' | 'revoked' }
-  >[] = [];
+  private followObservedAt = -Infinity;
+  private readonly notices: (
+    | Exclude<
+        ScopeFrame,
+        { type: 'closed' | 'opened' | 'revoked' | 'follow-delivery-confirmed' }
+      >
+    | (Extract<ScopeFrame, { type: 'follow-delivery-confirmed' }> & {
+        requestedAt: number;
+      })
+  )[] = [];
   readonly skills: PrincipalSkillClient;
   private wakeFollowWithdrawal?: () => void;
   constructor(
@@ -398,6 +411,46 @@ class Scope implements Projection {
   joinActiveRead() {
     return this.catalogReading;
   }
+  private async readFollowCatalog(
+    signal: AbortSignal,
+    generation: number,
+    continuous: boolean,
+  ) {
+    const account = !!this.ctx.get('allriceAccountWorkspaceScope');
+    const waitForFresh = account && continuous;
+    for (;;) {
+      signal.throwIfAborted();
+      if (waitForFresh)
+        for (const follow of this.follows)
+          if (this.archivedFollow(follow.chain))
+            this.withdrawFollow(follow.stop, follow.followId);
+      const observedAt = performance.now();
+      try {
+        const catalog = await this.ctx.sessionController.list({}, signal);
+        signal.throwIfAborted();
+        if (
+          !waitForFresh ||
+          performance.now() - observedAt < accountFollowCatalogMaxAgeMs
+        ) {
+          if (account && generation === this.refreshGeneration)
+            this.followObservedAt = observedAt;
+          return catalog;
+        }
+      } catch (error) {
+        if (
+          !waitForFresh ||
+          signal.aborted ||
+          !transientFollowCatalogError(error)
+        )
+          throw error;
+        signal.throwIfAborted();
+      }
+      if (generation !== this.refreshGeneration) return;
+      // An unavailable or aged catalog is no evidence of withdrawal. Keep
+      // follow fenced until a fresh read proves the exact native ancestry.
+      await delay(100, undefined, { signal });
+    }
+  }
   refresh(signal = this.abort.signal) {
     const pageRefresh = signal === this.abort.signal;
     if (pageRefresh) {
@@ -408,9 +461,14 @@ class Scope implements Projection {
     const task = this.readInOrder(signal, async () => {
       signal.throwIfAborted();
       try {
-        const catalog = await this.ctx.sessionController.list({}, signal);
+        const catalog = await this.readFollowCatalog(
+          signal,
+          generation,
+          this.follows.size > 0,
+        );
         signal.throwIfAborted();
         this.abort.signal.throwIfAborted();
+        if (!catalog) return;
         const bindings =
           this.issue.access === 'page'
             ? projectPageSessions(catalog.items, this.ctx.typert.local.list())
@@ -438,7 +496,7 @@ class Scope implements Projection {
           this.refreshQueue = task;
           this.eventBindings = [];
           this.sessions.clear();
-          this.verifyFollows(this.sessions);
+          this.failFollowCatalog(error);
           this.publish([]);
         }
         throw error;
@@ -501,13 +559,13 @@ class Scope implements Projection {
       if (follow.followId === followId) return follow;
     }
   }
-  canDeliverFollowConfirmation(followId: string) {
+  canDeliverFollowConfirmation(followId: string, requestedAt: number) {
     const follow = this.deliveryFollow(followId);
     if (!follow || follow.signal.aborted) return false;
     if (this.pendingFollowRead()) {
       // A hint or another catalog read can start after the reply is queued.
       // Recheck off the control pump before handing the reply to the wire.
-      this.confirmFollowDelivery(followId);
+      this.confirmFollowDelivery(followId, requestedAt);
       return false;
     }
     if (this.archivedFollow(follow.chain)) {
@@ -516,7 +574,18 @@ class Scope implements Projection {
     }
     return true;
   }
-  confirmFollowDelivery(followId: string) {
+  followDeliveryTiming(requestedAt: number) {
+    if (!this.ctx.get('allriceAccountWorkspaceScope')) return undefined;
+    const now = performance.now();
+    return {
+      validForMs: Math.max(
+        0,
+        Math.floor(this.followObservedAt + accountFollowCatalogMaxAgeMs - now),
+      ),
+      processedForMs: Math.floor(now - requestedAt),
+    };
+  }
+  confirmFollowDelivery(followId: string, requestedAt = performance.now()) {
     const follow = this.deliveryFollow(followId);
     if (!follow) {
       this.notice({
@@ -545,6 +614,7 @@ class Scope implements Projection {
             type: 'follow-delivery-confirmed',
             scopeId: this.issue.scopeId,
             followId,
+            requestedAt,
           });
       } finally {
         follow.checkingDelivery = false;
@@ -580,6 +650,17 @@ class Scope implements Projection {
       }
     }
   }
+  private failFollowCatalog(error: unknown) {
+    if (
+      this.follows.size &&
+      this.ctx.get('allriceAccountWorkspaceScope') &&
+      remoteErrorOf(error)?.code !== 'remote-access/denied'
+    ) {
+      // A permanent native fault invalidates the scope, but supplies no
+      // evidence that the session was deleted or access was revoked.
+      void this.close().catch(() => {});
+    } else this.verifyFollows(new Map());
+  }
   private scheduleFollowRead(since = performance.now()) {
     if (
       this.followTimer ||
@@ -590,42 +671,45 @@ class Scope implements Projection {
       return;
     const account = !!this.ctx.get('allriceAccountWorkspaceScope');
     const delay = account
-      ? Math.max(0, since + accountFollowCatalogIntervalMs - performance.now())
+      ? Math.max(0, since + accountFollowCatalogMaxAgeMs - performance.now())
       : followCatalogIntervalMs;
-    this.followTimer = setTimeout(() => {
-      this.followTimer = undefined;
-      const signal = this.abort.signal;
-      const generation = this.refreshGeneration;
-      let startedAt = performance.now();
-      this.followRead = this.track(
-        this.readInOrder(signal, async () => {
-          // The pending read already fences delivery while queued. Date the
-          // proof from the actual catalog call, after that queue has drained.
-          startedAt = performance.now();
-          const { items } = await this.ctx.sessionController.list({}, signal);
-          signal.throwIfAborted();
-          if (generation === this.refreshGeneration) {
-            const fresh =
-              !account ||
-              performance.now() - startedAt < accountFollowCatalogMaxAgeMs;
-            this.verifyFollows(
-              new Map(fresh ? items.map((row) => [row.sessionId, row]) : []),
-            );
-          }
-        })
-          .catch(() => {
-            if (generation === this.refreshGeneration)
-              this.verifyFollows(new Map());
-          })
-          .finally(() => {
-            this.followRead = undefined;
-            this.scheduleFollowRead(startedAt);
-          }),
-      );
-    }, delay);
+    this.followTimer = setTimeout(() => this.startFollowRead(), delay);
     this.followTimer.unref();
   }
+  private startFollowRead() {
+    if (this.followTimer) clearTimeout(this.followTimer);
+    this.followTimer = undefined;
+    const signal = this.abort.signal;
+    const generation = this.refreshGeneration;
+    this.followRead = this.track(
+      this.readInOrder(signal, async () => {
+        const catalog = await this.readFollowCatalog(signal, generation, true);
+        if (catalog && generation === this.refreshGeneration)
+          this.verifyFollows(
+            new Map(catalog.items.map((row) => [row.sessionId, row])),
+          );
+      })
+        .catch((error: unknown) => {
+          if (signal.aborted || generation !== this.refreshGeneration) return;
+          this.failFollowCatalog(error);
+        })
+        .finally(() => {
+          this.followRead = undefined;
+          this.scheduleFollowRead(this.followObservedAt);
+        }),
+    );
+  }
   pendingFollowRead() {
+    if (
+      this.follows.size &&
+      !this.abort.signal.aborted &&
+      !this.pendingPageRefresh &&
+      !this.followRead &&
+      !this.catalogReading &&
+      this.ctx.get('allriceAccountWorkspaceScope') &&
+      performance.now() - this.followObservedAt >= accountFollowCatalogMaxAgeMs
+    )
+      this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
   watchFollow(
@@ -1138,12 +1222,12 @@ class PrincipalService extends TypertRemoteService {
           break;
         }
         if (gate.abort.signal.aborted) break;
-        if (
-          notice.type === 'follow-delivery-confirmed' &&
-          !scope.canDeliverFollowConfirmation(notice.followId)
-        )
-          continue;
-        yield notice;
+        if (notice.type === 'follow-delivery-confirmed') {
+          const { requestedAt, ...confirmation } = notice;
+          if (!scope.canDeliverFollowConfirmation(notice.followId, requestedAt))
+            continue;
+          yield { ...confirmation, ...scope.followDeliveryTiming(requestedAt) };
+        } else yield notice;
       }
       if (opened && withdrawn && !signal.aborted)
         yield { type: 'revoked', scopeId: issue.scopeId };
@@ -1773,7 +1857,7 @@ class PrincipalService extends TypertRemoteService {
             break;
           throw error;
         }
-        if (next.done && !followDeliveryId) break;
+        if (next.done) break;
         if (followWatch) {
           let checking;
           while (!active.aborted && (checking = scope.pendingFollowRead())) {
@@ -1784,7 +1868,7 @@ class PrincipalService extends TypertRemoteService {
             }
           }
         }
-        if (active.aborted || next.done) break;
+        if (active.aborted) break;
         if (pageMethod) {
           if (pageMethod.endpoint === 'session/follow' && !followWatch)
             throw new RemoteError(

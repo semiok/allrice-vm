@@ -15,7 +15,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
-import { PersonVmError } from './contract.ts';
+import { PersonVmAccountAttestationFailed, PersonVmError } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
 import { context, currentReceipt, harness } from './test-support.ts';
 import {
@@ -204,17 +204,25 @@ it('pins both volumes by publisher ID, digest and physical path across native ge
   await chmod(f.probePath, 0o644);
   await writeFile(f.probePath, 'different probe disk bytes');
   await chmod(f.probePath, 0o444);
-  await expect(f.resolve(f.selected, signal)).rejects.toMatchObject(failure);
+  await expect(f.resolve(f.selected, signal)).rejects.toBeInstanceOf(
+    PersonVmAccountAttestationFailed,
+  );
   await chmod(f.probePath, 0o644);
   await writeFile(f.probePath, originalControl);
   await chmod(f.probePath, 0o444);
   await chmod(f.pathA, 0o644);
   await writeFile(f.pathA, 'wrong');
   await chmod(f.pathA, 0o444);
-  await expect(f.resolve(f.selected, signal)).rejects.toMatchObject(failure);
+  await expect(f.resolve(f.selected, signal)).rejects.toBeInstanceOf(
+    PersonVmAccountAttestationFailed,
+  );
   await rm(f.pathA);
   await symlink(f.pathB, f.pathA);
-  await expect(f.resolve(f.selected, signal)).rejects.toMatchObject(failure);
+  await expect(f.resolve(f.selected, signal)).rejects.toSatisfy(
+    (error: unknown) =>
+      error instanceof PersonVmError &&
+      !(error instanceof PersonVmAccountAttestationFailed),
+  );
 });
 
 function sealedConfig(

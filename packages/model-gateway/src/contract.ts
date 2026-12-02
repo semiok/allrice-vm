@@ -98,7 +98,10 @@ export interface ModelGatewayAuthority {
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
     reasoningEffort: GatewayModelInput['reasoningEffort'],
-    dispatch: (transaction?: Sql) => Promise<void>,
+    dispatch: (
+      transaction?: Sql,
+      assertLoginCurrent?: () => void,
+    ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
@@ -114,6 +117,20 @@ export interface ModelGatewayAuthority {
         readonly signal: AbortSignal;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
+        retryBeforeDispatch?(error: unknown): boolean;
+        /** Guard the synchronous response write after pending proof settles. */
+        deliver?(
+          signal: AbortSignal,
+          write: (assertObserved: () => void) => Promise<void>,
+        ): Promise<void>;
+        /** A separate proof after the observation and request permit joined. */
+        deliverTerminal?(
+          signal: AbortSignal,
+          write: (
+            assertObserved: () => void,
+            observation?: AbortSignal,
+          ) => Promise<void>,
+        ): Promise<void>;
         close(): Promise<void>;
       }
     | undefined;

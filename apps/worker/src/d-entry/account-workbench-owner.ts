@@ -22,15 +22,20 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
 } from '@allrice/person-vm';
-import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
-import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import {
+  AccountWorkbenchHostLost,
+  type createStageAAccountPersonVm,
+} from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import {
+  accountCarrierLost,
   accountNeedsPreparation,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
@@ -78,6 +83,16 @@ export function routeDEntryAccountWorkbenchRpc(
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
 
+function accountHostNeedsPreparation(error: unknown) {
+  return (
+    accountNeedsPreparation(error) ||
+    // A Worker can read the persisted binding before its local gateway has
+    // been restored. Only preparation may recover it; existing writes still
+    // require the active gateway and exact admitted Host.
+    (error instanceof EgressError && error.code === 'STALE_BINDING')
+  );
+}
+
 /** Real business-side producer of the A6 documents. The injected carrier must
  * come from the joined authenticated Guest and A4/A5, never the old page mux. */
 export function createStageAAccountWorkbenchOwner(input: {
@@ -92,6 +107,11 @@ export function createStageAAccountWorkbenchOwner(input: {
     context: RequestContext,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  resumeRunningVm?: (
+    context: RequestContext,
+    signal: AbortSignal,
+    identity?: DEntryIdentity,
+  ) => Promise<boolean>;
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
 }) {
@@ -101,6 +121,12 @@ export function createStageAAccountWorkbenchOwner(input: {
   if (input.lifetime.aborted) shutdown();
   const lifetime = closing.signal;
   const documents = new Map<string, DEntryAccountDocument>();
+  const expired = new Map<
+    string,
+    Pick<DEntryAccountDocument, 'scope' | 'personId' | 'loginSessionId'> & {
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
   const setups = new Map<
@@ -125,6 +151,31 @@ export function createStageAAccountWorkbenchOwner(input: {
     return { binding, control };
   }
 
+  async function readyOrResume<T>(
+    context: RequestContext,
+    signal: AbortSignal,
+    current: () => Promise<T>,
+    identity?: DEntryIdentity,
+  ) {
+    try {
+      return await current();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!accountHostNeedsPreparation(error) || !input.resumeRunningVm)
+        throw error;
+      // Retained inspection can wait on native I/O before the supervisor
+      // begins. Use the same bounded attempt as a physical start.
+      const attempt = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+      try {
+        if (!(await input.resumeRunningVm(context, attempt, identity)))
+          throw error;
+      } finally {
+        attempt.throwIfAborted();
+      }
+      return current();
+    }
+  }
+
   async function startWhenAdmitted<T>(
     current: (signal: AbortSignal) => Promise<T>,
     start: (signal: AbortSignal) => Promise<T>,
@@ -136,7 +187,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return true;
       } catch (error) {
         lifetime.throwIfAborted();
-        if (!accountNeedsPreparation(error)) throw error;
+        if (!accountHostNeedsPreparation(error)) throw error;
         return false;
       }
     }
@@ -256,7 +307,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       const task = (async () => {
         try {
           const { host, jobId } = await startWhenAdmitted(
-            (active) => firstHost(context, active),
+            (active) =>
+              readyOrResume(context, active, () => firstHost(context, active)),
             async (boot) => {
               await start(context, boot);
               return firstHost(context, boot);
@@ -302,7 +354,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return { state: 'ready' };
       } catch (error) {
         caller.throwIfAborted();
-        if (!accountNeedsPreparation(error)) throw error;
+        if (!accountHostNeedsPreparation(error)) throw error;
       }
       const prior = preparations.get(key);
       if (prior?.state === 'preparing') return { state: 'preparing' };
@@ -326,7 +378,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         try {
           await startWhenAdmitted(
             async (active) => {
-              await readyHost(context, active);
+              await readyOrResume(
+                context,
+                active,
+                () => readyHost(context, active),
+                identity,
+              );
             },
             (boot) =>
               start
@@ -409,7 +466,21 @@ export function createStageAAccountWorkbenchOwner(input: {
         carrier.revoked.removeEventListener('abort', revokeCarrier);
         clearTimeout(detachTimer);
         detachTimer = undefined;
-        documents.delete(accountId);
+        if (
+          documents.delete(accountId) &&
+          accountCarrierLost(revoked.reason) &&
+          !lifetime.aborted
+        ) {
+          expired.set(accountId, {
+            scope,
+            personId: identity.personId,
+            loginSessionId: context.sessionId,
+            timer: setTimeout(
+              () => expired.delete(accountId),
+              reconnectGraceMs,
+            ).unref(),
+          });
+        }
         if (!pendingClose) {
           pendingClose = Promise.allSettled([...writes]).then(() =>
             carrier.close(),
@@ -466,8 +537,33 @@ export function createStageAAccountWorkbenchOwner(input: {
           next.workspaceId !== scope.workspaceId
         )
           throw denied();
-        await runtime.service.assertCurrentBinding(next, binding, active);
-        const current = await runtime.runningControl(binding, active);
+        const currentControl = async () => {
+          try {
+            return await runtime.runningControl(binding, active, control);
+          } catch (error) {
+            if (error instanceof AccountWorkbenchHostLost)
+              documentStop.abort(error);
+            throw error;
+          }
+        };
+        for (let retried = false; ; retried = true) {
+          try {
+            await runtime.service.assertCurrentBinding(next, binding, active);
+            break;
+          } catch (error) {
+            active.throwIfAborted();
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_CONFLICT' && error.code !== 'LEASE_LOST')
+            )
+              throw error;
+            // The generic Person VM read conflates a busy lease and a stopped
+            // VM. Check the exact Host before retrying a possibly ended lease.
+            await currentControl();
+            if (retried || error.code === 'LEASE_LOST') throw error;
+          }
+        }
+        const current = await currentControl();
         if (
           !sameDEntryAccountHost(current.host, control.host) ||
           current.jobId !== control.jobId
@@ -692,15 +788,26 @@ export function createStageAAccountWorkbenchOwner(input: {
       if (lifetime.aborted) throw new DEntryNativeUnavailable();
       return documents.get(id);
     },
+    expired: (id) => expired.get(id),
   };
 
   return Object.assign(owner, {
     async close() {
       shutdown();
       input.lifetime.removeEventListener('abort', shutdown);
-      await Promise.all([...joined]);
-      setups.clear();
-      preparations.clear();
+      try {
+        const results = await Promise.allSettled([...joined]);
+        const errors = results.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : [],
+        );
+        if (errors.length)
+          throw new AggregateError(errors, 'Account workbench shutdown failed');
+      } finally {
+        setups.clear();
+        preparations.clear();
+        for (const { timer } of expired.values()) clearTimeout(timer);
+        expired.clear();
+      }
     },
   });
 }

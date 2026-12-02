@@ -12,7 +12,13 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import {
+  AccountWorkbenchHostLost,
+  createStageAAccountRuntime,
+  type StageAAccountGuestControl,
+} from '../native-web/account-runtime.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 
 const suite =
@@ -68,6 +74,32 @@ suite('production account idle ownership', () => {
         requireCutover: true,
         idleMs: configured,
       });
+      const readPhysical = vi.fn((personId: string) => store.read(personId));
+      const control = { host, jobId } as StageAAccountGuestControl;
+      const get = vi.fn(async () => control);
+      const unexpected = async () => {
+        throw Error('unexpected provider operation');
+      };
+      const foreground = createStageAAccountRuntime({
+        native: {} as Parameters<
+          typeof createStageAAccountRuntime
+        >[0]['native'],
+        vmStore: { read: readPhysical },
+        disk: { inspect: unexpected },
+        resolveLaunchProfile: () => {
+          throw Error('unexpected launch profile');
+        },
+        memoryGuestPlan: unexpected,
+        control: {
+          command: unexpected,
+          get,
+          retireAfterPhysicalStop: unexpected,
+        },
+        lifetime: signal,
+        accountStore: account,
+      });
+      const expected = { host, jobId };
+      let preStop: Awaited<ReturnType<typeof store.read>>;
       const native = {
         readIdleSample: vi.fn(
           async (
@@ -82,6 +114,17 @@ suite('production account idle ownership', () => {
               await expect(
                 account.withWriter(host, async () => {}),
               ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+              if (frozen.stopId && preStop) {
+                expect(preStop.leaseOwner).toBeNull();
+                // The physical read preceded beginIdleStop. The exact Host
+                // read below sees the now-committed, reversible stopping row.
+                readPhysical.mockResolvedValueOnce(preStop);
+                preStop = null;
+                await expect(
+                  foreground.runningControl(host, signal, expected),
+                ).rejects.toBeInstanceOf(AccountAuthorityLeaseBusy);
+                expect(get).not.toHaveBeenCalled();
+              }
             }
             return { quiet: !frozen?.stopId || allowDispatch, revision };
           },
@@ -95,9 +138,6 @@ suite('production account idle ownership', () => {
       const detach = vi.fn(async () => {});
       const revoke = vi.fn(async () => {});
       const observed = vi.fn(async () => {});
-      const unexpected = async () => {
-        throw Error('unexpected provider operation');
-      };
       const vm = new PersonVmService({
         store,
         authority: { authorize: unexpected },
@@ -181,7 +221,10 @@ suite('production account idle ownership', () => {
       await observe(600_000);
       await observe(1_199_000);
       expect(stopped).not.toHaveBeenCalled();
+      preStop = await store.read(host.personId);
+      expect(preStop).not.toBeNull();
       await observe(1_200_000);
+      expect(preStop).toBeNull();
       expect(stopped).not.toHaveBeenCalled();
       expect(revoke).not.toHaveBeenCalled();
       expect(detach).not.toHaveBeenCalled();
@@ -189,6 +232,13 @@ suite('production account idle ownership', () => {
         phase: 'running',
       });
       expect((await store.read(host.personId))?.leaseOwner).toBeNull();
+      await expect(
+        foreground.runningControl(host, signal, expected),
+      ).resolves.toBe(control);
+      await expect(
+        foreground.runningControl(host, signal, { host, jobId: 'another-job' }),
+      ).rejects.toBeInstanceOf(AccountWorkbenchHostLost);
+      await foreground.close();
 
       allowDispatch = true;
       await observe(1_201_000);

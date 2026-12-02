@@ -633,6 +633,7 @@ it.each([
   'memory',
   'memory-slow-first-proof-before-fix',
   'memory-slow-first-proof',
+  'memory-delayed-delivery',
   'memory-renewal-under-first-write-lock',
   'memory-logout',
   'memory-logout-settled',
@@ -655,8 +656,10 @@ it.each([
     const oldRenewal = kind === 'stream-renewal-before-fix';
     const oldFirstProof = kind === 'memory-slow-first-proof-before-fix';
     const legacy = oldRenewal || oldFirstProof;
-    const slowRenewal = kind === 'stream-renewal' || oldRenewal;
-    const memory = kind !== 'stream' && !slowRenewal;
+    const delayedDelivery = kind === 'memory-delayed-delivery';
+    const slowRenewal =
+      kind === 'stream-renewal' || oldRenewal || delayedDelivery;
+    const memory = kind !== 'stream' && (!slowRenewal || delayedDelivery);
     const delayedNotice = kind === 'memory-logout-notify-delayed';
     const revokes =
       kind === 'memory-logout' ||
@@ -776,6 +779,16 @@ it.each([
             canDispatch() {
               return canDispatch?.() ?? false;
             },
+            ...(!legacy && {
+              async deliver(
+                active: AbortSignal,
+                write: (guard: () => void) => Promise<void>,
+              ) {
+                const lease = await observed;
+                if (!lease) throw Error('missing account delivery proof');
+                await lease.deliver(write, active);
+              },
+            }),
             async close() {
               const lease = await observed?.catch(() => undefined);
               await lease?.close();
@@ -904,7 +917,7 @@ it.each([
             throw Error('The stream ended before renewal');
           }),
         ]);
-        await delay(425);
+        await delay(delayedDelivery ? 3_250 : 425);
         if (legacy) {
           expect(stopped.signal.reason).toMatchObject({
             message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
@@ -1003,4 +1016,5 @@ it.each([
       vi.unstubAllGlobals();
     }
   },
+  15_000,
 );

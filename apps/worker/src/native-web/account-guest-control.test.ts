@@ -16,6 +16,8 @@ it.each([
   'account-attachment-a2-terminal-team-v3',
   'account-attachment-a2-terminal-team-follow-v4',
   'account-attachment-a2-terminal-team-follow-v5',
+  'account-attachment-a2-terminal-team-follow-v6',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v6',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -29,7 +31,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v6',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v7',
         },
         stop,
         active.signal,

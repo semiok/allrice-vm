@@ -247,7 +247,7 @@ export async function withDEntryAccountModelPoolDispatch(
 
 /** Translate the login deadline into the Worker's monotonic clock without
  * relying on synchronized wall clocks. Anchor before the database round trip. */
-export async function readDEntryGoalDispatchDeadline(
+export async function readDEntryLoginDispatchDeadline(
   tx: Sql,
   context: RequestContext,
 ) {
@@ -272,7 +272,7 @@ export async function withDEntryAccountFirstModelDispatch(
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
   signal: AbortSignal,
-  send: () => Promise<void>,
+  send: (assertLoginCurrent?: () => void) => Promise<void>,
   transaction?: Sql,
   lockExecution?: (tx: Sql) => Promise<void>,
 ) {
@@ -290,6 +290,7 @@ export async function withDEntryAccountFirstModelDispatch(
     await tx`set local lock_timeout = '250ms'`;
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw deny();
+    const deadline = await readDEntryLoginDispatchDeadline(tx, context);
     // Read the operative rows, so archive or unassignment either wins first
     // or waits for the owned write. Refuse a contended gate without blocking.
     const [thread] = await tx`
@@ -307,6 +308,9 @@ export async function withDEntryAccountFirstModelDispatch(
         and t.visibility='private' and t.execution_generation='4.0'
       for share of t,a,i nowait`;
     if (!thread) throw deny();
+    return () => {
+      if (performance.now() >= deadline) throw deny();
+    };
   }
   async function locked(tx: Sql) {
     if (lockExecution) {
@@ -314,10 +318,13 @@ export async function withDEntryAccountFirstModelDispatch(
         set_config('statement_timeout', '1500ms', true)`;
       await lockExecution(tx);
     }
-    if (context) await lockBrowser(tx, context);
+    const assertLoginCurrent = context
+      ? await lockBrowser(tx, context)
+      : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
-    await send();
+    assertLoginCurrent?.();
+    await send(assertLoginCurrent);
   }
   if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();

@@ -494,8 +494,9 @@ export async function openNativeWebOwner(input: {
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     });
     ready = false;
-    principals.fence(new PersonVmError('PROVIDER_FAILED'));
-    stale.abort(new PersonVmError('PROVIDER_FAILED'));
+    const withdrawal = new PersonVmError('PROVIDER_FAILED');
+    principals.fence(withdrawal);
+    stale.abort(withdrawal);
     if (!audit) abortCarrier();
     void disconnected.catch(() => {});
   };

@@ -99,6 +99,8 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
   });
   let wroteBody = false;
   let attachedSocket = false;
+  let writeRejected = false;
+  let firstWriteMayHaveFlushed = false;
   let releaseWriteGuard: (() => void) | undefined;
   const observation: Observation = {
     requests: new Map(),
@@ -110,6 +112,7 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
           try {
             assertFirstWrite();
           } catch (error) {
+            writeRejected = true;
             socket.destroy(error instanceof Error ? error : undefined);
             throw error;
           }
@@ -118,10 +121,12 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
         // Check both the actual socket write and the handoff on uncork.
         const guardedWrite: Socket['write'] = (...args: unknown[]) => {
           check();
+          firstWriteMayHaveFlushed ||= socket.writableCorked === 0;
           return Reflect.apply(write, socket, args);
         };
         const guardedUncork = () => {
           check();
+          firstWriteMayHaveFlushed ||= socket.writableCorked <= 1;
           uncork.call(socket);
         };
         socket.write = guardedWrite;
@@ -148,6 +153,14 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
     },
     get attachedSocket() {
       return attachedSocket;
+    },
+    get rejectedBeforeFlush() {
+      return (
+        writeRejected &&
+        !firstWriteMayHaveFlushed &&
+        !wroteBody &&
+        observation.requests.size === 1
+      );
     },
     run<T>(operation: () => T): T {
       return dispatches.run(observation, operation);

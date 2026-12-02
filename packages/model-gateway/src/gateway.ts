@@ -192,10 +192,13 @@ async function send(
   response: ServerResponse,
   chunk: StreamChunk,
   signal: AbortSignal,
+  assertObserved?: () => void,
 ): Promise<void> {
   signal.throwIfAborted();
   if (response.destroyed) throw new ModelGatewayError('ADMISSION_CLOSED');
-  if (response.write(JSON.stringify(chunk) + '\n')) return;
+  const frame = JSON.stringify(chunk) + '\n';
+  assertObserved?.();
+  if (response.write(frame)) return;
   await new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       response.off('drain', onDrain);
@@ -504,6 +507,16 @@ export function createModelGateway(options: {
         controller.signal,
         ...(delivery ? [delivery] : []),
       ]);
+      let terminalWritten = false;
+      const sendTerminal = (
+        reply: StreamChunk,
+        guard?: () => void,
+        active = signal,
+      ) =>
+        send(response, reply, active, () => {
+          guard?.();
+          terminalWritten = true;
+        });
       const assertDelivery = async (
         active: AbortSignal,
         observingFrames = true,
@@ -522,6 +535,12 @@ export function createModelGateway(options: {
           throw error;
         }
       };
+      const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
+        ownedDelivery?.deliver
+          ? ownedDelivery.deliver(active, (guard) =>
+              send(response, chunk, active, guard),
+            )
+          : send(response, chunk, active);
       const key = vmKey(binding.vm);
       let finish!: () => void;
       const entry = {
@@ -651,6 +670,9 @@ export function createModelGateway(options: {
                   : undefined,
                 canDispatchModel:
                   ownedDelivery?.canDispatch?.bind(ownedDelivery),
+                waitForModelDelivery: Boolean(ownedDelivery?.deliver),
+                retryModelDelivery:
+                  ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -759,7 +781,7 @@ export function createModelGateway(options: {
                 // Never forward provider-synthesized zeros, nor announce success
                 // before the actual upstream body and durable receipt have settled.
                 else if (result.value.type !== 'usage')
-                  await send(response, result.value, signal);
+                  await sendObserved(result.value, signal);
               }
               await transport.drain();
               await assertCurrent(signal);
@@ -833,8 +855,7 @@ export function createModelGateway(options: {
                 if (last.usage.usageComplete && last.usage.cacheUsageKnown) {
                   const usage = last.usage;
                   if (ownedDelivery) await assertDelivery(signal);
-                  await send(
-                    response,
+                  await sendObserved(
                     {
                       type: 'usage',
                       usage: {
@@ -931,10 +952,25 @@ export function createModelGateway(options: {
               }
             : undefined,
         );
-        // Observation joined before admission released. Bound the fresh
-        // terminal check so an earlier SQL fact cannot authorize a late frame
-        // across a stalled Guest/route read.
+        // The request observation joined before admission released. Use a new
+        // observation for terminal delivery, without replaying the upstream.
         requestStage = 'terminal-delivery';
+        if (ownedDelivery?.deliverTerminal) {
+          try {
+            await ownedDelivery.deliverTerminal(signal, (guard, observation) =>
+              sendTerminal(
+                terminalReply,
+                guard,
+                observation ? AbortSignal.any([signal, observation]) : signal,
+              ),
+            );
+          } catch (error) {
+            reportFailure('delivery-authorization', error);
+            throw error;
+          }
+          response.end();
+          return;
+        }
         const terminalProofAgeMs = 950;
         const terminalSignal = ownedDelivery
           ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
@@ -955,7 +991,7 @@ export function createModelGateway(options: {
         }
         // Once written, join the original transport's backpressure. An
         // authority deadline must not append a second terminal after a write.
-        await send(response, terminalReply, signal);
+        await sendTerminal(terminalReply);
         response.end();
       } catch (error) {
         reportFailure(requestStage, error);
@@ -966,6 +1002,13 @@ export function createModelGateway(options: {
           error instanceof ModelGatewayError ? error.code : 'PROVIDER_FAILED';
         const rebind = code === 'EXECUTION_REBIND_REQUIRED';
         if (!response.destroyed) {
+          if (
+            terminalWritten ||
+            (ownedDelivery?.deliverTerminal && response.headersSent)
+          ) {
+            response.destroy();
+            return;
+          }
           if (!response.headersSent && code === 'INPUT_TOO_LARGE') {
             response.writeHead(413, { connection: 'close' }).end();
             return;
@@ -983,6 +1026,9 @@ export function createModelGateway(options: {
                       : 503,
               { 'content-type': 'application/x-ndjson' },
             );
+          // Before account streaming, the fixed protocol error is an HTTP
+          // admission receipt. In particular, a deferred caller needs the
+          // rebind code to retire its old execution without dispatching it.
           response.end(
             JSON.stringify({
               type: 'finish',

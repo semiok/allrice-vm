@@ -145,6 +145,10 @@ export function requestAccountWorkbench(
     body: JSON.stringify({
       ...fields,
       organizationId: input.context.organizationId,
+      ...(operation === 'rpc' &&
+        input.context.workspaceId && {
+          workspaceId: input.context.workspaceId,
+        }),
     }),
   };
   if (preparation) {
@@ -197,6 +201,8 @@ export function requestAccountWorkbench(
           ? accountCreateHttpTimeoutMs
           : undefined,
     allowExpired: operation === 'rpc',
+    allowAccountRenewal:
+      operation === 'rpc' || operation === 'status' || operation === 'select',
   });
 }
 
@@ -251,6 +257,13 @@ export function requestDEntryProfile(
   });
 }
 
+export function accountRenewal(response: Response) {
+  return (
+    response.status === 409 &&
+    response.headers.get('x-allrice-account-renew') === '1'
+  );
+}
+
 async function requestWorker(
   signal: AbortSignal,
   url: URL,
@@ -259,6 +272,7 @@ async function requestWorker(
     short?: boolean;
     timeoutMs?: number | undefined;
     allowExpired?: boolean;
+    allowAccountRenewal?: boolean;
   } = {},
 ) {
   const timeoutMs =
@@ -274,7 +288,11 @@ async function requestWorker(
     signal.throwIfAborted();
     throw new DEntryWorkerTransportUnavailable(error);
   });
-  if (!response.ok && !(options.allowExpired && response.status === 410)) {
+  if (
+    !response.ok &&
+    !(options.allowExpired && response.status === 410) &&
+    !(options.allowAccountRenewal && accountRenewal(response))
+  ) {
     const problem = await readDEntryWorkerJson(response, (value) => value);
     const parsed = ApiErrorSchema.safeParse(problem);
     if (parsed.success)
