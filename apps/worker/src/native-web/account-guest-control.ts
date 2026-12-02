@@ -587,35 +587,49 @@ export async function readAccountGuestSessionBinding(
   peers?: readonly string[],
   vocational?: true,
 ) {
-  const response = await postAccountGuestControl(
-    config,
-    'read-session',
-    { id, peers, vocational },
-    AbortSignal.any([signal, revoked]),
-  );
-  if (response.status === 404) return null;
-  if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-  const {
-    binding,
-    peerEmployeeIds,
-    vocational: tools,
-  } = (await response.json()) as {
-    binding?: DEntryEmployeeSessionBinding;
-    peerEmployeeIds?: unknown;
-    vocational?: unknown;
-  };
+  // Periodic A2 reads must release their listeners on the Guest lifetime.
   signal.throwIfAborted();
-  if (
-    binding?.nativeSessionId !== id ||
-    !Array.isArray(peerEmployeeIds) ||
-    !peerEmployeeIds.every(
-      (peer: unknown) =>
-        typeof peer === 'string' &&
-        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+  revoked.throwIfAborted();
+  const active = new AbortController();
+  const cancel = () => active.abort(signal.reason);
+  const revoke = () => active.abort(revoked.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  revoked.addEventListener('abort', revoke, { once: true });
+  try {
+    const response = await postAccountGuestControl(
+      config,
+      'read-session',
+      { id, peers, vocational },
+      active.signal,
+    );
+    active.signal.throwIfAborted();
+    if (response.status === 404) return null;
+    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    const {
+      binding,
+      peerEmployeeIds,
+      vocational: tools,
+    } = (await response.json()) as {
+      binding?: DEntryEmployeeSessionBinding;
+      peerEmployeeIds?: unknown;
+      vocational?: unknown;
+    };
+    active.signal.throwIfAborted();
+    if (
+      binding?.nativeSessionId !== id ||
+      !Array.isArray(peerEmployeeIds) ||
+      !peerEmployeeIds.every(
+        (peer: unknown) =>
+          typeof peer === 'string' &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+      )
     )
-  )
-    throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-  return { binding, peerEmployeeIds, revoked, tools };
+      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    return { binding, peerEmployeeIds, revoked, tools };
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    revoked.removeEventListener('abort', revoke);
+  }
 }
 
 export async function readAccountGuestVocationalTools(

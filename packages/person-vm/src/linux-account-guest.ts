@@ -80,6 +80,45 @@ function scopeMatches(
   );
 }
 
+async function confirmPageTerminalAuthority(
+  assertCurrent: (signal: AbortSignal) => Promise<void>,
+  watch: AbortSignal,
+) {
+  // The watch can live for hours. Release each read's abort listeners when
+  // it settles, so one completed observation cannot retain the next one.
+  async function read(deadline: AbortSignal) {
+    watch.throwIfAborted();
+    deadline.throwIfAborted();
+    const active = new AbortController();
+    const revoke = () => active.abort(watch.reason);
+    const expire = () => active.abort(deadline.reason);
+    watch.addEventListener('abort', revoke, { once: true });
+    deadline.addEventListener('abort', expire, { once: true });
+    try {
+      await assertCurrent(active.signal);
+    } finally {
+      watch.removeEventListener('abort', revoke);
+      deadline.removeEventListener('abort', expire);
+    }
+  }
+
+  // Budget one retry for a slow Worker read during a tool turn.
+  const budget = AbortSignal.timeout(3_000);
+  const first = AbortSignal.timeout(1_000);
+  try {
+    await read(first);
+  } catch (error) {
+    watch.throwIfAborted();
+    budget.throwIfAborted();
+    const reason =
+      error instanceof Error && error.name === 'AbortError'
+        ? error.cause
+        : error;
+    if (!first.aborted || reason !== first.reason) throw error;
+    await read(budget);
+  }
+}
+
 /** A2 command/file/PTY entry driven by A1 facts. Each admitted operation owns
  * its principal revocation signal and namespace until actual join. */
 export function createLinuxAccountGuest(input: {
@@ -188,9 +227,12 @@ export function createLinuxAccountGuest(input: {
             try {
               while (!watch.aborted) {
                 await delay(1_000, undefined, { signal: watch, ref: false });
-                await assertCurrent(
-                  AbortSignal.any([watch, AbortSignal.timeout(1_000)]),
-                );
+                if (request.entry === 'pty')
+                  await confirmPageTerminalAuthority(assertCurrent, watch);
+                else
+                  await assertCurrent(
+                    AbortSignal.any([watch, AbortSignal.timeout(1_000)]),
+                  );
               }
             } catch (cause) {
               if (!watch.aborted) peersLost.abort(cause);
