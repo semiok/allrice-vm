@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
       'workspaces',
       'sidebarRight',
       'connection',
+      'conversation',
     ],
     apply(ctx) {
       const React = require('react');
@@ -33,6 +34,12 @@ window.__ModuleLoader__.load({
       );
       ctx.effect(() => {
         const selections = [];
+        const visibleInput = () => {
+          const mounted = ctx.sidebarRight.mounted.getSnapshot();
+          const binding = mounted && ctx.sessions.binding(mounted);
+          if (!binding) throw Error('Could not resolve the visible composer');
+          return ctx.conversation.input.for(binding.ctx);
+        };
         const off = sidebar.subscribe(() => {
           const activeId = sidebar.getSnapshot()?.tree.activeId;
           if (activeId && activeId !== selections.at(-1)?.threadId)
@@ -52,6 +59,22 @@ window.__ModuleLoader__.load({
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          clearDraft: () => visibleInput().setDraft(''),
+          seedDraftReference(label) {
+            const input = visibleInput();
+            const { draft, draftRev } = input.state.getSnapshot();
+            const end = draft.length;
+            return input.insertReference(
+              {
+                source: 'account-fixture',
+                ref: 'guide-existing-reference',
+                appearance: 'session',
+                label,
+                clipboardText: '@' + label,
+              },
+              { start: end, end, draftRev },
+            );
+          },
           openMain: () => ctx.layout.selectPanel(id),
           openFiles() {
             const target = ctx.sidebarRight.commandTarget(

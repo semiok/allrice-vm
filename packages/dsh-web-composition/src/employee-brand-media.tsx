@@ -24,6 +24,7 @@ import {
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
   readEmployeePluginDirectory,
 } from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
@@ -375,7 +376,12 @@ function AccountBrandMediaPicker({
     threadId,
     client,
     lifetime,
-    close,
+    () => {
+      window.dispatchEvent(
+        new Event(employeePluginGrantChanged(selection.scope)),
+      );
+      close();
+    },
   );
   const picker = useRef<HTMLElement>(null);
   useCapabilityEscape(picker, true, () => {

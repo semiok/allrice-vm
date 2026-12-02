@@ -1,0 +1,797 @@
+.shell {
+  /* Match the native hero input card's horizontal clearance and width cap. */
+  inline-size: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
+  max-inline-size: var(--dsh-composer-card-max-width, 100%);
+  min-inline-size: 0;
+  margin-inline: auto;
+  container: new-session-guide / inline-size;
+}
+
+.hiddenMark:global([data-allrice-hero-brand]) {
+  display: none;
+}
+
+.welcome {
+  display: grid;
+  gap: var(--ar-space-2);
+  margin-block-end: var(--ar-space-5);
+}
+
+.welcome h1 {
+  margin: 0;
+  color: var(--ar-text);
+  font: var(--dsw-font-xl-24);
+  overflow-wrap: anywhere;
+}
+
+.welcome p {
+  margin: 0;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-reading);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px;
+}
+
+.grid[data-guide-pages='1'] {
+  grid-template-columns: minmax(0, calc((100% - 13px) / 2));
+  justify-content: center;
+}
+
+.grid[data-guide-pages='3'] {
+  grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
+  grid-template-areas:
+    'industry apps'
+    'industry guide';
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='industry'] {
+  grid-area: industry;
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='guide'] {
+  grid-area: guide;
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='apps'] {
+  grid-area: apps;
+}
+
+.grid .card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  block-size: auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--ar-surface-raised);
+  text-align: start;
+  white-space: normal;
+  transition: background-color 0.2s ease;
+  --guide-glide: 0.8s cubic-bezier(0.22, 0.8, 0.24, 1);
+  --guide-spring: 0.95s cubic-bezier(0.34, 1.5, 0.5, 1);
+  --guide-ink: 51%;
+  --guide-paper: 5%;
+  --guide-tint: 19%;
+  --guide-field: 0.11;
+  --guide-active-field: 0.17;
+}
+
+.grid .card:is(:hover, :focus-visible) {
+  background: var(--ar-surface-subtle);
+}
+
+:global(body[data-ds-dark-theme]) .grid .card {
+  --guide-ink: 55%;
+  --guide-paper: 9%;
+  --guide-tint: 24%;
+  --guide-field: 0.14;
+  --guide-active-field: 0.14;
+}
+
+:global(body[data-ds-dark-theme]) .grid .card:is(:hover, :focus-visible) {
+  background: var(--ar-surface);
+}
+
+.copy {
+  box-sizing: border-box;
+  display: grid;
+  inline-size: 100%;
+  min-inline-size: 0;
+  align-content: start;
+  gap: 6px;
+  padding: 16px 17px 17px;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-inline-size: 0;
+  gap: 4px;
+}
+
+.title strong {
+  color: var(--ar-text);
+  font: var(--ar-font-title);
+  overflow-wrap: anywhere;
+}
+
+.title svg {
+  color: var(--ar-text-secondary);
+  flex: none;
+}
+
+.description {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-body);
+  text-wrap: pretty;
+}
+
+.visualField {
+  box-sizing: border-box;
+  position: relative;
+  display: grid;
+  place-items: center;
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: 164px;
+  border-block-end: 1px solid var(--ar-border-subtle);
+  background: var(--ar-surface-raised);
+  padding: 8px 12px;
+  overflow: hidden;
+  transition: background-color 0.2s ease;
+}
+
+:global(body[data-ds-dark-theme])
+  .card:is(:hover, :focus-visible)
+  .visualField {
+  background: var(--ar-surface);
+}
+
+.fieldTint {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--guide-field);
+  transition: opacity 0.2s ease;
+}
+
+.card:is(:hover, :focus-visible) .fieldTint {
+  opacity: var(--guide-active-field);
+}
+
+.visualField .art {
+  position: relative;
+  display: block;
+  inline-size: min(100%, 273px);
+  block-size: auto;
+  max-block-size: 146px;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.card[data-guide-page='guide'] .visualField .art {
+  inline-size: min(100%, 304px);
+  max-block-size: 154px;
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='industry'] .visualField {
+  flex: 1;
+  block-size: auto;
+  min-block-size: 164px;
+}
+
+.grid[data-guide-pages='3'] [data-guide-page='industry'] .art {
+  inline-size: min(100%, 330px);
+  max-block-size: 212px;
+}
+
+.grid[data-guide-pages='3']
+  .card:not([data-guide-page='industry'])
+  .visualField {
+  block-size: 132px;
+}
+
+.grid[data-guide-pages='3'] .card:not([data-guide-page='industry']) .art {
+  max-block-size: 115px;
+}
+
+.details {
+  display: grid;
+  justify-items: start;
+  gap: 11px;
+  max-block-size: min(44vh, 410px);
+  overflow: auto;
+  padding: 2px;
+}
+
+.details h2 {
+  margin: 0;
+  color: var(--ar-text);
+  font: var(--ar-font-title);
+}
+
+.intro {
+  margin: 0;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-reading);
+}
+
+.list {
+  display: grid;
+  gap: 11px;
+  inline-size: min(100%, 750px);
+}
+
+.details[data-guide-detail='guide'] .list {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  inline-size: 100%;
+}
+
+.details[data-guide-detail='apps'] .list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  inline-size: 100%;
+}
+
+.list .row {
+  justify-content: flex-start;
+  block-size: auto;
+  min-block-size: 72px;
+  border-radius: var(--dsw-radius-md);
+  padding: 12px;
+  gap: 13px;
+  text-align: start;
+  white-space: normal;
+}
+
+.list .row:has(.preview) {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 0;
+  min-inline-size: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+.preview {
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  block-size: 142px;
+  background: var(--ar-surface-subtle);
+  border-block-end: 1px solid var(--ar-border-subtle);
+}
+
+.row:is(:hover, :focus-visible) .preview {
+  background: color-mix(in srgb, var(--ar-surface-subtle), var(--ar-text) 3%);
+}
+
+.previewArt {
+  display: block;
+  inline-size: min(92%, 250px);
+  block-size: 124px;
+  overflow: visible;
+  pointer-events: none;
+  color: var(--ar-text);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.previewPaper {
+  fill: var(--ar-surface-raised);
+}
+
+.previewShade {
+  fill: color-mix(in srgb, var(--ar-surface-raised), var(--ar-text) 11%);
+}
+
+.previewInkFill {
+  fill: currentColor;
+  stroke: none;
+}
+
+.previewDetail {
+  stroke: var(--ar-text-tertiary);
+  stroke-width: 1.2;
+}
+
+.previewGround {
+  stroke: var(--ar-text-tertiary);
+  opacity: 0.74;
+  stroke-width: 1.25;
+}
+
+.previewFine {
+  stroke-width: 1.35;
+}
+
+.previewTrace {
+  stroke-dasharray: 4 4;
+}
+
+.previewPart {
+  --preview-rest-x: 0px;
+  --preview-rest-y: 0px;
+  --preview-rest-r: 0deg;
+  --preview-hover-x: 0px;
+  --preview-hover-y: 0px;
+  --preview-hover-r: 0deg;
+  --preview-hover-scale: 1;
+  --preview-delay: 0ms;
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: translate(var(--preview-rest-x), var(--preview-rest-y))
+    rotate(var(--preview-rest-r));
+}
+
+.previewAppear {
+  opacity: 0.27;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .preview {
+    transition: background-color 0.25s ease;
+  }
+
+  .previewPart {
+    transition:
+      transform 0.62s cubic-bezier(0.3, 1.25, 0.45, 1),
+      opacity 0.5s ease;
+    transition-delay: var(--preview-delay);
+  }
+
+  .row:is(:hover, :focus-visible) .previewPart {
+    transform: translate(var(--preview-hover-x), var(--preview-hover-y))
+      rotate(var(--preview-hover-r)) scale(var(--preview-hover-scale));
+  }
+
+  .row:is(:hover, :focus-visible) .previewAppear {
+    opacity: 1;
+  }
+}
+
+.deliveryBackSheet {
+  --preview-rest-r: 8deg;
+  --preview-hover-x: 10px;
+  --preview-hover-y: -7px;
+  --preview-hover-r: 13deg;
+  --preview-delay: 60ms;
+}
+
+.deliveryFrontSheet {
+  --preview-rest-r: -8deg;
+  --preview-hover-x: -7px;
+  --preview-hover-y: -10px;
+  --preview-hover-r: -13deg;
+}
+
+.deliveryCheck {
+  --preview-rest-x: 1px;
+  --preview-hover-y: -7px;
+  --preview-hover-r: 10deg;
+  --preview-hover-scale: 1.12;
+  --preview-delay: 95ms;
+}
+
+.materialsFolder {
+  --preview-hover-x: -4px;
+  --preview-hover-y: -7px;
+  --preview-hover-r: -3deg;
+}
+
+.materialsSheet {
+  --preview-rest-r: 6deg;
+  --preview-hover-x: 7px;
+  --preview-hover-y: -10px;
+  --preview-hover-r: 9deg;
+  --preview-delay: 40ms;
+}
+
+.materialsLens {
+  --preview-rest-r: -7deg;
+  --preview-hover-x: -12px;
+  --preview-hover-y: -7px;
+  --preview-hover-r: -18deg;
+  --preview-delay: 90ms;
+}
+
+.memoryPages {
+  --preview-rest-r: -2deg;
+  --preview-hover-x: -3px;
+  --preview-hover-y: -4px;
+  --preview-hover-r: -6deg;
+}
+
+.memoryBookmark {
+  --preview-rest-r: 5deg;
+  --preview-hover-x: 5px;
+  --preview-hover-y: -12px;
+  --preview-hover-r: 12deg;
+  --preview-delay: 55ms;
+}
+
+.memorySparkles {
+  --preview-hover-y: -7px;
+  --preview-hover-r: 13deg;
+  --preview-hover-scale: 1.13;
+  --preview-delay: 100ms;
+}
+
+.skillsBoard {
+  --preview-rest-r: -3deg;
+  --preview-hover-x: -4px;
+  --preview-hover-y: -3px;
+  --preview-hover-r: -6deg;
+}
+
+.skillsPiece {
+  --preview-rest-x: 2px;
+  --preview-rest-y: 1px;
+  --preview-rest-r: 10deg;
+  --preview-hover-x: -33px;
+  --preview-hover-y: 12px;
+  --preview-hover-r: 0deg;
+  --preview-delay: 60ms;
+}
+
+.scheduleCalendar {
+  --preview-rest-r: -6deg;
+  --preview-hover-x: -4px;
+  --preview-hover-y: -6px;
+  --preview-hover-r: -10deg;
+}
+
+.scheduleCheck {
+  --preview-hover-scale: 1.2;
+  --preview-delay: 130ms;
+}
+
+.scheduleClock {
+  --preview-hover-y: -7px;
+  --preview-hover-x: 5px;
+  --preview-hover-r: 6deg;
+  --preview-delay: 50ms;
+}
+
+.scheduleHand {
+  transform-origin: 0% 100%;
+  --preview-hover-r: 70deg;
+  --preview-delay: 95ms;
+}
+
+.brandBoard {
+  --preview-rest-r: -4deg;
+  --preview-hover-x: -6px;
+  --preview-hover-y: -5px;
+  --preview-hover-r: -7deg;
+}
+
+.brandMegaphone {
+  --preview-rest-r: 8deg;
+  --preview-hover-x: 5px;
+  --preview-hover-y: -8px;
+  --preview-hover-r: -4deg;
+  --preview-delay: 60ms;
+}
+
+.brandRays {
+  --preview-hover-x: 6px;
+  --preview-hover-scale: 1.15;
+  --preview-delay: 110ms;
+}
+
+.teamPlan {
+  --preview-rest-r: -4deg;
+  --preview-hover-y: -7px;
+  --preview-hover-r: 1deg;
+}
+
+.teamMemberLeft {
+  --preview-rest-r: -6deg;
+  --preview-hover-x: -5px;
+  --preview-hover-y: -5px;
+  --preview-hover-r: -11deg;
+  --preview-delay: 70ms;
+}
+
+.teamMemberCenter {
+  --preview-hover-y: -5px;
+  --preview-hover-scale: 1.05;
+  --preview-delay: 108ms;
+}
+
+.teamMemberRight {
+  --preview-rest-r: 6deg;
+  --preview-hover-x: 5px;
+  --preview-hover-y: -5px;
+  --preview-hover-r: 11deg;
+  --preview-delay: 147ms;
+}
+
+.preview + .rowCopy {
+  padding: 13px 14px;
+  gap: 5px;
+}
+
+.rowTitle {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.row svg {
+  flex: none;
+}
+
+.rowCopy {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.rowCopy strong {
+  font: var(--ar-font-heading);
+}
+.rowCopy > span {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-body);
+}
+
+.dialog:global([role='dialog']) {
+  inline-size: min(576px, 100%);
+}
+
+.example {
+  display: grid;
+  gap: 13px;
+  font: var(--ar-font-reading);
+  overflow-wrap: anywhere;
+}
+
+.example p,
+.example blockquote {
+  margin: 0;
+}
+
+.example blockquote {
+  padding: 12px;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--dsw-radius-md);
+  background: var(--ar-surface-subtle);
+}
+
+.notice {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+@container new-session-guide (max-width: 560px) {
+  .details:is([data-guide-detail='guide'], [data-guide-detail='apps']) .list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .preview {
+    block-size: 122px;
+  }
+
+  .previewArt {
+    block-size: 108px;
+  }
+
+  .grid[data-guide-pages] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .grid[data-guide-pages='3'] {
+    grid-template-areas: 'industry' 'apps' 'guide';
+  }
+
+  .grid[data-guide-pages] .card {
+    display: grid;
+    grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+    align-items: center;
+    max-inline-size: none;
+  }
+
+  .grid[data-guide-pages] .visualField,
+  .grid[data-guide-pages='3'] [data-guide-page='industry'] .visualField,
+  .grid[data-guide-pages='3']
+    .card:not([data-guide-page='industry'])
+    .visualField {
+    block-size: 108px;
+    min-block-size: 0;
+    border-block-end: 0;
+    border-inline-end: 1px solid var(--ar-border-subtle);
+    padding: 5px 7px;
+  }
+
+  .grid[data-guide-pages='3'] .card .art,
+  .grid[data-guide-pages='3'] .card:not([data-guide-page='industry']) .art {
+    max-block-size: 96px;
+  }
+
+  .copy {
+    gap: 2px;
+    padding: 8px 10px;
+  }
+  .title strong {
+    font: var(--ar-font-heading);
+  }
+  .description {
+    font: var(--ar-font-caption);
+  }
+}
+
+/* v6 illustration keyframes and timing. */
+.art .quiet {
+  opacity: 0.48;
+}
+.art .piece {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: translate(var(--rest-x, 0px), var(--rest-y, 0px))
+    rotate(var(--rest-r, 0deg));
+  transition: transform var(--guide-glide) var(--delay, 0ms);
+}
+.art .spring {
+  transition: transform var(--guide-spring) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .piece {
+  transform: translate(var(--hover-x, 0px), var(--hover-y, 0px))
+    rotate(var(--hover-r, 0deg));
+}
+.art .fade {
+  opacity: var(--rest-opacity, 0);
+  transition: opacity 0.5s ease var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .fade {
+  opacity: var(--hover-opacity, 1);
+}
+.art .grow {
+  transform-box: fill-box;
+  transform-origin: left center;
+  transform: scaleX(var(--rest-scale, 0));
+  transition: transform 0.5s var(--ds-ease-in-out) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .grow {
+  transform: scaleX(var(--hover-scale, 1));
+}
+.art .draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: var(--rest-draw, 1);
+  transition: stroke-dashoffset 0.9s var(--ds-ease-in-out) var(--delay, 0ms);
+}
+.card:is(:hover, :focus-visible) .draw {
+  stroke-dashoffset: var(--hover-draw, 0);
+}
+.labSheet {
+  --rest-r: -6deg;
+  --hover-r: -10deg;
+  --hover-x: -5px;
+  --hover-y: -7px;
+}
+.labSample {
+  --rest-r: 4deg;
+  --hover-r: -2deg;
+  --hover-y: -3px;
+  --delay: 65ms;
+}
+.labBubbles {
+  --rest-y: 7px;
+  --hover-y: -8px;
+  --delay: 145ms;
+}
+.labTrace,
+.labLiquid {
+  --delay: 135ms;
+}
+.labMark {
+  --delay: 205ms;
+}
+.flowBoard {
+  --rest-r: -2deg;
+  --hover-r: 0deg;
+  --hover-y: -3px;
+  --delay: 50ms;
+}
+.flowNode {
+  --rest-r: -5deg;
+  --hover-x: -4px;
+  --hover-y: -2px;
+  --hover-r: 0deg;
+  --delay: 80ms;
+}
+.flowBridge {
+  --rest-r: 5deg;
+  --hover-r: -6deg;
+  --hover-y: -4px;
+  --delay: 115ms;
+}
+.flowLink,
+.flowLed {
+  --delay: 0.13s;
+}
+.flowPoints {
+  --delay: 0.2s;
+}
+.flowModule {
+  --rest-r: -8deg;
+  --hover-x: 145px;
+  --hover-y: -22px;
+  --hover-r: 0deg;
+}
+.card:is(:hover, :focus-visible) .flowModule {
+  animation: dock-module var(--guide-spring) 1 backwards;
+}
+@keyframes dock-module {
+  0% {
+    transform: translate(0) rotate(var(--rest-r));
+  }
+  34% {
+    transform: translate(45px, -52px) rotate(11deg);
+  }
+  70% {
+    transform: translate(117px, -44px) rotate(-5deg);
+  }
+  90% {
+    transform: translate(150px, -20px) rotate(0);
+  }
+  to {
+    transform: translate(var(--hover-x), var(--hover-y)) rotate(var(--hover-r));
+  }
+}
+.guideMap {
+  --rest-r: -5deg;
+  --hover-r: -10deg;
+  --hover-x: -5px;
+  --hover-y: -3px;
+  --delay: 55ms;
+}
+.guideMarker {
+  --rest-r: -26deg;
+  --hover-r: 33deg;
+  --delay: 60ms;
+}
+.guideRoute {
+  --delay: 145ms;
+}
+.guideTicks {
+  --delay: 165ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  .grid .card,
+  .visualField,
+  .fieldTint,
+  .art .piece,
+  .art .fade,
+  .art .grow,
+  .art .draw {
+    transition: none;
+  }
+
+  .card:is(:hover, :focus-visible) .flowModule {
+    animation: none;
+  }
+}
