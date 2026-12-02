@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
-import { cloudPlatform, cloudToolchainImageV1 } from '@allrice/contracts';
+import {
+  BrowserProfileSchema,
+  cloudPlatform,
+  cloudToolchainImageV1,
+} from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
   DEntryGoalCloseReceipt,
@@ -12,6 +16,7 @@ import {
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
+  createDEntryBrowserRun,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   openDEntryAccountThread,
@@ -64,6 +69,8 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
+import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
+import type { runManagedBrowserTask } from '../managed-browser.js';
 import { runCloudCommandOperation } from '../cloud-runner/executor.js';
 import {
   createProductionAccountModel,
@@ -2858,11 +2865,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
-  it.each(['completed', 'revoked'] as const)(
-    'dispatches a witnessed A5 cloud call without a legacy Job (%s)',
-    async (outcome) => {
+  it.each([
+    ['cloud', 'completed'],
+    ['cloud', 'revoked'],
+    ['browser', 'completed'],
+    ['browser', 'revoked'],
+  ] as const)(
+    'dispatches a witnessed A5 %s call without a legacy Job (%s)',
+    async (kind, outcome) => {
       const vars = {
         DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
+        ALLRICE_BROWSER_CONTROL_ENABLED: '1',
         ALLRICE_CLOUD_RUNNER_ENABLED: '1',
         ALLRICE_RUNTIME_POLICY_ENABLED: '1',
         ALLRICE_PLATFORM_ADMIN_EMAILS: undefined,
@@ -2910,10 +2923,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           network: 'none',
           maximumConcurrency: 1,
         };
+        const action =
+          kind === 'browser' ? 'cloud.browser.act' : 'cloud.process.execute';
+        const capability =
+          kind === 'browser' ? 'browser.navigate' : 'process.execute';
         await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
-        values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online','["process.execute"]')`;
-        await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
-        values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
+        values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online',${db.json([capability])})`;
+        if (kind === 'browser') {
+          await db`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
+            values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,
+              ${db.json(BrowserProfileSchema.parse({ origins: ['https://example.com'] }))},true)`;
+        } else {
+          await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
+            values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
+        }
         const [previousControls] = await db<{ version: number }[]>`
         select version from allrice_runtime_policy_controls
         where organization_id=${organizationId} and workspace_id=${workspaceId}`;
@@ -2927,7 +2950,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             version: (previousVersion ?? 0) + 1,
             enabled: true,
             mode: 'execute',
-            rules: [{ action: 'cloud.process.execute', effect: 'allow' }],
+            rules: [{ action, effect: 'allow' }],
           },
           previousVersion,
           db,
@@ -2953,7 +2976,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const callId = randomUUID();
         const witnessId = randomUUID();
         const digest = runtimePolicyDigest('sealed fixture native declaration');
-        const args = {
+        const cloudArgs = {
           script:
             "from pathlib import Path\nPath('answer.txt').write_text('42')",
           outputs: [
@@ -2961,12 +2984,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ],
           location: 'cloud',
         };
-        const tools = new Set([
-          'python.execute',
-          'workspace.export.create',
-          'workspace.document.read',
-          'workspace.skill.read',
-        ]);
+        const browserArgs = {
+          url: 'https://example.com/docs',
+          captureScreenshot: false,
+          steps: [{ type: 'scroll', direction: 'down', pixels: 500 }],
+        };
+        const args = kind === 'browser' ? browserArgs : cloudArgs;
+        const tools = new Set(
+          kind === 'browser'
+            ? ['browser.run', 'browser.workspace']
+            : [
+                'python.execute',
+                'workspace.export.create',
+                'workspace.document.read',
+                'workspace.skill.read',
+              ],
+        );
         const { skills } = await readActiveOfficialSkills(
           f.context,
           f.a.employeeInstanceId,
@@ -2975,10 +3008,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tools,
         );
         const pinned = skills.find(
-          ({ source: skill }) => skill.name === 'scientific-analysis',
+          ({ source: skill }) =>
+            skill.name ===
+            (kind === 'browser' ? 'browser-research' : 'scientific-analysis'),
         );
         if (!pinned) throw Error('Missing scoped official fixture Skill');
-        const tool = 'python.execute';
+        const tool = kind === 'browser' ? 'browser.run' : 'python.execute';
         const observed = {
           executionId,
           nativeSessionId,
@@ -3070,6 +3105,116 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           skillPins: [{ id: pinned.source.id, revision: pinned.revision }],
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
         };
+        if (kind === 'browser') {
+          const create = (argumentsInput: unknown) =>
+            db.begin((transaction) =>
+              createDEntryBrowserRun(
+                {
+                  transaction,
+                  runId,
+                  workerId,
+                  claim,
+                  requestId: randomUUID(),
+                  arguments: argumentsInput,
+                  signal,
+                },
+                db,
+              ),
+            );
+          await expect(
+            create({ ...args, url: 'https://other.example.com/docs' }),
+          ).rejects.toThrow('browser_authority_unavailable');
+          const created = await create(args);
+          expect(created.snapshot.status).toBe('ready');
+          expect(
+            await db`select id from allrice_jobs where run_id=${runId}`,
+          ).toHaveLength(0);
+          const [registered] = await db`
+            select job_id,a5_call_id from allrice_managed_browser_tasks where id=${created.taskId}`;
+          expect(registered).toMatchObject({
+            job_id: null,
+            a5_call_id: created.snapshot.binding.policy.snapshotId,
+          });
+          const entered = deferred();
+          const release = deferred();
+          const capture = vi.fn<typeof runManagedBrowserTask>(
+            async (input, _, guard) => {
+              expect(input).toMatchObject({
+                startUrl: browserArgs.url,
+                steps: browserArgs.steps,
+              });
+              expect(() =>
+                guard!.assertRequest('https://other.example.com/docs'),
+              ).toThrow('BROWSER_ORIGIN_DENIED');
+              guard!.assertRequest(browserArgs.url);
+              if (outcome === 'revoked') {
+                const browserSignal = input.signal!;
+                const aborted = browserSignal.aborted
+                  ? Promise.resolve()
+                  : new Promise<void>((resolve) =>
+                      browserSignal.addEventListener('abort', () => resolve(), {
+                        once: true,
+                      }),
+                    );
+                entered.resolve();
+                await aborted;
+                await release.promise;
+                guard!.onClosed();
+                throw browserSignal.reason;
+              }
+              guard!.onClosed();
+              return {
+                finalUrl: browserArgs.url,
+                title: 'Fixture page',
+                text: 'Isolated evidence',
+                capturedAt: new Date().toISOString(),
+                actions: [],
+                contentSnapshot: {
+                  mediaType: 'application/json',
+                  bytes: Buffer.from('{}'),
+                  checksum: createHash('sha256').update('{}').digest('hex'),
+                },
+              };
+            },
+          );
+          const dispatched = runDEntryBrowserOperation(
+            created,
+            signal,
+            db,
+            capture,
+          );
+          try {
+            if (outcome === 'revoked') {
+              await Promise.race([
+                entered.promise,
+                dispatched.then(() => {
+                  throw Error('Browser run finished before Chromium started');
+                }),
+              ]);
+              await revokeSession(f.login.token);
+              expect(
+                await db`select stopped_at from allrice_browser_workspaces where id=${created.workspaceId}`,
+              ).toEqual([{ stopped_at: null }]);
+            }
+          } finally {
+            release.resolve();
+            await dispatched;
+          }
+          expect(await dispatched).toMatchObject({
+            status: outcome === 'revoked' ? 'canceled' : 'succeeded',
+            physicallyStopped: true,
+            ...(outcome === 'completed' && {
+              result: { text: 'Isolated evidence' },
+            }),
+          });
+          expect(
+            await db`select status from allrice_managed_browser_tasks where id=${created.taskId}`,
+          ).toEqual([
+            { status: outcome === 'revoked' ? 'canceled' : 'succeeded' },
+          ]);
+          expect(capture).toHaveBeenCalledOnce();
+          return;
+        }
         const create = (argumentsInput: unknown) =>
           db.begin((transaction) =>
             createDEntryCloudOperation(

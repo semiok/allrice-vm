@@ -475,7 +475,9 @@ export function finishDEntryBrowserRun(
         and i.binding=${tx.json(binding)} and i.lease_token=${leaseToken}
       for update of w`;
     if (!owned) throw denied();
-    const json = receipt as Parameters<TransactionSql['json']>[0];
+    const json = JSON.parse(JSON.stringify(receipt)) as Parameters<
+      TransactionSql['json']
+    >[0];
     const [sealed] =
       await tx`update allrice_browser_operation_inputs set receipt=${tx.json(json)},
         result=${tx.json({ physicallyStopped: outcome !== 'unknown', outcome })}
