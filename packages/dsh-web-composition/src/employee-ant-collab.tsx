@@ -433,7 +433,10 @@ export function bindEmployeeAntCollab(
       update();
     },
     async verify(root, signal) {
+      const owner = read;
+      const grantEpoch = state?.grantEpoch;
       if (
+        !owner ||
         signal.aborted ||
         root.signal.aborted ||
         snapshot.root !== root ||
@@ -443,19 +446,24 @@ export function bindEmployeeAntCollab(
       const request = AbortSignal.any([
         signal,
         root.signal,
+        owner.signal,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const plugin = await requestTeamTaskPlugin(
         root.root.target,
         request,
       ).catch(() => null);
-      return (
-        !request.aborted &&
-        snapshot.root === root &&
-        snapshot.granted &&
-        !!plugin &&
-        hasGrant(plugin, root)
-      );
+      if (
+        request.aborted ||
+        snapshot.root !== root ||
+        !snapshot.granted ||
+        state?.grantEpoch !== grantEpoch ||
+        !plugin
+      )
+        return false;
+      if (hasGrant(plugin, root)) return true;
+      reloadEntitlement();
+      return false;
     },
   } satisfies NonNullable<NewSessionGuideSources['teamTasks']>;
 }

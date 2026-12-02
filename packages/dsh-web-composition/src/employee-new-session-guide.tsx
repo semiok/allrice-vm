@@ -288,7 +288,7 @@ function NewSessionGuide({
 
   useLayoutEffect(() => {
     if (shownPage) backButton.current?.focus();
-    else if (returnTo.current)
+    else if (returnTo.current && document.activeElement === document.body)
       (
         buttons.current.get(returnTo.current) ?? buttons.current.get('guide')
       )?.focus();

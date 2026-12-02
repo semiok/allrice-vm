@@ -2552,6 +2552,74 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await guide
               .getByRole('button', { name: '返回新会话', exact: true })
               .click();
+            const guideEmployee = await requireEmployeePanelsAccess(
+              context,
+              { workspaceId, employeeInstanceId },
+              db,
+            );
+            async function setGuideTeamGrant(enabled: boolean) {
+              const plugin = await readTeamTaskPlugin(
+                context,
+                guideEmployee,
+                db,
+              );
+              await changeTeamTaskPlugin(
+                context,
+                guideEmployee,
+                {
+                  operation: 'configure',
+                  revision: plugin.revision,
+                  employeeChanges: [
+                    { employeeId: employeeInstanceId, enabled },
+                  ],
+                },
+                active,
+                db,
+              );
+            }
+            async function restoreGuideTeamGrant() {
+              await setGuideTeamGrant(true);
+              await page.evaluate(() =>
+                document.dispatchEvent(new Event('visibilitychange')),
+              );
+              await appsCard.waitFor();
+              await antToggle.waitFor();
+            }
+            await appsCard.click();
+            await guide.getByRole('button', { name: /^团队任务/ }).click();
+            const recheck = page.waitForResponse((response) =>
+              new URL(response.url()).pathname.endsWith('/team-task-plugin'),
+            );
+            await page.route(
+              '**/team-task-plugin?**',
+              async (route) => {
+                // Another client withdraws the real PostgreSQL grant just before
+                // the example action reads it, with no local notification.
+                await setGuideTeamGrant(false);
+                await route.continue();
+              },
+              { times: 1 },
+            );
+            await teamGuide.getByRole('button', { name: '用这个示例' }).click();
+            expect(await (await recheck).json()).toMatchObject({
+              enabledEmployeeIds: [],
+            });
+            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+            expect(await appsCard.count()).toBe(0);
+            expect((await editor(roots[0]!).innerText()).trim()).toBe('');
+            await restoreGuideTeamGrant();
+
+            await appsCard.click();
+            await editor(roots[0]!).focus();
+            await setGuideTeamGrant(false);
+            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+            expect(
+              await editor(roots[0]!).evaluate(
+                (node) => node === document.activeElement,
+              ),
+            ).toBe(true);
+            await restoreGuideTeamGrant();
+
             const toggleLabel = page
               .locator('label')
               .filter({ has: antToggle });
