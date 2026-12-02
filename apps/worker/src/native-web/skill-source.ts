@@ -180,16 +180,21 @@ export function nativeWebSkillSource(
       selected?.skills.filter(({ source }) => !name || source.name === name) ??
       [];
     const officialNames = new Set(official.map(({ source }) => source.name));
-    const found: Skill[] = selected
-      ? official.map(({ source, revision }) => ({
+    const found: Skill[] = (await platform(signal, name)).filter(
+      (entry) => !selected?.managedNames.has(entry.name),
+    );
+    if (selected) {
+      found.push(
+        ...official.map(({ source, revision }) => ({
           name: source.name,
           description: source.shortDescription,
           userInvocable: true,
           modelInvocable: true,
           revision,
           content: () => readOfficialSkillBody(source, selected.read),
-        }))
-      : await platform(signal, name);
+        })),
+      );
+    }
     const personal = createPostgresPersonalSkillPackageSource(getDatabase(), {
       context,
       scope: {

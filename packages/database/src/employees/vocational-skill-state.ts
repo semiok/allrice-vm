@@ -122,6 +122,7 @@ export async function readActiveOfficialSkills(
   signal.throwIfAborted();
   return {
     read,
+    managedNames: new Set(skills.map(({ name }) => name)),
     // A published source change and each mutation invalidate old body locators.
     // Browser list replies never carry these locators or tool declarations.
     skills: skills.flatMap((source) => {
