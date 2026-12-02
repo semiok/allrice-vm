@@ -93,7 +93,7 @@ window.__ModuleLoader__.load({
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },
-          nextSelectionRpc() {
+          nextSelectionRpc(probeRpc = true) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
             if (!selection || !port?.antCollab)
@@ -113,6 +113,10 @@ window.__ModuleLoader__.load({
                     window.location.href,
                   ).searchParams.get('threadId'),
                 };
+                if (!probeRpc) {
+                  resolve({ ...result, outcome: 'committed' });
+                  return;
+                }
                 // Start the production RPC inside the notification itself.
                 port.antCollab(target, undefined, current.signal).then(
                   () => resolve({ ...result, outcome: 'ok' }),
