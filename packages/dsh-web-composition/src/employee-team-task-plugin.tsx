@@ -4,13 +4,22 @@ import {
   type TeamTaskPluginView,
 } from '@allrice/contracts/team-task-plugin';
 import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   notifyTeamTaskPluginChange,
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
-import type { VocationalSkillScope } from './employee-vocational-skills-http';
+import {
+  VocationalSkillRequestError,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
 import styles from './employee-team-task-plugin.module.css';
 
@@ -37,15 +46,25 @@ export function EmployeeTeamTaskPlugin({
   const [error, setError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
+  const latest = useRef<TeamTaskPluginView | undefined>(undefined);
+  const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
+
+  const observe = useCallback((next: TeamTaskPluginView) => {
+    if (latest.current && latest.current.revision > next.revision)
+      return latest.current;
+    latest.current = next;
+    setView(next);
+    return next;
+  }, []);
 
   useLayoutEffect(() => {
-    const { organizationId, personId, workspaceId } = scope;
     const stop = watchTeamTaskPluginChanges(
-      { organizationId, personId, workspaceId },
-      () => {
-        opening.current?.abort();
+      { organizationId, personId, workspaceId, employeeInstanceId },
+      (affectsEmployee) => {
+        if (affectsEmployee) opening.current?.abort();
         setLoadAttempt((attempt) => attempt + 1);
       },
+      true,
     );
     return () => {
       stop();
@@ -53,7 +72,7 @@ export function EmployeeTeamTaskPlugin({
       opening.current = undefined;
       pending?.abort();
     };
-  }, [scope]);
+  }, [organizationId, personId, workspaceId, employeeInstanceId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -65,9 +84,7 @@ export function EmployeeTeamTaskPlugin({
     void requestTeamTaskPlugin(scope, request).then(
       (next) => {
         if (!active.aborted) {
-          setView((current) =>
-            current && current.revision > next.revision ? current : next,
-          );
+          observe(next);
           setError((previous) => (previous === loadError ? '' : previous));
         }
       },
@@ -76,7 +93,7 @@ export function EmployeeTeamTaskPlugin({
       },
     );
     return () => controller.abort();
-  }, [scope, scopeSignal, loadAttempt]);
+  }, [scope, scopeSignal, loadAttempt, observe]);
 
   async function submit(operation: TeamTaskPluginChange['operation']) {
     if (!initial || saving) return;
@@ -108,15 +125,42 @@ export function EmployeeTeamTaskPlugin({
       ]);
       const next = await requestTeamTaskPlugin(scope, request, change);
       if (scopeSignal.aborted) return;
-      setView(next);
+      if (observe(next) === next) notifyTeamTaskPluginChange(scope, change);
       setDialog('details');
-      notifyTeamTaskPluginChange(scope, change);
-    } catch {
+    } catch (error) {
       if (scopeSignal.aborted) return;
-      setView(undefined);
       setDialog('details');
       setError('暂时无法确认操作结果，请重新读取。');
-      setLoadAttempt((attempt) => attempt + 1);
+      if (
+        !(error instanceof VocationalSkillRequestError) ||
+        error.status >= 500
+      ) {
+        const refresh = AbortSignal.any([
+          scopeSignal,
+          AbortSignal.timeout(responseTimeoutMs),
+        ]);
+        const next = await requestTeamTaskPlugin(scope, refresh).catch(
+          () => undefined,
+        );
+        if (
+          next &&
+          !scopeSignal.aborted &&
+          observe(next) === next &&
+          next.revision > revision
+        ) {
+          const committed =
+            change.operation === 'configure'
+              ? next.installed &&
+                change.employeeChanges.every(
+                  ({ employeeId, enabled }) =>
+                    next.enabledEmployeeIds.includes(employeeId) === enabled,
+                )
+              : next.installed === (change.operation === 'install');
+          if (committed) notifyTeamTaskPluginChange(scope, change);
+        }
+      } else {
+        setLoadAttempt((attempt) => attempt + 1);
+      }
     } finally {
       if (!scopeSignal.aborted) setSaving(false);
     }
@@ -141,9 +185,9 @@ export function EmployeeTeamTaskPlugin({
         active,
         AbortSignal.timeout(responseTimeoutMs),
       ]);
-      const current = await requestTeamTaskPlugin(scope, request);
+      const next = await requestTeamTaskPlugin(scope, request);
       if (active.aborted) return;
-      setView(current);
+      const current = observe(next);
       if (!current.installed) {
         configure('install', current);
       } else if (

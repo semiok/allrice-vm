@@ -273,6 +273,17 @@ export function createAccountWorkbenchBrowser(
         });
         try {
           await Promise.race([selected, cancelled]);
+        } catch (error) {
+          if (
+            caller.aborted &&
+            error instanceof DOMException &&
+            error.name === 'TimeoutError' &&
+            catalogFocus?.acknowledged === selected &&
+            catalogSelection.threadId === root.threadId
+          ) {
+            catalogFocus.stop.abort();
+          }
+          throw error;
         } finally {
           caller.removeEventListener('abort', stopWaiting);
         }

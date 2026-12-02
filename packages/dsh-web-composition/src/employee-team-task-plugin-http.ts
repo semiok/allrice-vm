@@ -66,10 +66,9 @@ export function notifyTeamTaskPluginChange(
 }
 
 export function watchTeamTaskPluginChanges(
-  scope: TeamTaskAccount &
-    Pick<VocationalSkillScope, 'workspaceId'> &
-    Partial<Pick<VocationalSkillScope, 'employeeInstanceId'>>,
-  invalidate: () => void,
+  scope: VocationalSkillScope,
+  invalidate: (affectsEmployee: boolean) => void,
+  watchWorkspace = false,
 ) {
   const topic = changeEvent(scope);
   const channel = new BroadcastChannel(topic);
@@ -80,13 +79,16 @@ export function watchTeamTaskPluginChanges(
       'workspaceId' in affected &&
       typeof affected.workspaceId === 'string' &&
       'employees' in affected &&
-      Array.isArray(affected.employees) &&
-      (affected.workspaceId !== scope.workspaceId ||
-        (scope.employeeInstanceId !== undefined &&
-          !affected.employees.includes(scope.employeeInstanceId)))
-    )
+      Array.isArray(affected.employees)
+    ) {
+      if (affected.workspaceId !== scope.workspaceId) return;
+      const affectsEmployee = affected.employees.includes(
+        scope.employeeInstanceId,
+      );
+      if (affectsEmployee || watchWorkspace) invalidate(affectsEmployee);
       return;
-    invalidate();
+    }
+    invalidate(true);
   }
   const onMessage = (event: MessageEvent) => notify(event.data);
   const onWindow = (event: Event) =>

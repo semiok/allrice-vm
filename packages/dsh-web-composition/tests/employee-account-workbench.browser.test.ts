@@ -2459,6 +2459,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '重新读取团队任务',
             });
             await retry.waitFor();
+            expect(
+              calls.some(
+                ({ phase, method, status }) =>
+                  phase === 'first' &&
+                  method === 'allrice-ant-collab/read' &&
+                  status === 503,
+              ),
+            ).toBe(true);
             expect(await antToggle.count()).toBe(0);
             failTeamRead = false;
             await page
@@ -3559,9 +3567,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ status, wireOk, phase, method }) =>
                 (status !== 200 || wireOk !== true) &&
                 !(
-                  phase === 'team-plugin-revoked' &&
                   method === 'allrice-ant-collab/read' &&
-                  (status === 403 || status === 503)
+                  ((phase === 'first' && status === 503) ||
+                    (phase === 'team-plugin-revoked' &&
+                      (status === 403 || status === 503)))
                 ) &&
                 // The account queue already proved that the submission
                 // queued and cancelled. The concurrent native reply can
@@ -3573,9 +3582,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
             ),
             JSON.stringify({ calls, consoleErrors }),
-          ).toEqual([
-            { phase: 'first', method: 'allrice-ant-collab/read', status: 503 },
-          ]);
+          ).toEqual([]);
           expect(
             calls.some(({ method }) =>
               method.startsWith('dynamicCordisRunner/'),
