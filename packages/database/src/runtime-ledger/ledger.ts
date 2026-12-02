@@ -925,7 +925,7 @@ export function createRuntimeOperationLedger(options: {
             const decision = await options.admission({
               transaction: tx,
               binding: prior.snapshot.binding,
-              phase: 'create',
+              phase: 'replay',
               now: at,
             });
             if (

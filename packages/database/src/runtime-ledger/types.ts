@@ -15,13 +15,14 @@ import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.t
 export type RuntimeLedgerTransaction = postgres.TransactionSql;
 
 /** Trusted server adapter, never a browser-supplied authorization boolean.
- * The ledger rechecks create/heartbeat after its last write: those phases must
- * be repeatable and never consume approvals. Only dispatch consumes once.
+ * Create, replay and heartbeat recheck authority without consuming approval.
+ * Replay checks the existing receipt without changing its policy snapshot.
+ * Only dispatch consumes once.
  */
 export type RuntimeLedgerAdmission = (input: {
   transaction: RuntimeLedgerTransaction;
   binding: RuntimeActionBinding;
-  phase: 'create' | 'dispatch' | 'heartbeat';
+  phase: 'create' | 'replay' | 'dispatch' | 'heartbeat';
   now: Date;
 }) => Promise<void | { status: 'waiting_user' }>;
 

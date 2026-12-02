@@ -38,6 +38,7 @@ import {
 } from './tenant-administration.ts';
 import { checkCloudBindingAuthority } from './cloud-authority.ts';
 import { requireDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
+import type { RuntimeLedgerAdmission } from './runtime-ledger/types.ts';
 import { checkMcpBindingAuthority } from './mcp-authority.ts';
 import { assertLocalMcpApprovalAuthority } from './local-mcp-connections.ts';
 import {
@@ -605,13 +606,9 @@ async function lockPolicyBindingOperations(
 }
 
 export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
-  const admit = async (input: {
-    transaction: Transaction;
-    binding: RuntimeActionBinding;
-    phase: 'create' | 'dispatch' | 'heartbeat';
-    now: Date;
-  }): Promise<void | { status: 'waiting_user' }> => {
+  const admit: RuntimeLedgerAdmission = async (input) => {
     const { transaction } = input;
+    const permitsPending = input.phase === 'create' || input.phase === 'replay';
     await lockPolicyBindingOperations(
       transaction,
       options.context,
@@ -682,7 +679,7 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
       throw new RuntimePolicyError('frozen_policy_invalid');
     if (!row) {
       if (decision.effect === 'allow') return;
-      if (input.phase === 'create') return { status: 'waiting_user' };
+      if (permitsPending) return { status: 'waiting_user' };
       throw new RuntimePolicyError('approval_required');
     }
     // An administrator's later Allow does not erase this operation's old
@@ -698,7 +695,7 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
       !runtimeContractEqual(request.binding, binding)
     ) {
       if (
-        input.phase === 'create' &&
+        permitsPending &&
         decision.effect === 'ask' &&
         row.status === 'pending' &&
         row.runtime_control_version === controls.version &&
@@ -732,6 +729,7 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
         throw new RuntimePolicyError('approval_not_consumed');
       return;
     }
+    if (input.phase === 'replay') return;
     if (row.runtime_consumed_at)
       throw new RuntimePolicyError('approval_already_consumed');
     if (input.phase === 'create') return;

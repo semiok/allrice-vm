@@ -133,7 +133,7 @@ async function fixture(effect: 'allow' | 'ask' | 'deny' = 'ask') {
   };
   const admission = createRuntimePolicyAdmission(options);
   async function admit(
-    phase: 'create' | 'dispatch' | 'heartbeat' = 'dispatch',
+    phase: Parameters<typeof admission>[0]['phase'] = 'dispatch',
     input = binding,
   ) {
     return database.begin((transaction) =>
@@ -266,6 +266,30 @@ suite('P04 real PostgreSQL policy / exact approval', () => {
     expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
     expect(outcomes.filter((o) => o.status === 'rejected')).toHaveLength(11);
     await expect(f.admit('heartbeat')).resolves.toBeUndefined();
+  });
+  it('rechecks a replay without consuming or renewing its exact approval', async () => {
+    const f = await fixture();
+    const req = await f.request();
+    await expect(f.admit('replay')).resolves.toEqual({
+      status: 'waiting_user',
+    });
+    await f.approve(req);
+    const read = () =>
+      getRuntimeActionApproval(f.context, req.approvalId, database);
+    await expect(f.admit('replay')).resolves.toBeUndefined();
+    expect((await read()).consumedAt).toBeNull();
+    await f.admit('dispatch');
+    const consumedAt = (await read()).consumedAt;
+    expect(consumedAt).not.toBeNull();
+    await expect(f.admit('replay')).resolves.toBeUndefined();
+    expect((await read()).consumedAt).toBe(consumedAt);
+    await expect(f.admit('dispatch')).rejects.toThrow(
+      'approval_already_consumed',
+    );
+    await revokeRuntimeActionApproval(f.context, req.approvalId, database);
+    await expect(f.admit('replay')).rejects.toThrow(
+      'approval_invalid_or_stale',
+    );
   });
   it('rolls consumption back when enclosing dispatch transaction fails', async () => {
     const f = await fixture();
