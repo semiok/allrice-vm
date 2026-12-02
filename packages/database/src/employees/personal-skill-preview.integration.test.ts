@@ -631,7 +631,7 @@ suite('browser Skill source preview and confirmation', () => {
       ])
         expect(find(name)).toMatchObject({
           state: 'installed',
-          canUninstall: true,
+          tier: 'preinstalled',
         });
       for (const name of [
         'business-reconciliation',

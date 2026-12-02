@@ -471,8 +471,25 @@ export async function setupNativeWebFixture(
        import { createAccountVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'systemPrompt'] : [])];
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'systemPrompt', 'connection', 'fileUploads'] : [])];
        export async function apply(ctx, config) {
+         if (${Boolean(managedModel?.vocationalTools?.length)}) {
+           // Stage the upload through the real rc.2 service on the isolated
+           // CLI. This fixture does not publish into a Linux /work volume.
+           ctx.connection.fetch.register({
+             path: '/api/allrice-account/attachment', methods: ['POST'], requestBody: 'streaming',
+             async fetch(request) {
+               const url = new URL(request.url);
+               if (request.headers.get('x-allrice-account-control') !== config.secret || !request.body)
+                 return new Response(null, {status: 404});
+               const value = await ctx.fileUploads.uploadStream({
+                 sessionId: url.searchParams.get('sessionId'), name: url.searchParams.get('name'),
+                 data: request.body, signal: request.signal,
+               });
+               return Response.json({ok: true, value});
+             },
+           });
+         }
          const goalEnabled = config.goalEnabled === true;
          if (goalEnabled !== ${isolated.accountGoalEnabled === true})
            throw Error('Account Goal startup flag does not match the fixture');

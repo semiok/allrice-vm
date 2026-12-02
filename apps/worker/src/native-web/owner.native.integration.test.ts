@@ -440,6 +440,26 @@ it.skipIf(!cli)(
   async () => {
     const signal = AbortSignal.timeout(85_000);
     const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    type Transport = ReturnType<typeof NativeTransport.nativeWebTransport>;
+    const captured: Transport[] = [];
+    const createTransport = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = createTransport(...args);
+        captured.push(transport);
+        return transport;
+      },
+    );
+    const csv = new Map([
+      ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
+      [
+        'payments.csv',
+        'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
+      ],
+    ]);
+    let expectCsv = false;
+    let readCsv = false;
+
     const failure = deferred<never>();
     void failure.promise.catch(() => {});
     const capability = randomBytes(32).toString('base64url');
@@ -543,6 +563,43 @@ it.skipIf(!cli)(
               ),
             );
             const [occurrence] = attempt!.prompts;
+            if (expectCsv) {
+              expect(attempt?.observation?.vocationalFiles).toBe(true);
+              expect(attempt?.observation?.memoryToolVersions).toBeNull();
+              const proof = {
+                recipient: body.recipient,
+                nativeAttemptId: attempt!.id,
+                cursor: attempt!.cursor,
+                turn: attempt!.turn,
+                occurrence: occurrence!,
+              };
+              await expect(
+                f.owner.readVocationalCsvFor(
+                  f.context,
+                  {
+                    ...proof,
+                    occurrence: {
+                      ...proof.occurrence,
+                      messageId: randomUUID(),
+                    },
+                  },
+                  signal,
+                ),
+              ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+              const files = await f.owner.readVocationalCsvFor(
+                f.context,
+                proof,
+                signal,
+              );
+              expect(
+                files.map(({ name, data }) => [
+                  name,
+                  Buffer.from(data, 'base64').toString('utf8'),
+                ]),
+              ).toEqual([...csv]);
+              readCsv = true;
+            }
+
             const observer = await f.owner.accountMemoryPrompt(
               occurrence!,
               signal,
@@ -647,7 +704,7 @@ it.skipIf(!cli)(
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     selected.sessionId = root.value.sessionId;
-    async function invoke(id: string) {
+    async function invoke(id: string, receipts: string[] = []) {
       const sessionId = selected.sessionId;
       const principal = await openPromptScope(f, sessionId, signal);
       const proof = f.owner.observeAccountPrompt(
@@ -679,6 +736,10 @@ it.skipIf(!cli)(
                       type: 'text',
                       text: 'Use the currently enabled vocational Skill.',
                     },
+                    ...receipts.map((receiptId) => ({
+                      type: 'file',
+                      receiptId,
+                    })),
                   ],
                   mode: 'queue',
                 },
@@ -703,6 +764,32 @@ it.skipIf(!cli)(
       expect(arrived.size).toBe(witnesses.size);
     }
     expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
+    const transport = captured.at(-1)!;
+    const receipts = [];
+    for (const [name, contents] of csv) {
+      const uploaded = await transport.uploadAccountAttachment(
+        '3'.repeat(64),
+        {
+          name,
+          sessionId: selected.sessionId,
+          operationId: randomUUID(),
+        },
+        async function* () {
+          yield Buffer.from(contents);
+        },
+        signal,
+      );
+      receipts.push(uploaded.receiptId);
+    }
+    selected.refs = catalog.skills.find(
+      ({ name }) => name === 'business-reconciliation',
+    )!.requiredToolRefs;
+    selected.offered = false;
+    expectCsv = true;
+    await invoke(randomUUID(), receipts);
+    expect(readCsv).toBe(true);
+    expectCsv = false;
+
     selected.refs = [];
     selected.offered = false;
     await invoke(randomUUID());
