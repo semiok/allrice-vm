@@ -1,0 +1,285 @@
+import {
+  teamTaskPlugin,
+  type TeamTaskPluginChange,
+  type TeamTaskPluginView,
+} from '@allrice/contracts/team-task-plugin';
+import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEffect, useState } from 'react';
+import { requestTeamTaskPlugin } from './employee-team-task-plugin-http';
+import type { VocationalSkillScope } from './employee-vocational-skills-http';
+import css from './employee-vocational-skills.module.css';
+
+type Dialog = 'details' | TeamTaskPluginChange['operation'];
+
+export function EmployeeTeamTaskPlugin({
+  scope,
+  scopeSignal,
+  employees,
+  back,
+}: {
+  scope: VocationalSkillScope;
+  scopeSignal: AbortSignal;
+  employees: readonly { id: string; name: string }[];
+  back(): void;
+}) {
+  const [view, setView] = useState<TeamTaskPluginView>();
+  const [dialog, setDialog] = useState<Dialog>();
+  const [selected, setSelected] = useState<readonly string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, scopeSignal]);
+    void requestTeamTaskPlugin(scope, signal).then(
+      (next) => {
+        if (!signal.aborted) {
+          setView(next);
+          setError('');
+        }
+      },
+      () => {
+        if (!signal.aborted) setError('暂时无法读取团队任务状态。');
+      },
+    );
+    return () => controller.abort();
+  }, [scope, scopeSignal, loadAttempt]);
+
+  async function submit(operation: TeamTaskPluginChange['operation']) {
+    if (!view || saving) return;
+    setSaving(true);
+    setError('');
+    const revision = view.revision;
+    const change: TeamTaskPluginChange =
+      operation === 'uninstall'
+        ? { operation, revision }
+        : { operation, revision, employeeIds: [...selected] };
+    try {
+      const next = await requestTeamTaskPlugin(scope, scopeSignal, change);
+      if (scopeSignal.aborted) return;
+      setView(next);
+      setDialog('details');
+    } catch {
+      if (scopeSignal.aborted) return;
+      setView(undefined);
+      setDialog('details');
+      setError('暂时无法确认操作结果，请重新读取。');
+    } finally {
+      if (!scopeSignal.aborted) setSaving(false);
+    }
+  }
+
+  function configure(operation: 'install' | 'configure') {
+    setSelected(
+      employees
+        .filter(({ id }) => view?.enabledEmployeeIds.includes(id))
+        .map(({ id }) => id),
+    );
+    setDialog(operation);
+  }
+
+  function open() {
+    if (!view?.installed) {
+      configure('install');
+    } else if (!view.enabledEmployeeIds.includes(scope.employeeInstanceId)) {
+      configure('configure');
+    } else {
+      back();
+    }
+  }
+
+  const enabledEmployees = employees.filter(({ id }) =>
+    view?.enabledEmployeeIds.includes(id),
+  );
+  const currentEnabled = enabledEmployees.some(
+    ({ id }) => id === scope.employeeInstanceId,
+  );
+  const title =
+    dialog === 'install'
+      ? '安装团队任务'
+      : dialog === 'configure'
+        ? '启用到员工'
+        : dialog === 'uninstall'
+          ? '卸载团队任务？'
+          : teamTaskPlugin.name;
+  const notice = error ? (
+    <>
+      <p role="alert" className={css.notice}>
+        {error}
+      </p>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={() => {
+          setError('');
+          setLoadAttempt((attempt) => attempt + 1);
+        }}
+      >
+        重试
+      </Button>
+    </>
+  ) : undefined;
+
+  return (
+    <article className={css.card}>
+      <div className={css.cardHeader}>
+        <Button
+          type="button"
+          size="sm"
+          className={css.cardTitle}
+          onClick={() => setDialog('details')}
+        >
+          {teamTaskPlugin.name}
+        </Button>
+        {view && (
+          <span className={css.badge}>
+            {view.installed ? '已安装' : '未安装'}
+          </span>
+        )}
+      </div>
+      <p>{teamTaskPlugin.description}</p>
+      <div className={css.meta}>
+        AllRice 官方
+        {view?.installed &&
+          (enabledEmployees.length
+            ? ` · 已启用：${enabledEmployees.map(({ name }) => name).join('、')}`
+            : ' · 暂无员工启用')}
+      </div>
+      {notice && !dialog && notice}
+      {!view && !error && <p role="status">正在读取安装状态…</p>}
+      {view && (
+        <div className={css.catalogActions}>
+          {view.installed && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => configure('configure')}
+            >
+              启用到员工…
+            </Button>
+          )}
+          <Button type="button" size="sm" variant="outline" onClick={open}>
+            打开
+          </Button>
+        </div>
+      )}
+      {dialog && (
+        <Modal
+          open
+          closeLabel="关闭"
+          title={title}
+          onClose={() => {
+            if (!saving) setDialog(undefined);
+          }}
+          footer={
+            view &&
+            (dialog === 'details' ? (
+              <>
+                {view.installed && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setDialog('uninstall')}
+                    >
+                      卸载
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => configure('configure')}
+                    >
+                      启用到员工…
+                    </Button>
+                  </>
+                )}
+                <Button type="button" variant="primary" onClick={open}>
+                  {view.installed ? '打开' : '安装…'}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={() => setDialog('details')}
+                >
+                  返回
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={saving}
+                  onClick={() => void submit(dialog)}
+                >
+                  {saving
+                    ? '正在保存…'
+                    : dialog === 'install'
+                      ? selected.length
+                        ? '安装并启用'
+                        : '仅安装'
+                      : dialog === 'uninstall'
+                        ? '确认卸载'
+                        : '保存'}
+                </Button>
+              </>
+            ))
+          }
+        >
+          {dialog === 'details' ? (
+            <>
+              <p className={css.muted}>应用插件 · AllRice 官方</p>
+              <p>
+                为员工启用后，在该员工的会话输入框点亮「团队任务」，再发出任务。协作过程可以在顶部的「智能体团队」里查看。
+              </p>
+              <dl>
+                <dt>任务看板</dt>
+                <dd>查看哪些任务待领取、正在进行或已完成。</dd>
+                <dt>参与成员</dt>
+                <dd>查看参与协作的智能体和各自的分工。</dd>
+                <dt>任务回报</dt>
+                <dd>回到对话查看团队的进度更新和结果。</dd>
+              </dl>
+            </>
+          ) : dialog === 'uninstall' ? (
+            <p>卸载后，账号下所有员工将停用团队任务。</p>
+          ) : (
+            <>
+              <p>
+                {dialog === 'install'
+                  ? '安装到当前账号。你可以现在选择员工，也可以稍后启用。'
+                  : '选择当前工作区中可以使用团队任务的员工。'}
+              </p>
+              {view?.installed && !currentEnabled && (
+                <p className={css.muted}>当前员工尚未启用。</p>
+              )}
+              <ul className={css.bindings}>
+                {employees.map(({ id, name }) => (
+                  <li key={id}>
+                    <span>{name}</span>
+                    <Switch
+                      label={name}
+                      checked={selected.includes(id)}
+                      disabled={saving}
+                      onChange={(checked) =>
+                        setSelected((previous) =>
+                          checked
+                            ? [...previous, id]
+                            : previous.filter((employee) => employee !== id),
+                        )
+                      }
+                    />
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {notice}
+        </Modal>
+      )}
+    </article>
+  );
+}

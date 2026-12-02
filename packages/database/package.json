@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./team-task-plugin": {
+      "types": "./dist/team-task-plugin.d.ts",
+      "default": "./dist/team-task-plugin.js"
+    },
     "./technical-contracts": {
       "types": "./dist/platform-technical-contracts.d.ts",
       "default": "./dist/platform-technical-contracts.js"

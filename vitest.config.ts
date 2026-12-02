@@ -80,6 +80,12 @@ export default defineConfig({
       '@allrice/contracts/native-runtime': fileURLToPath(
         new URL('./packages/contracts/src/native-runtime.ts', import.meta.url),
       ),
+      '@allrice/contracts/team-task-plugin': fileURLToPath(
+        new URL(
+          './packages/contracts/src/team-task-plugin.ts',
+          import.meta.url,
+        ),
+      ),
       '@allrice/contracts': fileURLToPath(
         new URL('./packages/contracts/src/index.ts', import.meta.url),
       ),
@@ -91,6 +97,9 @@ export default defineConfig({
           './packages/database/src/platform-technical-contracts.ts',
           import.meta.url,
         ),
+      ),
+      '@allrice/database/team-task-plugin': fileURLToPath(
+        new URL('./packages/database/src/team-task-plugin.ts', import.meta.url),
       ),
       '@allrice/database': fileURLToPath(
         new URL('./packages/database/src/index.ts', import.meta.url),
