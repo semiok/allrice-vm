@@ -263,6 +263,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['workspace', 'revoked'],
     ['static', 'completed'],
     ['static', 'render_failed'],
+    ['static', 'prelaunch_failure'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
@@ -584,6 +585,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const checksum =
           'sha256:' + createHash('sha256').update(html).digest('hex');
         const versionId = randomUUID();
+        let removeHtml: (() => Promise<void>) | undefined;
         if (kind === 'static') {
           const pending = await createStorageMetadata(f.context, {
             id: randomUUID(),
@@ -597,6 +599,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             retentionUntil: null,
           });
           await storage.put(pending.object, new Blob([html]).stream());
+          removeHtml = () => storage.delete(pending.object);
           await markStorageReady(f.context, pending.object.id);
           await db`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
             values(${versionId},${organizationId},${workspaceId},${personId},${pending.object.id},${randomUUID()},1,${threadId},'test.html','html')`;
@@ -1092,10 +1095,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           });
           await expect(prepare(invalid, { cloud: backend })).rejects.toThrow();
           const dispatch = await prepare(authority, { cloud: backend });
-          if (outcome === 'render_failed') {
+          if (outcome === 'render_failed' || outcome === 'prelaunch_failure') {
+            const launched = outcome === 'render_failed';
+            const start = vi.spyOn(backend, 'executeStaticBrowser');
+            if (!launched) await removeHtml!();
             await expect(dispatch()).rejects.toThrow(
               'STATIC_BROWSER_VERIFICATION_UNCONFIRMED',
             );
+            expect(start).toHaveBeenCalledTimes(launched ? 1 : 0);
             expect(
               await db`select state,execution_failure,outcome,report_version_id,completed_at
               from allrice_static_browser_verifications where run_id=${runId}`,
@@ -1108,8 +1115,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 execution_failure: {
                   source: 'd-entry-a5',
                   reason: 'failed',
-                  physicalStopConfirmed: true,
-                  containerId: 'a'.repeat(64),
+                  physicalState: launched ? 'stopped' : 'not_started',
+                  physicalStopConfirmed: launched,
+                  containerId: launched ? 'a'.repeat(64) : null,
                 },
               },
             ]);
