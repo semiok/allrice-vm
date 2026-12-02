@@ -39,6 +39,7 @@ import {
   type DEntryHistoryRootPin,
   getDatabase,
   publishDEntryVocationalInputs,
+  lockDEntryVocationalInputSkills,
   readActiveOfficialSkills,
   watchDEntryNativeRosterAuthority,
   requireCurrentPlatformAdmin,
@@ -3730,12 +3731,33 @@ export function createProductionNativeModelExecution(
                   }
                 : message,
             ),
-            withCurrent:
-              prepared?.withCurrent ??
-              ((signal, _authority, dispatch, tx) => {
-                signal.throwIfAborted();
-                return dispatch(tx);
-              }),
+            async withCurrent(signal, authority, dispatch, transaction) {
+              const send = async (joined = transaction) => {
+                if (joined && !('savepoint' in joined)) return reject();
+                await business.withDispatch(
+                  signal,
+                  async (current, scoped) => {
+                    await lockDEntryVocationalInputSkills(
+                      current,
+                      account.session.organizationId,
+                    );
+                    await assertFileSkill(scoped, current);
+                    await dispatch(
+                      current as unknown as NonNullable<typeof transaction>,
+                    );
+                  },
+                  joined as BusinessTransaction | undefined,
+                );
+              };
+              if (prepared)
+                await prepared.withCurrent(
+                  signal,
+                  authority,
+                  send,
+                  transaction,
+                );
+              else await send();
+            },
           };
         },
         async withMemoryIndex(call, signal, authority, start) {

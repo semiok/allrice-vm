@@ -458,16 +458,20 @@ it.skipIf(!cli)(
         return transport;
       },
     );
-    const csv = new Map([
+    const attachments = new Map([
       ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
       [
         'payments.csv',
         'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
       ],
       ['notes.pdf', '%PDF-1.4\nFixture attachment.\n'],
+      ['app.py', 'print(42)\n'],
+      ['pyproject.toml', '[project]\nname = "fixture"\nversion = "0.0.1"\n'],
+      ['uv.lock', 'version = 1\n'],
+      ['report.tsv', 'row\tvalue\n1\t42\n'],
     ]);
-    let expectCsv = false;
-    let readCsv = false;
+    let expectFiles = false;
+    let readFiles = false;
 
     const failure = deferred<never>();
     void failure.promise.catch(() => {});
@@ -572,7 +576,7 @@ it.skipIf(!cli)(
               ),
             );
             const [occurrence] = attempt!.prompts;
-            if (expectCsv) {
+            if (expectFiles) {
               expect(attempt?.observation?.vocationalFiles).toBe(true);
               expect(attempt?.observation?.memoryToolVersions).toBeNull();
               const proof = {
@@ -605,8 +609,8 @@ it.skipIf(!cli)(
                   name,
                   Buffer.from(data, 'base64').toString('utf8'),
                 ]),
-              ).toEqual([...csv]);
-              readCsv = true;
+              ).toEqual([...attachments]);
+              readFiles = true;
             }
 
             const observer = await f.owner.accountMemoryPrompt(
@@ -782,7 +786,7 @@ it.skipIf(!cli)(
     expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
     const transport = captured.at(-1)!;
     const receipts = [];
-    for (const [name, contents] of csv) {
+    for (const [name, contents] of attachments) {
       const uploaded = await transport.uploadAccountAttachment(
         '3'.repeat(64),
         {
@@ -801,19 +805,22 @@ it.skipIf(!cli)(
       ({ name }) => name === 'business-reconciliation',
     )!.requiredToolRefs;
     selected.offered = false;
-    expectCsv = true;
+    expectFiles = true;
     await invoke(
       randomUUID(),
       receipts,
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
     );
-    expect(readCsv).toBe(true);
-    expectCsv = false;
+    expect(readFiles).toBe(true);
+    expectFiles = false;
 
     selected.refs = [];
     selected.offered = false;
     await invoke(randomUUID());
     expect(selected.offered).toBe(false);
+    // Join the retained prompt principal while the Host and fixture transport
+    // still run. Generic afterEach closes fixture resources in parallel.
+    await f.owner.close();
   },
 );
 

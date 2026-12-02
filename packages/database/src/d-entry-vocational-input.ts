@@ -25,8 +25,18 @@ type Authority = Pick<
   'session' | 'taskId' | 'taskClaimId'
 >;
 
-/** A private projection of the original CSV, never a file grant derived
- * from the model input. Only the accepted Host occurrence can create it. */
+export async function lockDEntryVocationalInputSkills(
+  tx: TransactionSql,
+  organizationId: string,
+) {
+  // Skill disable/uninstall holds the exclusive employee-content lock.
+  // Refuse contention while holding other admission or quota locks.
+  const [skillState] = await tx<{ locked: boolean }[]>`
+    select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + organizationId}, 0)) locked`;
+  if (!skillState?.locked) throw unavailable();
+}
+
+/** Carry exact native attachments into the Run under its original authority. */
 export async function publishDEntryVocationalInputs(
   {
     session,
@@ -87,6 +97,10 @@ export async function publishDEntryVocationalInputs(
         'ts',
         'yaml',
         'yml',
+        'tsv',
+        'py',
+        'toml',
+        'lock',
       ].includes(name.toLowerCase().split('.').at(-1) ?? '') ||
       [...name].some(
         (character) =>
@@ -134,11 +148,7 @@ export async function publishDEntryVocationalInputs(
   async function scoped(tx: TransactionSql, callback: () => Promise<void>) {
     signal.throwIfAborted();
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
-    // Skill disable/uninstall holds the exclusive employee-content lock.
-    // Refuse contention while this transaction owns the storage quota lock.
-    const [skillState] = await tx<{ locked: boolean }[]>`
-      select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + organizationId}, 0)) locked`;
-    if (!skillState?.locked) throw unavailable();
+    await lockDEntryVocationalInputSkills(tx, organizationId);
     return authorize(tx, signal, async () => {
       const [exact] = await tx`select id from allrice_d_entry_task_queue
         where id=${taskId} and claim_id=${taskClaimId} and native_message_id=${messageId}

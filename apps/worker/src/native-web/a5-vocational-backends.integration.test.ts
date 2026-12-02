@@ -1321,6 +1321,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               ),
             ).rejects.toMatchObject({
               operationId: operation.snapshot.binding.attempt.operationId,
+              status: operation.snapshot.status,
             });
             class ProjectBackend extends CloudRunnerBackend {
               override async execute(
@@ -1837,7 +1838,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 db,
               ),
             ),
-          ).rejects.toMatchObject({ operationId });
+          ).rejects.toMatchObject({ operationId, status: 'ready' });
         }
         expect(
           await db`select id from allrice_jobs where run_id=${runId}`,

@@ -440,7 +440,7 @@ export async function prepareDEntryVocationalBackend(
     if (created instanceof DEntryCloudOperationUnsettled)
       return () =>
         Promise.resolve(
-          vocationalOperationStatus(created.operationId, 'unknown'),
+          vocationalOperationStatus(created.operationId, created.status),
         );
     if (
       'kind' in created.payload &&

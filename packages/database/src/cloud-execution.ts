@@ -347,7 +347,10 @@ export function createCloudOperationLedger(
  * native single-use claim and ledger operation commit together. Cloud/P04
  * execution is started separately, after that transaction commits. */
 export class DEntryCloudOperationUnsettled extends Error {
-  constructor(readonly operationId: string) {
+  constructor(
+    readonly operationId: string,
+    readonly status: string,
+  ) {
     super('CLOUD_OPERATION_UNSETTLED');
   }
 }
@@ -477,8 +480,10 @@ export async function createDEntryCloudOperation(
     })();
     // The provider command is already normalized. Exclude only per-call audit
     // provenance so another native occurrence cannot launch pending work again.
-    const [pending] = await tx<{ id: string }[]>`
-      select op.id from allrice_cloud_execution_inputs i
+    const [pending] = await tx<{ id: string; status: string }[]>`
+      select op.id,case when attempt.operation_id is not null and attempt.cleanup_confirmed_at is null
+        then 'unknown' else op.snapshot->>'status' end as status
+      from allrice_cloud_execution_inputs i
       join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
         and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
       left join allrice_cloud_execution_attempts attempt on attempt.operation_id=op.id
@@ -492,7 +497,8 @@ export async function createDEntryCloudOperation(
         and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
           or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
       order by op.created_at,op.id limit 1`;
-    if (pending) throw new DEntryCloudOperationUnsettled(pending.id);
+    if (pending)
+      throw new DEntryCloudOperationUnsettled(pending.id, pending.status);
     const baseline =
       'kind' in payload
         ? [payload.arguments.projectSource.project.snapshot]

@@ -2803,6 +2803,10 @@ export function applyNativeWebOwner(
                     'ts',
                     'yaml',
                     'yml',
+                    'tsv',
+                    'py',
+                    'toml',
+                    'lock',
                   ].includes(ref.name.toLowerCase().split('.').at(-1));
                   if (
                     !supported ||
