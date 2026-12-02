@@ -69,6 +69,7 @@ export const inject = [
   'sessionProjections',
   'sessions',
   'shellEnv',
+  'skills',
   'subprocess',
   'systemPrompt',
   'subagents',
