@@ -1792,6 +1792,36 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(ticket.id)).toBe('running');
   }, 30_000);
 
+  it('passes current employee and login authority to the inbox even for an old native preset', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    await isolated.db`update allrice_employee_instances set revision=revision+1
+      where id=${f.a.employeeInstanceId}`;
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: ticket.id }),
+      expect.any(AbortSignal),
+      expect.objectContaining({
+        employeeRevision: f.a.preset.employeeRevision + 1,
+        employeeVersionId: f.a.preset.employeeVersionId,
+        context: expect.objectContaining({
+          sessionId: f.context.sessionId,
+          organizationId: f.context.organizationId,
+          actor: f.context.actor,
+          workspaceId: f.context.workspaceId,
+          memberships: expect.arrayContaining([
+            expect.objectContaining({
+              userId: f.context.actor.id,
+              active: true,
+            }),
+          ]),
+        }),
+      }),
+    );
+    expect(await f.state(ticket.id)).toBe('running');
+  }, 30_000);
+
   it('keeps watching other eligible work after recording an unconfirmed dispatch', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 2);
