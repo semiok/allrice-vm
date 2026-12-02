@@ -44,8 +44,8 @@
 .grid[data-guide-pages='3'] {
   grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
   grid-template-areas:
-    'industry guide'
-    'industry apps';
+    'industry apps'
+    'industry guide';
 }
 
 .grid[data-guide-pages='3'] [data-guide-page='industry'] {
@@ -236,8 +236,13 @@
   inline-size: min(100%, 750px);
 }
 
-.details:has(.preview) .list {
+.details[data-guide-detail='guide'] .list {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  inline-size: 100%;
+}
+
+.details[data-guide-detail='apps'] .list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   inline-size: 100%;
 }
 
@@ -271,13 +276,45 @@
   border-block-end: 1px solid var(--ar-border-subtle);
 }
 
-.preview .icon {
+.previewSheet {
   inline-size: min(100%, 220px);
   block-size: 84px;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-3);
   border: 1px solid var(--ar-border);
   border-block-end: 0;
   border-radius: var(--dsw-radius-sm) var(--dsw-radius-sm) 0 0;
   background: var(--ar-surface-raised);
+  transition: transform 0.8s cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+
+.previewSheet::after {
+  content: '';
+  inline-size: 65%;
+  border-block-start: 1px solid var(--ar-border);
+  border-block-end: 1px solid var(--ar-border-subtle);
+  block-size: var(--ar-space-2);
+  transform-origin: left;
+  transition: transform 0.8s cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+
+.row:is(:hover, :focus-visible) .previewSheet {
+  transform: translateY(-5px);
+}
+
+.row:is(:hover, :focus-visible) .previewSheet::after {
+  transform: scaleX(1.25);
+}
+
+.previewSheet .icon {
+  transition: transform 0.8s cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+
+.row:is(:hover, :focus-visible) .previewSheet .icon {
+  transform: rotate(-8deg);
 }
 
 .preview + .rowCopy {
@@ -353,7 +390,7 @@
 }
 
 @container new-session-guide (max-width: 560px) {
-  .details:has(.preview) .list {
+  .details:is([data-guide-detail='guide'], [data-guide-detail='apps']) .list {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -363,7 +400,7 @@
   }
 
   .grid[data-guide-pages='3'] {
-    grid-template-areas: 'industry' 'guide' 'apps';
+    grid-template-areas: 'industry' 'apps' 'guide';
   }
 
   .grid[data-guide-pages] .card {
@@ -542,6 +579,9 @@
   .grid .card,
   .visualField,
   .fieldTint,
+  .previewSheet,
+  .previewSheet::after,
+  .previewSheet .icon,
   .art .piece,
   .art .fade,
   .art .grow,

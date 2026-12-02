@@ -76,7 +76,7 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   blankSessionGuide,
-  captureBlankGuide,
+  captureNewSessionGuide,
   clearGuideDraft,
   exerciseGuideDraft,
   installGuideBrandMedia,
@@ -135,6 +135,7 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       clearDraft(): void;
+      seedDraftReference(label: string): boolean;
       openMain(): void;
       openFiles(): void;
       openTerminal(): void;
@@ -2372,7 +2373,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             calls.filter(({ method }) => method === 'session/prompt'),
           ).toEqual([]);
-          await captureBlankGuide(page, browser.version(), 'single');
+          await captureNewSessionGuide(page, browser.version(), 'single');
+          await blankSessionGuide(page)
+            .getByRole('button', { name: /^使用指南/ })
+            .click();
+          await captureNewSessionGuide(page, browser.version(), 'guide');
+          await blankSessionGuide(page)
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const guide = blankSessionGuide(page);
           const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
           await installGuideBrandMedia(page, {
@@ -2383,8 +2391,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             threadId,
           });
           await appsCard.waitFor();
-          await captureBlankGuide(page, browser.version(), 'double');
+          await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
+          await captureNewSessionGuide(page, browser.version(), 'apps');
           await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
           const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
           await brandExample
@@ -3761,11 +3770,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('heading', { name: '你好，我是产品策划', exact: true })
             .waitFor();
           await createdEditor.fill('已选引用');
-          await createdEditor.press('End');
-          await page.keyboard.insertText(' @产品策划');
-          await page
-            .getByRole('option', { name: '产品策划', exact: true })
-            .click();
+          expect(
+            await page.evaluate(() =>
+              window.__a6Observed!.seedDraftReference('产品策划'),
+            ),
+          ).toBe(true);
           const chip = createdEditor
             .locator('[contenteditable="false"]')
             .first();

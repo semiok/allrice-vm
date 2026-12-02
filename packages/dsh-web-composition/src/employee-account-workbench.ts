@@ -459,7 +459,7 @@ export function bindEmployeeAccountWorkbench(
           : undefined;
       }
       native.provide('allriceEmployeeAccountSelection', selection);
-      const watchTeamTasks = port.antCollab
+      const teamTasks = port.antCollab
         ? bindEmployeeAntCollab(
             native,
             port.antCollab,
@@ -488,7 +488,7 @@ export function bindEmployeeAccountWorkbench(
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
           ctx.effect(() =>
             bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
-              watchTeamTasks,
+              teamTasks,
             }),
           ),
         );

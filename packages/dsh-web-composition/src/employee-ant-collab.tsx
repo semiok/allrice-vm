@@ -18,6 +18,7 @@ import {
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
+import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -101,9 +102,7 @@ export function bindEmployeeAntCollab(
       const plugin = await requestTeamTaskPlugin(target, request);
       if (signal.aborted) return;
       retryEntitlement = false;
-      granted =
-        plugin.installed &&
-        plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
+      granted = hasGrant(plugin, owns);
       if (!granted) {
         state = undefined;
         return;
@@ -410,20 +409,53 @@ export function bindEmployeeAntCollab(
   });
   // Reuse the composer toggle's authenticated read and renewal. Only the
   // exact selected root can observe its grant in another UI contribution.
-  return (
+  function hasGrant(
+    plugin: Awaited<ReturnType<typeof requestTeamTaskPlugin>>,
     root: EmployeeAccountActiveRoot,
-    signal: AbortSignal,
-    report: (granted: boolean) => void,
-  ) => {
-    if (signal.aborted) return;
-    const update = () => {
-      if (!signal.aborted)
-        report(
-          snapshot.root === root && !root.signal.aborted && snapshot.granted,
-        );
-    };
-    const remove = subscribe(update);
-    signal.addEventListener('abort', remove, { once: true });
-    update();
-  };
+  ) {
+    return (
+      plugin.installed &&
+      plugin.enabledEmployeeIds.includes(root.root.target.employeeInstanceId)
+    );
+  }
+
+  return {
+    watch(root, signal, report) {
+      if (signal.aborted) return;
+      const update = () => {
+        if (!signal.aborted)
+          report(
+            snapshot.root === root && !root.signal.aborted && snapshot.granted,
+          );
+      };
+      const remove = subscribe(update);
+      signal.addEventListener('abort', remove, { once: true });
+      update();
+    },
+    async verify(root, signal) {
+      if (
+        signal.aborted ||
+        root.signal.aborted ||
+        snapshot.root !== root ||
+        !snapshot.granted
+      )
+        return false;
+      const request = AbortSignal.any([
+        signal,
+        root.signal,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const plugin = await requestTeamTaskPlugin(
+        root.root.target,
+        request,
+      ).catch(() => null);
+      return (
+        !request.aborted &&
+        snapshot.root === root &&
+        snapshot.granted &&
+        !!plugin &&
+        hasGrant(plugin, root)
+      );
+    },
+  } satisfies NonNullable<NewSessionGuideSources['teamTasks']>;
 }

@@ -24,7 +24,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     .getByRole('heading', { name: '你好，我是产品策划', exact: true })
     .waitFor();
   await guide
-    .getByText('看一个接近手头工作的例子，或直接写下任务。', { exact: true })
+    .getByText('可以直接写下任务，或先了解工作台的入口。', { exact: true })
     .waitFor();
   expect(await page.locator('[data-allrice-hero-name]').count()).toBe(0);
   expect(
@@ -127,10 +127,10 @@ export async function installGuideBrandMedia(
   );
 }
 
-export async function captureBlankGuide(
+export async function captureNewSessionGuide(
   page: Page,
   browserVersion: string,
-  variant: 'single' | 'double',
+  variant: 'single' | 'double' | 'guide' | 'apps',
 ) {
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
@@ -148,7 +148,20 @@ export async function captureBlankGuide(
       : ('no-preference' as const),
   }));
   const guide = blankSessionGuide(page);
+  const detail = variant === 'guide' || variant === 'apps';
   try {
+    if (detail) {
+      await guide.locator(`[data-guide-detail="${variant}"]`).waitFor();
+      expect(await guide.locator('img').count()).toBe(0);
+    } else
+      await guide
+        .getByText(
+          variant === 'single'
+            ? '可以直接写下任务，或先了解工作台的入口。'
+            : '看一个接近手头工作的例子，或直接写下任务。',
+          { exact: true },
+        )
+        .waitFor();
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
       for (const mode of ['light', 'dark'] as const) {
@@ -161,39 +174,41 @@ export async function captureBlankGuide(
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
-        const card = await guide
-          .locator('[data-guide-page="guide"]')
-          .boundingBox();
-        const composer = await page
-          .locator('[data-composer-card]')
-          .boundingBox();
-        expect(card && composer).toBeTruthy();
-        if (width === 390) {
-          expect(card!.x).toBeCloseTo(composer!.x, 0);
-          expect(card!.width).toBeCloseTo(composer!.width, 0);
-        } else if (variant === 'single') {
-          expect(card!.width).toBeCloseTo((composer!.width - 13) / 2, 0);
-          expect(card!.x + card!.width / 2).toBeCloseTo(
-            composer!.x + composer!.width / 2,
-            0,
-          );
-        }
-        if (variant === 'double') {
-          const apps = await guide
-            .locator('[data-guide-page="apps"]')
-            .boundingBox();
-          const instructions = await guide
+        if (!detail) {
+          const card = await guide
             .locator('[data-guide-page="guide"]')
             .boundingBox();
-          expect(apps && instructions).toBeTruthy();
-          if (width === 1440) {
-            expect(apps!.y).toBeCloseTo(instructions!.y, 0);
-            expect(apps!.x).toBeCloseTo(composer!.x, 0);
-            expect(instructions!.x + instructions!.width).toBeCloseTo(
-              composer!.x + composer!.width,
+          const composer = await page
+            .locator('[data-composer-card]')
+            .boundingBox();
+          expect(card && composer).toBeTruthy();
+          if (width === 390) {
+            expect(card!.x).toBeCloseTo(composer!.x, 0);
+            expect(card!.width).toBeCloseTo(composer!.width, 0);
+          } else if (variant === 'single') {
+            expect(card!.width).toBeCloseTo((composer!.width - 13) / 2, 0);
+            expect(card!.x + card!.width / 2).toBeCloseTo(
+              composer!.x + composer!.width / 2,
               0,
             );
-          } else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
+          }
+          if (variant === 'double') {
+            const apps = await guide
+              .locator('[data-guide-page="apps"]')
+              .boundingBox();
+            const instructions = await guide
+              .locator('[data-guide-page="guide"]')
+              .boundingBox();
+            expect(apps && instructions).toBeTruthy();
+            if (width === 1440) {
+              expect(apps!.y).toBeCloseTo(instructions!.y, 0);
+              expect(apps!.x).toBeCloseTo(composer!.x, 0);
+              expect(instructions!.x + instructions!.width).toBeCloseTo(
+                composer!.x + composer!.width,
+                0,
+              );
+            } else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
+          }
         }
         await page.screenshot({
           path: join(artifacts, variant + '-' + width + '-' + mode + '.png'),
@@ -201,19 +216,33 @@ export async function captureBlankGuide(
         });
       }
     }
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    const card = guide.locator('[data-guide-page="guide"]');
-    await card.focus();
+    const card = detail
+      ? guide
+          .getByRole('button')
+          .filter({ has: page.locator('[data-guide-illustration]') })
+          .first()
+      : guide.locator('[data-guide-page="guide"]');
+    const parts = card.locator(
+      detail ? '[data-guide-illustration]' : 'svg[viewBox] g',
+    );
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await card.hover();
     expect(
-      await card
-        .locator('svg[viewBox] g')
-        .evaluateAll(
-          (groups) =>
-            groups.length > 0 &&
-            groups.every(
-              (group) => getComputedStyle(group).transitionDuration === '0s',
-            ),
+      await parts.evaluateAll((groups) =>
+        groups.some(
+          (group) => getComputedStyle(group).transitionDuration === '0.8s',
         ),
+      ),
+    ).toBe(true);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    expect(
+      await parts.evaluateAll(
+        (groups) =>
+          groups.length > 0 &&
+          groups.every(
+            (group) => getComputedStyle(group).transitionDuration === '0s',
+          ),
+      ),
     ).toBe(true);
     await page.screenshot({
       path: join(artifacts, variant + '-390-dark-reduced-motion.png'),
@@ -226,6 +255,7 @@ export async function captureBlankGuide(
       artifacts,
     );
   } finally {
+    await page.mouse.move(0, 0);
     await page.emulateMedia(media);
     await page.setViewportSize(viewport);
     await page.waitForFunction(

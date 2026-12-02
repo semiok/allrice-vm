@@ -51,11 +51,17 @@ type WatchCapability<T> = (
 /** Provider values represent only confirmed grants for this exact scope.
  * A provider clears a revoked or uncertain grant before rereading. */
 export interface NewSessionGuideSources {
-  readonly watchTeamTasks?: (
-    root: EmployeeAccountActiveRoot,
-    signal: AbortSignal,
-    publish: (available: boolean) => void,
-  ) => void;
+  readonly teamTasks?: {
+    watch(
+      root: EmployeeAccountActiveRoot,
+      signal: AbortSignal,
+      publish: (available: boolean) => void,
+    ): void;
+    verify(
+      root: EmployeeAccountActiveRoot,
+      signal: AbortSignal,
+    ): Promise<boolean>;
+  };
   readonly watchIndustry?: WatchCapability<readonly IndustryPackGuide[]>;
 }
 
@@ -64,8 +70,6 @@ export function newSessionGuidePages(
   brandMedia: boolean,
   teamTasks: boolean,
 ): NewSessionGuidePage[] {
-  if (industry.length > 0 && (brandMedia || teamTasks))
-    return ['industry', 'guide', 'apps'];
   const pages: NewSessionGuidePage[] = [];
   if (industry.length > 0) pages.push('industry');
   if (brandMedia || teamTasks) pages.push('apps');
