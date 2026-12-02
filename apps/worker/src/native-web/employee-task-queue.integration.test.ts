@@ -2932,7 +2932,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         if (kind === 'browser') {
           await db`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
             values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,
-              ${db.json(BrowserProfileSchema.parse({ origins: ['https://example.com'] }))},true)`;
+              ${db.json(BrowserProfileSchema.parse({ version: 1, origins: ['https://example.com'] }))},true)`;
         } else {
           await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
             values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
