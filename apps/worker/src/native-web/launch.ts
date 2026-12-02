@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   accountAttachmentMaxBytes,
   accountPromptImageBytes,
   accountPreviewMaxBytes,
@@ -94,7 +95,10 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
-  accountModelSelection?: Readonly<{ connectionId: string }>;
+  accountModelSelection?: Readonly<{
+    connectionId: string;
+    openAiSolHigh?: () => boolean;
+  }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
     compaction?: ModelRouteKey;
@@ -347,6 +351,18 @@ export async function prepareNativeWebLaunch(
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
         ...(modelAdapter.accountModelSelection && { modelSelection: true }),
+        ...(modelAdapter.accountModelSelection?.openAiSolHigh?.() &&
+          modelAdapter.scoped?.models.some(
+            ({ provider, model }) =>
+              provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
+              model === ACCOUNT_OPENAI_SOL_HIGH.model,
+          ) && {
+            openAiSolHigh: {
+              provider: ACCOUNT_OPENAI_SOL_HIGH.provider,
+              model: ACCOUNT_OPENAI_SOL_HIGH.model,
+              reasoningEffort: ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort,
+            },
+          }),
       },
     };
   }

@@ -182,6 +182,7 @@ export async function setupNativeWebFixture(
     loginSessionId?: string;
     employeeInstructions?: string;
     terminalIdleTimeoutMs?: number;
+    historicalModels?: NativeWebModelAdapter['historicalModels'];
   },
   managedModel?: NativeWebModelAdapter,
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
@@ -291,6 +292,7 @@ export async function setupNativeWebFixture(
         capability: 'q'.repeat(43),
         provider: 'openai-codex',
         model: 'fixture-codex',
+        historicalModels: isolated.historicalModels,
         accountModelSelection: { connectionId: randomUUID() },
         scoped: {
           rules: [],

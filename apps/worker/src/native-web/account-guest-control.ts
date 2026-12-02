@@ -8,6 +8,7 @@ import type {
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
   DEntryEmployeeSessionBinding,
+  ACCOUNT_OPENAI_SOL_HIGH,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
@@ -108,12 +109,16 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  openAiSolHigh?: Pick<
+    typeof ACCOUNT_OPENAI_SOL_HIGH,
+    'provider' | 'model' | 'reasoningEffort'
+  >;
   webSearchEnabled?: true;
   goalEnabled?: true;
 };
 
 type AccountModel = {
-  provider: 'openai-codex';
+  provider: 'openai-codex' | 'openai';
   model: string;
   reasoningEffort: string;
 };
@@ -1006,6 +1011,10 @@ export async function apply(ctx: Context, config: Configuration) {
   const commands = {
     prove: async () => ({
       host,
+      ...(config.modelSelection &&
+        config.openAiSolHigh && {
+          openAiSolHigh: config.openAiSolHigh,
+        }),
       ...(goal && { goalEnabled: true }),
       toolPrompt: accountEmployeeToolPromptProof,
       ...(hasManagedWebSearch() && {
@@ -1262,7 +1271,13 @@ export async function apply(ctx: Context, config: Configuration) {
         !config.modelSelection ||
         typeof args.id !== 'string' ||
         !args.id ||
-        selected?.provider !== 'openai-codex' ||
+        (selected?.provider !== 'openai-codex' &&
+          !(
+            config.openAiSolHigh &&
+            selected?.provider === config.openAiSolHigh.provider &&
+            selected.model === config.openAiSolHigh.model &&
+            selected.reasoningEffort === config.openAiSolHigh.reasoningEffort
+          )) ||
         typeof selected.model !== 'string' ||
         !selected.model ||
         typeof selected.reasoningEffort !== 'string' ||

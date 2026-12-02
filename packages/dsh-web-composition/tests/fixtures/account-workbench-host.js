@@ -31,6 +31,8 @@ export function apply(ctx) {
           { provider, id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' },
           { provider, id: 'gpt-6-luna', name: 'GPT-6 Luna' },
         ];
+      if (provider === 'openai')
+        return [{ provider, id: 'gpt-6.2-sol', name: 'Official Sol fixture' }];
       return [{ provider, id: 'workbench-model', name: 'Workbench fixture' }];
     }
 
@@ -67,7 +69,7 @@ export function apply(ctx) {
 
   ctx.effect(() =>
     ctx.llm.registerAdapter(
-      ['account-workbench-fixture', 'openai-codex'],
+      ['account-workbench-fixture', 'openai-codex', 'openai'],
       new FixtureModel(),
     ),
   );

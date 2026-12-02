@@ -1,4 +1,5 @@
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
   sameDEntryEmployeeSessionTarget,
@@ -32,11 +33,18 @@ type ModelThread = Pick<
 >;
 const deny = () => new DataAccessError('authorization_denied');
 
-export const DEntryAccountModelChoiceSchema = z.strictObject({
-  provider: z.literal('openai-codex'),
-  model,
-  reasoningEffort: effort,
-});
+export const DEntryAccountModelChoiceSchema = z.discriminatedUnion('provider', [
+  z.strictObject({
+    provider: z.literal('openai-codex'),
+    model,
+    reasoningEffort: effort,
+  }),
+  z.strictObject({
+    provider: z.literal(ACCOUNT_OPENAI_SOL_HIGH.provider),
+    model: z.literal(ACCOUNT_OPENAI_SOL_HIGH.model),
+    reasoningEffort: z.literal(ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort),
+  }),
+]);
 export type DEntryAccountModelChoice = z.infer<
   typeof DEntryAccountModelChoiceSchema
 >;
@@ -47,6 +55,7 @@ export async function readDEntryAccountModelPool(
   target: ModelThread,
   sql: Sql = getDatabase(),
   lock = false,
+  openAiSolHigh = false,
 ) {
   const [employee] = await sql<{ id: string }[]>`
     select a.employee_id as id
@@ -101,7 +110,7 @@ export async function readDEntryAccountModelPool(
         ${lock ? sql`for share nowait` : sql``})
     order by m.model
     ${lock ? sql`for share of p,c,v,m nowait` : sql``}`;
-  return rows.map((row) => {
+  const choices = rows.map((row) => {
     const efforts = z.array(z.string()).parse(row.efforts);
     const available = effort.options.filter(
       (value) =>
@@ -123,11 +132,37 @@ export async function readDEntryAccountModelPool(
           : available[0],
     };
   });
+  // An explicit employee policy remains authoritative. The opt-in only
+  // augments the defaults for employees without an explicit policy.
+  if (!openAiSolHigh || grant) return choices;
+  const api = ACCOUNT_OPENAI_SOL_HIGH;
+  const [official] = await sql`
+    select c.id from allrice_model_connections c
+    join allrice_model_providers v on v.id=c.provider_id
+    join allrice_model_catalog_entries m on m.provider_id=v.id
+    where c.id=${api.connectionId} and c.scope='platform' and c.status='ready'
+      and c.credential_reference='deployment:openai-account-responses' and c.base_url is null
+      and v.enabled and v.provider_key=${api.providerKey} and v.auth_mode='api_key'
+      and m.enabled and m.model=${api.model} and m.reasoning_efforts ? ${api.reasoningEffort}
+    ${lock ? sql`for share of c,v,m nowait` : sql``}`;
+  return official
+    ? [
+        ...choices,
+        {
+          connectionId: api.connectionId,
+          provider: api.provider,
+          model: api.model,
+          efforts: [api.reasoningEffort] as (typeof effort.options)[number][],
+          defaultEffort: api.reasoningEffort,
+        },
+      ]
+    : choices;
 }
 
 export async function readDEntryAccountModelSelection(
   target: ModelThread,
   sql: Sql = getDatabase(),
+  lock = false,
 ) {
   const [row] = await sql<
     { connection_id: string; model: string; effort: string; revision: number }[]
@@ -139,10 +174,14 @@ export async function readDEntryAccountModelSelection(
     where t.id=${target.threadId} and t.organization_id=${target.organizationId}
       and t.owner_id=${target.personId} and t.workspace_id=${target.workspaceId}
       and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
-      and t.visibility='private' and t.execution_generation='4.0'`;
+      and t.visibility='private' and t.execution_generation='4.0'
+    ${lock ? sql`for share of m nowait` : sql``}`;
   if (!row) return null;
   const selected = DEntryAccountModelChoiceSchema.safeParse({
-    provider: 'openai-codex',
+    provider:
+      row.connection_id === ACCOUNT_OPENAI_SOL_HIGH.connectionId
+        ? 'openai'
+        : 'openai-codex',
     model: row.model,
     reasoningEffort: row.effort,
   });
@@ -162,6 +201,7 @@ export async function saveDEntryAccountModelSelection(
   connectionId: string,
   requested: { provider: string; model: string; reasoningEffort?: string },
   signal: AbortSignal,
+  openAiSolHigh?: () => boolean,
 ) {
   if (target.parentNativeSessionId !== null) throw deny();
   return withDEntryEmployeeSessionAuthority(
@@ -178,9 +218,12 @@ export async function saveDEntryAccountModelSelection(
         !sameDEntryEmployeeSessionTarget(root.binding, target)
       )
         throw deny();
-      const route = (await readDEntryAccountModelPool(target, tx, true)).find(
+      const route = (
+        await readDEntryAccountModelPool(target, tx, true, openAiSolHigh?.())
+      ).find(
         (entry) =>
-          entry.connectionId === connectionId &&
+          (entry.connectionId === connectionId ||
+            entry.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId) &&
           entry.provider === requested.provider &&
           entry.model === requested.model,
       );
@@ -190,14 +233,16 @@ export async function saveDEntryAccountModelSelection(
       if (
         !route ||
         !requestedEffort.success ||
-        !route.efforts.includes(requestedEffort.data)
+        !route.efforts.includes(requestedEffort.data) ||
+        (route.provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
+          !openAiSolHigh?.())
       )
         throw deny();
-      const selected = {
+      const selected = DEntryAccountModelChoiceSchema.parse({
         provider: route.provider,
         model: route.model,
         reasoningEffort: requestedEffort.data,
-      };
+      });
       active.throwIfAborted();
       const [row] = await tx<{ revision: number }[]>`
       insert into allrice_d_entry_account_model_selections
@@ -229,7 +274,10 @@ export async function withDEntryAccountModelPoolDispatch(
   transaction?: Sql,
 ) {
   async function locked(tx: Sql) {
-    const allowed = (await readDEntryAccountModelPool(target, tx, true)).some(
+    const api = route.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId;
+    const allowed = (
+      await readDEntryAccountModelPool(target, tx, true, api)
+    ).some(
       (entry) =>
         entry.connectionId === route.connectionId &&
         entry.model === route.model &&
@@ -237,6 +285,16 @@ export async function withDEntryAccountModelPoolDispatch(
         (route.reasoningEffort === undefined ||
           entry.efforts.some((effort) => effort === route.reasoningEffort)),
     );
+    if (api) {
+      const saved = await readDEntryAccountModelSelection(target, tx, true);
+      if (
+        !saved ||
+        saved.connectionId !== route.connectionId ||
+        saved.selected.model !== route.model ||
+        saved.selected.reasoningEffort !== route.reasoningEffort
+      )
+        throw deny();
+    }
     signal.throwIfAborted();
     if (!allowed) throw new DataAccessError('authorization_denied');
     await send(tx);

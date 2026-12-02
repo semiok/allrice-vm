@@ -86,6 +86,29 @@ describe('wire usage facts, independent of provider synthesized totals', () => {
     expect(observer.terminal).toBe('completed');
     expect(observer.usage).toEqual(unknownUsage());
   });
+  it('keeps observed hosted searches from a cutoff but requires complete output to record zero', () => {
+    const observer = new WireUsageObserver('openai-responses', true);
+    const frame = (value: object) =>
+      bytes('data: ' + JSON.stringify(value) + '\n\n');
+    const search = {
+      id: 'ws_fixture',
+      type: 'web_search_call',
+      status: 'completed',
+      action: { type: 'search' },
+    };
+    expect(observer.hostedWebSearchCallsObserved).toBeUndefined();
+    observer.push(frame({ type: 'response.output_item.done', item: search }));
+    expect(observer.hostedWebSearchCallsObserved).toBe(1);
+    observer.push(
+      frame({ type: 'response.completed', response: { output: [search] } }),
+    );
+    expect(observer.hostedWebSearchCallsObserved).toBe(1);
+    const noSearch = new WireUsageObserver('openai-responses', true);
+    noSearch.push(
+      frame({ type: 'response.completed', response: { output: [] } }),
+    );
+    expect(noSearch.hostedWebSearchCallsObserved).toBe(0);
+  });
   it('mismatched counters/malformed frames stay unknown; real explicit zero is distinguishable from missing', () => {
     const observer = new WireUsageObserver('openai-chat-completions');
     observer.push(
