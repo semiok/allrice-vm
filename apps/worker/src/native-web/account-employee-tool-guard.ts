@@ -1,4 +1,7 @@
-import type { createAccountAntCollab } from './account-ant-collab.js';
+import {
+  isAccountAntCollabTool,
+  type createAccountAntCollab,
+} from './account-ant-collab.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -18,13 +21,14 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
+import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v1';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v2';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -396,6 +400,14 @@ async function superviseToolAuthority(
 /** Only the sealed account plugin can admit definitions. Check object identity
  * at both native guard and dispatch, and abort a call if a layer shadows its
  * definition while an around-dispatch policy is yielding. */
+function matchesSchema(schema: ToolSchema, definition: ToolDefinition) {
+  return (
+    schema.description === definition.description &&
+    (schema.deferLoading === true) === (definition.deferLoading === true) &&
+    isDeepStrictEqual(schema.parameters, definition.parameters)
+  );
+}
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
@@ -403,7 +415,7 @@ export function installAccountEmployeeToolGuard(
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'definitions' | 'executeTool'
+      'definition' | 'liveDefinitions' | 'executeTool'
     >;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
@@ -427,14 +439,26 @@ export function installAccountEmployeeToolGuard(
   // model-facing tools aligned with the definitions this account can execute.
   ctx.on(
     'system-prompt/assemble',
-    async (_assembly, { agent }, next) => {
+    async (_assembly, { agent, signal }, next) => {
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
       const admitted = options.admitted();
-      const team = options.antCollab?.definitions(agent);
+      const team = await options.antCollab?.liveDefinitions(
+        agent,
+        signal ?? options.lifetime,
+      );
       return {
         ...prompt,
+        ...(options.antCollab &&
+          !team?.size && {
+            sections: prompt.sections.filter(
+              ({ name }) => name !== 'team:policy',
+            ),
+            contexts: prompt.contexts.filter(
+              ({ name }) => name !== 'team:identity',
+            ),
+          }),
         tools: prompt.tools.filter((schema) => {
           if (delegated && scheduleTools.some((name) => name === schema.name))
             return false;
@@ -446,17 +470,46 @@ export function installAccountEmployeeToolGuard(
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
-          return (
-            schema.description === definition.description &&
-            (schema.deferLoading === true) ===
-              (definition.deferLoading === true) &&
-            isDeepStrictEqual(schema.parameters, definition.parameters)
-          );
+          return matchesSchema(schema, definition);
         }),
       };
     },
     { global: true, prepend: true },
   );
+  if (options.antCollab) {
+    const team = options.antCollab;
+    // A request can be delayed or retried after assembly. DSH's logged
+    // request is frozen. Refuse a stale team request before model dispatch.
+    ctx.on(
+      'llm/stream',
+      async function* (request, next) {
+        const candidates = request.tools?.filter((schema) => {
+          if (!isAccountAntCollabTool(schema.name)) return false;
+          const ordinary = options.admitted().get(schema.name);
+          return !ordinary || !matchesSchema(schema, ordinary);
+        });
+        if (candidates?.length) {
+          const agent = request.sessionId && ctx.agents.get(request.sessionId);
+          if (!agent) throw Error(unavailable);
+          const live = await team.liveDefinitions(
+            agent,
+            request.signal ?? options.lifetime,
+          );
+          for (const schema of candidates) {
+            const definition = live?.get(schema.name);
+            if (
+              !definition ||
+              ctx.tools.get(schema.name, agent) !== definition ||
+              !matchesSchema(schema, definition)
+            )
+              throw Error(unavailable);
+          }
+        }
+        yield* next();
+      },
+      { prepend: true },
+    );
+  }
   ctx.on('tools/execute', async (exec, next) => {
     const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
@@ -493,6 +546,14 @@ export function installAccountEmployeeToolGuard(
         fresh.revoked.throwIfAborted();
         if (!isDeepStrictEqual(fresh.binding, binding))
           throw Error(unavailable);
+        if (access.ant) {
+          const live = await options.antCollab!.liveDefinitions(
+            access.agent,
+            readSignal,
+          );
+          if (live?.get(exec.name) !== access.definition)
+            throw Error(unavailable);
+        }
       };
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
@@ -553,7 +614,7 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'definitions' | 'executeTool'
+      'definition' | 'liveDefinitions' | 'executeTool'
     >;
   },
 ) {

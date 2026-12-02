@@ -657,7 +657,7 @@ it('uses the native Bash contract to run only the authenticated employee shell a
 
 it('reads Team tool ownership once per prompt and omits unapproved tool definitions', async () => {
   const antCollab = {
-    definitions: vi.fn(() => new Map()),
+    liveDefinitions: vi.fn(async () => new Map()),
     definition: vi.fn(() => undefined),
     executeTool: vi.fn(),
   };
@@ -686,7 +686,10 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
     expect(prompt.tools.map(({ name }) => name)).not.toContain(
       'unsupported_search',
     );
-    expect(antCollab.definitions).toHaveBeenCalledExactlyOnceWith(h.agent);
+    expect(antCollab.liveDefinitions).toHaveBeenCalledExactlyOnceWith(
+      h.agent,
+      expect.any(AbortSignal),
+    );
     expect(antCollab.definition).not.toHaveBeenCalled();
   } finally {
     await h.close();

@@ -80,6 +80,7 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -1459,6 +1460,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             string,
             { enabled: boolean; revision: number }
           >();
+          const antEpochs = new Map<string, string>();
           let failTeamRead = true;
           try {
             modelCarrier = await createProductionAccountCarrier(
@@ -1484,15 +1486,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (
-                      !directory.roots.some(
-                        (root) => root.nativeSessionId === id,
-                      )
-                    )
-                      throw Error('Unexpected collaboration root');
-                    const current = antPreferences.get(id) ?? {
-                      enabled: false,
-                      revision: 0,
+                    const root = directory.roots.find(
+                      (root) => root.nativeSessionId === id,
+                    );
+                    if (!root) throw Error('Unexpected collaboration root');
+                    const epoch = await db.begin((tx) =>
+                      readTeamTaskPluginGrant(tx, {
+                        organizationId,
+                        personId: viewerId,
+                        workspaceId: root.workspaceId,
+                        employeeInstanceId: root.employeeInstanceId,
+                      }),
+                    );
+                    if (!epoch) throw Error('Team Task is unavailable');
+                    const stored = antPreferences.get(id);
+                    const current = {
+                      enabled:
+                        stored?.enabled === true && antEpochs.get(id) === epoch,
+                      revision: stored?.revision ?? 0,
                     };
                     if (!state) {
                       if (failTeamRead) {
@@ -1508,6 +1519,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       revision: state.revision + 1,
                     };
                     antPreferences.set(id, next);
+                    antEpochs.set(id, epoch);
                     return next;
                   },
                   async listWorkspaceDirectory(
@@ -2342,7 +2354,79 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const cornerTeam = page
             .locator('[data-conversation-header-corner]')
             .getByRole('button', { name: /智能体团队|Agent Team/ });
+          const vocational = page.getByRole('region', { name: '职业技能' });
+          const teamCard = vocational.locator('article').filter({
+            has: page.getByRole('button', { name: '团队任务', exact: true }),
+          });
+          async function openTeamCatalog() {
+            await page
+              .getByRole('button', { name: '职业技能', exact: true })
+              .click();
+            await vocational
+              .getByRole('tab', { name: '应用插件', exact: true })
+              .click();
+            await teamCard.waitFor();
+          }
+          const teamDialog = page.getByRole('dialog');
           try {
+            // The real Web route persists this in PostgreSQL. The managed
+            // Chromium profile never gets a Team toggle just by booting.
+            expect(await antToggle.count()).toBe(0);
+            await openTeamCatalog();
+            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await teamCard
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '仅安装', exact: true })
+              .click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            expect(antPreferences.size).toBe(0);
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            const teamArtifacts =
+              process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
+              (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
+                ? await createBrowserArtifacts()
+                : undefined);
+            if (teamArtifacts) {
+              console.info('Team Task screenshots: ' + teamArtifacts);
+              await mkdir(teamArtifacts, { recursive: true });
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.evaluate(
+                    (value) => window.__a6Observed!.setTheme(value),
+                    theme,
+                  );
+                  expect(
+                    await page.evaluate(
+                      () => document.documentElement.scrollWidth,
+                    ),
+                  ).toBe(width);
+                  await page.screenshot({
+                    path: join(
+                      teamArtifacts,
+                      `team-task-${width}-${theme}.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+            }
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
             const retry = page.getByRole('button', {
               name: '重新读取团队任务',
             });
@@ -2410,6 +2494,66 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: false,
               revision: 2,
             });
+            // Leave an enabled session preference behind when employee
+            // authorization is withdrawn. Re-enable must not revive it.
+            await antToggle.click();
+            await nativeTeam.waitFor();
+            await openTeamCatalog();
+            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await teamDialog
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await vocational
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await expect.poll(() => antToggle.count()).toBe(0);
+            expect(await nativeTeam.count()).toBe(0);
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              true,
+            );
+
+            await openTeamCatalog();
+            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamDialog
+              .getByRole('switch', { name: '产品策划', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '打开', exact: true })
+              .click();
+            await antToggle.waitFor();
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
+
+            await antToggle.click();
+            await nativeTeam.waitFor();
+            await openTeamCatalog();
+            await teamCard
+              .getByRole('button', { name: '团队任务', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '卸载', exact: true })
+              .click();
+            await teamDialog
+              .getByRole('button', { name: '确认卸载', exact: true })
+              .click();
+            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await teamDialog
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await vocational
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await expect.poll(() => antToggle.count()).toBe(0);
+            expect(await nativeTeam.count()).toBe(0);
           } catch (cause) {
             throw Error(
               JSON.stringify({

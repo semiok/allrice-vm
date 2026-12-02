@@ -245,6 +245,7 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'read-model'
       | 'register-child'
       | 'admit-ant-collab'
+      | 'read-ant-collab-grant'
       | WriteCommand,
     args: object,
     signal: AbortSignal,
@@ -396,6 +397,19 @@ export async function apply(ctx: Context, config: Configuration) {
     ).href
   );
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  async function readAntGrant(id: string, caller: AbortSignal) {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
+    const response = await reverse('read-ant-collab-grant', { id }, signal);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+    }
+    const { epoch } = z
+      .strictObject({ epoch: z.uuid().nullable() })
+      .parse(await response.json());
+    signal.throwIfAborted();
+    return epoch;
+  }
   const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
   let preferences = await openPreferences().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
@@ -430,7 +444,11 @@ export async function apply(ctx: Context, config: Configuration) {
   const families = new Map<string, Set<() => Promise<void>>>();
   const pendingFamilyJoins = new Set<Promise<void>>();
 
-  async function finishFamily(lead: Agent, finish: () => Promise<void>) {
+  async function finishFamily(
+    lead: Agent,
+    grantEpoch: string,
+    finish: () => Promise<void>,
+  ) {
     if (!readAntChildren || !readAntBusy)
       throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
     if (!readAntChildren(lead.id).length) {
@@ -459,9 +477,9 @@ export async function apply(ctx: Context, config: Configuration) {
           if (!withdrawing) {
             const allowed =
               !closing.signal.aborted &&
-              (await readSession(lead.id, AbortSignal.timeout(700)).catch(
+              (await readAntGrant(lead.id, AbortSignal.timeout(700)).catch(
                 () => null,
-              ));
+              )) === grantEpoch;
             withdrawing = !allowed;
           }
           if (withdrawing) {
@@ -513,7 +531,8 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     {
       signal: closing.signal,
-      async assertExecution(member, lead, signal, name) {
+      readGrant: readAntGrant,
+      async assertExecution(member, lead, signal, name, grantEpoch) {
         const proof = readAntOrigin?.(member.id);
         if (!proof || proof.rootSessionId !== lead.id)
           throw Error('ANT_COLLAB_ADMISSION_REFUSED');
@@ -537,6 +556,7 @@ export async function apply(ctx: Context, config: Configuration) {
             {
               id: member.id,
               lead: lead.id,
+              grantEpoch,
               operationId,
               requestId: proof.requestId,
               messageId: proof.messageId,
@@ -551,7 +571,7 @@ export async function apply(ctx: Context, config: Configuration) {
             signal: active,
             finish:
               name === 'spawn_teammate' || name === 'send_message'
-                ? () => finishFamily(lead, finish)
+                ? () => finishFamily(lead, grantEpoch, finish)
                 : finish,
           };
         } catch (error) {
@@ -664,13 +684,13 @@ export async function apply(ctx: Context, config: Configuration) {
       const target = await readSession(args.id, signal);
       if (!target || target.binding.parentNativeSessionId !== null)
         throw Error('ANT_COLLAB_UNAVAILABLE');
-      await ant.restore(args.id);
+      await ant.restore(args.id, signal);
       signal.throwIfAborted();
       if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
       return ant.read(args.id);
     },
     'set-ant-collab': async (
-      args: { id: string; state: AntCollabPreference },
+      args: { id: string; state: AntCollabPreference; grantEpoch: string },
       signal: AbortSignal,
     ) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
@@ -685,7 +705,7 @@ export async function apply(ctx: Context, config: Configuration) {
         .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
         .parse(args.state);
       signal.throwIfAborted();
-      return ant.set(args.id, state, signal);
+      return ant.set(args.id, state, z.uuid().parse(args.grantEpoch), signal);
     },
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
