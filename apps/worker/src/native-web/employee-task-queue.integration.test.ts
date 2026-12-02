@@ -3381,6 +3381,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           status: 200,
           body: { grant: null },
         });
+        await expect(
+          reverse.request('read-session', { id: randomUUID() }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         native = await openBrandMediaNativeFixture({
           host,
           context,

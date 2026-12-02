@@ -297,7 +297,7 @@ export async function openBrandMediaControlFixture(
       response.end(body);
     },
     async request(
-      command: 'read-brand-media-grant' | 'brand-media',
+      command: 'read-session' | 'read-brand-media-grant' | 'brand-media',
       args: object,
     ) {
       const body = Buffer.from(

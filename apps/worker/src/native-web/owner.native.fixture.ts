@@ -274,7 +274,10 @@ export async function setupNativeWebFixture(
     guestPort: port,
     dshHome,
     agentsHome: join(root, 'agents'),
-    workdir: root,
+    workdir:
+      isolated?.accountBrandMedia === 'production-control'
+        ? await realpath(root)
+        : root,
     cliPath,
     startupTimeoutMs: isolated?.startupTimeoutMs ?? 10_000,
     nativeMemoryEnabled: isolated?.nativeMemoryEnabled,
@@ -479,11 +482,14 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountGuestSessionBinding, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { assertNativeEmployeeAgent } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'connection', 'fileUploads'] : [])];
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['connection', 'fileUploads'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
+         ...(${isolated.accountBrandMedia === 'production-control'} ? ['agentPresets', 'sessionProjections'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
@@ -543,11 +549,15 @@ export async function setupNativeWebFixture(
              writes: {},
              async readCurrent(agent, signal) {
                if (${isolated.accountBrandMedia === 'production-control'}) {
-                 // Use the authenticated A2 reverse read. The macOS fixture
-                 // uses a temporary cwd and the stand-in native preset.
+                 // Use the production A2 read and verifier. The test launch
+                 // declares a local workspace and the native standard preset.
                  const current = await readAccountGuestSessionBinding(config, lifetime.signal, agent.id, signal);
-                 if (!current || current.binding.parentNativeSessionId !== null)
-                   throw Error('Missing current account root');
+                 if (!current) throw Error('Missing current account session');
+                 assertNativeEmployeeAgent(ctx, agent, {
+                   ...current.binding,
+                   cwd: ${JSON.stringify(configuration.workdir)},
+                   preset: { ...current.binding.preset, agentPreset: 'standard' },
+                 });
                  return current;
                }
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
