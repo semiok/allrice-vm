@@ -3315,6 +3315,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },
     async () => {
+      await openModelGate();
       const f = await setup({
         productionFence: true,
         historicalEmployee: true,
@@ -3423,6 +3424,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           read: { grant, input: { view: 'topics' } },
         };
         const readNative = () => reverse.request('brand-media', request);
+        const pinned = deferred();
+        const release = deferred();
+        const model = db.begin((tx) =>
+          withDEntryAccountFirstModelDispatch(
+            context,
+            root,
+            signal,
+            async () => {
+              pinned.resolve();
+              await release.promise;
+            },
+            tx,
+            () => assertDEntryAccountHostWriter(tx, host, true),
+          ),
+        );
+        try {
+          await Promise.race([pinned.promise, model]);
+          const reading = readNative();
+          try {
+            await expect(
+              Promise.race([
+                reading,
+                delay(2_000).then(() => 'blocked under model Host pin'),
+              ]),
+            ).resolves.toMatchObject({
+              status: 200,
+              body: { result: { view: 'topics' } },
+            });
+          } finally {
+            release.resolve();
+            await Promise.allSettled([reading]);
+          }
+        } finally {
+          release.resolve();
+          await model;
+        }
         await expect(
           reverse.request('brand-media', {
             ...request,
