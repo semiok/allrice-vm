@@ -248,7 +248,7 @@ export function projectAccountBrandMediaRequest(
           {
             ...message,
             content: ordinary,
-            source: { kind: 'model', provider, model },
+            source: { kind: 'model' as const, provider, model },
           },
         ];
       }
