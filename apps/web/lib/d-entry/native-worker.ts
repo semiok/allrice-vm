@@ -8,6 +8,8 @@ import {
 import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
+const accountBootstrapHttpTimeoutMs = 15_000;
+const accountCreateHttpTimeoutMs = 4_000;
 
 type WorkerRequest = {
   token: string;
@@ -183,9 +185,11 @@ export function requestAccountWorkbench(
   }
   return requestWorker(input.signal, target, init, {
     timeoutMs:
-      operation === 'bootstrap' || operation === 'first-entry'
-        ? 4_000
-        : undefined,
+      operation === 'bootstrap'
+        ? accountBootstrapHttpTimeoutMs
+        : operation === 'first-entry'
+          ? accountCreateHttpTimeoutMs
+          : undefined,
     allowExpired: operation === 'rpc',
   });
 }

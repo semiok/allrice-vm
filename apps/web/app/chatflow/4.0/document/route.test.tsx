@@ -1,9 +1,11 @@
 import { beforeEach, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
 import { DataAccessError } from '@allrice/database';
 import { GET, HEAD } from './route';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
+import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
 
@@ -187,6 +189,103 @@ it('returns to waiting if the Host changes after the first ready check', async (
     '/chatflow/4.0?' + new URLSearchParams(selection),
   );
   expect(releasedAssets).not.toHaveBeenCalled();
+});
+
+it(
+  'opens the first document when ready Host bootstrap takes longer than four seconds',
+  { timeout: 15_000 },
+  async () => {
+    const worker = await vi.importActual<typeof NativeWorker>(
+      '../../../../lib/d-entry/native-worker',
+    );
+    requestAccount.mockImplementation(worker.requestAccountWorkbench);
+    const operations: string[] = [];
+    let bootstrap: ReturnType<typeof setTimeout> | undefined;
+    const server = createServer((req, res) => {
+      const operation = req.url?.split('/').at(-1) ?? '';
+      operations.push(operation);
+      req.resume();
+      if (operation === 'first-entry')
+        res.end(JSON.stringify({ state: 'created', selection }));
+      else if (operation === 'prepare')
+        res.end(JSON.stringify({ state: 'ready' }));
+      else if (operation === 'bootstrap') {
+        bootstrap = setTimeout(
+          () => res.end(JSON.stringify(admission())),
+          4_500,
+        );
+      } else res.writeHead(404).end();
+    });
+    try {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('No Worker port');
+      vi.stubEnv(
+        'ALLRICE_WORKER_INTERNAL_URL',
+        `http://127.0.0.1:${address.port}`,
+      );
+      const created = await controlAccountWorkbench(
+        new Request('https://allrice.test/api/v1/d-entry/account/first-entry', {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            'x-allrice-expected-session-id': context.sessionId,
+          },
+          body: JSON.stringify({
+            workspaceId: selection.workspaceId,
+            phase: 'create',
+            proofId: accountId,
+          }),
+        }),
+        'first-entry',
+      );
+      expect(await created.json()).toEqual({ state: 'created', selection });
+      const response = await account(request());
+      expect(response.status, response.headers.get('location') ?? '').toBe(200);
+      expect(await response.text()).toContain('allrice-account-bootstrap');
+      expect(operations).toEqual(['first-entry', 'prepare', 'bootstrap']);
+    } finally {
+      clearTimeout(bootstrap);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it('keeps a Worker failure visible and logs only the document stage and status', async () => {
+  const worker = await vi.importActual<typeof NativeWorker>(
+    '../../../../lib/d-entry/native-worker',
+  );
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockRejectedValueOnce(
+      new worker.DEntryWorkerProblem(503, {
+        error: {
+          code: 'DEPENDENCY_UNAVAILABLE',
+          message: 'private provider diagnostic',
+          requestId: accountId,
+          retryable: false,
+        },
+      }),
+    );
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const response = await account(request());
+    expect(response.headers.get('location')).toContain('openError=failed');
+    expect(releasedAssets).not.toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([
+      [
+        '[d-entry] account document unavailable',
+        { stage: 'bootstrap', status: 503, transportTimeout: false },
+      ],
+    ]);
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 it('requires the current login scope and sealed assets before publishing the top-level document', async () => {
