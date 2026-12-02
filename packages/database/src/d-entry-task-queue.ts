@@ -904,12 +904,20 @@ export function createDEntryTaskQueue(
       if (!previous) return null;
       if (
         options.confirmExternalEffects &&
-        (await hasUnsettledDEntryRootEffects(tx, {
-          ...host,
-          nativeSessionId: previous.native_session_id,
-          workspaceId: previous.workspace_id,
-          threadId: previous.thread_id,
-        }))
+        (await hasUnsettledDEntryRootEffects(
+          tx,
+          {
+            ...host,
+            nativeSessionId: previous.native_session_id,
+            workspaceId: previous.workspace_id,
+            threadId: previous.thread_id,
+          },
+          to === 'succeeded' &&
+            previous.source === 'prompt' &&
+            previous.state === 'running'
+            ? previous.id
+            : undefined,
+        ))
       )
         return null;
       if (

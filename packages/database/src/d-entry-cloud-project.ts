@@ -44,6 +44,7 @@ async function requireOfflineCloudProject(
   tx: TransactionSql,
   original: unknown,
   claim: NativeCall,
+  continuingService = false,
 ) {
   const args = projectCommand.parse(original);
   if (
@@ -56,7 +57,9 @@ async function requireOfflineCloudProject(
     throw denied();
   const [prompt] = await tx<{ proof: unknown }[]>`
     select input->'request' as proof from allrice_d_entry_task_queue
-    where id=${claim.taskId} and claim_id=${claim.taskClaimId} and source='prompt'
+    where id=${claim.taskId} and source='prompt'
+      and (claim_id=${claim.taskClaimId} or (${continuingService}
+        and state='succeeded' and native_attempt_id=${claim.taskClaimId} and native_receipt_id is not null))
       and organization_id=${claim.session.organizationId} and workspace_id=${claim.session.workspaceId}
       and person_id=${claim.session.personId} and employee_instance_id=${claim.session.employeeInstanceId}
       and thread_id=${claim.session.threadId} and native_session_id=${claim.session.nativeSessionId} for share`;
@@ -244,12 +247,14 @@ export async function assertDEntryCloudProject(
     profile: CloudExecutionProfile;
     pin: { operationId: string; callId: string };
     payload: CloudProjectCommand;
+    continuingService?: boolean;
   },
 ) {
   const args = await requireOfflineCloudProject(
     tx,
     input.arguments,
     input.claim,
+    input.continuingService,
   );
   await assertProjectOpened(
     tx,

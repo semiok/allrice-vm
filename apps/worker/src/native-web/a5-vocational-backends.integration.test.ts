@@ -1129,6 +1129,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   stopped: false,
                 });
                 await db`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${runId}`;
+                expect(
+                  await nativeQueue.terminal(
+                    f.initial,
+                    armed,
+                    'succeeded',
+                    randomUUID(),
+                  ),
+                ).toBe(true);
+                expect(
+                  await db`select state,claim_id from allrice_d_entry_task_queue where id=${runId}`,
+                ).toEqual([{ state: 'succeeded', claim_id: null }]);
                 await db`select pg_sleep(greatest(0,extract(epoch from
                   ${executeAuthority.claim.expiresAt}::timestamptz-clock_timestamp())+0.01))`;
                 expect(await maintainPreview?.()).toBe(true);
@@ -1880,5 +1891,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         for (const [key, value] of previous) vi.stubEnv(key, value);
       }
     },
+    15_000, // The preview deliberately crosses the original six-second A5 claim.
   );
 });

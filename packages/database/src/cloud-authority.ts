@@ -690,6 +690,7 @@ async function checkDEntryCloudCommand(
           task: binding.task,
           profile,
           payload,
+          continuingService,
           pin: {
             operationId: binding.attempt.operationId,
             callId: binding.policy.snapshotId,

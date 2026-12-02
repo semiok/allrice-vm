@@ -441,11 +441,8 @@ export async function continuingProjectServiceIds(
   const ids: string[] = [];
   for (const candidate of rows) {
     try {
-      const { snapshot } = await currentProjectService(
-        tx,
-        candidate.id,
-        undefined,
-        true,
+      const { snapshot } = await tx.savepoint((check) =>
+        currentProjectService(check, candidate.id, undefined, true),
       );
       if (
         snapshot.binding.task.rootRunId === rootRunId &&
@@ -453,7 +450,16 @@ export async function continuingProjectServiceIds(
       )
         ids.push(candidate.id);
     } catch (error) {
-      if (!(error instanceof RuntimePolicyError)) throw error;
+      if (
+        !(error instanceof RuntimePolicyError) &&
+        !(
+          error &&
+          typeof error === 'object' &&
+          'code' in error &&
+          error.code === '55P03'
+        )
+      )
+        throw error;
     }
   }
   return ids;

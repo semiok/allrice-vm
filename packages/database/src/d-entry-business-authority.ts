@@ -38,6 +38,7 @@ import {
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
 import {
   dEntryGoalRoundFromModelReceipt,
   readLockedDEntryGoalModelAdmission,
@@ -324,7 +325,14 @@ export async function hasUnsettledDEntryRootEffects(
     workspaceId: string;
     threadId: string;
   },
+  finishingRunId?: string,
 ) {
+  // Only the ordinary successful A4 completion can release its slot while
+  // an approved preview lives on its existing service lease. VM teardown
+  // and unknown execution recovery still require physical cleanup.
+  const continuing = finishingRunId
+    ? await continuingProjectServiceIds(tx, finishingRunId)
+    : [];
   const [pending] = await tx`
     select r.id from allrice_d_entry_business_run_origins o
     join allrice_runs r on r.id=o.run_id
@@ -334,7 +342,7 @@ export async function hasUnsettledDEntryRootEffects(
       and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
       and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
-        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` })}
+        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
         or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
