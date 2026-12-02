@@ -29,6 +29,7 @@ import {
   type CloudCommandRuntimeLimits,
   runtimeContractEqual,
   type RuntimeActionBinding,
+  type StorageObject,
   projectResolutionCloudArguments,
   ProjectDependencyResolveInputSchema,
   type CloudProjectResolutionOrigin,
@@ -686,7 +687,8 @@ async function checkDEntryCloudCommand(
             callId: binding.policy.snapshotId,
           },
         });
-        return { binding, payload, profile, files: [] };
+        const files: { path: string; object: StorageObject }[] = [];
+        return { binding, payload, profile, files };
       }
       const argumentsExpected = await resolveDEntryCloudCommandArguments({
         tool: claim.tool,

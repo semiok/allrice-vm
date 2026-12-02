@@ -37,6 +37,7 @@ import {
   recordDEntryBusinessRunOrigin,
   readActiveOfficialSkills,
   markStorageReady,
+  manageOfficialVocationalSkill,
   publishDEntryReconciliationExport,
   withDEntryBusinessAuthority,
   runtimePolicyDigest,
@@ -2879,6 +2880,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   it.each([
     ['cloud', 'completed'],
     ['cloud', 'revoked'],
+    ['cloud', 'skill_revoked'],
     ['browser', 'completed'],
     ['browser', 'revoked'],
     ['reconciliation', 'completed'],
@@ -3584,7 +3586,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               .update(options.attemptId)
               .digest('hex');
             await options.onCreated?.(containerId);
-            if (outcome === 'revoked') {
+            if (outcome === 'revoked' || outcome === 'skill_revoked') {
               const lifetime = options.signal!;
               const stopped = lifetime.aborted
                 ? Promise.resolve()
@@ -3680,7 +3682,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           database: db,
           signal,
         };
-        if (outcome === 'revoked') {
+        if (outcome === 'revoked' || outcome === 'skill_revoked') {
           const dispatched = runCloudCommandOperation(created, options);
           try {
             await Promise.race([
@@ -3691,7 +3693,36 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 );
               }),
             ]);
-            await revokeSession(f.login.token);
+            if (outcome === 'skill_revoked') {
+              await manageOfficialVocationalSkill(
+                f.context,
+                {
+                  source: 'official',
+                  installationId: pinned.source.id,
+                  workspaceId,
+                  instanceId: f.a.employeeInstanceId,
+                  expectedRevision: 0,
+                  requestId: randomUUID(),
+                  operation: 'disable',
+                },
+                async () => {},
+                tools,
+              );
+              const sibling = await readActiveOfficialSkills(
+                f.context,
+                f.b.employeeInstanceId,
+                signal,
+                undefined,
+                tools,
+              );
+              expect(
+                sibling.skills.some(
+                  ({ source }) => source.id === pinned.source.id,
+                ),
+              ).toBe(true);
+            } else {
+              await revokeSession(f.login.token);
+            }
             expect(cleanup).not.toHaveBeenCalled();
           } finally {
             closed.resolve();

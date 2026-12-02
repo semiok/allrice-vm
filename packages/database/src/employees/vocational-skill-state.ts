@@ -117,8 +117,11 @@ async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
   );
 }
 
-export async function getOfficialVocationalSkills(context: RequestContext) {
-  const { skills } = await readOfficialSkillSources();
+export async function getOfficialVocationalSkills(
+  context: RequestContext,
+  registeredTools?: ReadonlySet<string>,
+) {
+  const { skills } = await readOfficialSkillSources(undefined, registeredTools);
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -276,11 +279,15 @@ export async function manageOfficialVocationalSkill(
   context: RequestContext,
   input: unknown,
   requireAccess: (context: RequestContext, tx: ContentTx) => Promise<void>,
+  registeredTools?: ReadonlySet<string>,
 ) {
   const args = OfficialSkillWriteSchema.parse(input);
   if (!context.sessionId || context.workspaceId !== args.workspaceId)
     throw new DataAccessError('authorization_denied');
-  const { skills, read } = await readOfficialSkillSources();
+  const { skills, read } = await readOfficialSkillSources(
+    undefined,
+    registeredTools,
+  );
   const source = skills.find(({ id }) => id === args.installationId);
   if (!source || source.tier === 'builtin')
     throw new PersonalSkillError('unavailable');
