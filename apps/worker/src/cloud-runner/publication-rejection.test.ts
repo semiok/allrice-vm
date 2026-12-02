@@ -155,6 +155,7 @@ function fixture({
       task: { scope, runId, rootRunId: runId, chatSessionId: randomUUID() },
       attempt,
       requestedBy: { type: 'user', id: owner },
+      policy: { snapshotId: randomUUID(), digest: 'sha256:' + 'd'.repeat(64) },
       execution: { targetKind: 'cloud_sandbox' },
     };
   type Ledger = ReturnType<typeof DatabaseModule.createCloudOperationLedger>;
@@ -252,7 +253,8 @@ function fixture({
   };
   const queries: string[] = [];
   const recoveryProjection = Symbol('interrupted cloud attempts');
-  const readRecoveryRows = () =>
+  let sourceMatchesAfterLock = true;
+  const readRecoveryRows = (sourceMatches = true) =>
     journal.cleanup_confirmed_at
       ? []
       : [
@@ -260,7 +262,7 @@ function fixture({
             operation_id: operationId,
             lease_token: journal.lease_token,
             container_id: journal.container_id,
-            source_matches: true,
+            source_matches: sourceMatches,
             snapshot: { binding, status: state.status },
             payload: structuredClone(payload),
             outcome: structuredClone(journal.outcome),
@@ -333,21 +335,25 @@ function fixture({
     begin: vi.fn(async (run: (tx: typeof queryDatabase) => Promise<unknown>) =>
       run(queryDatabase),
     ),
-    reserve: vi.fn(async () =>
-      Object.assign(
+    reserve: vi.fn(async () => {
+      let locked = false;
+      return Object.assign(
         vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
           const query = readQuery(strings);
           if (
             query === 'select pg_try_advisory_lock(15,hashtext(?)) as locked' &&
             values[0] === operationId
-          )
+          ) {
+            locked = true;
             return [{ locked: true }];
+          }
           if (
+            locked &&
             query === 'select * from (?) orphan where operation_id=?' &&
             values[0] === recoveryProjection &&
             values[1] === operationId
           )
-            return readRecoveryRows();
+            return readRecoveryRows(sourceMatchesAfterLock);
           if (
             query === 'select pg_advisory_unlock(15,hashtext(?))' &&
             values[0] === operationId
@@ -358,8 +364,8 @@ function fixture({
           );
         }),
         { release: vi.fn() },
-      ),
-    ),
+      );
+    }),
   });
   const unexpected = vi.fn(async () => {
     throw Error(
@@ -426,6 +432,9 @@ function fixture({
   return {
     run,
     recover,
+    changeRecoverySource: () => {
+      sourceMatchesAfterLock = false;
+    },
     reject,
     journal,
     outcome,
@@ -834,5 +843,15 @@ describe('cold recovery of sealed publication rejection', () => {
     expect(await f.recover()).toEqual({ recovered: 1, failed: 0 });
     expect(f.ledger.settleUsage).not.toHaveBeenCalled();
     expect(f.backend.execute).not.toHaveBeenCalled();
+  });
+  it('leaves physical state untouched when the source changes before the locked read', async () => {
+    const f = fixture();
+    f.state.status = 'failed';
+    f.changeRecoverySource();
+    expect(await f.recover()).toEqual({ recovered: 0, failed: 1 });
+    expect(f.backend.inspect).not.toHaveBeenCalled();
+    expect(f.backend.cleanup).not.toHaveBeenCalled();
+    expect(f.ledger.settleUsage).not.toHaveBeenCalled();
+    expect(f.journal.cleanup_confirmed_at).toBeNull();
   });
 });
