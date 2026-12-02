@@ -235,14 +235,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { kind: 'session', sessionId: SessionId(sessionId) },
                 signal,
               );
-              const occurrence = attempt?.prompts[0];
-              if (!attempt || !occurrence)
+              const observed = attempt?.observation?.human;
+              if (
+                !observed ||
+                observed.occurrence.requestId !== armed.requestId
+              )
                 throw Error('Expected an adopted native human prompt');
               expect(
                 await queue.accepted(host, armed, {
                   receiptId: randomUUID(),
-                  messageId: occurrence.messageId,
-                  cursor: attempt.cursor,
+                  messageId: observed.occurrence.messageId,
+                  // The inbox acceptance precedes the assistant's model attempt.
+                  cursor: observed.sequence,
                 }),
               ).toBe(true);
               turn.accepted = true;
@@ -336,8 +340,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   message.role === 'tool' && message.toolCallId === turn.callId,
               );
               expect(result).toMatchObject({ isError: false });
-              expect(JSON.stringify(result)).toContain('yahoo-finance-public');
-              expect(JSON.stringify(result)).toContain('AAPL');
+              expect(JSON.parse(result.content[0].text)).toMatchObject({
+                provider: 'yahoo-finance-public',
+                symbol: 'AAPL',
+                quote: { currency: 'USD', marketPrice: 123 },
+              });
               resultSeen();
             }
           }
