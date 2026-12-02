@@ -72,6 +72,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     });
     const { db } = isolated;
     const getDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const warnings = vi.spyOn(console, 'warn');
     const build = {
       sourceSha: 'a'.repeat(40),
       sourceTree: 'b'.repeat(40),
@@ -218,6 +219,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const resultSeen = vi.fn();
       let turn: {
         expected: boolean;
+        upstreamUnavailable: boolean;
         frames: number;
         callId: string;
         armed?: DEntryTaskClaim;
@@ -339,12 +341,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 (message: { role: string; toolCallId?: string }) =>
                   message.role === 'tool' && message.toolCallId === turn.callId,
               );
-              expect(result).toMatchObject({ isError: false });
-              expect(JSON.parse(result.content[0].text)).toMatchObject({
-                provider: 'yahoo-finance-public',
-                symbol: 'AAPL',
-                quote: { currency: 'USD', marketPrice: 123 },
+              expect(result).toMatchObject({
+                isError: turn.upstreamUnavailable,
               });
+              if (turn.upstreamUnavailable) {
+                expect(result.content[0].text).toContain(
+                  'Native vocational call unavailable',
+                );
+              } else {
+                expect(JSON.parse(result.content[0].text)).toMatchObject({
+                  provider: 'yahoo-finance-public',
+                  symbol: 'AAPL',
+                  quote: { currency: 'USD', marketPrice: 123 },
+                });
+              }
               resultSeen();
             }
           }
@@ -546,8 +556,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         employeeRelease: employeeVersionId,
       };
       const originalPid = fixture.child.pid;
-      async function prompt(expected: boolean) {
-        turn = { expected, frames: 0, callId: randomUUID() };
+      async function prompt(expected: boolean, upstreamUnavailable = false) {
+        turn = {
+          expected,
+          upstreamUnavailable,
+          frames: 0,
+          callId: randomUUID(),
+        };
         const requestId = randomUUID();
         const input = {
           request: {
@@ -654,6 +669,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await prompt(false);
       await change('enable');
       await prompt(true);
+      lookup.mockResolvedValueOnce(
+        new Response('untrusted provider details', { status: 503 }),
+      );
+      await prompt(true, true);
+      expect(
+        warnings.mock.calls.filter(
+          ([message]) => message === '[person-vm.vocational] failed',
+        ),
+      ).toEqual([
+        [
+          '[person-vm.vocational] failed',
+          {
+            tool: 'market.quote',
+            stage: 'dispatch',
+            errorCode: 'MARKET_DATA_UNAVAILABLE',
+            aborted: false,
+          },
+        ],
+      ]);
       await expect(
         db.begin((tx) =>
           readActiveOfficialSkills(
@@ -689,7 +723,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(
         await db`select payload from allrice_run_events
         where organization_id=${org} and workspace_id=${workspace}
-          and event_type='harness.native' and payload->>'kind'='research-result'`,
+          and event_type='harness.native' and payload->>'kind'='research-result'
+        order by payload->>'outcome' desc`,
       ).toEqual([
         {
           payload: expect.objectContaining({
@@ -698,9 +733,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             itemCount: 1,
           }),
         },
+        {
+          payload: expect.objectContaining({
+            tool: 'market.quote',
+            outcome: 'failed',
+            itemCount: null,
+          }),
+        },
       ]);
-      expect(lookup).toHaveBeenCalledOnce();
-      expect(resultSeen).toHaveBeenCalledOnce();
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(resultSeen).toHaveBeenCalledTimes(2);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();
@@ -714,6 +756,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (error: unknown) => failures.push(error),
         );
       getDb.mockRestore();
+      warnings.mockRestore();
       seal.mockRestore();
       vi.unstubAllGlobals();
       await closeDEntryAuthorityFeeds().catch((error: unknown) =>

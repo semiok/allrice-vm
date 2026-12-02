@@ -95,6 +95,7 @@ import type { ProductionNativeModelExecution } from './production-sources.js';
 import {
   executeVocationalCall,
   isVocationalNativeTool,
+  logVocationalToolFailure,
   prepareVocationalAdmission,
   vocationalTools,
 } from './production-vocational-tools.js';
@@ -919,9 +920,30 @@ export function createProductionNativeModelExecution(
                 !vocational ||
                 !receipt?.vocationalAdmission ||
                 !argumentsFromTool
-              )
+              ) {
+                logVocationalToolFailure(
+                  fact.name,
+                  'binding',
+                  active,
+                  !vocational
+                    ? 'BACKEND_NOT_CONFIGURED'
+                    : !receipt
+                      ? 'RECEIPT_MISSING'
+                      : !receipt.vocationalAdmission
+                        ? 'VOCATIONAL_ADMISSION_MISSING'
+                        : 'ARGUMENTS_MISSING',
+                );
                 return null;
-              await prompt.assertObserved(active);
+              }
+              await prompt.assertObserved(active).catch((error: unknown) => {
+                logVocationalToolFailure(
+                  fact.name,
+                  'observation',
+                  active,
+                  error,
+                );
+                throw error;
+              });
               return executeVocationalCall({
                 ...vocational,
                 admission: receipt.vocationalAdmission,
@@ -3457,12 +3479,21 @@ export function createProductionNativeModelExecution(
         );
         assertCurrent();
         if (phase === 'dispatch') assertOriginal(issued?.executionRef);
-        if (phase === 'seal' && issued)
-          receipts?.set(attemptId, {
-            ...memoryEvidence,
-            business: entry.business,
+        if (phase === 'seal' && issued) {
+          const receipt = receipts?.get(attemptId);
+          if (
+            !receipts ||
+            !receipt ||
+            receipt.request !== memoryEvidence.request ||
+            toolRequests.get(memoryAuthor) !== receipts
+          )
+            return reject();
+          // Sealing memory augments the existing tool authority for this attempt.
+          receipts.set(attemptId, {
+            ...receipt,
             memoryExecutionRef: issued.executionRef,
           });
+        }
         return issued?.memoryIndexDocument;
       }
       let closing: Promise<void> | undefined;
