@@ -1,0 +1,12 @@
+infographic sequence-ascending-steps
+data
+  title 费用报销三个步骤
+  desc 合成示例，无真实公司与金额
+  sequences
+    - label 提交
+      desc 填写事项并附上凭证
+    - label 审核
+      desc 对照政策与原始凭证
+    - label 归档
+      desc 确认结果并登记版本
+theme light

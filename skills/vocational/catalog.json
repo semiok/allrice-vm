@@ -1,0 +1,948 @@
+{
+  "schemaVersion": 1,
+  "skills": [
+    {
+      "id": "7f3d020e-0c92-4d3e-96f3-a8e1510bfaba",
+      "name": "office",
+      "title": "Office 文档处理",
+      "shortDescription": "读取和核对工作区里的 Office 文件，整理可编辑稿和格式验证结果。",
+      "details": {
+        "whatItDoes": "读取和核对工作区里的 Office 文件，整理可编辑稿和格式验证结果。",
+        "howToUse": [
+          "先确认授权文件和须保留项",
+          "按原生格式指南读取或在副本上修改",
+          "复核格式和数据，说明真实交付范围"
+        ],
+        "exampleTasks": [
+          "核对 Excel 表格里的原始金额与合计",
+          "整理现有 Word 文档的章节结构",
+          "核对演示文稿的页序、标题和备注"
+        ]
+      },
+      "category": "文档办公",
+      "tags": ["Word", "Excel", "PowerPoint", "PDF"],
+      "tier": "builtin",
+      "version": "1.7.8",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:db1da260241578dc590f8cec7f64c3d096976e66a4f85e1382513bf102032754",
+      "contentChecksum": "sha256:b1c094a4884747d2fe8c1f54a34a9821bc03eb9314e97dc78183c251ad0f28ce",
+      "resources": [
+        {
+          "path": "references/LICENSE.dsh",
+          "bytes": 1065,
+          "checksum": "sha256:ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
+        },
+        {
+          "path": "references/docx.md",
+          "bytes": 4286,
+          "checksum": "sha256:6ffd5866a8b025dbb02638be193ac5fe9908148f6c2a557dea74347aad5e0dc2"
+        },
+        {
+          "path": "references/pptx.md",
+          "bytes": 5249,
+          "checksum": "sha256:56c3eb3a6e1a8d9abebd245f6d117c2c7614b9cb87fb73d22939116d8288ceb3"
+        },
+        {
+          "path": "references/xlsx.md",
+          "bytes": 5411,
+          "checksum": "sha256:b8394b54de0d14c90e6377351c7cf871753cede404528c031abf8b056f96880a"
+        },
+        {
+          "path": "scripts/check_office.py",
+          "bytes": 13217,
+          "checksum": "sha256:d94afa67593a284751e0f2dc000877e836f885d39954a882033cf22a13278f66"
+        }
+      ],
+      "directory": "skills/vocational/office"
+    },
+    {
+      "id": "c037049c-4892-403e-84c5-cf14fe07805d",
+      "name": "web-research",
+      "title": "公开网页调研",
+      "shortDescription": "研读提供的公开网页和公告，为结论标明出处和时点。",
+      "details": {
+        "whatItDoes": "研读提供的公开网页和公告，为结论标明出处和时点。",
+        "howToUse": [
+          "先读已有材料并确认发布方和时间",
+          "复核结论与出处之间的关系",
+          "标明仍缺原文或有争议的部分"
+        ],
+        "exampleTasks": [
+          "从给出的官方公告核对政策生效日期",
+          "整理给出的网页材料并标出证据出处",
+          "对照两份已提供报告的数据口径"
+        ]
+      },
+      "category": "研究与证据",
+      "tags": ["网页", "出处", "事实核对"],
+      "tier": "builtin",
+      "version": "1.1.3",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:9c8cdd1c928c16d8dca0134e22baf9522848950a358675abbeb4a6603e2122de",
+      "contentChecksum": "sha256:34da07df0f8923219ca42ad1bc7a15d99a22fa0c2797952c91df897b208556bd",
+      "resources": [],
+      "directory": "skills/vocational/web-research"
+    },
+    {
+      "id": "9de5cebd-f7f1-5031-8358-25e1a86bc409",
+      "name": "skill-creator",
+      "title": "技能制作助手",
+      "shortDescription": "把重复业务步骤做成可预览、能试用的标准技能包。",
+      "details": {
+        "whatItDoes": "把重复业务步骤做成可预览、能试用的标准技能包。",
+        "howToUse": [
+          "说清触发情形、输入和交付",
+          "写短入口和必要资源",
+          "先看预览，再由本人确认保存"
+        ],
+        "exampleTasks": [
+          "把采购对账步骤整理成一份技能",
+          "给现有技能补一个异常输入案例",
+          "把零散的新人入职检查整理为可复用技能"
+        ]
+      },
+      "category": "技能与工作法",
+      "tags": ["SOP", "技能编写", "预览"],
+      "tier": "builtin",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:dd956b18303d33435675d6baa3d4ea8a11d0b78f4ad87b55cf3eb8d95ef9bdbe",
+      "contentChecksum": "sha256:4640bd8dbb1704379460f68abf3907a83663ee48f4b5256958985700eb0d2999",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11345,
+          "checksum": "sha256:bc6b3af2f331cbc7fb0da1344efb2cbe5877a31498b4d70dbc7000f3405a1362"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 33168,
+          "checksum": "sha256:dcd4803e61e913e6fc27294184cd3a71f09f5e924ff20c8a9a20173e7b3c2bcf"
+        }
+      ],
+      "directory": "skills/vocational/skill-creator"
+    },
+    {
+      "id": "8999f199-95b5-526d-bc6f-e4d82f3cdd6f",
+      "name": "doc-coauthoring",
+      "title": "文档共创",
+      "shortDescription": "把零散想法、资料和反馈一起整理成读者拿来就能用的文档。",
+      "details": {
+        "whatItDoes": "把零散想法、资料和反馈一起整理成读者拿来就能用的文档。",
+        "howToUse": [
+          "确认读者和希望他们做的事",
+          "分段起草并收反馈",
+          "让没看过背景的人试读"
+        ],
+        "exampleTasks": [
+          "和我一起写团队协作约定",
+          "把两次评审意见合成项目提案",
+          "核对新同事能否从交接文档找到下一步"
+        ]
+      },
+      "category": "文档办公",
+      "tags": ["共创", "提案", "评审"],
+      "tier": "preinstalled",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:55cf0d13b6e6fa90c8f868080c3b570ab308753ce717ab4c08f914e7eecd1418",
+      "contentChecksum": "sha256:f5b3e47a87674d8397b97452fe3e074175ac7be29e10cd2ccbdea439fb78904a",
+      "resources": [],
+      "directory": "skills/vocational/doc-coauthoring"
+    },
+    {
+      "id": "8de2b7b4-dd0d-4ce3-a90d-44d9c2e576ca",
+      "name": "research-synthesis",
+      "title": "多来源研究汇总",
+      "shortDescription": "把多个出处的证据、分歧和缺口整理成可核对的结论。",
+      "details": {
+        "whatItDoes": "把多个出处的证据、分歧和缺口整理成可核对的结论。",
+        "howToUse": [
+          "沿同一问题整理现有材料",
+          "核对时间与统计口径",
+          "把结论、相反证据和待查项放在一起"
+        ],
+        "exampleTasks": [
+          "比较三份行业报告对市场规模的口径",
+          "汇总官网与访谈关于某功能的证据",
+          "把一组冲突的研究结论整理成对照表"
+        ]
+      },
+      "category": "研究与证据",
+      "tags": ["对照", "来源", "研究报告"],
+      "tier": "preinstalled",
+      "version": "1.2.1",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:76896bd2ffc3eb12d98b3847c115a34585edbd960a55bf61e401aa3352eeaf04",
+      "contentChecksum": "sha256:3a4bd15fe737df0c68f21c4fba646aa6c43c7c22173a5daced8659b8f25006f6",
+      "resources": [],
+      "directory": "skills/vocational/research-synthesis"
+    },
+    {
+      "id": "d4890c19-f73c-5875-83a3-13c09135e2df",
+      "name": "frontend-design",
+      "title": "前端设计",
+      "shortDescription": "把界面需求变成有明确视觉方向、能操作和验证的前端原型。",
+      "details": {
+        "whatItDoes": "把界面需求变成有明确视觉方向、能操作和验证的前端原型。",
+        "howToUse": [
+          "先确认任务入口与已有设计约定",
+          "实现小而完整的交互及各状态",
+          "验证键盘和窄屏表现"
+        ],
+        "exampleTasks": [
+          "做一个有空态的发票审核原型",
+          "在现有设计上补一个可访问的筛选表单",
+          "把一页产品简介做成适配手机的页面"
+        ]
+      },
+      "category": "产品与研发",
+      "tags": ["前端", "原型", "可访问性"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:a1ddedc7015111a1ce48fb7335b40b393d0bf746ca8b3e96c1b6d12127ed6ec3",
+      "contentChecksum": "sha256:3a586d169c6d0bac580cddb2529ba67f0def3c2d121b77cdd574462deae4be7b",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 10174,
+          "checksum": "sha256:0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 9390,
+          "checksum": "sha256:d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3"
+        }
+      ],
+      "directory": "skills/vocational/frontend-design"
+    },
+    {
+      "id": "173be25e-47b1-5fc8-b97e-5b1f1483fe16",
+      "name": "product-requirements",
+      "title": "需求文档（PRD）",
+      "shortDescription": "将产品意图变成可评审的需求文档，明确范围、优先级和验收。",
+      "details": {
+        "whatItDoes": "将产品意图变成可评审的需求文档，明确范围、优先级和验收。",
+        "howToUse": [
+          "收集目标、用户、证据和约束",
+          "列出需求、例外、未决事项",
+          "把验收条目写成可测试的行为"
+        ],
+        "exampleTasks": [
+          "把报销提醒想法整理成一期 PRD",
+          "补齐新用户开户路径的异常状态",
+          "从访谈笔记提取需求和验收条件"
+        ]
+      },
+      "category": "产品与研发",
+      "tags": ["需求", "验收", "范围"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:9d152ecf6b42a56d356b6d20f427e1301c08a139a4eac5eddf541fd8b553111f",
+      "contentChecksum": "sha256:aefd7e0106d6b6a7d6d5c7153bad8d97ced03cf52e7e698f02a279ec460c52ab",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11358,
+          "checksum": "sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 12326,
+          "checksum": "sha256:ca6670913878b4ac4582727562bfced5271492a5a800d934f68c9e7bc1cd4dcc"
+        }
+      ],
+      "directory": "skills/vocational/product-requirements"
+    },
+    {
+      "id": "31b1acde-0cee-5105-8ce1-a519d6922792",
+      "name": "competitive-landscape-deck",
+      "title": "竞争格局演示稿",
+      "shortDescription": "把可核对的竞品证据排成一份有结论与应对建议的演示稿。",
+      "details": {
+        "whatItDoes": "把可核对的竞品证据排成一份有结论与应对建议的演示稿。",
+        "howToUse": [
+          "限定市场、客户场景和对比日期",
+          "对齐价格口径、功能证据和信息缺口",
+          "把每个结论做成一页，并给出来源"
+        ],
+        "exampleTasks": [
+          "做三个竞品的定位与定价对照",
+          "给销售会议准备六页竞争格局",
+          "复核竞争对手新功能是否改变机会"
+        ]
+      },
+      "category": "商业与咨询",
+      "tags": ["竞品", "演示", "定位"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:ec22188194a67d25e5403c3ff1907dc89911e5d3b5dfcf1340eee0c382fcb339",
+      "contentChecksum": "sha256:558861df28d78d8c334508470c224296f8ab271fe5ed7f8e2e62510cf3597320",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11358,
+          "checksum": "sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 14774,
+          "checksum": "sha256:720916695f99a70e723be02d0123908c9c968ce56e1ffdeeb423014587017cd2"
+        }
+      ],
+      "directory": "skills/vocational/competitive-landscape-deck"
+    },
+    {
+      "id": "1265247d-465b-5857-9fc4-2549bbc50cb4",
+      "name": "campaign-plan",
+      "title": "营销活动方案",
+      "shortDescription": "按受众、预算和指标制定能执行、能复盘的营销活动。",
+      "details": {
+        "whatItDoes": "按受众、预算和指标制定能执行、能复盘的营销活动。",
+        "howToUse": [
+          "明确目标、受众与资源约束",
+          "按渠道排计划、预算与里程碑",
+          "写清归因口径和停止条件"
+        ],
+        "exampleTasks": [
+          "给新产品做两周试点活动",
+          "制定预算固定的渠道分配",
+          "补齐活动后复盘所需的指标表"
+        ]
+      },
+      "category": "市场营销",
+      "tags": ["渠道", "活动", "指标"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:da20d5c0c237ea6898e9b60d4f3cc069a0395599c59fbcf8c46d655979cb2ed6",
+      "contentChecksum": "sha256:2ae684dd7ed298cc8cfd0144e9a21a5d1e0be4f2eae4f4f689dcd301e462bebb",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11358,
+          "checksum": "sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 14153,
+          "checksum": "sha256:f0b146074b64ee0fd52f7864e30191eab83878c8c1e3e7cf24754e13c7dbfad3"
+        }
+      ],
+      "directory": "skills/vocational/campaign-plan"
+    },
+    {
+      "id": "c962a688-8661-5e2f-b8d4-ef23381bfb26",
+      "name": "target-company-research",
+      "title": "目标公司研究",
+      "shortDescription": "从公开资料梳理目标公司的业务、变化和待验证的合作切入点。",
+      "details": {
+        "whatItDoes": "从公开资料梳理目标公司的业务、变化和待验证的合作切入点。",
+        "howToUse": [
+          "校准公司身份和研究目的",
+          "优先看官网、披露和已授权资料",
+          "区分已知事实与接触假设"
+        ],
+        "exampleTasks": [
+          "在见客户前准备一页企业简报",
+          "核对目标公司近一季的公开动态",
+          "为销售整理三条可通过提问验证的假设"
+        ]
+      },
+      "category": "商业与咨询",
+      "tags": ["公司", "销售", "尽调"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:2fae74466389266d9e43ac2562de6218b9d872a585c0d68400aa3ab5e9eb9f16",
+      "contentChecksum": "sha256:6d1c8ba7a568cb3bddb2bcfcd6833b4bb4041af7f241793898410098fc8abc81",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11358,
+          "checksum": "sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 9587,
+          "checksum": "sha256:1f5e40ac7cea793dff344f331be95bf2bd6fd8e03c6734aedae2d514707ec59b"
+        }
+      ],
+      "directory": "skills/vocational/target-company-research"
+    },
+    {
+      "id": "20763a34-5574-55f5-89fa-e46cf45648cb",
+      "name": "chinese-typography",
+      "title": "中文排版规范",
+      "shortDescription": "统一中文及中英混排的标点、间距与层次，并保留原文信息。",
+      "details": {
+        "whatItDoes": "统一中文及中英混排的标点、间距与层次，并保留原文信息。",
+        "howToUse": [
+          "先确认地域和载体的排版约定",
+          "按文本类型整理标点和间距",
+          "对照数字、专名、链接和预览"
+        ],
+        "exampleTasks": [
+          "统一一篇中英混排稿的标点",
+          "检查中英文和单位混排的说明页",
+          "把报告整理为便于阅读的中文 Markdown"
+        ]
+      },
+      "category": "中文写作与公文",
+      "tags": ["中文", "标点", "版式"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:0c9d8112b323d4df8c6822bb1df2baf9e6241713e8c901e3a38fbf28830fea28",
+      "contentChecksum": "sha256:6e1dbbb826de4f8597e643f8757feda5aa852f0564bbe6e447032031864aabfa",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1072,
+          "checksum": "sha256:47a34da5909af5596738f82add063f8a6baf33d335eb8f26aa159b65a20b0eaa"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 10716,
+          "checksum": "sha256:21b57abff653ba08ed85fabfb3e434db00b3e5b502b64b635c3b78cdeea51ba8"
+        }
+      ],
+      "directory": "skills/vocational/chinese-typography"
+    },
+    {
+      "id": "2166d8c2-a88f-51cb-a0a0-e445e1b1eee8",
+      "name": "official-document",
+      "title": "公文起草与排版",
+      "shortDescription": "按文种、行文方向和适用模板起草中文公文，标出待核项。",
+      "details": {
+        "whatItDoes": "按文种、行文方向和适用模板起草中文公文，标出待核项。",
+        "howToUse": [
+          "确认文种和适用单位模板",
+          "按已知事实写正文和附件说明",
+          "核对标准、文号占位和实际版面"
+        ],
+        "exampleTasks": [
+          "从要点起草内部通知",
+          "按已给模板整理一份请示",
+          "核对现有公文的附件与落款位置"
+        ]
+      },
+      "category": "中文写作与公文",
+      "tags": ["公文", "规范", "Word"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:d35f63a2bf56762c8c907fd68ecbbb2337af64e927c593cab2398ec3eef06e3c",
+      "contentChecksum": "sha256:28b8bcdcaf2ebf1c87134d65c1682107ff0147e8a385a6fc9cd0375e43a9b96c",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1068,
+          "checksum": "sha256:68676570759dbf00eb5620019d5e166f90842159815656713c7323e8c018c9a5"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 7940,
+          "checksum": "sha256:8cff8a18bf195fc7b9d31cdeae8f4d702a90a761a8034432d12ce35541a3c592"
+        }
+      ],
+      "directory": "skills/vocational/official-document"
+    },
+    {
+      "id": "9895d739-560d-5de3-8729-3c4bd6c66c71",
+      "name": "plain-language-revision",
+      "title": "说人话改稿",
+      "shortDescription": "删掉套话、重复和虚浮措辞，保留事实、承诺和作者口气。",
+      "details": {
+        "whatItDoes": "删掉套话、重复和虚浮措辞，保留事实、承诺和作者口气。",
+        "howToUse": [
+          "确认对象和改稿力度",
+          "先锁住事实，再去冗余",
+          "交改后稿，有歧义时标出需要本人确认的内容"
+        ],
+        "exampleTasks": [
+          "把工作邮件改得直接一点",
+          "给发布文案去夸张，保留数字和条件",
+          "只标出周报里含混的句子，不改原稿"
+        ]
+      },
+      "category": "中文写作与公文",
+      "tags": ["润色", "去套话", "保真"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:4fef79e7e18fb9c12f277b8c14acb081793aa2289d907d01bc14fe249923e956",
+      "contentChecksum": "sha256:4b3bd3e7668bace4d9e48ba56e6400f6561d4eda468e557c0604c84432dfb418",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1065,
+          "checksum": "sha256:d26eebf6104e9770ca097771022767da18fc07ca73a542469d2748b2e3186878"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 9973,
+          "checksum": "sha256:77ee3abea23a5ad4a376c38b8ee6137462c3d855e77be41c10f5539313f73615"
+        }
+      ],
+      "directory": "skills/vocational/plain-language-revision"
+    },
+    {
+      "id": "17ae980d-955c-5cbe-a50d-b95eb87fcc8f",
+      "name": "article-translation",
+      "title": "文章翻译",
+      "shortDescription": "翻译文章并保留源文结构、数字、引用和术语一致性。",
+      "details": {
+        "whatItDoes": "翻译文章并保留源文结构、数字、引用和术语一致性。",
+        "howToUse": [
+          "确认目标语言和受众",
+          "先对齐术语，再分段译写",
+          "检查遗漏、单位、引文和含义"
+        ],
+        "exampleTasks": [
+          "把英文产品说明译成中文",
+          "对照术语表翻译一篇长文",
+          "审校双语稿并列出意义偏移"
+        ]
+      },
+      "category": "中文写作与公文",
+      "tags": ["翻译", "术语表", "本地化"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:66312e90219d46c700c6f17e4ef5c7190b53ee347223e89753b0e9239f0c4166",
+      "contentChecksum": "sha256:6662c8e2ee61d671e611f6a461605986036daa8e8b86d0d434c445195380cbd7",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1064,
+          "checksum": "sha256:601839401f6ce68b7a8aec0f7ba247ab8ef0848113378220bec4b2615cc84ee7"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 12981,
+          "checksum": "sha256:8ec2ce47110cc28aa5fa48c1cce46f9194caf67c7c368196fe65ded511e9d2c2"
+        }
+      ],
+      "directory": "skills/vocational/article-translation"
+    },
+    {
+      "id": "bdbd7bdb-b698-5e7f-87d4-0b8e51c6ab3f",
+      "name": "chinese-briefing",
+      "title": "中文汇报模板与讲稿",
+      "shortDescription": "把工作材料整理成适合中文汇报的页纲、图表与讲稿。",
+      "details": {
+        "whatItDoes": "把工作材料整理成适合中文汇报的页纲、图表与讲稿。",
+        "howToUse": [
+          "先确定听众、时长和所需决定",
+          "一页只讲一件事",
+          "按实际页序配讲稿和证据"
+        ],
+        "exampleTasks": [
+          "准备五分钟经营汇报",
+          "把项目复盘整理成页纲和逐页讲稿",
+          "为十分钟述职删减材料并做口播提纲"
+        ]
+      },
+      "category": "汇报与可视化",
+      "tags": ["汇报", "讲稿", "PPT"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:7b346047505a55604b385f176f6d824ff36f8ee3d7457e08b2d8539fde5be784",
+      "contentChecksum": "sha256:940f0888c51cee330f8e971db671412c05f62851da5bde5a35190ccd8a340f98",
+      "resources": [
+        {
+          "path": "assets/briefing-outline.md",
+          "bytes": 654,
+          "checksum": "sha256:7dd963f4edd080130f59832cb79c561cb4354babb644a7b4750231447ac22eba"
+        }
+      ],
+      "directory": "skills/vocational/chinese-briefing"
+    },
+    {
+      "id": "079ad668-6476-5055-89a3-0c69b1e0dbc2",
+      "name": "antv-infographic",
+      "title": "AntV 信息图",
+      "shortDescription": "用 AntV 信息图语法组织可比较的数据与流程，交付可复用图源。",
+      "details": {
+        "whatItDoes": "用 AntV 信息图语法组织可比较的数据与流程，交付可复用图源。",
+        "howToUse": [
+          "先核对数据关系与单位",
+          "选择匹配的 AntV 模板",
+          "检查数据标签和图例，按可用环境交付"
+        ],
+        "exampleTasks": [
+          "把三个步骤做成流程信息图",
+          "把业务构成整理为可比较的条形图",
+          "把时间线转成可编辑的 AntV 图源"
+        ]
+      },
+      "category": "汇报与可视化",
+      "tags": ["信息图", "数据", "SVG"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:8a67f1968593e4e70d644c5396707f56d707c4daf7347eef142fc82a4b5af721",
+      "contentChecksum": "sha256:ba7baf79901ede18379873d09286b417b879742f686080c7c3598ef76e7a35f4",
+      "resources": [
+        {
+          "path": "assets/example.infographic",
+          "bytes": 320,
+          "checksum": "sha256:fc7da6192a01930b3543cf99e36a3726d01f92d44f1c4ea3e14a6758ca806e20"
+        },
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1061,
+          "checksum": "sha256:cacec99fa5f02241b33906689924718962f4991cd6eada3624f56c6bd4f3ff28"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 15565,
+          "checksum": "sha256:00d0f5da0d7f17e8d23e9e06ce67f31d187b0c190f118aed50fa7cc736dcbc8b"
+        }
+      ],
+      "directory": "skills/vocational/antv-infographic"
+    },
+    {
+      "id": "a521471f-0df9-5f22-9cd1-dbcb386c04e8",
+      "name": "drawio-flowchart",
+      "title": "draw.io 流程图",
+      "shortDescription": "把流程、责任人和分支整理成可以在 draw.io 编辑的图。",
+      "details": {
+        "whatItDoes": "把流程、责任人和分支整理成可以在 draw.io 编辑的图。",
+        "howToUse": [
+          "列出节点、角色和判断分支",
+          "生成可编辑图源并保持连接关系",
+          "检查异常路径和边界是否可读"
+        ],
+        "exampleTasks": [
+          "画费用审批泳道图",
+          "把处理流程加上超时和退回分支",
+          "将已有流程文字转成 draw.io 文件"
+        ]
+      },
+      "category": "汇报与可视化",
+      "tags": ["流程图", "泳道", "可编辑"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:c424122498a0a2e60a2861538d553d1e502362189d584d66ca447e893b795137",
+      "contentChecksum": "sha256:7e5007fbcc19c8a09f4d57b8f7b94cf14331c430fc2e94c251785d894dcd7fff",
+      "resources": [
+        {
+          "path": "assets/approval.drawio",
+          "bytes": 1717,
+          "checksum": "sha256:582b923900274aa26133313f83d176b9e3914ed0c95c76f677a9895a303caf5a"
+        },
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1081,
+          "checksum": "sha256:eb98bbfcb22ecbcba631931f9cbae5433d3b695656062a740ed0bd5a4ce96251"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 16650,
+          "checksum": "sha256:8f81c64e5bfe96166c8923984713b0e3ccc19d10e3e503d02bc0836d798a5976"
+        }
+      ],
+      "directory": "skills/vocational/drawio-flowchart"
+    },
+    {
+      "id": "b1f7315e-38f6-57bb-8a55-2df1ec7e6b85",
+      "name": "typeset-pdf",
+      "title": "排版型 PDF",
+      "shortDescription": "把报告或一页纸排成可阅读、可复制文本的 PDF。",
+      "details": {
+        "whatItDoes": "把报告或一页纸排成可阅读、可复制文本的 PDF。",
+        "howToUse": [
+          "确认读者、版面和字体",
+          "先定页面层次再生成",
+          "检查分页、字体、行列和实际文件"
+        ],
+        "exampleTasks": [
+          "给双语项目概览排一页 PDF",
+          "为较长的报告设置标题层次和页码",
+          "将已完成的公益简报排成手机易读版"
+        ]
+      },
+      "category": "汇报与可视化",
+      "tags": ["PDF", "版式", "印刷"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:08151b085b39c56a0f312bdf96d84144b21411bafe3295f613f90dafa8247380",
+      "contentChecksum": "sha256:57b6ea77ad0e21a8d3e8b9dc45e8aad1b976f31c139b1f25f4ba3de1aece43b6",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1061,
+          "checksum": "sha256:83ef2e3caa22ff257740df8684627ef8c4e21102986cf943e3fdd31ca7b430d5"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 22420,
+          "checksum": "sha256:856fc63fc02e6d6858bfb043ab021b5789e5a5c0a99e404a2fe260e2bc1276d6"
+        }
+      ],
+      "directory": "skills/vocational/typeset-pdf"
+    },
+    {
+      "id": "3b62465a-2dd5-5d4c-8df7-63dc6f40831e",
+      "name": "meeting-minutes",
+      "title": "会议纪要",
+      "shortDescription": "从会议材料中提取决定、分歧和行动项，标出未确认的责任人。",
+      "details": {
+        "whatItDoes": "从会议材料中提取决定、分歧和行动项，标出未确认的责任人。",
+        "howToUse": [
+          "确认会议信息与材料范围",
+          "区分原话、讨论和决议",
+          "交付带证据位置的行动清单"
+        ],
+        "exampleTasks": [
+          "把会议转写整理为决定与待办",
+          "汇总多场评审的未决问题",
+          "核对一条行动项是否真的有人认领"
+        ]
+      },
+      "category": "职场日常与质检",
+      "tags": ["纪要", "决策", "行动项"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:47550d02dfcd9d04eb3ffe65077bafee823fd9bcc25a4c07d8ea0746b5e1b221",
+      "contentChecksum": "sha256:b2233622edc9eb79280e30995c92baac9a8b2711e5652761a5843c510795ef44",
+      "resources": [
+        {
+          "path": "assets/minutes.md",
+          "bytes": 499,
+          "checksum": "sha256:21922faa92e5ab1ed9d0be7e919a9533121fa4c59690fc52e07bd385a25f6936"
+        },
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1064,
+          "checksum": "sha256:945fb5acb5c4bc9af45b54b9a02be060f5dfca5e0a77244e8aa567de63aed5d1"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 43817,
+          "checksum": "sha256:beaeb986ae9070756558e4bb1ebba9a472bddcb01461fc63ace05abb89354f9a"
+        }
+      ],
+      "directory": "skills/vocational/meeting-minutes"
+    },
+    {
+      "id": "96d7c250-cdd0-5229-8506-5b4cb3aeae8e",
+      "name": "weekly-review",
+      "title": "工作周报与述职",
+      "shortDescription": "把工作日志整理成带结果证据的周报、阶段总结或述职稿。",
+      "details": {
+        "whatItDoes": "把工作日志整理成带结果证据的周报、阶段总结或述职稿。",
+        "howToUse": [
+          "确认周期与听众",
+          "把活动写成有证据的结果",
+          "明确未完成、风险和下阶段计划"
+        ],
+        "exampleTasks": [
+          "从本周日志整理一份简明周报",
+          "把季度工作转换成述职提纲",
+          "归并重复进展并注明本人的贡献"
+        ]
+      },
+      "category": "职场日常与质检",
+      "tags": ["周报", "述职", "结果"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:0ed6d967812dce881d4b38d15ab84df3cd9f5117638dfabf124e6f01ffb2e03c",
+      "contentChecksum": "sha256:1d97547bacf6f8243c0f843bbf9f492e05903f449d90d389c332d4510bc75ace",
+      "resources": [
+        {
+          "path": "assets/weekly-review.md",
+          "bytes": 436,
+          "checksum": "sha256:58ca375527bcee31ae6573972345d1aedf469fed7a92bd128066a464cd881d96"
+        }
+      ],
+      "directory": "skills/vocational/weekly-review"
+    },
+    {
+      "id": "9b5250a3-419c-58d8-b640-74077454e7c6",
+      "name": "spreadsheet-delivery-check",
+      "title": "表格交付前体检",
+      "shortDescription": "核查表格口径、公式和显示问题，交付可定位的修正清单。",
+      "details": {
+        "whatItDoes": "核查表格口径、公式和显示问题，交付可定位的修正清单。",
+        "howToUse": [
+          "保持源表为只读",
+          "按结构、数值、公式和版面分层检查",
+          "报告位置、影响和复算结果"
+        ],
+        "exampleTasks": [
+          "体检销售表的合计和引用范围",
+          "检查对账表的前导零与空值",
+          "找出将发给客户的表格中的断链和错误公式"
+        ]
+      },
+      "category": "职场日常与质检",
+      "tags": ["电子表格", "质检", "公式"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:ed940fc4d2447061d21897f5970850abe5832e6e9e1c42e56ea23d9c22cf8d2a",
+      "contentChecksum": "sha256:6c2951d44435f6fdd2d84b81b8099c54e6c2acb1f025decc9ded4a7e8936936f",
+      "resources": [
+        {
+          "path": "assets/sheet-findings.csv",
+          "bytes": 110,
+          "checksum": "sha256:675a41ade614d853570068f4bf9d67e4cf239a1958019f242b28912efba26f2f"
+        }
+      ],
+      "directory": "skills/vocational/spreadsheet-delivery-check"
+    },
+    {
+      "id": "f782a08c-b84b-5fee-b69e-341b52d06247",
+      "name": "ask-before-acting",
+      "title": "动手前追问",
+      "shortDescription": "在关键决定会影响结果时，问少量具体问题，先把任务对齐。",
+      "details": {
+        "whatItDoes": "在关键决定会影响结果时，问少量具体问题，先把任务对齐。",
+        "howToUse": [
+          "先从已有材料自行核对",
+          "只问会改变方案或验收的关键点",
+          "把答案和已明确的默认写成简短回执"
+        ],
+        "exampleTasks": [
+          "确认仪表盘究竟给谁看",
+          "在不可逆改动前核对范围",
+          "把含糊需求变成三条可验收条件"
+        ]
+      },
+      "category": "职场日常与质检",
+      "tags": ["澄清", "拆解", "验收"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:c637926a6f7840408e31372b5a64ff68bfba0b7f9ffee2bc87bf48aea82bba9a",
+      "contentChecksum": "sha256:c170b4384005b86114896070fd5d8f0211e598ec5da054b5dc3eb82378c2e16c",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1068,
+          "checksum": "sha256:0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 157,
+          "checksum": "sha256:caaf8b8de1684f96e26b28f3c29189db5c89cce4b73e1c93d86164f66ef88637"
+        }
+      ],
+      "directory": "skills/vocational/ask-before-acting"
+    },
+    {
+      "id": "a3c737ce-56a5-5642-816c-d056b17f6299",
+      "name": "evidence-ledger-research",
+      "title": "证据账本调研",
+      "shortDescription": "用一张账本记录每项主张的出处、反证与查证状态。",
+      "details": {
+        "whatItDoes": "用一张账本记录每项主张的出处、反证与查证状态。",
+        "howToUse": [
+          "把问题拆成可核对的主张",
+          "为每项记录证据位置与日期",
+          "按冲突和覆盖情况给可证伪结论"
+        ],
+        "exampleTasks": [
+          "为一条行业传言建核验账本",
+          "审查项目选型报告的证据覆盖",
+          "整理两组互相矛盾的研究结果"
+        ]
+      },
+      "category": "研究与证据",
+      "tags": ["来源", "主张", "事实核验"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:c2aeeaf683fa142911562f2a9a10562295077e9fd4168b6ce2c0e7d9f89d486c",
+      "contentChecksum": "sha256:1693082fb4ca59dfcc0ce5e0090919b67b52e0fa875e110401edaef8cf6371a1",
+      "resources": [
+        {
+          "path": "assets/evidence-ledger.tsv",
+          "bytes": 115,
+          "checksum": "sha256:2b6bba20ec2b09fc9028d36446ed48b4a4c23e48d2438c3b768a4dbb1a2f513a"
+        },
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1083,
+          "checksum": "sha256:a11a54e37e7d35e174707da00a0ddba8a14f5760d4ec6008197d782590d7e7bf"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 8513,
+          "checksum": "sha256:a31ac927bbdaeaaacba59cf4d93d016db254a53c8c6f182999f87b572dfa420e"
+        }
+      ],
+      "directory": "skills/vocational/evidence-ledger-research"
+    },
+    {
+      "id": "80243689-106e-56ee-9119-6c84818a245b",
+      "name": "alphaear-stock",
+      "title": "AlphaEar 股票基本面研究",
+      "shortDescription": "用已取得的财报和价格资料做四层基本面研究与周期估值复核。",
+      "details": {
+        "whatItDoes": "用已取得的财报和价格资料做四层基本面研究与周期估值复核。",
+        "howToUse": [
+          "核对上市主体、财报和报价时点",
+          "依次检查生存融资、盈利质量、资本配置与估值",
+          "给出不利情景、证伪指标和证据缺口"
+        ],
+        "exampleTasks": [
+          "对比两家美股公司的现金流质量",
+          "用公开财报核查周期股的盈利分母",
+          "核对 ADR 和普通股的估值口径"
+        ]
+      },
+      "category": "数据分析",
+      "tags": ["美股", "财报", "估值"],
+      "tier": "market",
+      "version": "2.2.1",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:a8b90636a1c96dd59d7ebadc296388e0ca4de66d3666c6a9cd1c0136c992ce9e",
+      "contentChecksum": "sha256:bc472c5f1c9b00adbc7c855965ab53d82190603f0fe5a926f89e0e845fcfe30c",
+      "resources": [
+        {
+          "path": "references/CYCLICAL_VALUATION.md",
+          "bytes": 6377,
+          "checksum": "sha256:dcf0be7bfbccc549bcf1f84fcff9c64e8e7a9972030ef9889cd650ec33071498"
+        },
+        {
+          "path": "references/DATA_TOOLS.md",
+          "bytes": 3007,
+          "checksum": "sha256:51d12c327beb587138762de2bef187ba377e8c22f21dcb2eadc1f2c9ae5c0ebb"
+        },
+        {
+          "path": "references/FINANCIAL_QUALITY.md",
+          "bytes": 12425,
+          "checksum": "sha256:58a5a2b0b59f435aa573b0cbec9160cb98fef798b9e514ab630c4d9f65c100e1"
+        },
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 11337,
+          "checksum": "sha256:c59aeb334bad502113925ba3b63f0f899df3b4298299cdb0220a668c8d37b4cb"
+        },
+        {
+          "path": "references/RESEARCH_PROTOCOL.md",
+          "bytes": 8962,
+          "checksum": "sha256:0f138803f5dd981e328e322999428b17c3c31931405ce7ecdb73784549ac913c"
+        },
+        {
+          "path": "scripts/public_snapshot.py",
+          "bytes": 7031,
+          "checksum": "sha256:864bdfae331439bbd89538766bf4f9717b11912c3c1a8a9345e3747007582298"
+        }
+      ],
+      "directory": "skills/vocational/alphaear-stock"
+    }
+  ]
+}

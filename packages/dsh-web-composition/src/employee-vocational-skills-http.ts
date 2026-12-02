@@ -4,6 +4,8 @@ import {
   EmployeeSkillCatalogSchema,
   PersonalSceneSkillSchema,
   PersonalSkillItemSchema,
+  OfficialSkillViewSchema,
+  OfficialSkillWriteSchema,
   VocationalSkillManageRequestSchema,
   UuidSchema,
   type PersonalSkillItem,
@@ -18,6 +20,7 @@ const skillsSchema = z
   .object({
     employee: EmployeeSkillCatalogSchema,
     library: z.array(PersonalSkillItemSchema),
+    official: z.array(OfficialSkillViewSchema).default([]),
   })
   .strict();
 const workflowSummary = z.object({ name: z.string(), description: z.string() });
@@ -45,9 +48,11 @@ const workflowSchema = z.discriminatedUnion('source', [
   }),
 ]);
 const mutationSchema = z.object({ skill: PersonalSkillItemSchema }).strict();
-export type VocationalSkillWrite = z.infer<
-  typeof VocationalSkillManageRequestSchema
->;
+export const vocationalWriteSchema = z.union([
+  OfficialSkillWriteSchema,
+  VocationalSkillManageRequestSchema,
+]);
+export type VocationalSkillWrite = z.infer<typeof vocationalWriteSchema>;
 export type VocationalWorkflowRef =
   | { source: 'personal'; sceneId: string; revision: number }
   | { source: 'published'; pin: z.infer<typeof EmployeeSceneSkillPinSchema> };
@@ -110,7 +115,7 @@ export async function readVocationalCatalog(
   scope: VocationalSkillScope,
   signal: AbortSignal,
 ) {
-  const { employee, library } = skillsSchema.parse(
+  const { employee, library, official } = skillsSchema.parse(
     await request(scope, 'vocational-skills', signal),
   );
   if (
@@ -125,7 +130,8 @@ export async function readVocationalCatalog(
   )
     throw new VocationalSkillRequestError(403);
   return {
-    platform: employee.platformSkills,
+    platform: official.length ? [] : employee.platformSkills,
+    official,
     canManage: !!scope.threadId && employee.canInstall,
     library,
   };
@@ -200,10 +206,25 @@ export async function writeVocationalSkill(
   input: VocationalSkillWrite,
   signal: AbortSignal,
 ) {
-  const wanted = VocationalSkillManageRequestSchema.parse(input);
-  const { skill } = mutationSchema.parse(
-    await request(scope, 'vocational-skills', signal, wanted),
-  );
+  const wanted = vocationalWriteSchema.parse(input);
+  const response = await request(scope, 'vocational-skills', signal, wanted);
+  if ('source' in wanted) {
+    const { official } = z
+      .strictObject({ official: OfficialSkillViewSchema })
+      .parse(response);
+    if (
+      official.id !== wanted.installationId ||
+      official.revision !== wanted.expectedRevision + 1 ||
+      official.state !==
+        (wanted.operation === 'uninstall' ? 'uninstalled' : 'installed') ||
+      (wanted.instanceId &&
+        official.enabledEmployeeIds.includes(wanted.instanceId) !==
+          (wanted.operation === 'enable'))
+    )
+      throw new Error('Invalid official skill receipt');
+    return;
+  }
+  const { skill } = mutationSchema.parse(response);
   const enabled =
     'instanceId' in wanted
       ? skill.bindings.find(

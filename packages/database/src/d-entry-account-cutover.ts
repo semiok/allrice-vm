@@ -39,7 +39,7 @@ async function read(tx: Sql | TransactionSql) {
   return row ? durable.parse(row.value) : null;
 }
 
-export async function readDEntryCutoverState(tx: TransactionSql) {
+export async function readDEntryCutoverState(tx: Sql | TransactionSql) {
   return (await read(tx))?.state ?? 'legacy';
 }
 

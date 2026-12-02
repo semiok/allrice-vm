@@ -41,6 +41,7 @@ import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import * as SkillSource from './skill-source.js';
 import {
   waitForPromptFact,
   type NativePromptObservation,
@@ -320,6 +321,169 @@ it.skipIf(!cli)(
     expect(sessions.value.items).toEqual([
       expect.objectContaining({ sessionId: root.value.sessionId }),
     ]);
+  },
+);
+
+it.skipIf(!cli)(
+  'loads a managed Skill when the rc.2 account model calls its native skill tool',
+  { tags: [tag], timeout: 45000 },
+  async () => {
+    const signal = AbortSignal.timeout(35000);
+    const evidence = deferred();
+    const releaseModel = deferred();
+    void evidence.promise.catch(() => {});
+    const name = 'fixture-vocational-skill';
+    const revision = 'fixture-package-version';
+    const content = 'Use the verified primary filing before quoting a figure.';
+    const read = vi.fn<
+      NonNullable<ReturnType<typeof SkillSource.nativeWebSkillSource>>['read']
+    >(async (request) => {
+      if (request.kind === 'list')
+        return {
+          kind: 'catalog',
+          entries: [
+            {
+              name,
+              revision,
+              description: 'Read a primary filing.',
+              userInvocable: true,
+              modelInvocable: true,
+            },
+          ],
+        };
+      return request.name === name && request.revision === revision
+        ? { kind: 'body', content }
+        : { kind: 'unavailable' };
+    });
+    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
+      read,
+      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
+    });
+    let assistants = 0;
+    const server = createServer((request, response) => {
+      void (async () => {
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const payload = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        if (request.url?.startsWith('/v1/reference')) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference: 'r'.repeat(43) }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const assistant = payload.purpose !== 'session-title';
+        const first = assistant && ++assistants === 1;
+        if (first)
+          expect(payload.tools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ name: 'skill' }),
+            ]),
+          );
+        if (assistant && !first) {
+          expect(JSON.stringify(payload.messages)).toContain(content);
+          evidence.resolve();
+          await releaseModel.promise;
+        }
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            first
+              ? {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: randomUUID(),
+                  name: 'skill',
+                  argumentsDelta: JSON.stringify({ name }),
+                }
+              : {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Primary filing checked.',
+                },
+            { type: 'finish', reason: { kind: first ? 'tool-calls' : 'stop' } },
+          ]
+            .map((chunk) => JSON.stringify(chunk) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        evidence.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(async () => {
+      releaseModel.resolve();
+      await closeServer(server);
+    });
+    const model = 'account-skill-fixture';
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        origin,
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model,
+        modelInfo: { provider: 'openai-codex', id: model, name: model },
+      },
+    );
+    const {
+      value: { sessionId },
+    } = await f.owner.createRootFor(f.context, {}, signal);
+    const { activity, issue, scope } = await openPromptScope(
+      f,
+      sessionId,
+      signal,
+    );
+    cleanup.push(() => activity.close());
+    const requestId = randomUUID();
+    const observer = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: issue.scopeId,
+      },
+      signal,
+      true,
+    );
+    await observer.ready;
+    expect(
+      await scope.invoke(
+        {
+          endpoint: 'session/prompt',
+          scopeId: issue.scopeId,
+          args: NATIVE_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                sessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: 'Check the primary filing.' }],
+              },
+            }),
+        },
+        signal,
+      ),
+    ).toMatchObject({ endpoint: 'session/prompt', value: { accepted: true } });
+    await waitForPromptFact(evidence.promise, signal);
+    try {
+      await activity.close();
+    } finally {
+      releaseModel.resolve();
+    }
+    await expect(waitForPromptFact(observer.settled, signal)).resolves.toBe(
+      'ended',
+    );
+    expect(read).toHaveBeenCalledWith(
+      { kind: 'body', name, revision, offset: 0 },
+      expect.any(AbortSignal),
+    );
   },
 );
 

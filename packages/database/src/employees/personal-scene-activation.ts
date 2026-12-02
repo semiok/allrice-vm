@@ -102,6 +102,7 @@ export async function setPersonalSceneActivation(
               context,
               await getEmployeeInstance(context, instanceId, tx),
               [{ sceneId, name: skill.nativeName }],
+              { includeOfficial: true },
             );
           }
           return {

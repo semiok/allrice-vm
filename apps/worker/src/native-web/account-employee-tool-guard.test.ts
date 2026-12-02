@@ -8,6 +8,7 @@ import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-g
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
@@ -218,12 +219,48 @@ async function managedFixture(
     collect: () => ({}),
   });
   ctx.provide('workingDirectory', {
-    ensure: async () => binding.cwd,
+    ensure: async (current: Agent) =>
+      current === peer ? peerBinding.cwd : binding.cwd,
   } as unknown as Context['workingDirectory']);
   ctx.provide('sandboxPolicy', {
     resolve: () => ({ mode }),
   });
   ctx.provide('userQuestions', {} as Context['userQuestions']);
+  ctx.provide('agents', {} as Context['agents']);
+  await ctx.plugin(SkillRegistry, {});
+  const skill = {
+    name: 'fixture-vocational-skill',
+    description: 'A governed vocational Skill',
+    provider: 'fixture-managed',
+    source: 'fixture-managed',
+    invocation: { userInvocable: true, modelInvocable: true },
+    content: 'Use the verified source before drawing a conclusion.',
+  };
+  let enabled = true;
+  let invalidate: () => void;
+  await ctx.plugin({
+    inject: ['skills'],
+    apply(target) {
+      target.skills.registerProvider((control) => {
+        invalidate = control.invalidate;
+        return {
+          name: 'fixture-managed',
+          async list({ cwd }) {
+            return enabled && cwd === binding.cwd
+              ? [{ ...skill, rank: 600, locator: skill.name }]
+              : [];
+          },
+          async get(candidate, { cwd }) {
+            return enabled &&
+              cwd === binding.cwd &&
+              candidate.locator === skill.name
+              ? skill
+              : undefined;
+          },
+        };
+      });
+    },
+  });
 
   const modules = await loadAccountEmployeeToolModules(import.meta.filename);
   await ctx.plugin({
@@ -241,6 +278,7 @@ async function managedFixture(
             config: { allowParallelInProgress: true },
           },
           { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
         ],
         lifetime: lifetime.signal,
         antCollab,
@@ -279,6 +317,11 @@ async function managedFixture(
     reminder,
     append,
     shellArgs,
+    skill,
+    disableSkill() {
+      enabled = false;
+      invalidate();
+    },
     inputBytes,
     inputFinished,
     publishSchedule() {
@@ -347,6 +390,35 @@ it('joins a retained Guest that has current follow providers but old model tool 
   expect(rejected).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
   );
+});
+
+it('offers and executes the pinned native skill loader only for the scoped employee', async () => {
+  const h = await managedFixture();
+  try {
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
+    expect(prompt.tools.map(({ name }) => name)).toContain('skill');
+    const loaded = await h.call('skill', { name: h.skill.name });
+    expect(loaded.isError ? loaded.error : undefined).toBeUndefined();
+    expect(loaded).toMatchObject({
+      isError: false,
+      value: { name: h.skill.name, content: h.skill.content },
+    });
+    expect(await h.call('skill', { name: h.skill.name }, h.peer)).toMatchObject(
+      {
+        isError: true,
+      },
+    );
+    h.disableSkill();
+    expect(await h.call('skill', { name: h.skill.name })).toMatchObject({
+      isError: true,
+      error: { message: expect.stringContaining('no longer available') },
+    });
+  } finally {
+    await h.close();
+  }
 });
 
 it('offers Bash for an account TXT attachment without offering a denied native read tool', async () => {

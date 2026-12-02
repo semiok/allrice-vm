@@ -4,6 +4,8 @@ import {
   createPostgresPersonalSkillPackageSource,
   getDatabase,
   readDEntryWorkflowSkills,
+  readActiveOfficialSkills,
+  readOfficialSkillBody,
   requireCurrentWorkspaceWriteAuthority,
   requireDEntryNativeIdentity,
   skillBytesChecksum,
@@ -23,13 +25,16 @@ import {
 } from '@allrice/person-vm';
 
 const unavailable = { kind: 'unavailable' } as const;
-type Skill = PrincipalSkillSummary & { content: string };
+type Skill = PrincipalSkillSummary & {
+  content: string | (() => Promise<string>);
+};
 
 export function nativeWebSkillSource(
   original: RequestContext,
   issue: DEntryScopeIssue,
   binding: PersonVmBinding,
   vm: Pick<PersonVmPort, 'assertCurrentBinding'>,
+  account?: true,
 ) {
   const { identity } = issue;
   const context = { ...original, workspaceId: identity.workspaceId };
@@ -164,7 +169,31 @@ export function nativeWebSkillSource(
     }
   }
   async function readAll(signal: AbortSignal, name?: string) {
-    const found = await platform(signal, name);
+    const selected = account
+      ? await readActiveOfficialSkills(
+          context,
+          identity.employeeInstanceId,
+          signal,
+        )
+      : undefined;
+    const official =
+      selected?.skills.filter(({ source }) => !name || source.name === name) ??
+      [];
+    const found: Skill[] = (await platform(signal, name)).filter(
+      (entry) => !selected?.managedNames.has(entry.name),
+    );
+    if (selected) {
+      found.push(
+        ...official.map(({ source, revision }) => ({
+          name: source.name,
+          description: source.shortDescription,
+          userInvocable: true,
+          modelInvocable: true,
+          revision,
+          content: () => readOfficialSkillBody(source, selected.read),
+        })),
+      );
+    }
     const personal = createPostgresPersonalSkillPackageSource(getDatabase(), {
       context,
       scope: {
@@ -248,7 +277,11 @@ export function nativeWebSkillSource(
     const exact = stable.find(
       (entry) => entry.name === name && entry.revision === read.revision,
     );
-    return exact ? { kind: 'body', content: exact.content } : unavailable;
+    if (!exact) return unavailable;
+    const content =
+      typeof exact.content === 'string' ? exact.content : await exact.content();
+    await requireCurrent(signal);
+    return { kind: 'body', content };
   };
 
   return {

@@ -16,6 +16,7 @@ import {
 } from 'vitest';
 import {
   EmployeeSkillCatalogSchema,
+  OfficialSkillViewSchema,
   PersonalSkillPreviewResponseSchema,
   PersonalSkillConfirmResponseSchema,
   PersonalSkillRemoveResponseSchema,
@@ -25,6 +26,8 @@ import {
 import { createFileArchive, readFileArchive } from '@allrice/file-archives';
 import { SkillPreviewTokens, parsePersonalSkill } from '@allrice/skill-import';
 import * as client from '../core/client.ts';
+import { readActiveOfficialSkills } from './vocational-skill-state.ts';
+import { readOfficialSkillBody } from '../platform-content/vocational-skill-sources.ts';
 import * as data from '../data.ts';
 import * as browserWriter from './personal-skill-browser.ts';
 import * as panelAccess from '../employee-panels-access.ts';
@@ -495,6 +498,217 @@ suite('browser Skill source preview and confirmation', () => {
         (await POST(request(s.owner.context, install), { params })).status,
       ).toBe(403);
     } finally {
+      await setPanelRelease();
+    }
+  });
+
+  it('installs the shipped official Skill pack and revokes it independently for two employees', async () => {
+    const s = await setup(true);
+    const sibling = await createEmployeeInstance(s.owner.context, {
+      workspaceId: s.owner.workspaceId,
+      assignmentId: s.assigned.id,
+      requestId: randomUUID(),
+      profile: { name: 'Official skills sibling' },
+    });
+    const threadId = await panelThread(s);
+    const params = Promise.resolve({ panelEmployeeInstanceId: s.assigned.id });
+    const url = new URL(
+      'https://allrice.test/api/v1/d-entry/panels/' +
+        s.assigned.id +
+        '/vocational-skills',
+    );
+    url.searchParams.set('workspaceId', s.owner.workspaceId);
+    url.searchParams.set('threadId', threadId);
+    const { GET, POST } = await import(vocationalRoute);
+    const request = (context: RequestContext, body?: object) => {
+      browser.context = context;
+      return new Request(url, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          origin: url.origin,
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+        },
+        body: body && JSON.stringify(body),
+      });
+    };
+    const runContext = { ...s.owner.context, workspaceId: s.owner.workspaceId };
+    const active = (id: string) =>
+      readActiveOfficialSkills(runContext, id, new AbortController().signal);
+    const cutover = {
+      cutoverId: randomUUID(),
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+      generation: '1',
+    };
+    const setCutover = (state: 'new-open' | 'frozen') => f.db`
+      insert into allrice_settings(scope_type,key,value)
+      values ('system','d_entry_account_cutover',${f.db.json({
+        ...cutover,
+        state,
+        ...(state === 'new-open' && { activation: 'b'.repeat(64) }),
+      })})
+      on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+    await setPanelRelease(s.owner.context);
+    try {
+      const legacy = await GET(request(s.owner.context), { params });
+      expect((await legacy.json()).official).toEqual([]);
+      await setCutover('new-open');
+      const response = await GET(request(s.owner.context), { params });
+      expect(response.status).toBe(200);
+      const items = (await response.json()).official.map((o: unknown) =>
+        OfficialSkillViewSchema.parse(o),
+      ) as ReturnType<typeof OfficialSkillViewSchema.parse>[];
+      expect(items).toHaveLength(24);
+      expect(items.filter(({ state }) => state === 'builtin')).toHaveLength(3);
+      expect(items.filter(({ state }) => state === 'installed')).toHaveLength(
+        2,
+      );
+      expect(items.filter(({ state }) => state === 'uninstalled')).toHaveLength(
+        19,
+      );
+      const find = (name: string) =>
+        items.find((skill) => skill.name === name)!;
+      const input = (
+        item: ReturnType<typeof OfficialSkillViewSchema.parse>,
+        operation: string,
+        instanceId?: string,
+      ) => ({
+        source: 'official',
+        installationId: item.id,
+        expectedRevision: item.revision,
+        requestId: randomUUID(),
+        workspaceId: s.owner.workspaceId,
+        operation,
+        ...(instanceId && { instanceId }),
+      });
+      const perform = async (body: ReturnType<typeof input>) => {
+        const changed = await POST(request(s.owner.context, body), { params });
+        expect(changed.status).toBe(200);
+        return OfficialSkillViewSchema.parse((await changed.json()).official);
+      };
+      expect(
+        (
+          await POST(
+            request(s.owner.context, input(find('office'), 'uninstall')),
+            { params },
+          )
+        ).status,
+      ).toBe(404);
+      expect(find('browser-research')).toBeUndefined();
+      const defaults = find('doc-coauthoring');
+      expect(defaults.enabledEmployeeIds).toEqual(
+        expect.arrayContaining([s.assigned.id, sibling.id]),
+      );
+      const activeDefault = async (employeeId: string) =>
+        (await active(employeeId)).skills.find(
+          ({ source }) => source.name === defaults.name,
+        );
+      const primaryPin = (await activeDefault(s.assigned.id))!.revision;
+      const siblingPin = (await activeDefault(sibling.id))!.revision;
+      const disabled = await perform(input(defaults, 'disable', sibling.id));
+      expect(disabled.enabledEmployeeIds).toEqual([s.assigned.id]);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      expect(await activeDefault(sibling.id)).toBeUndefined();
+      const reenabled = await perform(input(disabled, 'enable', sibling.id));
+      expect((await activeDefault(sibling.id))?.revision).not.toBe(siblingPin);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      await perform(input(reenabled, 'disable', sibling.id));
+      let catalog = await active(sibling.id);
+      expect(catalog.skills.map(({ source }) => source.name)).not.toContain(
+        'doc-coauthoring',
+      );
+
+      const alpha = find('alphaear-stock');
+      const install = input(alpha, 'install');
+      expect([403, 404]).toContain(
+        (await POST(request(s.peer.context, install), { params })).status,
+      );
+      const installed = await perform(install);
+      expect(installed.enabledEmployeeIds).toEqual([]);
+      expect(await perform(install)).toEqual(installed);
+      const privatePreview = await panelPreview(
+        s,
+        undefined,
+        undefined,
+        await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              '---\nname: alphaear-stock\ndescription: Private fixture\n---\nPrivate employee notes.\n',
+            ),
+          },
+        ]),
+      );
+      const privateResponse = await panelWrite(s, threadId, privatePreview, {
+        vocational: true,
+      });
+      expect(privateResponse.status).toBe(200);
+      const { skill: privateSkill } = PersonalSkillConfirmResponseSchema.parse(
+        await privateResponse.json(),
+      );
+      const enablePrivate = (instanceId: string, expectedRevision: number) =>
+        POST(
+          request(s.owner.context, {
+            workspaceId: s.owner.workspaceId,
+            requestId: randomUUID(),
+            installationId: privateSkill.id,
+            expectedRevision,
+            instanceId,
+            operation: 'enable',
+          }),
+          { params },
+        );
+      const privateEnabled = await enablePrivate(
+        s.assigned.id,
+        privateSkill.revision,
+      );
+      expect(privateEnabled.status).toBe(200);
+      const privateRevision = (await privateEnabled.json()).skill.revision;
+      expect(
+        (
+          await POST(
+            request(s.owner.context, input(installed, 'enable', s.assigned.id)),
+            { params },
+          )
+        ).status,
+      ).toBe(409);
+      const enabled = await perform(input(installed, 'enable', sibling.id));
+      expect((await enablePrivate(sibling.id, privateRevision)).status).toBe(
+        409,
+      );
+      catalog = await active(sibling.id);
+      const pack = catalog.skills.find(
+        ({ source }) => source.name === alpha.name,
+      )!;
+      expect(pack).toBeDefined();
+      const body = await readOfficialSkillBody(pack.source, catalog.read);
+      expect(body).toContain('四层研究');
+      expect(body).toContain('references/CYCLICAL_VALUATION.md');
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain(alpha.name);
+      const removed = await perform(input(enabled, 'uninstall'));
+      expect(removed.enabledEmployeeIds).toEqual([]);
+      expect(
+        (await active(sibling.id)).skills.map(({ source }) => source.name),
+      ).not.toContain(alpha.name);
+      expect(
+        (await listPersonalSkills(s.owner.context)).map(({ id }) => id),
+      ).toEqual([privateSkill.id]);
+      await setCutover('frozen');
+      const frozen = await GET(request(s.owner.context), { params });
+      expect((await frozen.json()).official).toEqual([]);
+      expect(
+        (
+          await POST(request(s.owner.context, input(removed, 'install')), {
+            params,
+          })
+        ).status,
+      ).toBe(403);
+    } finally {
+      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'
+        and value->>'cutoverId'=${cutover.cutoverId}`;
       await setPanelRelease();
     }
   });
