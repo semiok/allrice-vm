@@ -863,7 +863,8 @@ export function createRuntimeOperationLedger(options: {
       }));
       bounded({ snapshot, payload, browserPayload, reservations });
       return db.begin(async (tx) => {
-        if (browserPayload) {
+        const assertBrowserInput = async () => {
+          if (!browserPayload) return;
           const [registered] =
             await tx`select i.operation_id from allrice_browser_operation_inputs i
             join allrice_browser_workspaces w on w.id=i.browser_workspace_id
@@ -872,7 +873,8 @@ export function createRuntimeOperationLedger(options: {
               and w.organization_id=${snapshot.binding.task.scope.organizationId} and w.workspace_id=${snapshot.binding.task.scope.workspaceId}
               and w.run_id=${snapshot.binding.task.runId} and w.owner_id=${snapshot.binding.requestedBy.id}`;
           if (!registered) throw new RuntimeLedgerError('scope_mismatch');
-        }
+        };
+        if (!input.dEntrySource) await assertBrowserInput();
         const root = await lockRoot(
           tx,
           snapshot.binding.task.scope,
@@ -918,6 +920,7 @@ export function createRuntimeOperationLedger(options: {
             input.dEntrySource.claim,
           );
           await input.dEntrySource.registerBackendInputs(tx);
+          await assertBrowserInput();
         }
         const decision = await options.admission({
           transaction: tx,
