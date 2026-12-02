@@ -17,6 +17,7 @@ import {
   BrandContentFileRefSchema,
   brandMediaIntentReferences,
   brandMediaModule,
+  brandMediaPromptPreamble,
   type Membership,
 } from '@allrice/contracts';
 import { BrandContentError } from '../brand-content/rules.ts';
@@ -573,8 +574,9 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
           (entry) => entry.release.moduleId === brandMediaModule.id,
         )
       : undefined;
-  // A denied enqueue can leave a queue_next message without a Run. It is
-  // visible to the user but was never admitted as model history.
+  // Historical writes did not store a sourceModuleId. Match the exact old
+  // server preamble only on unadmitted queued messages; never grant access
+  // on the basis of message text.
   const prior = await sql<
     {
       assistant_message_id: string | null;
@@ -582,13 +584,64 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       reference_message_id: string | null;
     }[]
   >`
-    with scoped_runs as (
+    with recursive scoped_runs as (
       select er.run_id, er.user_message_id, er.assistant_message_id,
         er.execution_snapshot->'modules' as modules, er.execution_snapshot ? 'moduleInvocation' as module_invocation,
         er.prompt_snapshot->'sessionReferences' as session_references
       from allrice_employee_runs er
       where er.session_id=${scope.sessionId} and er.organization_id=${scope.organizationId}
         and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
+    ), reference_lineage(run_id, reference_id, message_id, session_id) as (
+      select r.run_id, item.id, item.id, ref."sessionId"
+      from scoped_runs r
+      cross join lateral jsonb_to_recordset(r.session_references) ref("sessionId" uuid, messages jsonb)
+      cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+      union
+      select lineage.run_id, lineage.reference_id, item.id, ref."sessionId"
+      from reference_lineage lineage
+      join allrice_employee_runs origin on origin.session_id=lineage.session_id
+        and origin.assistant_message_id=lineage.message_id
+        and origin.organization_id=${scope.organizationId} and origin.workspace_id=${scope.workspaceId}
+      cross join lateral jsonb_to_recordset(origin.prompt_snapshot->'sessionReferences') ref("sessionId" uuid, messages jsonb)
+      cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+    ), source_messages as (
+      select m.id,m.organization_id,m.workspace_id,m.owner_id,m.session_id
+      from allrice_messages m
+      where m.session_id=${scope.sessionId} and m.organization_id=${scope.organizationId}
+        and m.workspace_id=${scope.workspaceId} and m.owner_id=${scope.ownerId}
+      union
+      select m.id,m.organization_id,m.workspace_id,m.owner_id,m.session_id
+      from reference_lineage lineage
+      join allrice_messages m on m.id=lineage.message_id and m.session_id=lineage.session_id
+        and m.organization_id=${scope.organizationId} and m.workspace_id=${scope.workspaceId}
+    ), orphaned_module_inputs as (
+      select m.id,m.session_id
+      from source_messages m
+      join allrice_chat_input_requests input on input.user_message_id=m.id and input.kind='queue_next'
+      join allrice_messages message on message.id=m.id
+      where (
+        message.content->>'sourceModuleId'=${brandMediaModule.id}
+        or starts_with(message.content->>'text', ${brandMediaPromptPreamble})
+      ) and not exists (
+        select 1 from allrice_employee_runs er
+        where er.session_id=m.session_id and er.organization_id=m.organization_id
+          and er.workspace_id=m.workspace_id and er.owner_id=m.owner_id and er.user_message_id=m.id
+      )
+    ), blocked_references as (
+      select distinct lineage.run_id,lineage.reference_id
+      from reference_lineage lineage
+      join source_messages source on source.id=lineage.message_id and source.session_id=lineage.session_id
+      where exists (
+        select 1 from allrice_employee_runs er
+        where er.session_id=source.session_id and er.organization_id=source.organization_id
+          and er.workspace_id=source.workspace_id and er.owner_id=source.owner_id
+          and er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
+          and (
+            (er.user_message_id=source.id and er.execution_snapshot ? 'moduleInvocation')
+            or (er.assistant_message_id=source.id
+              and not (${module ? sql`er.execution_snapshot->'modules' @> ${sql.json([module])}` : sql`false`}))
+          )
+      ) or exists (select 1 from orphaned_module_inputs orphan where orphan.id=source.id)
     )
     select er.assistant_message_id,
       case when er.module_invocation then er.user_message_id end user_message_id,
@@ -597,37 +650,14 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
     where er.run_id<>${scope.runId}
       and er.modules @> ${sql.json(brandMediaModuleMatch)}
       and not (${module ? sql`er.modules @> ${sql.json([module])}` : sql`false`})
-    union all
-    select null, pending.user_message_id, null
-    from allrice_chat_input_requests pending
-    where pending.session_id=${scope.sessionId}
-      and pending.organization_id=${scope.organizationId} and pending.workspace_id=${scope.workspaceId} and pending.owner_id=${scope.ownerId}
-      and pending.kind='queue_next'
-      and not exists (select 1 from scoped_runs er where er.user_message_id=pending.user_message_id)
-    union all
+    union
+    select null, orphan.id, null from orphaned_module_inputs orphan
+    where orphan.session_id=${scope.sessionId}
+    union
     select case when receiving.run_id<>${scope.runId} then receiving.assistant_message_id end,
-      null, case when receiving.run_id=${scope.runId} then source.id end
-    from scoped_runs receiving
-    cross join lateral jsonb_to_recordset(receiving.session_references) ref("sessionId" uuid, messages jsonb)
-    cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
-    join allrice_messages source on source.id=item.id and source.session_id=ref."sessionId"
-      and source.organization_id=${scope.organizationId} and source.workspace_id=${scope.workspaceId}
-    where exists (
-      select 1 from allrice_employee_runs er
-      where er.session_id=source.session_id and er.organization_id=source.organization_id
-        and er.workspace_id=source.workspace_id and er.owner_id=source.owner_id
-        and er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
-        and (er.assistant_message_id=source.id or
-          (er.user_message_id=source.id and er.execution_snapshot ? 'moduleInvocation'))
-    ) or exists (
-      select 1 from allrice_chat_input_requests pending
-      where pending.user_message_id=source.id and pending.kind='queue_next'
-        and not exists (
-          select 1 from allrice_employee_runs er where er.session_id=source.session_id
-            and er.organization_id=source.organization_id and er.workspace_id=source.workspace_id
-            and er.owner_id=source.owner_id and er.user_message_id=source.id
-        )
-    )`;
+      null, case when receiving.run_id=${scope.runId} then blocked.reference_id end
+    from blocked_references blocked
+    join scoped_runs receiving on receiving.run_id=blocked.run_id`;
   return {
     nativeKey: module
       ? `brand-media-${runtimePolicyDigest(module).slice('sha256:'.length)}`

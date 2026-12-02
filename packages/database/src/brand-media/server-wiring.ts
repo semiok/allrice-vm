@@ -20,6 +20,7 @@ import {
   BrandMediaUserCommandSchema,
   EmployeeModuleScopeSchema,
   brandMediaModule,
+  brandMediaPromptPreamble,
   brandMediaRelease,
   sameDEntryIdentity,
   type BrandMediaArticle,
@@ -787,7 +788,8 @@ export async function assertFrozenBrandMediaModule(
       module.organizationId !== scope.organizationId ||
       module.workspaceId !== scope.workspaceId ||
       module.ownerId !== scope.ownerId ||
-      module.instanceId !== snapshot.instance?.id
+      module.instanceId !== snapshot.instance?.id ||
+      !sameEmployeeModuleRelease(module.release, brandMediaRelease)
     )
       throw new DataAccessError('authorization_denied');
     const live = await requireEmployeeModuleBinding(
@@ -949,7 +951,7 @@ export async function generateBrandMedia(
       deliveryMode: 'follow_up',
       attachmentIds: uploadIds,
       text:
-        '品牌自媒体页面请求。请先读取 brand-media 使用说明，再完成本次固定请求。候选只交付，不加入选题；正文只提交固定 articleId/revision；配图仅用 image.generate，prompt 原样使用冻结 description，一次一张，不修改或自动加入文章。\n' +
+        brandMediaPromptPreamble +
         JSON.stringify(intent) +
         (writingSource
           ? '\n服务端固定选题与写作要求：\n' + JSON.stringify(writingSource)

@@ -2650,11 +2650,13 @@ suite(
         sessionId: string,
         text: string,
         sessionReferenceIds: string[] = [],
+        forceFollowUp = false,
       ) =>
         sendChatMessage(actor.context, actor.scope.workspaceId, sessionId, {
           text,
           sessionReferenceIds,
-          deliveryMode: sessionReferenceIds.length ? 'follow_up' : 'auto',
+          deliveryMode:
+            sessionReferenceIds.length || forceFollowUp ? 'follow_up' : 'auto',
           clientMessageId: randomUUID(),
         });
       const session = (actor: Actor) =>
@@ -2731,6 +2733,24 @@ suite(
       >`select id from allrice_messages
           where session_id=${aSession.id} and client_message_id=${orphan.requestId}`;
       expect(orphanMessage).toBeDefined();
+      const ordinaryRefusal = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      const humanText = '真人排队内容仍可作为聊天参考。';
+      try {
+        await expect(
+          ordinary(a, aSession.id, humanText, [], true),
+        ).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } finally {
+        ordinaryRefusal.mockRestore();
+      }
+      const [humanMessage] = await f.db<
+        { id: string }[]
+      >`select id from allrice_messages
+        where session_id=${aSession.id} and content->>'text'=${humanText}`;
+      expect(humanMessage).toBeDefined();
       const admitted = await ordinary(a, aSession.id, '这一轮先正常聊聊。');
       const worker = await execution(a, admitted);
       const guard = await productionContentGuard(a, admitted, worker);
@@ -2739,6 +2759,7 @@ suite(
       const before = await readBrandMediaConversationHistory(scope(admitted));
       expect(before.nativeKey).toMatch(/^brand-media-[a-f0-9]{64}$/);
       expect(before.excludedMessageIds).toEqual([orphanMessage!.id]);
+      expect(before.excludedMessageIds).not.toContain(humanMessage!.id);
 
       await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
       await expect(guard.check()).rejects.toMatchObject({
@@ -2777,6 +2798,26 @@ suite(
       );
       expect(otherHistory.excludedReferenceMessageIds).not.toContain(
         admitted.userMessage.id,
+      );
+      // A retained pre-upgrade answer in B was derived from this reference.
+      await execution(b, other);
+      await finish(other.run.id);
+      const [derived] = await f.db<{ assistant_message_id: string }[]>`
+        select assistant_message_id from allrice_employee_runs where run_id=${other.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),content=${f.db.json({ text: '旧版引用后的合成答复。' })}
+        where id=${derived!.assistant_message_id}`;
+      const downstream = await session(b);
+      const copied = await ordinary(b, downstream.id, '请参考这个对话。', [
+        bSession.id,
+      ]);
+      const copiedHistory = await readBrandMediaConversationHistory(
+        scope(copied),
+      );
+      expect(copiedHistory.excludedReferenceMessageIds).toContain(
+        derived!.assistant_message_id,
+      );
+      expect(copiedHistory.excludedReferenceMessageIds).not.toContain(
+        other.userMessage.id,
       );
       const reinstalled = await install(a);
       expect(reinstalled.binding.revision).toBe(2);

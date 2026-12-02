@@ -8,6 +8,7 @@ import { SessionReferenceSchema } from './session-reference.ts';
 import { ReferenceSelectionsSchema } from './reference-library.ts';
 import { z } from 'zod';
 import { WorkMethodSchema } from './work-methods.ts';
+import { brandMediaModule } from './brand-media-module.ts';
 
 import { TimestampSchema, UuidSchema, VisibilitySchema } from './common.ts';
 import { officeMediaTypes } from './office-quality.ts';
@@ -81,6 +82,7 @@ export type ReviewContinuationInput = z.infer<
 export const ChatMessageContentSchema = z
   .object({
     modelFailureCategory: ModelFailureCategorySchema.optional(),
+    sourceModuleId: z.literal(brandMediaModule.id).optional(),
     text: z.string().max(100_000),
     companyAssets: CompanyRunSnapshotSchema.optional(),
     referenceSelections: ReferenceSelectionsSchema.optional(),
