@@ -808,10 +808,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               'project-source.zip',
               'project-test-report.json',
             ]);
-            const [object] =
-              await db`select key from allrice_storage_objects where id=${archive!.objectId}`;
+            const [object] = await db<
+              { object_key: string }[]
+            >`select object_key from allrice_storage_objects where id=${archive!.objectId}`;
             const sourceZip = unzipSync(
-              await readFile(join(isolated.storageRoot, object!.key)),
+              await readFile(join(isolated.storageRoot, object!.object_key)),
             );
             expect(Buffer.from(sourceZip['src/main.mjs']!).toString()).toBe(
               'export const ready = true;\n',
