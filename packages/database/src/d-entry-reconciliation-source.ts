@@ -668,7 +668,15 @@ export async function publishDEntryReconciliationExport(
             ? { type: 'operation.uncertain', reason: 'receipt_missing' }
             : {
                 type: 'operation.outcome',
-                result: { status: 'failed', effects: 'none', evidence: null },
+                result: {
+                  status: 'failed',
+                  effects: 'none',
+                  evidence: {
+                    id: cloudStableId(operationId + ':failed-before-write'),
+                    recordedAt: new Date().toISOString(),
+                    digest: runtimePolicyDigest({ storageAttempted: false }),
+                  },
+                },
               },
           evidence: { storageAttempted },
         },
