@@ -106,6 +106,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   }
   const a = employee('brand-a');
   const b = employee('brand-b');
+  const resumed = employee('resumed-brand-a');
   a.ctx.get('skills')!.register({
     name: 'brand-media',
     description: 'Personal ZIP Skill',
@@ -126,7 +127,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     ctx,
     {
       input: () => human.id,
-      grant: async (agent) => (agent === a ? grant : null),
+      grant: async (agent) => (agent === b ? null : grant),
       read,
     },
     lifetime.signal,
@@ -214,6 +215,21 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(replay.request.messages).toEqual([human]);
     expect(brand.searchGrant(a, human.id)).toBe(originalGrant);
 
+    await brand.observe(resumed, signal);
+    const recovered = await brand.prepare(
+      {
+        ...options,
+        sessionId: resumed.id,
+        messages: [human, priorCall, priorResult],
+      },
+      joinContextSections,
+    );
+    expect(recovered.grant).toBeUndefined();
+    expect(recovered.request.messages).toEqual([human]);
+    expect(() => brand.searchGrant(resumed, human.id)).toThrow(
+      'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE',
+    );
+
     human = createUserMessage({
       source: { kind: 'user' },
       content: [{ type: 'text', text: 'Read from the new installation' }],
@@ -226,6 +242,15 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(fresh.grant).toBe(newGrant);
     expect(fresh.request.messages).toEqual([human]);
     expect(brand.searchGrant(a, human.id)).toBeUndefined();
+    await brand.observe(resumed, signal);
+    expect(
+      (
+        await brand.prepare(
+          { ...options, sessionId: resumed.id, messages: [human] },
+          joinContextSections,
+        )
+      ).grant,
+    ).toBe(newGrant);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
