@@ -22,7 +22,11 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PersonVmHostCapacityUnavailable,
+} from '@allrice/person-vm';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import {
   AccountWorkbenchHostLost,
@@ -93,6 +97,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     signal: AbortSignal,
   ) => Promise<unknown>;
   lifetime: AbortSignal;
+  waitForStartupMemory?: VmStartupMemoryWait | undefined;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -130,23 +135,49 @@ export function createStageAAccountWorkbenchOwner(input: {
     return { binding, control };
   }
 
-  async function startAfterLease(
-    signal: AbortSignal,
-    start: () => Promise<unknown>,
+  async function startWhenAdmitted<T>(
+    current: (signal: AbortSignal) => Promise<T>,
+    start: (signal: AbortSignal) => Promise<T>,
   ) {
-    for (;;) {
-      signal.throwIfAborted();
+    const observation: { confirmed?: { ready: T } } = {};
+    async function alreadyReady() {
       try {
-        await start();
-        return;
+        observation.confirmed = { ready: await current(lifetime) };
+        return true;
       } catch (error) {
+        lifetime.throwIfAborted();
+        if (!accountNeedsPreparation(error)) throw error;
+        return false;
+      }
+    }
+
+    let leaseWaitMs = 0;
+    for (;;) {
+      if (!(await alreadyReady()))
+        await input.waitForStartupMemory?.(lifetime, alreadyReady);
+      lifetime.throwIfAborted();
+      if (observation.confirmed) return observation.confirmed.ready;
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const startedAt = performance.now();
+      try {
+        return await start(boot);
+      } catch (error) {
+        boot.throwIfAborted();
+        if (error instanceof PersonVmHostCapacityUnavailable) {
+          // The store rejected before reservation and released its lease.
+          leaseWaitMs = 0;
+          await delay(2_000, undefined, { signal: lifetime, ref: false });
+          continue;
+        }
         if (
           !(error instanceof PersonVmError) ||
           error.code !== 'LEASE_CONFLICT'
         )
           throw error;
         // A wake can be admitted while an idle stop still owns the VM lease.
-        await delay(1000, undefined, { signal, ref: false });
+        leaseWaitMs += performance.now() - startedAt + 1_000;
+        if (leaseWaitMs >= 300_000) throw error;
+        await delay(1_000, undefined, { signal: lifetime, ref: false });
       }
     }
   }
@@ -232,11 +263,15 @@ export function createStageAAccountWorkbenchOwner(input: {
         logins: new Set(),
       };
       setups.set(key, attempt);
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          await startAfterLease(boot, () => start(context, boot));
-          const { host, jobId } = await firstHost(context, boot);
+          const { host, jobId } = await startWhenAdmitted(
+            (active) => firstHost(context, active),
+            async (boot) => {
+              await start(context, boot);
+              return firstHost(context, boot);
+            },
+          );
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
         } catch {
@@ -297,13 +332,16 @@ export function createStageAAccountWorkbenchOwner(input: {
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
       // connection owns only its observation, including on a cold document GET.
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          await startAfterLease(boot, () =>
-            start
-              ? start(context, identity, boot)
-              : runtime.service.start(context, boot),
+          await startWhenAdmitted(
+            async (active) => {
+              await readyHost(context, active);
+            },
+            (boot) =>
+              start
+                ? start(context, identity, boot)
+                : runtime.service.start(context, boot),
           );
           preparations.delete(key);
         } catch (error) {

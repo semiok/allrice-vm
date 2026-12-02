@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
 import {
   PersonVmError,
+  PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
   type PersonVmEgressReceipt,
   type PersonVmView,
@@ -1262,11 +1263,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 from person_virtual_machines vm
                 where vm.person_id<>${personId} and vm.instance_id is not null
                   and not ${releasedVmCapacity(tx)}`;
-                    if (
-                      typeof used?.count !== 'number' ||
-                      used.count >= this.maxResidentVms!
-                    )
+                    if (typeof used?.count !== 'number')
                       throw new PersonVmError('RUNTIME_NOT_READY');
+                    if (used.count >= this.maxResidentVms!)
+                      throw new PersonVmHostCapacityUnavailable();
                     const [previous] =
                       await tx`select ${releasedVmCapacity(tx)} as released
                       from person_virtual_machines vm

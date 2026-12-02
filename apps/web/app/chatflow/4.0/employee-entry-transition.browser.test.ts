@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import type { chromium as Chromium } from '../../../../worker/node_modules/playwright-core/index.js';
 
@@ -76,12 +77,39 @@ suite('4.1 single-document workbench entry', () => {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
+        let prepareCalls = 0;
+        let createCalls = 0;
         const attempts: string[] = [];
         let releaseCreation: () => void;
         const createReceipt = new Promise<void>((resolve) => {
           releaseCreation = resolve;
         });
+        const recoveredSelection = {
+          workspaceId: '11111111-1111-4111-8111-111111111111',
+          employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+          threadId: '33333333-3333-4333-8333-333333333333',
+        };
+        const originalProof = '44444444-4444-4444-8444-444444444444';
+        const renewedProof = '55555555-5555-4555-8555-555555555555';
         try {
+          await page.addInitScript(() => {
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+              const response = await originalFetch(...args);
+              if (!response.headers.has('x-fixture-body-disconnected'))
+                return response;
+              return new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.error(
+                      new TypeError('Synthetic body disconnect'),
+                    );
+                  },
+                }),
+                { status: response.status },
+              );
+            };
+          });
           await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
             if (path === '/api/v1/d-entry/account/first-entry') {
@@ -91,28 +119,51 @@ suite('4.1 single-document workbench entry', () => {
               ).toBe('login');
               attempts.push(body.phase);
               if (body.phase === 'prepare') {
-                if (attempts.length > 1) expect(body.retry).toBe(true);
+                prepareCalls++;
+                if (prepareCalls === 1)
+                  return route.fulfill({ json: { state: 'failed' } });
+                if (prepareCalls === 2) expect(body.retry).toBe(true);
+                if (width === 1440 && prepareCalls === 2) {
+                  await page.evaluate(() => {
+                    const originalNow = performance.now.bind(performance);
+                    performance.now = () => originalNow() + 311_000;
+                  });
+                  return route.fulfill({ json: { state: 'preparing' } });
+                }
+                if (createCalls === 1) {
+                  expect(body.retry).toBe(true);
+                  if (width === 1440) {
+                    return route.fulfill({ json: { state: 'existing' } });
+                  }
+                  return route.fulfill({
+                    json: { state: 'ready', proofId: renewedProof },
+                  });
+                }
+                if (width === 390 && createCalls === 2) {
+                  expect(body.retry).toBe(true);
+                  return route.fulfill({ json: { state: 'existing' } });
+                }
                 return route.fulfill({
-                  json:
-                    attempts.length === 1
-                      ? { state: 'failed' }
-                      : {
-                          state: 'ready',
-                          proofId: '44444444-4444-4444-8444-444444444444',
-                        },
+                  json: { state: 'ready', proofId: originalProof },
                 });
               }
-              expect(body.proofId).toBe('44444444-4444-4444-8444-444444444444');
+              createCalls++;
+              expect(body.proofId).toBe(
+                createCalls === 1 ? originalProof : renewedProof,
+              );
               await createReceipt;
+              if (createCalls === 1) {
+                if (width === 1440) {
+                  // Lose the acknowledgement at the old cutoff, after the
+                  // owner committed the selection.
+                  await delay(4_500);
+                  return route.abort('timedout');
+                }
+                return route.fulfill({ status: 503 });
+              }
               return route.fulfill({
-                json: {
-                  state: 'created',
-                  selection: {
-                    workspaceId: body.workspaceId,
-                    employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-                    threadId: '33333333-3333-4333-8333-333333333333',
-                  },
-                },
+                headers: { 'x-fixture-body-disconnected': 'yes' },
+                json: { state: 'created', selection: recoveredSelection },
               });
             }
             if (path === '/api/v1/d-entry/account/prepare')
@@ -122,6 +173,15 @@ suite('4.1 single-document workbench entry', () => {
               return route.fulfill({
                 contentType: 'text/html; charset=utf-8',
                 body: '<!doctype html><h1>员工工作台</h1>',
+              });
+            }
+            if (path === '/chatflow/4.0') {
+              const target =
+                '/chatflow/4.0/account?' +
+                new URLSearchParams(recoveredSelection);
+              return route.fulfill({
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><script>location.replace(${JSON.stringify(target)})</script>`,
               });
             }
             if (path === '/entry.js')
@@ -248,12 +308,25 @@ suite('4.1 single-document workbench entry', () => {
           await page.getByRole('button', { name: '重试', exact: true }).click();
           await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
           releaseCreation!();
-          await page.waitForURL(
-            (url) =>
-              url.searchParams.get('threadId') ===
-              '33333333-3333-4333-8333-333333333333',
+          await page
+            .getByRole('heading', { name: '员工工作台' })
+            .waitFor({ timeout: 12_000 });
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            recoveredSelection.threadId,
           );
-          expect(attempts).toEqual(['prepare', 'prepare', 'create']);
+          expect(attempts).toEqual(
+            width === 1440
+              ? ['prepare', 'prepare', 'prepare', 'create', 'prepare']
+              : [
+                  'prepare',
+                  'prepare',
+                  'create',
+                  'prepare',
+                  'create',
+                  'prepare',
+                ],
+          );
+          expect(await page.getByRole('alert').count()).toBe(0);
           expect(requests).toBe(2);
         } catch (cause) {
           throw new Error(

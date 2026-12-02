@@ -8,6 +8,8 @@ import {
 import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
+const accountBootstrapHttpTimeoutMs = 15_000;
+const accountCreateHttpTimeoutMs = 15_000;
 
 type WorkerRequest = {
   token: string;
@@ -22,6 +24,12 @@ export class DEntryWorkerProblem extends Error {
     readonly problem: ReturnType<typeof ApiErrorSchema.parse>,
   ) {
     super('The selected entry is not available');
+  }
+}
+
+export class DEntryWorkerTransportUnavailable extends DEntryDependencyUnavailable {
+  constructor(cause: unknown) {
+    super('native-route', { cause });
   }
 }
 
@@ -172,10 +180,10 @@ export function requestAccountWorkbench(
           }
           // This short endpoint returns a small, complete JSON acknowledgement.
           // Keep the observer deadline until the response body has arrived.
-          const bytes = await response.arrayBuffer();
+          const body = await readWorkerBody(response);
           if (!observing.aborted)
             resolve(
-              new Response(bytes, {
+              new Response(body, {
                 status: response.status,
                 headers: { 'content-type': 'application/json' },
               }),
@@ -187,9 +195,11 @@ export function requestAccountWorkbench(
   }
   return requestWorker(input.signal, target, init, {
     timeoutMs:
-      operation === 'bootstrap' || operation === 'first-entry'
-        ? 4_000
-        : undefined,
+      operation === 'bootstrap'
+        ? accountBootstrapHttpTimeoutMs
+        : operation === 'first-entry'
+          ? accountCreateHttpTimeoutMs
+          : undefined,
     allowExpired: operation === 'rpc',
     allowAccountRenewal:
       operation === 'rpc' || operation === 'status' || operation === 'select',
@@ -276,19 +286,14 @@ async function requestWorker(
       : signal,
   }).catch((error) => {
     signal.throwIfAborted();
-    throw new DEntryDependencyUnavailable('native-route', { cause: error });
+    throw new DEntryWorkerTransportUnavailable(error);
   });
   if (
     !response.ok &&
     !(options.allowExpired && response.status === 410) &&
     !(options.allowAccountRenewal && accountRenewal(response))
   ) {
-    let problem: unknown;
-    try {
-      problem = await response.json();
-    } catch (error) {
-      throw new DEntryDependencyUnavailable('native-route', { cause: error });
-    }
+    const problem = await readDEntryWorkerJson(response, (value) => value);
     const parsed = ApiErrorSchema.safeParse(problem);
     if (parsed.success)
       throw new DEntryWorkerProblem(response.status, parsed.data);
@@ -297,12 +302,19 @@ async function requestWorker(
   return response;
 }
 
+function readWorkerBody(response: Response) {
+  return response.text().catch((error) => {
+    throw new DEntryWorkerTransportUnavailable(error);
+  });
+}
+
 export async function readDEntryWorkerJson<T>(
   response: Response,
   parse: (value: unknown) => T,
 ): Promise<T> {
+  const body = await readWorkerBody(response);
   try {
-    return parse(await response.json());
+    return parse(JSON.parse(body));
   } catch (error) {
     throw new DEntryDependencyUnavailable('native-route', { cause: error });
   }
