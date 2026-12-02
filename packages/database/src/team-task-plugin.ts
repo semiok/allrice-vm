@@ -75,6 +75,29 @@ export async function readTeamTaskPluginGrant(
     : null;
 }
 
+/** Serialize native opt-in mutations against the first model body write.
+ * The Guest still owns the preference and the exact model recipient. */
+export async function lockTeamTaskSession(
+  tx: TransactionSql,
+  account: Account,
+  nativeRoot: string,
+  mutate = false,
+) {
+  const key = JSON.stringify([
+    'team-task-session',
+    account.organizationId,
+    account.personId,
+    nativeRoot,
+  ]);
+  if (mutate) {
+    await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+    return true;
+  }
+  const [row] = await tx<{ held: boolean }[]>`
+    select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as held`;
+  return row?.held === true;
+}
+
 function view(state: Setting, workspaceId: string): TeamTaskPluginView {
   return {
     revision: state.revision,

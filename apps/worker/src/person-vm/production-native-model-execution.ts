@@ -2382,7 +2382,7 @@ export function createProductionNativeModelExecution(
             const wanted = await readSelection(request, active);
             if (
               wanted.teamGrantEpoch &&
-              (!authorizeAccount || kind !== 'assistant')
+              (!authorizeAccount || kind === 'session-title')
             )
               return reject();
             if (

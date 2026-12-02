@@ -441,6 +441,7 @@ export function createAccountAntCollab(
       const enabled = current.enabled && current.grantEpoch === grant;
       if (enabled === wanted.enabled) {
         if (wanted.enabled && !owner) await mount(rootId, grant, signal);
+        retries.delete(rootId);
         return read(rootId);
       }
 
@@ -462,6 +463,7 @@ export function createAccountAntCollab(
       if (next.enabled && !owner) await mount(rootId, grant, signal);
       if (!next.enabled && owner) await retire(rootId, owner)?.joined;
       signal.throwIfAborted();
+      retries.delete(rootId);
       return read(rootId);
     });
   }
@@ -472,6 +474,13 @@ export function createAccountAntCollab(
     return root && mounted.get(root.id);
   }
 
+  function mountGrant(agent: Agent) {
+    const owner = mountedFor(agent);
+    const definitions = owner?.scope.definitions(agent);
+    return owner && definitions?.size
+      ? { epoch: owner.epoch, signal: owner.scope.signal, definitions }
+      : undefined;
+  }
   function definitions(agent: Agent) {
     return mountedFor(agent)?.scope.definitions(agent);
   }
@@ -505,6 +514,10 @@ export function createAccountAntCollab(
       if (!retries.size) return false;
       const root = ctx.agentTeams.tryMembership(agent)?.root;
       if (!root || !retries.has(root.id)) return false;
+      if (mounted.has(root.id)) {
+        retries.delete(root.id);
+        return false;
+      }
       try {
         await restore(root.id, signal);
         return definitions(agent) !== undefined;
@@ -525,6 +538,7 @@ export function createAccountAntCollab(
         !proof.signal.aborted
       );
     },
+    mountGrant,
     mountSignal(agent: Agent) {
       return mountedFor(agent)?.scope.signal;
     },

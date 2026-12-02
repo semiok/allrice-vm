@@ -407,26 +407,31 @@ it.each(['team', 'ordinary'])(
   },
 );
 
-it('will not adopt a Team relay queued by a retired mount', () => {
-  const f = fixture();
-  const lead = f.agent('lead');
-  f.openRoot(lead, 1, 'origin');
-  const child = f.createChild(lead, 'teammate');
-  f.teams.set(lead, { role: 'lead', root: lead });
-  f.teams.set(child, { role: 'teammate', root: lead });
-  f.teamRelays.add(child.id + ':' + lead.id);
-  const original = new globalThis.AbortController();
-  f.teamMounts.set(child, original.signal);
-  const message = relay('queued-wake', child);
-  f.emit('agent/inbox/inserted', { agent: lead, message });
-  original.abort();
-  f.teamMounts.set(child, new globalThis.AbortController().signal);
-  f.append(lead, 'turn/end', { turn: 1 });
-  f.append(lead, 'turn/start', { turn: 2 });
-  f.emit('agent/inbox/claimed', { agent: lead, message, turn: 2 });
-  f.append(lead, 'user/message', message);
-  expect(f.proof(lead, 2)).toBeNull();
-});
+it.each(['lead', 'teammate'])(
+  'will not adopt a Team relay to the %s queued by a retired mount',
+  (destination) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    f.openRoot(lead, 1, 'origin');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(lead, { role: 'lead', root: lead });
+    f.teams.set(child, { role: 'teammate', root: lead });
+    const [sender, receiver] =
+      destination === 'lead' ? [child, lead] : [lead, child];
+    f.teamRelays.add(sender.id + ':' + receiver.id);
+    const original = new globalThis.AbortController();
+    f.teamMounts.set(sender, original.signal);
+    const message = relay('queued-wake', sender);
+    f.emit('agent/inbox/inserted', { agent: receiver, message });
+    original.abort();
+    f.teamMounts.set(sender, new globalThis.AbortController().signal);
+    f.append(receiver, 'turn/end', { turn: 1 });
+    f.append(receiver, 'turn/start', { turn: 2 });
+    f.emit('agent/inbox/claimed', { agent: receiver, message, turn: 2 });
+    f.append(receiver, 'user/message', message);
+    expect(f.proof(receiver, 2)).toBeNull();
+  },
+);
 
 it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
   'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',

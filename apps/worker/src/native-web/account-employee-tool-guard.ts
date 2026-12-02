@@ -544,6 +544,7 @@ export function installAccountEmployeeToolGuard(
       | 'definitions'
       | 'liveDefinitions'
       | 'liveGrant'
+      | 'mountGrant'
       | 'restoreAfterReadFailure'
       | 'executeTool'
     >;
@@ -797,12 +798,26 @@ export function installAccountEmployeeToolGuard(
 
   return function prepareTeamModelRequest(request: GenerateOptions) {
     if (!options.joinContextSections || !options.antCollab) return;
-    const proof =
+    const active =
       !request.purpose && request.signal && dispatches.get(request.signal);
+    const agent =
+      request.purpose === 'compaction' && request.sessionId
+        ? ctx.agents.get(request.sessionId)
+        : undefined;
+    const grant = agent && options.antCollab.mountGrant(agent);
+    const proof =
+      active ||
+      (agent &&
+        grant && {
+          agent,
+          epoch: grant.epoch,
+          definitions: grant.definitions,
+          revoked: grant.signal,
+        });
     if (proof && proof.agent.id !== request.sessionId) throw Error(unavailable);
     const projected = projectTeamModelRequest(
       request,
-      proof ? proof.tools : [],
+      active ? active.tools : [],
       options.joinContextSections,
     );
     return {
@@ -842,6 +857,7 @@ export async function installAccountEmployeeTools(
       | 'definitions'
       | 'liveDefinitions'
       | 'liveGrant'
+      | 'mountGrant'
       | 'restoreAfterReadFailure'
       | 'executeTool'
     >;

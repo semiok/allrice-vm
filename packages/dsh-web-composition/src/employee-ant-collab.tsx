@@ -52,8 +52,9 @@ export function bindEmployeeAntCollab(
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
   let granted = false;
-  let pluginRevision: number | undefined;
+  let checkedThisEmployee = false;
   let renewing = false;
+  let retryEntitlement = false;
   let read: AbortController | undefined;
   let stopPluginChanges: (() => void) | undefined;
   let updateTeam: (() => void) | undefined;
@@ -92,7 +93,7 @@ export function bindEmployeeAntCollab(
     try {
       const plugin = await requestTeamTaskPlugin(target, signal);
       if (signal.aborted) return;
-      pluginRevision = plugin.revision;
+      retryEntitlement = false;
       granted =
         plugin.installed &&
         plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
@@ -101,12 +102,14 @@ export function bindEmployeeAntCollab(
         return;
       }
       checkedGrant = true;
+      checkedThisEmployee = true;
       const response = await readOrWrite(target, wanted, signal);
       if (!signal.aborted) state = response;
     } catch {
       if (signal.aborted) return;
       state = undefined;
       granted = checkedGrant;
+      retryEntitlement = true;
       if (wanted && granted) {
         const restored = await readOrWrite(target, undefined, signal).catch(
           () => undefined,
@@ -122,36 +125,45 @@ export function bindEmployeeAntCollab(
   }
 
   function reloadEntitlement() {
+    retryEntitlement = false;
     read?.abort();
     read = new AbortController();
     state = undefined;
     granted = false;
-    pluginRevision = undefined;
     busy = false;
     publish();
     void load(false);
   }
 
   async function renewGrant() {
-    if (!current || !read || !granted || busy || renewing || document.hidden)
+    if (!current || !read || busy || renewing || document.hidden) return;
+    if (!granted) {
+      if (retryEntitlement || checkedThisEmployee) void load(false);
       return;
+    }
     const target = current.root.target;
     const signal = AbortSignal.any([current.signal, read.signal]);
-    const previous = pluginRevision;
+    const previous = state;
     renewing = true;
     try {
       const lease = AbortSignal.any([
         signal,
         AbortSignal.timeout(teamGrantRefreshMs),
       ]);
-      const next = await requestTeamTaskPlugin(target, lease).catch(() => null);
-      if (signal.aborted || busy || pluginRevision !== previous) return;
-      if (
-        !next?.installed ||
-        !next.enabledEmployeeIds.includes(target.employeeInstanceId) ||
-        next.revision !== previous
-      )
+      const next = await readOrWrite(target, undefined, lease).catch(
+        () => null,
+      );
+      if (signal.aborted || busy || state !== previous) return;
+      if (!next) {
         reloadEntitlement();
+      } else if (
+        previous?.enabled !== next.enabled ||
+        previous.revision !== next.revision ||
+        previous.grantEpoch !== next.grantEpoch
+      ) {
+        state = next;
+        publish();
+      }
     } finally {
       renewing = false;
     }
@@ -175,6 +187,7 @@ export function bindEmployeeAntCollab(
     if (current === next && !current?.signal.aborted) return;
     current?.signal.removeEventListener('abort', refresh);
     stopPluginChanges?.();
+    checkedThisEmployee = false;
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
     stopPluginChanges = current

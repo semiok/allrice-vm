@@ -1550,8 +1550,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     global,
   );
   function sameNativeTeam(sender, receiver, from, to) {
-    if (from?.child !== sender) return false;
-    const lead = from.parent;
+    const lead = from?.child === sender ? from.parent : sender;
     if (
       (lead !== receiver && (to?.child !== receiver || to.parent !== lead)) ||
       root(sender.session) !== original(lead.session) ||
@@ -1562,7 +1561,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const first = teams?.tryMembership(sender);
     const second = teams?.tryMembership(receiver);
     return (
-      first?.role === 'teammate' &&
+      first?.role === (sender === lead ? 'lead' : 'teammate') &&
       second?.role === (receiver === lead ? 'lead' : 'teammate') &&
       original(first.root) === lead &&
       original(second.root) === lead
@@ -1580,8 +1579,10 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const record = { source, origin: null, teamRelay: false };
       if (recipient?.child === agent && !recipient.receivedInput) {
         recipient.receivedInput = true;
-        if (source?.kind === 'user' && source.rpcId === undefined)
+        if (source?.kind === 'user' && source.rpcId === undefined) {
+          record.teamLifetime = recipient.teamLifetime;
           recipient.initial = record;
+        }
       }
       if (source?.kind === 'agent-message' && source.form === 'relay') {
         const sender = liveAgent(source.senderSessionId);

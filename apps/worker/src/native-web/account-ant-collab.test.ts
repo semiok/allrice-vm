@@ -122,7 +122,10 @@ function fixture() {
       });
     },
   });
-  const records = new Map<string, AntCollabPreference>();
+  const records = new Map<
+    string,
+    NonNullable<ReturnType<AntCollabStore['get']>>
+  >();
   const compareAndSet = vi.fn(
     async (id: string, expected: number, value: AntCollabPreference) => {
       if ((records.get(id)?.revision ?? 0) !== expected) throw Error('CAS');
@@ -228,6 +231,29 @@ describe('scoped native Ant Collaboration composition', () => {
       expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
       await f.service.set(f.a.id, { enabled: true, revision: 8 }, fresh);
       expect(f.service.read(f.a.id)).toEqual({ enabled: true, revision: 9 });
+    } finally {
+      await f.service.close();
+    }
+  });
+
+  it('leaves the normal prompt usable after a manual enable during cold-restore recovery', async () => {
+    const f = fixture();
+    try {
+      f.records.set(f.a.id, {
+        enabled: true,
+        revision: 1,
+        grantEpoch: f.epoch,
+      });
+      f.readGrant.mockRejectedValueOnce(Error('Authority unavailable'));
+      await f.service.restore(f.a.id);
+      await f.service.set(f.a.id, { enabled: true, revision: 1 }, f.epoch);
+      f.readGrant.mockRejectedValue(Error('Authority unavailable'));
+      await expect(
+        f.service.restoreAfterReadFailure(f.a, f.generation.signal),
+      ).resolves.toBe(false);
+      await expect(
+        f.service.liveDefinitions(f.a, f.generation.signal),
+      ).resolves.toBeUndefined();
     } finally {
       await f.service.close();
     }
@@ -649,7 +675,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       expect(JSON.stringify(summary.messages)).not.toContain(
         'You are the Team Lead',
       );
-      expect(epochs.pop()).toBeUndefined();
+      expect(epochs.pop()).toBe(epoch);
 
       failRead = true;
       await send('继续说明材料的来源。');

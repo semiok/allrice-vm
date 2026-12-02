@@ -20,7 +20,10 @@ import {
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import {
+  lockTeamTaskSession,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -414,7 +417,10 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
     const teamEmployee = root.binding;
-    async function assertTeamGrant(tx?: BusinessTransaction) {
+    async function assertTeamGrant(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
       if (!wanted.teamGrantEpoch) return;
       const grant = tx
         ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
@@ -422,15 +428,37 @@ export function createProductionAccountModel(
             readTeamTaskPluginGrant(read, teamEmployee),
           );
       if (grant !== wanted.teamGrantEpoch) return denied();
+      if (tx) {
+        if (
+          !(await lockTeamTaskSession(
+            tx,
+            teamEmployee,
+            teamEmployee.nativeSessionId,
+          ))
+        )
+          return denied();
+        // The toggle holds the exclusive side through the native shutdown.
+        // Revalidate the exact recipient after taking the shared side.
+        const current = await readAttempt(
+          context,
+          AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
+        );
+        if (
+          current?.id !== attempt?.id ||
+          current?.recipient !== wanted.recipient
+        )
+          return denied();
+      }
+      signal.throwIfAborted();
     }
-    await assertTeamGrant();
+    await assertTeamGrant(active);
     async function assertAdmission(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx);
-      await assertTeamGrant(tx);
+      await assertTeamGrant(signal, tx);
     }
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       // The live proof already authenticated this carrier. The installed
@@ -440,7 +468,7 @@ export function createProductionAccountModel(
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
-      await assertTeamGrant(tx);
+      await assertTeamGrant(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,

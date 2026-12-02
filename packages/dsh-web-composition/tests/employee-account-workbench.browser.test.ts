@@ -2500,6 +2500,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await panel.getByText(/^(当前会话|Current chat)$/).count(),
             ).toBe(1);
+            const other = await requireEmployeePanelsAccess(
+              context,
+              {
+                workspaceId,
+                employeeInstanceId: pendingB.employeeInstanceId,
+              },
+              db,
+            );
+            const plugin = await readTeamTaskPlugin(context, other, db);
+            const reads = () =>
+              calls.filter(
+                ({ method, status }) =>
+                  method === 'allrice-ant-collab/read' && status === 200,
+              ).length;
+            const previousReads = reads();
+            await changeTeamTaskPlugin(
+              context,
+              other,
+              {
+                operation: 'configure',
+                revision: plugin.revision,
+                employeeChanges: [
+                  { employeeId: other.employeeInstanceId, enabled: true },
+                ],
+              },
+              active,
+              db,
+            );
+            await expect
+              .poll(reads, { timeout: 7000 })
+              .toBeGreaterThan(previousReads);
+            await expect.poll(() => panel.isVisible()).toBe(true);
             await page.keyboard.press('Escape');
             await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
@@ -3364,6 +3396,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /智能体团队|Agent Team/,
           });
           await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
+          antPreferences.set(pendingB.nativeSessionId, {
+            enabled: false,
+            revision: beforeClose.revision + 1,
+          });
+          await nativeTeam.waitFor({ state: 'hidden' });
+          await teamPanel.waitFor({ state: 'hidden' });
+          antPreferences.set(pendingB.nativeSessionId, {
+            enabled: true,
+            revision: beforeClose.revision + 2,
+          });
+          await nativeTeam.waitFor();
+          await nativeTeam.click();
+          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          phase = 'team-plugin-revoked';
           // Another client changes the grant without a local DOM event or
           // BroadcastChannel notification.
           const employeeB = await requireEmployeePanelsAccess(
@@ -3437,7 +3484,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           expect(
             calls.filter(
-              ({ status, wireOk }) => status !== 200 || wireOk !== true,
+              ({ status, wireOk, phase, method }) =>
+                (status !== 200 || wireOk !== true) &&
+                !(
+                  phase === 'team-plugin-revoked' &&
+                  method === 'allrice-ant-collab/read' &&
+                  (status === 403 || status === 503)
+                ),
             ),
             JSON.stringify({ calls, consoleErrors }),
           ).toEqual([

@@ -1,5 +1,6 @@
 import {
   changeTeamTaskPlugin,
+  lockTeamTaskSession,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
 import { createHash, randomUUID } from 'node:crypto';
@@ -2019,11 +2020,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    guest.readNativeAttemptFor.mockResolvedValue({
+    const activeRelay = {
       ...wake,
-      teamRootRelay: true,
+      teamRootRelay: true as const,
       observation: adoptedObservation,
-    });
+    };
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
     // A native relay already adopted by the inbox cannot start another
     // billable model call after its Team permission disappears.
     await expect(
@@ -2075,6 +2077,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         () => wake.lockAdmission(signal, tx),
       );
     await isolated.db.begin(dispatchTeamFrame);
+
+    const toggleLocked = deferred();
+    const allowToggleClose = deferred();
+    const toggle = isolated.db.begin(async (tx) => {
+      await lockTeamTaskSession(tx, f.initial, f.a.nativeSessionId, true);
+      toggleLocked.resolve();
+      await allowToggleClose.promise;
+      guest.readNativeAttemptFor.mockResolvedValue({
+        ...activeRelay,
+        recipient: 'f'.repeat(43),
+      });
+    });
+    await toggleLocked.promise;
+    try {
+      await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+    } finally {
+      allowToggleClose.resolve();
+      await toggle;
+    }
+    // Session switch is closed but the installed employee grant still exists.
+    expect(
+      await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
+    ).toBe(teamGrantEpoch);
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...activeRelay,
+      kind: 'compaction',
+    });
+    await expect(
+      authorize(f.initial, teamSelector, 'compaction', signal),
+    ).resolves.toMatchObject({ teamRootRelay: true });
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+
     const rollbackTeamClaim = Error('restore original Team task claim');
     await expect(
       isolated.db.begin(async (tx) => {

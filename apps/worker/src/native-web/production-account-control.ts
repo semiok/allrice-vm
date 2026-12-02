@@ -1,4 +1,7 @@
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import {
+  lockTeamTaskSession,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import {
   createHash,
   createHmac,
@@ -2324,19 +2327,28 @@ export function createProductionStageAAccountControl(input: {
             );
           const epoch = await verify();
           if (state && state.grantEpoch !== epoch) throw denied();
-          const reply = await call(
-            entry,
-            state ? 'set-ant-collab' : 'read-ant-collab',
-            {
-              id: rootSessionId,
-              ...(state && {
-                state: { enabled: state.enabled, revision: state.revision },
-                grantEpoch: epoch,
-              }),
-            },
-            signal,
-            owner,
-          );
+          const invoke = () =>
+            call(
+              entry,
+              state ? 'set-ant-collab' : 'read-ant-collab',
+              {
+                id: rootSessionId,
+                ...(state && {
+                  state: { enabled: state.enabled, revision: state.revision },
+                  grantEpoch: epoch,
+                }),
+              },
+              signal,
+              owner,
+            );
+          const reply = state
+            ? await getDatabase().begin(async (tx) => {
+                await tx`set local lock_timeout = '3500ms'`;
+                await lockTeamTaskSession(tx, entry.host, rootSessionId, true);
+                signal.throwIfAborted();
+                return invoke();
+              })
+            : await invoke();
           if ((await verify()) !== epoch) throw denied();
           await assertCurrent(context, signal);
           return accountAntCollabStateSchema.parse({
