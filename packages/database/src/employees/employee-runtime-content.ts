@@ -2304,9 +2304,10 @@ export async function assertEmployeeContentContext(
         );
         if (
           send &&
-          !snapshot.modules?.some(
-            (entry) => entry.release.moduleId === brandMediaModule.id,
-          )
+          (snapshot.schemaVersion !== 2 ||
+            !snapshot.modules?.some(
+              (entry) => entry.release.moduleId === brandMediaModule.id,
+            ))
         )
           return false;
         await assertFrozenBrandMediaModule(tx, snapshot, scope, false);
