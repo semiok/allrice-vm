@@ -20,7 +20,10 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
-import { createAccountAntCollab } from './account-ant-collab.js';
+import {
+  createAccountAntCollab,
+  openAccountAntCollabPreferences,
+} from './account-ant-collab.js';
 import type { AntCollabPreference } from './account-ant-collab.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
@@ -392,20 +395,11 @@ export async function apply(ctx: Context, config: Configuration) {
     ).href
   );
   const { z } = nativeRequire('zod') as { z: typeof Zod };
-  const openPreferences = () =>
-    ctx.storageDomain.open({
-      name: 'allrice-ant-collab',
-      version: 1,
-      tables: {
-        sessions: {
-          valueSchema: z.strictObject({
-            enabled: z.boolean(),
-            revision: z.int().nonnegative(),
-          }),
-        },
-      },
-    });
-  let preferences = await openPreferences().catch(() => undefined);
+  const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
+  let preferences = await openPreferences().catch(() => {
+    ctx.logger.warn('Native Team preference storage unavailable');
+    return undefined;
+  });
   // Reopening the shared file-backed domain and writes must not overlap.
   const confirmed = new Map(preferences?.table('sessions').entries());
   let stores = Promise.resolve();
