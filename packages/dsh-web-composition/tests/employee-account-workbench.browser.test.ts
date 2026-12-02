@@ -1100,12 +1100,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             configuration: { connectionId },
           } = await readPlatformModelSettings(db);
           await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
-          await db`insert into allrice_model_catalog_entries
-            (id,provider_id,model,display_name,reasoning_efforts,default_reasoning_effort,input_modalities,output_modalities,enabled,stability)
-            select ${randomUUID()},provider_id,'gpt-6.2-sol','GPT-6.2 Sol','["high"]'::jsonb,'high',
-              '["text"]'::jsonb,'["text"]'::jsonb,true,'production'
-            from allrice_model_connections where id=${connectionId}
-            on conflict (provider_id,model) do update set enabled=true`;
+          const seeded = await db`
+            update allrice_model_catalog_entries m set default_reasoning_effort='medium'
+            from allrice_model_connections c
+            where c.id=${connectionId} and c.provider_id=m.provider_id and m.model='gpt-6.2-sol'
+            returning m.reasoning_efforts
+          `;
+          expect(seeded).toEqual([
+            { reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] },
+          ]);
           await db`update allrice_model_catalog_entries set enabled=false where model='gpt-6-luna'`;
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
@@ -1435,6 +1438,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
             },
           );
+          let emitNativeStatus:
+            ((sessionId: string, running: boolean) => void) | undefined;
           async function* streamNative(
             call: { scopeId: string; endpoint: string; args: unknown },
             signal: AbortSignal,
@@ -1470,8 +1475,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   if (
                     call.endpoint === '$events' &&
                     frame.value.type === 'ready'
-                  )
+                  ) {
                     nativeEventFrames.push(frame.value);
+                    emitNativeStatus = (sessionId, running) => {
+                      native.emit(
+                        'message',
+                        Buffer.from(
+                          JSON.stringify({
+                            type: 'item',
+                            streamId,
+                            value: {
+                              type: 'emit',
+                              event: 'api-session/status',
+                              args: [sessionId, running],
+                            },
+                          }),
+                        ),
+                      );
+                    };
+                  }
                   yield { scopeId: call.scopeId, value: frame.value };
                 }
               }
@@ -1815,6 +1837,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
           const localeRevisions: number[] = [];
+          const modelProjections: unknown[] = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1944,6 +1967,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 async send(text, assertObserved) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
+                  if (
+                    value?.type === 'projection' &&
+                    value.key === 'modelSelection'
+                  )
+                    modelProjections.push(value);
                   if (
                     frame.type === 'error' &&
                     directoryWatchStreams.has(frame.streamId)
@@ -2289,6 +2317,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .optional(),
             }),
           });
+          let browserModelCatalog: unknown;
           const binaryPreviewReply = z.object({
             attachments: z.tuple([
               z.object({
@@ -2364,6 +2393,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             } else wireEnvelope = JSON.parse(bytes.toString('utf8'));
             const reply = recordReply.safeParse(wireEnvelope);
+            if (endpoint === 'session/modelCatalog' && reply.success)
+              browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok)
               call.wireFailure = reply.data.result.error?.code;
@@ -2387,6 +2418,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           page.on('pageerror', (error) => errors.push(error.message));
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
+          });
+          await guestRpc('session/selectModel', {
+            request: {
+              sessionId: roots[0]!.nativeSessionId,
+              provider: 'openai-codex',
+              model: 'gpt-6.1-sol',
+            },
           });
           await page.goto(origin + '/chatflow/4.0/account');
           const editor = (native: (typeof roots)[number]) =>
@@ -3076,7 +3114,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await codexChoice.waitFor();
             await officialChoice.waitFor();
           }
+          const codexHigh = page.getByRole('button', {
+            name: /选择模型，当前.*Codex OAuth.*High/,
+          });
+          await codexHigh.waitFor().catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                catalog: browserModelCatalog,
+                modelProjections,
+                picker: await channelPicker.ariaSnapshot(),
+              }),
+              { cause },
+            );
+          });
           await openChannelPicker();
+          expect(
+            (await page.getByRole('menuitemradio').allTextContents())
+              .map((v) => v.trim())
+              .sort(),
+          ).toEqual(
+            [ACCOUNT_OPENAI_SOL_HIGH.label, 'GPT-6.2 Sol · Codex OAuth'].sort(),
+          );
           await officialChoice.click();
           await expect
             .poll(() => readDEntryAccountModelSelection(directory.roots[0]!))
@@ -3089,7 +3147,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
           await page
-            .getByRole('button', { name: /选择模型，当前.*OpenAI API/ })
+            .getByRole('button', { name: /选择模型，当前.*OpenAI API.*High/ })
             .waitFor();
           const requestModel = (endpoint: string, args: object) =>
             modelCarrier!.rpc(
@@ -3145,6 +3203,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             connectionId,
             selected: { provider: 'openai-codex', model: 'gpt-6.2-sol' },
           });
+          // A same-model turn may report status without a changed native
+          // modelSelection projection. Keep this browser on the same root.
+          emitNativeStatus!(roots[0]!.nativeSessionId, true);
+          await page
+            .getByRole('button', {
+              name: /选择模型，当前 GPT-6\.2 Sol，推理等级 High/,
+            })
+            .waitFor();
+          emitNativeStatus!(roots[0]!.nativeSessionId, false);
+          async function reopenFirstEmployee() {
+            await page
+              .getByRole('treeitem', { name: /数据分析.*个工作/ })
+              .click();
+            await editor(roots[1]!).waitFor();
+            await page.evaluate(() => history.back());
+            await editor(roots[0]!).waitFor();
+          }
+          await reopenFirstEmployee();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.2 Sol.*High/ })
+            .waitFor();
+          expect(
+            await page
+              .getByRole('button', { name: /选择模型，当前.*OpenAI API/ })
+              .count(),
+          ).toBe(0);
           offerOfficialApi = true;
           await expect(
             resolveAccountModelRoute(
@@ -3158,11 +3242,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             selected: { provider: 'openai', reasoningEffort: 'high' },
           });
 
+          await reopenFirstEmployee();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*OpenAI API.*High/ })
+            .waitFor();
           await openChannelPicker();
           await codexChoice.click();
           await page
-            .getByRole('button', { name: /选择模型，当前.*Codex OAuth/ })
+            .getByRole('button', { name: /选择模型，当前.*Codex OAuth.*High/ })
             .waitFor();
+          await channelPicker.click();
+          await page.getByRole('menuitem', { name: /^推理等级/ }).click();
+          await page
+            .getByRole('menuitemradio', { name: 'High', exact: true })
+            .waitFor();
+          expect(
+            await page.getByRole('menuitemradio').allTextContents(),
+          ).toEqual(['High']);
+          await page.keyboard.press('Escape');
+          await page.getByRole('menuitem', { name: /^模型/ }).waitFor();
+          await page.keyboard.press('Escape');
           await expect(
             readDEntryAccountModelSelection(directory.roots[0]!),
           ).resolves.toMatchObject({
@@ -3186,44 +3285,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               true,
             ),
           ).resolves.toBeNull();
-          // The actual rc.2 menu should receive its catalog through the
-          // account carrier. Catalog ingress confers no write authority.
-          await page
-            .getByRole('button', { name: /请选择模型|选择模型，当前/ })
-            .click();
-          try {
-            const stages = page.getByRole('menuitem', { name: /^模型/ });
-            const models = page.getByRole('menuitemradio', {
-              name: 'GPT-6.2 Sol · Codex OAuth',
-            });
-            await stages.or(models).first().waitFor();
-            if (await stages.isVisible()) await stages.click();
-            await models.waitFor();
-          } catch (error) {
-            throw Error(
-              JSON.stringify({
-                ui: await page.locator('body').ariaSnapshot(),
-                consoleErrors,
-              }),
-              { cause: error },
-            );
-          }
-          expect(
-            await page
-              .getByRole('menuitemradio', { name: 'GPT-6 Luna' })
-              .count(),
-          ).toBe(0);
-          await page
-            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
-            .click();
-          await page
-            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
-            .waitFor();
-          expect(
-            await db`select employee_instance_id,model from allrice_d_entry_account_model_selections`,
-          ).toEqual([
-            { employee_instance_id: employeeInstanceId, model: 'gpt-6.1-sol' },
-          ]);
+          const savedEmployeeChoices = () =>
+            db`select employee_instance_id,model,effort from allrice_d_entry_account_model_selections`;
+          const highChoice = {
+            employee_instance_id: employeeInstanceId,
+            model: 'gpt-6.2-sol',
+            effort: 'high',
+          };
+          expect(await savedEmployeeChoices()).toEqual([highChoice]);
           const freshThread = await createChatSession(
             context,
             { workspaceId, employeeInstanceId, title: '同员工第二个对话' },
@@ -3234,7 +3303,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ...directory.roots[0]!,
               threadId: freshThread.id,
             }),
-          ).resolves.toMatchObject({ selected: { model: 'gpt-6.1-sol' } });
+          ).resolves.toMatchObject({
+            selected: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+          });
           await expect(
             readDEntryAccountModelSelection(directory.roots[1]!),
           ).resolves.toBeNull();
@@ -3255,16 +3326,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect(
             requestRejectedRpc('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
-          const rejected = await requestRejectedRpc('session/selectModel', {
-            request: {
-              sessionId: roots[0]!.nativeSessionId,
+          for (const choice of [
+            { model: 'gpt-6-luna' },
+            { model: 'gpt-6.1-sol' },
+            ...['low', 'medium', 'xhigh'].map((reasoningEffort) => ({
+              model: 'gpt-6.2-sol',
+              reasoningEffort,
+            })),
+          ]) {
+            const rejected = await requestRejectedRpc('session/selectModel', {
+              request: {
+                sessionId: roots[0]!.nativeSessionId,
+                provider: 'openai-codex',
+                ...choice,
+              },
+            });
+            expect(await rejected.json()).toMatchObject({
+              result: { ok: false },
+            });
+          }
+          expect(await savedEmployeeChoices()).toEqual([highChoice]);
+
+          // Existing choices are still readable. Ordinary prompts resolve
+          // to Sol High. Maintenance can still use the authorized old model.
+          await db`update allrice_d_entry_account_model_selections set model='gpt-6.1-sol' where employee_instance_id=${employeeInstanceId}`;
+          const historical = {
+            provider: 'openai-codex',
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'high',
+          };
+          await expect(
+            resolveAccountModelRoute(
+              directory.roots[0]!,
+              modelSelection,
+              historical,
+            ),
+          ).resolves.toMatchObject({
+            selected: {
               provider: 'openai-codex',
-              model: 'gpt-6-luna',
+              model: 'gpt-6.2-sol',
+              reasoningEffort: 'high',
             },
           });
-          expect(await rejected.json()).toMatchObject({
-            result: { ok: false },
-          });
+          await expect(
+            resolveAccountModelRoute(
+              directory.roots[0]!,
+              modelSelection,
+              historical,
+              true,
+            ),
+          ).resolves.toMatchObject({ connectionId, selected: historical });
+          await db`update allrice_d_entry_account_model_selections set model='gpt-6.2-sol' where employee_instance_id=${employeeInstanceId}`;
           for (const [sessionId, reasoningEffort] of [
             [roots[0]!.nativeSessionId, 'low'],
             [roots[1]!.nativeSessionId, 'high'],
@@ -3430,7 +3542,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
           await page
-            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .getByRole('button', { name: /选择模型，当前.*Codex OAuth.*High/ })
             .waitFor();
           await page.evaluate(() => history.forward());
           await editor(roots[1]!).waitFor();
@@ -4326,7 +4438,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
           );
           const selectedModel = page.getByRole('button', {
-            name: /选择模型，当前.*GPT-6\.1 Sol/,
+            name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
           phase = 'committed-history-switch';

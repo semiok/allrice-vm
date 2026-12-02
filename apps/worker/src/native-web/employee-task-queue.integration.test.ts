@@ -3468,7 +3468,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const selection = connectionId
         ? {
             provider: 'openai-codex',
-            model: 'gpt-6.1-sol',
+            model: 'gpt-6.2-sol',
             reasoningEffort: 'high',
           }
         : fallback;
