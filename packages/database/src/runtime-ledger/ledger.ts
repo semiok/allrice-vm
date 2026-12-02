@@ -388,7 +388,8 @@ async function cancelOperationRows(
             'local.mcp.call',
           ].includes(
             RuntimeBridgePayloadSchema.parse(row.bridge_payload).capability,
-          )))
+          )) ||
+        row.snapshot.binding.policy.source === 'd-entry-a5')
     ) {
       const evidence = {
         summary: '取消发生在派发前，动作未执行',
@@ -412,9 +413,12 @@ async function cancelOperationRows(
       };
       await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
         values(${randomUUID()},${row.id},${json(tx, payload)},'applied')`;
-      if (row.snapshot.agentInstanceId !== null) {
+      if (
+        row.snapshot.agentInstanceId !== null ||
+        row.snapshot.binding.policy.source === 'd-entry-a5'
+      ) {
         // The scheduling lock and absence of any issued lease prove that this
-        // mapped assistant operation consumed no execution budget. This is not
+        // mapped assistant or A5 operation consumed no execution budget. This is not
         // a rule for dispatched/uncertain work or for legacy operation meters.
         const reservations = await tx<
           {
@@ -2063,6 +2067,26 @@ export function createRuntimeOperationLedger(options: {
       // Join the caller's transaction when given (its authorization reads and
       // this cancellation commit together) instead of borrowing a second pool
       // connection.
+      return transaction ? apply(transaction) : db.begin(apply);
+    },
+
+    /** Skill revocation cancels the exact operation, keeping the root and
+     * sibling operations available. Only a backend receipt can settle a
+     * previously leased operation. */
+    async cancelDEntryOperation(
+      scope: RuntimeScope,
+      operationId: string,
+      requestId: string,
+      transaction?: Tx,
+    ) {
+      UuidSchema.parse(requestId);
+      const apply = async (tx: Tx) => {
+        const { row } = await lockOperation(tx, scope, operationId);
+        if (row.snapshot.binding.policy.source !== 'd-entry-a5')
+          throw new RuntimeLedgerError('scope_mismatch');
+        await cancelOperationRows(tx, [row], requestId);
+        return row.snapshot;
+      };
       return transaction ? apply(transaction) : db.begin(apply);
     },
 

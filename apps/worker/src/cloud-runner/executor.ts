@@ -349,7 +349,9 @@ export async function runCloudCommandOperation(
           undefined,
           cloudServiceStopCause(options.signal?.reason),
         )
-      : ledger.cancelRoot(scope, binding.task.rootRunId, randomUUID());
+      : binding.policy.source === 'd-entry-a5'
+        ? ledger.cancelDEntryOperation(scope, operationId, randomUUID())
+        : ledger.cancelRoot(scope, binding.task.rootRunId, randomUUID());
   if (!leaseToken) {
     while (
       await taskDeadlineOpen(db, binding.task.rootRunId, created.deadlineAt)
