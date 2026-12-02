@@ -1378,22 +1378,20 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(
               await db`select version_id from allrice_workbench_artifacts where run_id=${runId}`,
             ).toHaveLength(0);
-            const stored = (await dispatch()) as Awaited<
-              ReturnType<typeof exportDEntryWorkspaceData>
-            >;
-            expect(stored.version.fileName).toBe('summary.txt');
+            const delivered = await dispatch();
+            expect(delivered).toMatchObject({ fileName: 'summary.txt' });
+            const stored = await exportDEntryWorkspaceData(
+              authority,
+              isolated.storageRoot,
+              db,
+            );
             expect(
               await new Response(await storage.get(stored.object)).text(),
             ).toBe('42');
-            expect(
-              (
-                await exportDEntryWorkspaceData(
-                  authority,
-                  isolated.storageRoot,
-                  db,
-                )
-              ).id,
-            ).toBe(stored.id);
+            expect(delivered).toMatchObject({
+              versionId: stored.version.id,
+              objectId: stored.object.id,
+            });
             await revokeSession(f.login.token);
             await expect(
               exportDEntryWorkspaceData(authority, isolated.storageRoot, db),

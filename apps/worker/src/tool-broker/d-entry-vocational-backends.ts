@@ -169,7 +169,21 @@ export async function prepareDEntryVocationalBackend(
       );
   }
   if (claim.tool === 'workspace.export.create')
-    return () => exportDEntryWorkspaceData(input, storageRoot, db);
+    return async () => {
+      const { version, object } = await exportDEntryWorkspaceData(
+        input,
+        storageRoot,
+        db,
+      );
+      return {
+        versionId: version.id,
+        objectId: object.id,
+        checksum: object.checksum,
+        fileName: version.fileName,
+        version: version.version,
+        downloadUrl: `/api/v1/files/${object.id}/download?name=${encodeURIComponent(version.fileName)}`,
+      };
+    };
   if (claim.tool === 'workspace.reconciliation.export') {
     const created = await createDEntryReconciliationExport(input, db);
     return () => exportDEntryReconciliation(created, storageRoot, db);

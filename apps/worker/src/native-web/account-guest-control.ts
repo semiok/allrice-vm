@@ -275,6 +275,11 @@ export function createAccountVocationalTools(
     definition(agent: Agent, name: string) {
       return vocational.get(agent)?.get(name)?.definition;
     },
+    definitions(agent: Agent) {
+      return [...(vocational.get(agent)?.values() ?? [])].map(
+        ({ definition }) => definition,
+      );
+    },
     async refresh(agent: Agent, signal: AbortSignal) {
       if (!mountVocational) return false;
       let allowed: string[];
@@ -325,8 +330,14 @@ export function createAccountVocationalTools(
           catalog.set(definition.ref, definition);
         const cli = createRequire(cliPath);
         const initialize = async () => {
+          const sdk = createRequire(
+            cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
+          );
+          const toolPackage = createRequire(
+            sdk.resolve('@deepseek-ai/dsh-tools'),
+          );
           const scopes: typeof NativeScope = await import(
-            pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
+            pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
           );
           lifetime.throwIfAborted();
           mountVocational = (agent, tool) => {

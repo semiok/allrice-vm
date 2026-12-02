@@ -44,6 +44,7 @@ type CordisPlugin = Parameters<Context['plugin']>[0];
 
 type VocationalRegistration = {
   definition(agent: Agent, name: string): ToolDefinition | undefined;
+  definitions(agent: Agent): readonly ToolDefinition[];
   refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
 };
 
@@ -630,13 +631,10 @@ export function installAccountEmployeeToolGuard(
       ) {
         // A lost optional projection hides its tools. The native core and
         // other account capabilities still use their independent grants.
-        const changed = await options.vocational
-          ?.refresh(agent, active)
-          .catch(() => {
-            active.throwIfAborted();
-            return false;
-          });
-        if (changed) return ctx.systemPrompt.assemble(context);
+        await options.vocational?.refresh(agent, active).catch(() => {
+          active.throwIfAborted();
+          return false;
+        });
       }
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already
@@ -659,6 +657,17 @@ export function installAccountEmployeeToolGuard(
         : await options.antCollab?.liveGrant(agent, signal ?? options.lifetime);
       const grant = before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
+      const known = new Set(prompt.tools.map(({ name }) => name));
+      const additions =
+        scope === agent && !goalRound(agent) && !delegated
+          ? (options.vocational?.definitions(agent) ?? [])
+              .filter(({ name }) => !known.has(name))
+              .map(({ name, description, parameters }) => ({
+                name,
+                description,
+                parameters: structuredClone(parameters),
+              }))
+          : [];
       if (signal) {
         if (grant) assemblies.set(signal, { agent, ...grant });
         else assemblies.delete(signal);
@@ -674,7 +683,7 @@ export function installAccountEmployeeToolGuard(
               ({ name }) => name !== 'team:identity',
             ),
           }),
-        tools: prompt.tools.filter((schema) => {
+        tools: [...prompt.tools, ...additions].filter((schema) => {
           if (
             delegated &&
             (schema.name === 'web_search' ||
