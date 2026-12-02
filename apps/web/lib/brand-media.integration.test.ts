@@ -2532,7 +2532,7 @@ suite(
       visit(ast);
       expect(initializers).toHaveLength(1);
       // The real handler also passes this exact object into HarnessExecutionInput.
-      expect(source).toContain('contentGuard,');
+      expect(source).toContain('...contentGuard,');
       const scope = {
         organizationId: a.context.organizationId,
         workspaceId: a.scope.workspaceId,
@@ -2784,7 +2784,71 @@ suite(
         reason: '撤销前保留后续聊天验收',
       });
 
-      await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
+      const content = await prepareEmployeeContentContext(scope(admitted));
+      const lease = {
+        workerId: worker.context.worker.id,
+        jobId: worker.context.jobId,
+        leaseToken: worker.managedBrowserJobLeaseToken,
+      };
+      let onSend!: () => void;
+      const sending = new Promise<void>((resolve) => {
+        onSend = resolve;
+      });
+      let handoff!: () => void;
+      const pendingWrite = new Promise<void>((resolve) => {
+        handoff = resolve;
+      });
+      const admittedWire = assertEmployeeContentContext(
+        scope(admitted),
+        content?.generationId ?? null,
+        lease,
+        async () => {
+          onSend();
+          await pendingWrite;
+        },
+      );
+      void admittedWire.catch(() => {});
+      let notifyWriter!: (pid: number) => void;
+      const waitingWriter = new Promise<number>((resolve) => {
+        notifyWriter = resolve;
+      });
+      let revocation: Promise<unknown> | undefined;
+      try {
+        await Promise.race([
+          sending,
+          admittedWire.then(() => {
+            throw Error('send was not held');
+          }),
+        ]);
+        revocation = f.db.begin(async (tx) => {
+          const [writer] = await tx`select pg_backend_pid() pid`;
+          notifyWriter(writer!.pid);
+          await tx`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
+        });
+        void revocation.catch(() => {});
+        const writerPid = await waitingWriter;
+        await expect
+          .poll(async () => {
+            const [waiting] =
+              await f.db`select cardinality(pg_blocking_pids(${writerPid})) > 0 as blocked`;
+            return waiting!.blocked;
+          })
+          .toBe(true);
+      } finally {
+        handoff();
+        await admittedWire;
+        await revocation;
+      }
+      const nextSend = vi.fn(async () => {});
+      await expect(
+        assertEmployeeContentContext(
+          scope(admitted),
+          content?.generationId ?? null,
+          lease,
+          nextSend,
+        ),
+      ).rejects.toMatchObject({ code: 'EMPLOYEE_CONTENT_UNAVAILABLE' });
+      expect(nextSend).not.toHaveBeenCalled();
       await expect(guard.check()).rejects.toMatchObject({
         code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
       });

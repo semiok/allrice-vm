@@ -1,3 +1,4 @@
+import { relayBrandMediaPost } from './allrice-brand-media-relay.mjs';
 import {
   brandMediaTools,
   brandMediaNativeParameters,
@@ -1259,6 +1260,7 @@ export async function createAllRiceRuntime(
             return this.contentBridge(params, signal);
           },
           modelFetchAuthority,
+          () => this.brandMediaRelay,
         );
       }
       if (params.requireNativeAccounting && !this.nativeAccounting)
@@ -1968,6 +1970,7 @@ export async function createAllRiceRuntime(
             ...params,
             employeeDocuments,
           });
+          this.brandMediaRelay = params.brandMediaRelay;
           this.nativeAccounting?.begin(params.sessionId);
           return result;
         }
@@ -1975,6 +1978,7 @@ export async function createAllRiceRuntime(
           this.runAdmission.closeInput(params.runId);
           await this.taskProgress?.flush();
           await this.nativeAccounting?.flush();
+          this.brandMediaRelay = undefined;
           return this.runAdmission.end(params.runId);
         case 'run/close-input':
           return this.runAdmission.closeInput(params.runId);
@@ -2023,22 +2027,9 @@ export async function createAllRiceRuntime(
           return generateCodexImage(
             this.modelsForCodex(),
             params,
-            undefined,
-            params?.requireSendAuthority
-              ? async () => {
-                  let allowed;
-                  try {
-                    const receipt = await this.transport.request(
-                      'allrice/image-send-authority',
-                      {},
-                    );
-                    allowed = receipt?.allowed === true;
-                  } catch {
-                    // The send guard is the only code path to the provider.
-                    // A failed handshake definitively did not send the image prompt.
-                  }
-                  if (!allowed) throw Error('IMAGE_SEND_AUTHORITY_DENIED');
-                }
+            params?.brandMediaRelay
+              ? (url, init) =>
+                  relayBrandMediaPost(params.brandMediaRelay, url, init)
               : undefined,
           );
         case 'provider/web-search':

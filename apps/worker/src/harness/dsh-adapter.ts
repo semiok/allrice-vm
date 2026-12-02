@@ -40,6 +40,10 @@ import type { NativeSessionPin } from '@allrice/database';
 
 import { AgentLoopGuard } from '../agent-loop-guard.js';
 import { HandlerError, isConfirmedToolFailure } from '../errors.js';
+import {
+  brandMediaModelEndpoints,
+  openBrandMediaRelay,
+} from './brand-media-egress.js';
 import { contentGuardFailure } from './dsh/content-guard.js';
 import {
   assertFinalDelivery,
@@ -865,6 +869,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
       }
     });
     runtime.executionObservation = executionObservation;
+    let relay: Awaited<ReturnType<typeof openBrandMediaRelay>> | undefined;
     try {
       // Cold resume belongs inside the existing cancellation/receipt window.
       // Its host is already owned by the pool, so a stalled read is bounded by
@@ -883,11 +888,26 @@ export class DshHarnessAdapter implements HarnessAdapter {
           throw nativeSessionRecoveryFailure(error);
         }
       }
+      if (input.contentGuard?.dispatchBrandMedia) {
+        relay = await openBrandMediaRelay(
+          brandMediaModelEndpoints(snapshot.route, snapshot.baseUrl),
+          async (send) => {
+            try {
+              await input.contentGuard!.dispatchBrandMedia!(send);
+            } catch (error) {
+              contentAuthorizationFailure ??= contentGuardFailure(error);
+              throw error;
+            }
+          },
+          executionSignal,
+        );
+      }
       if (runId)
         await runtime.client.beginRun(
           threadId,
           runId,
           input.kernel.employeeDocuments,
+          relay?.descriptor,
         );
       let bootstrap = fresh ? input.kernel.bootstrapConversation : '';
       if (
@@ -1601,6 +1621,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
         this.runtimePool.touch(runtime);
         runtime.client.setRequestHandler(null);
         runScope?.unsubscribe();
+        await relay?.close();
       } finally {
         stopWindow.dispose();
         unsubscribeModelTiming();

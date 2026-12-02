@@ -7,6 +7,11 @@ import {
 import { createCodexProviderClient } from './codex-search-broker.js';
 import { HandlerError } from './errors.js';
 import { withDshClient } from './harness/dsh-client-cleanup.js';
+import {
+  brandMediaCodexEndpoint,
+  openBrandMediaRelay,
+  type BrandMediaDispatch,
+} from './harness/brand-media-egress.js';
 
 export class CodexImageGenerationFailedError extends HandlerError {
   constructor(readonly receipt: CodexImageFailureReceipt) {
@@ -23,21 +28,11 @@ export async function requestCodexImage(input: {
   prompt: string;
   source?: { mediaType: string; data: string };
   signal?: AbortSignal;
-  beforeSend?: () => Promise<void>;
+  dispatchBrandMedia?: BrandMediaDispatch;
 }) {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
   const client = await createCodexProviderClient('codex-images');
-  if (input.beforeSend) {
-    client.setRequestHandler(async (method) => {
-      if (method !== 'allrice/image-send-authority')
-        throw Error('IMAGE_SEND_AUTHORITY_DENIED');
-      input.signal?.throwIfAborted();
-      await input.beforeSend!();
-      input.signal?.throwIfAborted();
-      return { allowed: true };
-    });
-  }
   // Cancellation and final cleanup must join the same owned operation. The
   // event listener observes rejection immediately; the awaited owner below
   // still propagates it, including when generation also fails.
@@ -49,14 +44,21 @@ export async function requestCodexImage(input: {
   };
   input.signal?.addEventListener('abort', cancel, { once: true });
   return withDshClient({ close: closeOnce }, async () => {
+    let relay: Awaited<ReturnType<typeof openBrandMediaRelay>> | undefined;
     try {
       if (input.signal?.aborted)
         throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
+      if (input.dispatchBrandMedia)
+        relay = await openBrandMediaRelay(
+          [brandMediaCodexEndpoint],
+          input.dispatchBrandMedia,
+          input.signal,
+        );
       const result = await client.generateCodexImage({
         workModel: input.configuration.workModel,
         imageModel: input.configuration.imageModel,
         prompt: input.prompt,
-        ...(input.beforeSend ? { requireSendAuthority: true } : {}),
+        ...(relay ? { brandMediaRelay: relay.descriptor } : {}),
         ...(input.source ? { source: input.source } : {}),
       });
       const failure = CodexImageFailureReceiptSchema.safeParse(result);
@@ -93,6 +95,7 @@ export async function requestCodexImage(input: {
       throw new HandlerError(code, descriptions[code]!, false);
     } finally {
       input.signal?.removeEventListener('abort', cancel);
+      await relay?.close();
     }
   });
 }

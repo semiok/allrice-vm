@@ -2290,6 +2290,7 @@ export async function assertEmployeeContentContext(
   scope: RunScope,
   generationId: string | null,
   worker?: { workerId: string; jobId: string; leaseToken: string },
+  send?: () => Promise<void>,
 ) {
   const accepted = await withContentLocks(scope, async (tx) => {
     if (!(await validContentLease(scope, worker, tx))) return false;
@@ -2298,12 +2299,17 @@ export async function assertEmployeeContentContext(
       const { assertFrozenBrandMediaModule, BrandMediaError } =
         await import('../brand-media/server-wiring.ts');
       try {
-        await assertFrozenBrandMediaModule(
-          tx,
-          EmployeeExecutionSnapshotSchema.parse(run.module_snapshot),
-          scope,
-          false,
+        const snapshot = EmployeeExecutionSnapshotSchema.parse(
+          run.module_snapshot,
         );
+        if (
+          send &&
+          !snapshot.modules?.some(
+            (entry) => entry.release.moduleId === brandMediaModule.id,
+          )
+        )
+          return false;
+        await assertFrozenBrandMediaModule(tx, snapshot, scope, false);
       } catch (error) {
         if (
           error instanceof BrandMediaError ||
@@ -2320,12 +2326,17 @@ export async function assertEmployeeContentContext(
     }
     // A module installed on a historical employee still uses this dispatch
     // boundary even if that employee has no content-generation snapshot.
-    if (generationId === null)
-      return (
-        !!run.module_snapshot &&
-        !run.content &&
-        (await validContentLease(scope, worker, tx))
-      );
+    if (send && !run.module_snapshot) return false;
+    if (generationId === null) {
+      if (
+        !run.module_snapshot ||
+        run.content ||
+        !(await validContentLease(scope, worker, tx))
+      )
+        return false;
+      await send?.();
+      return true;
+    }
     const [context] = await tx<
       ContentContextRow[]
     >`select * from allrice_employee_content_contexts where session_id=${scope.sessionId} and generation_id=${generationId} for update`;
@@ -2346,7 +2357,10 @@ export async function assertEmployeeContentContext(
     );
     // Row/source locks may have waited; a lease read before that wait is stale.
     if (!(await validContentLease(scope, worker, tx))) return false;
-    if (readable) return true;
+    if (readable) {
+      await send?.();
+      return true;
+    }
     await tx`update allrice_employee_content_contexts set invalidated_at=clock_timestamp(),updated_at=clock_timestamp() where generation_id=${generationId}`;
     return false;
   });

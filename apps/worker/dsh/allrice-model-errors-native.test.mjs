@@ -1,3 +1,4 @@
+import { openBrandMediaRelay } from '../src/harness/brand-media-egress.ts';
 import { readDshToolResult } from '@allrice/contracts';
 /* global Buffer, process */
 import { createHash, randomUUID } from 'node:crypto';
@@ -91,7 +92,7 @@ async function scenario({
   let serverError, compactionError, accountingCloseError;
   let adoptionAttempts = 0,
     personalDirectoryReads = 0;
-  let checksAtFirstPost,
+  let physicalDenials = 0,
     contentCalls = 0,
     compactionRejected = false,
     progressChecks = 0,
@@ -105,7 +106,6 @@ async function scenario({
         req.headers['content-encoding'] === 'zstd'
           ? zstdDecompressSync(raw)
           : raw;
-      checksAtFirstPost ??= contentCalls;
       requests.push(JSON.parse(decoded.toString()));
       expect(req.headers.authorization).toBe(`Bearer ${syntheticToken}`);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -211,7 +211,16 @@ async function scenario({
   await once(server, 'listening');
   const baseURL = `http://127.0.0.1:${server.address().port}`;
   let client;
+  let relay;
   try {
+    if (checkPhysicalRequests)
+      relay = await openBrandMediaRelay(
+        [`${baseURL}/codex/responses`],
+        async () => {
+          physicalDenials++;
+          throw Error('synthetic revoked grant');
+        },
+      );
     await symlink(
       resolve(import.meta.dirname, '../node_modules'),
       join(root, 'node_modules'),
@@ -428,13 +437,19 @@ async function scenario({
           personalScene ||
           personalSkill,
         requireTaskProgress: true,
-        requireRunAdmission: accounting,
+        requireRunAdmission: accounting || !!relay,
         requireNativeAccounting: accounting,
       });
     }
     await launch();
     const sessionId = `synthetic-recovery-${randomUUID()}`;
-    if (accounting) await client.beginRun(sessionId, randomUUID());
+    if (accounting || relay)
+      await client.beginRun(
+        sessionId,
+        randomUUID(),
+        undefined,
+        relay?.descriptor,
+      );
     const events = () =>
       notices
         .filter((n) => n.method === 'session.event')
@@ -537,14 +552,14 @@ async function scenario({
       }
     }
     if (serverError) throw serverError;
-    if (accounting) await client.endRun(sessionId);
+    if (accounting || relay) await client.endRun(sessionId);
     return {
       requests,
       events: events(),
       bridgeCalls,
       toolCalls,
       contentCalls,
-      checksAtFirstPost,
+      physicalDenials,
       compactionRejected,
       compactionError,
       connections,
@@ -553,6 +568,7 @@ async function scenario({
   } finally {
     receiptRelease.resolve();
     if (!accountingCloseError) await client?.close();
+    await relay?.close();
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
     await rm(root, { recursive: true, force: true });
@@ -560,18 +576,15 @@ async function scenario({
 }
 
 it('guards the actual pinned Codex POST after public DSH stream admission', async () => {
-  const ordinary = await scenario({
-    contentCallsAllowed: 50,
-    failures: [],
-  });
+  const ordinary = await scenario({ contentCallsAllowed: 50, failures: [] });
   expect(ordinary.requests).toHaveLength(1);
   const guarded = await scenario({
-    contentCallsAllowed: ordinary.checksAtFirstPost,
+    contentCallsAllowed: 50,
     failures: [],
     checkPhysicalRequests: true,
   });
   expect(guarded.requests).toHaveLength(0);
-  expect(guarded.contentCalls).toBeGreaterThan(ordinary.checksAtFirstPost);
+  expect(guarded.physicalDenials).toBeGreaterThan(0);
 }, 45_000);
 
 describe('content authorization uses actual DSH dispatch and compaction', () => {

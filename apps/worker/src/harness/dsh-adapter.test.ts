@@ -2282,6 +2282,15 @@ describe('DshHarnessAdapter', () => {
     input.contentGuard = {
       generationId: randomUUID(),
       brandMedia: true,
+      dispatchBrandMedia: async (send) => {
+        if (revoked)
+          throw new HandlerError(
+            'EMPLOYEE_CONTENT_UNAVAILABLE',
+            'revoked',
+            false,
+          );
+        await send();
+      },
       check: async () => {
         if (revoked)
           throw new HandlerError(

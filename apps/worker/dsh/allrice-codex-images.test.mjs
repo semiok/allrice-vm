@@ -55,16 +55,14 @@ describe('Codex image transport', () => {
         return models.getAuth();
       },
     };
-    const request = vi.fn();
-    const check = vi.fn(async () => {
+    const relay = vi.fn(async () => {
       expect(credentialsResolved).toBe(true);
-      throw Error('IMAGE_SEND_AUTHORITY_DENIED');
+      throw Error('BRAND_MEDIA_SEND_DENIED');
     });
     await expect(
-      generateCodexImage(credentials, params, request, check),
+      generateCodexImage(credentials, params, relay),
     ).rejects.toThrow('IMAGE_SEND_AUTHORITY_DENIED');
-    expect(check).toHaveBeenCalledOnce();
-    expect(request).not.toHaveBeenCalled();
+    expect(relay).toHaveBeenCalledOnce();
   });
   it('records an explicitly failed image only after the response completes', async () => {
     const request = vi.fn(async () =>

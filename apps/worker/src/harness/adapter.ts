@@ -160,6 +160,7 @@ export interface HarnessExecutionInput {
     generationId: string;
     nativeContextKey?: string;
     brandMedia?: true;
+    dispatchBrandMedia?: (send: () => Promise<void>) => Promise<void>;
     check: () => Promise<void>;
     scenes?: EmployeeRuntimeScene[];
     personalScenes?: {

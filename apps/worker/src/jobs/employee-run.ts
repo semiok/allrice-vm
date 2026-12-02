@@ -1690,7 +1690,19 @@ export async function executeEmployeeRun({
           : {}),
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
-        contentGuard,
+        contentGuard:
+          hasBrandMediaGrant && contentGuard
+            ? {
+                ...contentGuard,
+                dispatchBrandMedia: (send) =>
+                  assertEmployeeContentContext(
+                    contentScope,
+                    contentRuntime?.generationId ?? null,
+                    workflowLease,
+                    send,
+                  ),
+              }
+            : contentGuard,
         // A parked, still-authorized answer may resume its original Journal
         // if that Journal has never mixed incompatible grants or references.
         nativeHistoryKey:

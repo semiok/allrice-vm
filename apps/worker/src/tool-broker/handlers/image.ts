@@ -167,8 +167,11 @@ export const generateImage: RiceToolHandler = async ({
       prompt: args.prompt,
       ...(module
         ? {
-            beforeSend: () =>
-              getDatabase().begin((tx) => module.beforeCommit(tx, true)),
+            dispatchBrandMedia: (send: () => Promise<void>) =>
+              getDatabase().begin(async (tx) => {
+                await module.beforeCommit(tx, true);
+                await send();
+              }),
           }
         : {}),
       ...(source ? { source } : {}),
