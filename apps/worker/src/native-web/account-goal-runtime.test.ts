@@ -73,7 +73,10 @@ function fixture() {
     nextRound: 1,
     mutationCursor: 4,
   } as const;
-  function mutate(signal: AbortSignal) {
+  function mutate(
+    signal: AbortSignal,
+    approve?: Parameters<typeof runtime.mutate>[6],
+  ) {
     queue.reserveGoal.mockResolvedValue(row);
     return runtime.mutate(
       { sessionId: scope.loginSessionId } as RequestContext,
@@ -83,6 +86,8 @@ function fixture() {
       row.requestId,
       row.request,
       signal,
+      undefined,
+      approve,
     );
   }
   return { host, life, queue, invoke, runtime, row, proof, receipt, mutate };
@@ -123,9 +128,9 @@ it('keeps the same Worker reservation while the original request is in flight', 
   await expect(opening).rejects.toThrow();
 });
 
-it.each([false, true])(
-  'holds round admission until the original mutation returns (disconnected %s)',
-  async (disconnect) => {
+it.each(['admitted', 'disconnected', 'selection changed'] as const)(
+  'holds round admission until the original mutation returns (%s)',
+  async (outcome) => {
     const f = fixture();
     const request = new AbortController();
     const recorded = deferred<void>();
@@ -138,18 +143,22 @@ it.each([false, true])(
       await release.promise;
       return { receipt: f.receipt, value: null };
     });
-    const opening = f.mutate(request.signal);
-    const result = disconnect
-      ? expect(opening).rejects.toThrow()
-      : expect(opening).resolves.toBeNull();
+    const opening = f.mutate(request.signal, () => {
+      if (outcome === 'selection changed') throw Error('root changed');
+    });
+    const result =
+      outcome !== 'admitted'
+        ? expect(opening).rejects.toThrow()
+        : expect(opening).resolves.toBeNull();
     await recorded.promise;
     const round = f.runtime.authorizeRound(f.row.scope, f.life.signal);
-    const admitted = disconnect
-      ? expect(round).rejects.toThrow()
-      : expect(round).resolves.toBeUndefined();
+    const admitted =
+      outcome !== 'admitted'
+        ? expect(round).rejects.toThrow()
+        : expect(round).resolves.toBeUndefined();
     expect(f.queue.recordGoalMutation).not.toHaveBeenCalled();
     expect(f.queue.readGoalActivationCurrent).not.toHaveBeenCalled();
-    if (disconnect) request.abort();
+    if (outcome === 'disconnected') request.abort();
     else
       f.queue.listGoalActivations.mockResolvedValue([
         { ...f.row, mutation: f.receipt },
@@ -157,9 +166,11 @@ it.each([false, true])(
     release.resolve();
     await Promise.all([result, admitted]);
     expect(f.queue.recordGoalMutation).toHaveBeenCalledTimes(
-      disconnect ? 0 : 1,
+      outcome === 'disconnected' ? 0 : 1,
     );
-    expect(f.queue.fenceGoalClose).toHaveBeenCalledTimes(disconnect ? 1 : 0);
+    expect(f.queue.fenceGoalClose).toHaveBeenCalledTimes(
+      outcome === 'admitted' ? 0 : 1,
+    );
   },
 );
 

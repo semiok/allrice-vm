@@ -37,7 +37,10 @@ import {
   installAccountTerminalBroker,
 } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
-import { installAccountGoalGuest } from './account-goal-guest.js';
+import {
+  installAccountGoalGuest,
+  loadAccountGoalTools,
+} from './account-goal-guest.js';
 import {
   AccountAttachmentFailure,
   attachmentErrorType,
@@ -388,6 +391,7 @@ export async function apply(ctx: Context, config: Configuration) {
       runLinux: guest.linux.run,
       parseCommand: commands.parseCommand,
       carrierKeyOf: scope.carrierKeyOf,
+      tools: await loadAccountGoalTools(ctx, config.cliPath),
       authorize(args, signal) {
         return goalControl('authorize-goal', args, signal);
       },
@@ -643,6 +647,7 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
+    goalDefinition: goal?.toolDefinition,
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
     linux: goal ? { run: goal.runLinux } : guest.linux,
@@ -729,6 +734,7 @@ export async function apply(ctx: Context, config: Configuration) {
       'goal-round': goal.readRound,
       'goal-command-plan': goal.planCommand,
       'goal-command-readonly': goal.readCommand,
+      'goal-clear': goal.clear,
       'goal-read': ({ id }: { id: string }, signal: AbortSignal) =>
         goal.read(id, signal),
     }),

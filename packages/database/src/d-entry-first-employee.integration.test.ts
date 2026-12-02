@@ -164,7 +164,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await readDEntryGoalDispatchDeadline(tx, one)).toBeGreaterThan(
           performance.now(),
         );
-        await tx`update allrice_sessions set expires_at = clock_timestamp() - interval '1 second'
+        await tx`update allrice_sessions set created_at = clock_timestamp() - interval '2 seconds',
+          expires_at = clock_timestamp() - interval '1 second'
           where id=${one.sessionId}`;
         await expect(readDEntryGoalDispatchDeadline(tx, one)).rejects.toThrow(
           'authorization_denied',

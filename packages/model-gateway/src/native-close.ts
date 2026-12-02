@@ -9,12 +9,12 @@ type RequestClose = {
   closed: Promise<void>;
   onSettled(): void;
   onSocketClose(): void;
-  onHeaders(): void;
+  onHeaders(socket: Socket): void;
   onBody(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
-  onHeaders(): void;
+  onHeaders(socket: Socket): void;
   onBody(): void;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
@@ -62,7 +62,7 @@ export function installNativeCloseObserver(): () => void {
     const entry = requests.get(request);
     if (!entry) return;
     entry.socket = socket;
-    entry.onHeaders();
+    entry.onHeaders(socket);
     if (socket.closed) entry.onSocketClose();
     else socket.once('close', entry.onSocketClose);
   };
@@ -88,7 +88,7 @@ export function installNativeCloseObserver(): () => void {
   };
 }
 
-export function observeNativeClose() {
+export function observeNativeClose(assertFirstWrite?: () => void) {
   let markReady!: () => void;
   let markWritten!: () => void;
   const headersReady = new Promise<void>((resolve) => {
@@ -99,14 +99,44 @@ export function observeNativeClose() {
   });
   let wroteBody = false;
   let attachedSocket = false;
+  let releaseWriteGuard: (() => void) | undefined;
   const observation: Observation = {
     requests: new Map(),
-    onHeaders() {
+    onHeaders(socket) {
       attachedSocket = true;
+      if (assertFirstWrite) {
+        const { write, uncork } = socket;
+        const check = () => {
+          try {
+            assertFirstWrite();
+          } catch (error) {
+            socket.destroy(error instanceof Error ? error : undefined);
+            throw error;
+          }
+        };
+        // The pinned HTTP/1 request corks its headers and first payload.
+        // Check both the actual socket write and the handoff on uncork.
+        const guardedWrite: Socket['write'] = (...args: unknown[]) => {
+          check();
+          return Reflect.apply(write, socket, args);
+        };
+        const guardedUncork = () => {
+          check();
+          uncork.call(socket);
+        };
+        socket.write = guardedWrite;
+        socket.uncork = guardedUncork;
+        releaseWriteGuard = () => {
+          if (socket.write === guardedWrite) socket.write = write;
+          if (socket.uncork === guardedUncork) socket.uncork = uncork;
+        };
+      }
       markReady();
     },
     onBody() {
       wroteBody = true;
+      releaseWriteGuard?.();
+      releaseWriteGuard = undefined;
       markWritten();
     },
   };
@@ -156,6 +186,7 @@ export function observeNativeClose() {
       return true;
     },
     dispose() {
+      releaseWriteGuard?.();
       for (const [request, entry] of observation.requests) {
         requests.delete(request);
         entry.socket?.off('close', entry.onSocketClose);

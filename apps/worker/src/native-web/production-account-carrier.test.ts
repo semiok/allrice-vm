@@ -294,6 +294,7 @@ describe('sealed account Goal RPC', () => {
         { operation: 'create', objective: 'Check progress' },
         expect.any(AbortSignal),
         line,
+        expect.any(Function),
       );
     } finally {
       await carrier.close();

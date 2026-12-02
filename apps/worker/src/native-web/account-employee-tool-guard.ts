@@ -382,6 +382,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       'definition' | 'executeTool'
@@ -396,7 +397,10 @@ export function installAccountEmployeeToolGuard(
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
-    if (options.admitted().get(name) === definition)
+    if (
+      options.admitted().get(name) === definition ||
+      options.goalDefinition?.(agent, name) === definition
+    )
       return { agent, definition, ant: false };
     if (options.antCollab?.definition(agent, name) !== definition) return null;
     return { agent, definition, ant: true };
@@ -497,6 +501,7 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       'definition' | 'executeTool'
@@ -507,6 +512,7 @@ export async function installAccountEmployeeTools(
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    goalDefinition: input.goalDefinition,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,

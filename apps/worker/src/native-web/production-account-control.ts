@@ -2426,6 +2426,9 @@ export function createProductionStageAAccountControl(input: {
                 mutation: DEntryGoalMutation,
                 signal: AbortSignal,
                 line?: string,
+                approve?: (
+                  value: import('@deepseek-ai/dsh-util-values').JsonValue,
+                ) => void,
               ) {
                 const binding = await goalBinding(context, id, signal);
                 return goalRuntime(entry, owner).mutate(
@@ -2435,6 +2438,7 @@ export function createProductionStageAAccountControl(input: {
                   mutation,
                   signal,
                   line,
+                  approve,
                 );
               },
               async pause(
@@ -2452,6 +2456,33 @@ export function createProductionStageAAccountControl(input: {
                   signal,
                   line,
                 );
+              },
+              async clear(
+                context: RequestContext,
+                id: string,
+                expected: { id: string; revision: number },
+                line: string,
+                signal: AbortSignal,
+              ) {
+                const binding = await goalBinding(context, id, signal);
+                const result = await withAccountSessionAuthority(
+                  entry,
+                  context,
+                  id,
+                  signal,
+                  async ({ origin }, tx, active) => {
+                    await assertDEntryA2WriteOpen(tx, origin.session);
+                    return goalRuntime(entry, owner).clear(
+                      binding,
+                      expected,
+                      line,
+                      active,
+                      tx,
+                    );
+                  },
+                );
+                await goalBinding(context, id, signal);
+                return result;
               },
               async command(
                 context: RequestContext,

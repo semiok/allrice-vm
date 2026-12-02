@@ -294,7 +294,20 @@ export function createMeteredTransport(options: {
         ...classification,
       };
       const observer = new WireUsageObserver(classification.protocol);
-      const nativeClose = observeNativeClose();
+      const goalWrite =
+        classification.kind === 'model' &&
+        options.binding.native.goal !== undefined;
+      let assertFirstPayload: (() => void) | undefined;
+      const nativeClose = observeNativeClose(
+        goalWrite
+          ? () => {
+              requestSignal.throwIfAborted();
+              if (!assertFirstPayload)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              assertFirstPayload();
+            }
+          : undefined,
+      );
       const confirmedClose = async () =>
         (await nativeClose.confirmed()) ||
         (!refreshing &&
@@ -439,8 +452,6 @@ export function createMeteredTransport(options: {
         // Preparation and intent are complete. Observe revocation while connecting.
         if (!refreshing) await options.observeModelDelivery?.(requestSignal);
         const modelWrite = classification.kind === 'model';
-        const goalWrite =
-          modelWrite && options.binding.native.goal !== undefined;
         const scheduledWrite =
           modelWrite &&
           options.binding.native.scheduledMessageIds !== undefined;
@@ -464,7 +475,6 @@ export function createMeteredTransport(options: {
             releaseBody = resolve;
           });
           let receivedBody = false;
-          let assertFirstPayload: (() => void) | undefined;
           const body = new ReadableStream(
             {
               async pull(controller) {

@@ -110,6 +110,10 @@ const goalCommandPlan = z.discriminatedUnion('kind', [
     expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
   }),
   z.strictObject({
+    kind: z.literal('clear'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
     kind: z.literal('native-result'),
     value: z.json().optional(),
   }),
@@ -983,6 +987,10 @@ export function createProductionAccountCarrier(
                   await goals.command(context, agentId, line, signal, 'plan'),
                 );
                 if (selection !== currentRoot) throw denied();
+                const approve = (value: JsonValue) => {
+                  if (selection !== currentRoot) throw denied();
+                  wire.result.create().parse(value);
+                };
                 const result =
                   plan.kind === 'native-result'
                     ? await goals.command(
@@ -1000,16 +1008,26 @@ export function createProductionAccountCarrier(
                           signal,
                           line,
                         )
-                      : await goals.mutate(
-                          context,
-                          agentId,
-                          rpcId,
-                          plan.mutation,
-                          signal,
-                          line,
-                        );
+                      : plan.kind === 'clear'
+                        ? await goals.clear(
+                            context,
+                            agentId,
+                            plan.expected,
+                            line,
+                            signal,
+                          )
+                        : await goals.mutate(
+                            context,
+                            agentId,
+                            rpcId,
+                            plan.mutation,
+                            signal,
+                            line,
+                            approve,
+                          );
                 await native.assertCurrent(context, signal);
-                if (selection !== currentRoot) throw denied();
+                if (plan.kind !== 'mutation' && selection !== currentRoot)
+                  throw denied();
                 const value = wire.result.create().parse(result);
                 return encodeResult(
                   rpcId,
@@ -1050,6 +1068,16 @@ export function createProductionAccountCarrier(
                   selection !== currentRoot
                 )
                   throw denied();
+                const approve = (value: unknown) => {
+                  if (selection !== currentRoot) throw denied();
+                  wire.result.create().parse(value);
+                };
+                const created = (value: unknown) => {
+                  const { id, revision } = z
+                    .object({ id: z.string(), revision: z.int().positive() })
+                    .parse(value);
+                  return { ref: { id, revision } };
+                };
                 let result: unknown;
                 if (method === 'goals/get') {
                   result = (await goals.get(context, id, signal)) ?? undefined;
@@ -1067,11 +1095,10 @@ export function createProductionAccountCarrier(
                       ...request,
                     }),
                     signal,
+                    undefined,
+                    (value) => approve(created(value)),
                   );
-                  const { id: goalId, revision } = z
-                    .object({ id: z.string(), revision: z.int().positive() })
-                    .parse(goal);
-                  result = { ref: { id: goalId, revision } };
+                  result = created(goal);
                 } else {
                   const { ref } = TYPERT_GOAL.methods[method]
                     .input({ strict: true })
@@ -1090,10 +1117,16 @@ export function createProductionAccountCarrier(
                             revision: ref.revision,
                           }),
                           signal,
+                          undefined,
+                          approve,
                         );
                 }
                 await native.assertCurrent(context, signal);
-                if (selection !== currentRoot) throw denied();
+                if (
+                  (method === 'goals/get' || method === 'goals/pause') &&
+                  selection !== currentRoot
+                )
+                  throw denied();
                 const value = wire.result.create().parse(result);
                 return encodeResult(
                   rpcId,

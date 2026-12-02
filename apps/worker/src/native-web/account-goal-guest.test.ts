@@ -8,21 +8,25 @@ import type {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent';
+import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop';
 import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
+import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { carrierKeyOf, createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   SessionId,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   guardAccountGoalService,
   installAccountGoalGuest,
+  loadAccountGoalTools,
 } from './account-goal-guest.js';
 
 function gate() {
@@ -35,6 +39,7 @@ function gate() {
 
 async function fixture(
   overrides: Partial<Parameters<typeof installAccountGoalGuest>[1]> = {},
+  withTools = false,
 ) {
   const ctx = new Context();
   await ctx.plugin(AgentRegistry);
@@ -42,6 +47,11 @@ async function fixture(
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(CommandRuntime);
   await ctx.plugin(guardAccountGoalService(GoalService));
+  if (withTools) {
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    ctx.sessionProjections.register(turnBoundaryProjectionDefinition);
+  }
 
   const packages = createRequire(import.meta.url);
   const fromWebApp = createRequire(
@@ -112,7 +122,10 @@ async function fixture(
     cancel: vi.fn(),
     whenIdle: () => lifecycle.wait,
   } as unknown as Agent;
-  Object.assign(agent, { ctx: createScope(ctx, agent).ctx });
+  const scopeContext = withTools
+    ? ctx.plugin({ inject: ['tools'], apply() {} }).ctx
+    : ctx;
+  Object.assign(agent, { ctx: createScope(scopeContext, agent).ctx });
   const detachAgent = await ctx.agents.register(agent);
   ctx.provide('sessionController', {
     resolveAgent: async () => ({ agent }),
@@ -148,6 +161,17 @@ async function fixture(
     authorize: async () => {},
     authorizeRound: async () => {},
     recordMutation: async () => {},
+    ...(withTools && {
+      tools: await loadAccountGoalTools(
+        ctx,
+        createRequire(
+          new URL(
+            '../../../../packages/dsh-web-composition/package.json',
+            import.meta.url,
+          ),
+        ).resolve('@deepseek-ai/dsh/package.json'),
+      ),
+    }),
     ...overrides,
   });
   const native = agentEvents(ctx, agent);
@@ -163,6 +187,122 @@ async function fixture(
     detachAgent,
   };
 }
+
+it('uses the native terminal tool for the exact round and clears a joined Goal before starting another', async () => {
+  let loginCurrent = true;
+  const f = await fixture(
+    {
+      async authorizeRound() {
+        if (!loginCurrent) throw Error('login revoked');
+      },
+    },
+    true,
+  );
+  const { ctx, guest, scope, agent, session, signal, native, lifecycle } = f;
+  try {
+    const activation = {
+      scope,
+      mutation: { operation: 'create', objective: 'Finish the work' },
+    } as const;
+    const { value } = await guest.mutate(activation, signal);
+    const expected = { id: value.id, revision: value.revision };
+    const line = '/goal clear';
+    expect(await guest.planCommand({ id: agent.id, line }, signal)).toEqual({
+      kind: 'clear',
+      expected,
+    });
+    await expect(
+      guest.clear({ id: agent.id, expected, line }, signal),
+    ).rejects.toThrow();
+    expect(ctx.tools.get('create_goal', agent)).toBeUndefined();
+    expect(ctx.tools.get('get_goal')).toBeUndefined();
+    const update = ctx.tools.get('update_goal', agent);
+    expect(update).toBe(guest.toolDefinition(agent, 'update_goal'));
+    expect(update?.parameters).toMatchObject({
+      properties: { action: { enum: ['complete', 'blocked'] } },
+    });
+    lifecycle.status = 'running';
+    session.append('turn/start', { turn: 1 });
+    const message = createUserMessage({
+      content: [{ type: 'text', text: value.objective }],
+      source: {
+        kind: 'goal',
+        goalId: value.id,
+        revision: value.revision,
+        round: 1,
+      },
+    });
+    const admitted = await native.waterfall(
+      'agent/pre-step',
+      { messages: [message], turn: 1, step: 1, signal },
+      async () => ({ kind: 'enter', messages: [message] }),
+    );
+    expect(admitted.kind).toBe('enter');
+    session.append('user/message', message, { surfaceOp: 'append' });
+    const finish = () =>
+      ctx.agents.withInitiator(agent, () =>
+        ctx.tools.execute({
+          agent,
+          name: 'update_goal',
+          callId: ToolCallId(randomUUID()),
+          arguments: {
+            goal_id: value.id,
+            revision: value.revision,
+            action: 'complete',
+          },
+          signal,
+        }),
+      );
+    loginCurrent = false;
+    expect(await finish()).toMatchObject({ isError: true });
+    expect(ctx.goals.get(agent)?.phase).toBe('active');
+    loginCurrent = true;
+    const finished = await finish();
+    if (finished.isError) throw finished.error;
+    expect(ctx.goals.get(agent)).toMatchObject({
+      id: expected.id,
+      revision: expected.revision + 1,
+      phase: 'complete',
+    });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    lifecycle.status = 'idle';
+    await expect(
+      guest.close({ scope, disposition: 'natural' }),
+    ).resolves.toMatchObject({
+      receipt: { join: { joined: true } },
+    });
+    expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
+    await expect(
+      guest.clear({ id: agent.id, expected, line }, signal),
+    ).rejects.toThrow();
+    await expect(
+      guest.clear(
+        {
+          id: agent.id,
+          expected: { id: expected.id, revision: expected.revision + 1 },
+          line,
+        },
+        signal,
+      ),
+    ).resolves.toMatchObject({ result: { kind: 'success' } });
+    expect(ctx.goals.get(agent)).toBeUndefined();
+    await expect(
+      guest.mutate(
+        {
+          ...activation,
+          scope: {
+            ...scope,
+            executionId: randomUUID(),
+            attemptId: randomUUID(),
+          },
+        },
+        signal,
+      ),
+    ).resolves.toMatchObject({ value: { phase: 'active' } });
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
 
 function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
   const session = f.ctx.sessions.create(SessionId(randomUUID()), {

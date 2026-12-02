@@ -144,7 +144,7 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
-it.each(['current', 'fenced', 'expired'] as const)(
+it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
   'holds the Goal receipt through the first provider write (%s)',
   async (state) => {
     const upstream = await upstreamFixture();
@@ -163,12 +163,15 @@ it.each(['current', 'fenced', 'expired'] as const)(
     const transaction = {} as Sql;
     const checkReferences = vi.fn();
     let loginCurrent = true;
+    let loginChecks = 0;
     const withGoalDispatch = vi.fn<
       NonNullable<ModelGatewayAuthority['withGoalDispatch']>
     >(async (selected, signal, dispatch) => {
       expect(selected.native.goal).toEqual(goal);
       if (!active) throw new ModelGatewayError('AUTHORIZATION_DENIED');
       await dispatch(signal, transaction, () => {
+        if (state === 'expired on socket' && ++loginChecks >= 3)
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
         if (!loginCurrent) throw new ModelGatewayError('AUTHORIZATION_DENIED');
       });
     });
@@ -212,6 +215,7 @@ it.each(['current', 'fenced', 'expired'] as const)(
     expect(withScheduledDispatch).not.toHaveBeenCalled();
     expect(checkReferences).toHaveBeenCalledTimes(state === 'fenced' ? 0 : 1);
     expect(upstream.requests).toHaveLength(state === 'current' ? 1 : 0);
+    if (state === 'expired on socket') expect(loginChecks).toBe(3);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: state === 'current' },
     ]);

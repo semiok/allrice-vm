@@ -109,6 +109,7 @@ export function createAccountGoalRuntime({
     expected?: GoalRef,
     line?: string,
     requireMissingMutation = false,
+    intentSignal?: AbortSignal,
   ) {
     const scope = activation.scope;
     if (
@@ -155,6 +156,7 @@ export function createAccountGoalRuntime({
           activation,
           pause,
           requireMissingMutation,
+          ...(intentSignal ? ([intentSignal] as const) : []),
         ))
       )
         throw denied();
@@ -193,6 +195,27 @@ export function createAccountGoalRuntime({
   }
 
   return {
+    async clear(
+      binding: DEntryEmployeeSessionBinding,
+      expected: GoalRef,
+      line: string,
+      signal: AbortSignal,
+      transaction: NonNullable<Parameters<Queue['listGoalActivations']>[2]>,
+    ) {
+      const active = AbortSignal.any([signal, lifetime]);
+      const tasks = await queue.listGoalActivations(
+        host,
+        { nativeSessionId: binding.nativeSessionId },
+        transaction,
+      );
+      if (tasks.length) throw denied();
+      active.throwIfAborted();
+      return invoke(
+        'goal-clear',
+        { id: binding.nativeSessionId, expected, line },
+        active,
+      );
+    },
     async mutate(
       context: RequestContext,
       binding: DEntryEmployeeSessionBinding,
@@ -200,6 +223,7 @@ export function createAccountGoalRuntime({
       mutation: DEntryGoalMutation,
       signal: AbortSignal,
       line?: string,
+      approve?: (value: JsonValue) => void,
     ) {
       const active = AbortSignal.any([signal, lifetime]);
       const key = requestKey(
@@ -251,6 +275,11 @@ export function createAccountGoalRuntime({
             ))
           )
             throw denied();
+          if (
+            !(await queue.readGoalActivationCurrent(host, activation, active))
+          )
+            throw denied();
+          approve?.(line === undefined ? result.value : result.commandResult!);
           active.throwIfAborted();
           decide(true);
         } catch (error) {
@@ -324,7 +353,15 @@ export function createAccountGoalRuntime({
           : await queue.readGoalActivationCurrent(host, ticket, signal))
       )
         throw denied();
-      const result = await close(ticket, 'pause', lifetime, expected, line);
+      const result = await close(
+        ticket,
+        'pause',
+        lifetime,
+        expected,
+        line,
+        false,
+        ticket.pause ? undefined : signal,
+      );
       signal.throwIfAborted();
       if (!result || (line !== undefined && result.commandResult === undefined))
         throw denied();

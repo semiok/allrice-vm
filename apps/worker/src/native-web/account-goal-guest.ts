@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   DEntryAccountHostKey,
@@ -30,6 +32,7 @@ import type {
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { carrierKeyOf } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
 const maxRounds = 16;
@@ -52,7 +55,7 @@ function hasPending(agent: Agent) {
 
 type Permit = {
   agent: Agent;
-  operation: 'create' | 'resume' | 'pause' | 'complete' | 'block';
+  operation: 'create' | 'resume' | 'pause' | 'complete' | 'block' | 'clear';
   args: CreateGoalRequest | GoalRef;
   signal: AbortSignal;
   used: boolean;
@@ -64,6 +67,7 @@ const driverGoals = new WeakMap<Agent, () => GoalRef | undefined>();
 type CommandPlan =
   | { kind: 'mutation'; mutation: DEntryGoalMutation }
   | { kind: 'pause'; expected: GoalRef }
+  | { kind: 'clear'; expected: GoalRef }
   | { kind: 'native-result'; value: CommandResult };
 const captures = new AsyncLocalStorage<{
   agent: Agent;
@@ -81,7 +85,7 @@ function withPermit<T>(permit: Omit<Permit, 'used'>, effect: () => T): T {
   }
 }
 
-function withCommandPermit<T>(
+function withAsyncPermit<T>(
   permit: Omit<Permit, 'used'>,
   effect: () => Promise<T>,
 ) {
@@ -111,8 +115,8 @@ function requirePermit(
           kind: 'mutation',
           mutation: { operation, goalId: args.id, revision: args.revision },
         };
-      else if (operation === 'pause' && 'id' in args)
-        capture.plan = { kind: 'pause', expected: args };
+      else if ((operation === 'pause' || operation === 'clear') && 'id' in args)
+        capture.plan = { kind: operation, expected: args };
     }
     throw capture.stop;
   }
@@ -213,8 +217,9 @@ export function guardAccountGoalService(
       throw denied();
     }
 
-    override clear(): never {
-      throw denied();
+    override clear(agent: Agent, ref: GoalRef) {
+      requirePermit(agent, 'clear', ref);
+      return super.clear(agent, ref);
     }
   };
 }
@@ -272,6 +277,8 @@ type Activation = {
   mutationCursor?: number;
   acceptedMutation?: DEntryGoalMutationReceipt;
   activationView?: GoalView;
+  tools?: Map<string, ToolDefinition>;
+  removeTools?: () => void;
   closeValue?: GoalView;
   closeCommandResult?: CommandExecution;
   pause?: PauseIntent;
@@ -482,6 +489,43 @@ function roundsInJournal(
   return result;
 }
 
+/** Use the sealed native handlers without installing their create/edit
+ * catalog or system prompt on the shared account Host. */
+export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
+  const cli = createRequire(cliPath);
+  const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'));
+  const native: {
+    apply(
+      ctx: Context,
+      config: { blockedAfterConsecutiveRounds: number },
+    ): void;
+  } = await import(
+    pathToFileURL(base.resolve('@deepseek-ai/dsh-tool-goal')).href
+  );
+  const collected = new Map<string, ToolDefinition>();
+  const scope = ctx.isolate('tools').isolate('systemPrompt');
+  const disposeTools = scope.provide('tools', {
+    register(definition: ToolDefinition) {
+      collected.set(definition.name, definition);
+      return () => collected.delete(definition.name);
+    },
+  });
+  const disposePrompt = scope.provide('systemPrompt', {
+    section: () => () => {},
+    getSectionOrder: () => 0,
+  });
+  try {
+    native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
+  } finally {
+    await disposeTools();
+    await disposePrompt();
+  }
+  const read = collected.get('get_goal');
+  const update = collected.get('update_goal');
+  if (!read || !update) throw denied();
+  return { read, update };
+}
+
 /** The native driver owns continuation and the native journal owns each round.
  * This port admits one exact A4 activation and attests its native effects. */
 export function installAccountGoalGuest(
@@ -493,6 +537,7 @@ export function installAccountGoalGuest(
     runLinux: RunLinux;
     parseCommand: typeof parseNativeCommand;
     carrierKeyOf: typeof carrierKeyOf;
+    tools?: Awaited<ReturnType<typeof loadAccountGoalTools>>;
     authorize(request: MutationRequest, signal: AbortSignal): Promise<void>;
     authorizeRound(scope: DEntryGoalScope, signal: AbortSignal): Promise<void>;
     recordMutation(
@@ -549,6 +594,119 @@ export function installAccountGoalGuest(
   function currentActivation(id: string) {
     const state = activations.get(id);
     return state && !('joined' in state) ? state : undefined;
+  }
+
+  function currentToolGoal(state: Activation, exec: ToolRunContext) {
+    const agent = ownAgent(state);
+    const goal = ctx.goals.get(agent);
+    const mutation = state.acceptedMutation;
+    const current = roundsInJournal(state, agent.session.snapshotEvents()).at(
+      -1,
+    );
+    if (
+      exec.agent !== agent ||
+      ctx.agents.currentInitiator() !== agent ||
+      agent.status !== 'running' ||
+      currentActivation(agent.id) !== state ||
+      state.stop.signal.aborted ||
+      !mutation ||
+      goal?.activation !== 'armed' ||
+      goal.id !== mutation.goalId ||
+      goal.revision !== mutation.revision ||
+      !current ||
+      current.mixed ||
+      current.ended ||
+      current.receipt.round !== goal.roundsStarted
+    )
+      throw denied();
+    return goal;
+  }
+
+  function mountTools(state: Activation, agent: Agent) {
+    const native = input.tools;
+    if (!native) return;
+    const install = new Map<string, ToolDefinition>();
+    const dispose: (() => void)[] = [];
+    state.tools = install;
+    state.removeTools = () => {
+      install.clear();
+      for (const remove of dispose.splice(0).reverse()) remove();
+    };
+    const finishArgs = {
+      type: 'object',
+      properties: {
+        goal_id: { type: 'string' },
+        revision: { type: 'integer', minimum: 1 },
+        action: { type: 'string', enum: ['complete', 'blocked'] },
+        blocked_reason: { type: 'string', minLength: 1, maxLength: 4096 },
+      },
+      required: ['goal_id', 'revision', 'action'],
+      additionalProperties: false,
+    };
+    const read: ToolDefinition = {
+      ...native.read,
+      async execute(args, exec) {
+        currentToolGoal(state, exec);
+        const signal = AbortSignal.any([exec.signal, state.stop.signal]);
+        await input.authorizeRound(state.scope, signal);
+        signal.throwIfAborted();
+        currentToolGoal(state, exec);
+        return native.read.execute(args, { ...exec, signal });
+      },
+    };
+    const update: ToolDefinition = {
+      ...native.update,
+      description:
+        'Mark the current Goal complete or report why it is blocked. Use the id and revision returned by get_goal.',
+      parameters: finishArgs,
+      async execute(args, exec) {
+        const current = currentToolGoal(state, exec);
+        const value = args as {
+          action?: unknown;
+          goal_id?: unknown;
+          revision?: unknown;
+        };
+        if (
+          (value.action !== 'complete' && value.action !== 'blocked') ||
+          value.goal_id !== current.id ||
+          value.revision !== current.revision
+        )
+          throw denied();
+        const signal = AbortSignal.any([exec.signal, state.stop.signal]);
+        await input.authorizeRound(state.scope, signal);
+        signal.throwIfAborted();
+        const expected = { id: current.id, revision: current.revision };
+        return withAsyncPermit(
+          {
+            agent,
+            args: expected,
+            operation: value.action === 'complete' ? 'complete' : 'block',
+            signal,
+            beforeWrite() {
+              const goal = currentToolGoal(state, exec);
+              if (
+                goal.id !== expected.id ||
+                goal.revision !== expected.revision
+              )
+                throw denied();
+            },
+          },
+          () => native.update.execute(args, { ...exec, signal }),
+        );
+      },
+    };
+    try {
+      for (const tool of [read, update]) {
+        if (ctx.tools.get(tool.name, agent)) throw denied();
+        dispose.push(agent.ctx.tools.register(tool));
+        const installed = ctx.tools.get(tool.name, agent);
+        if (!installed) throw denied();
+        install.set(tool.name, installed);
+      }
+    } catch (error) {
+      state.removeTools();
+      throw error;
+    }
   }
 
   async function resolve(id: string, signal: AbortSignal, employeeId?: string) {
@@ -972,6 +1130,7 @@ export function installAccountGoalGuest(
             if (from === undefined) throw denied();
             state.mutationCursor = from;
             state.activationView = value;
+            mountTools(state, agent);
             driverGoals.set(agent, () =>
               state.stop.signal.aborted
                 ? undefined
@@ -981,7 +1140,7 @@ export function installAccountGoalGuest(
         };
         try {
           if (line !== undefined)
-            commandResult = await withCommandPermit(permit, () =>
+            commandResult = await withAsyncPermit(permit, () =>
               executeCommand(agent, line, signal),
             );
           else
@@ -1127,7 +1286,7 @@ export function installAccountGoalGuest(
       };
       try {
         if (line !== undefined)
-          state.closeCommandResult = await withCommandPermit(permit, () =>
+          state.closeCommandResult = await withAsyncPermit(permit, () =>
             executeCommand(agent, line, input.lifetime),
           );
         else withPermit(permit, () => ctx.goals.pause(agent, ref));
@@ -1346,6 +1505,7 @@ export function installAccountGoalGuest(
           commandResult: retiring.closeCommandResult,
         }),
       };
+      retiring.removeTools?.();
       // Keep only the exact receipt for retransmission. The original Agent,
       // its effects and live round candidates leave the activation map here.
       activations.set(scope.nativeSessionId, {
@@ -1370,6 +1530,57 @@ export function installAccountGoalGuest(
     close,
     readRound,
     planCommand,
+    toolDefinition(agent: Agent, name: string) {
+      const state = currentActivation(agent.id);
+      return state?.agent === agent && !state.stop.signal.aborted
+        ? state.tools?.get(name)
+        : undefined;
+    },
+    async clear(
+      { id, expected, line }: { id: string; expected: GoalRef; line: string },
+      caller: AbortSignal,
+    ) {
+      const signal = AbortSignal.any([caller, input.lifetime]);
+      const { agent, binding } = await resolve(id, signal);
+      let from: number | undefined;
+      const result = await withAsyncPermit(
+        {
+          agent,
+          operation: 'clear',
+          args: expected,
+          signal,
+          beforeWrite() {
+            assertNativeEmployeeAgent(ctx, agent, binding);
+            const goal = ctx.goals.get(agent);
+            if (
+              currentActivation(id) ||
+              agent.status !== 'idle' ||
+              hasPending(agent) ||
+              goal?.activation !== 'disarmed' ||
+              goal.phase === 'active' ||
+              goal.id !== expected.id ||
+              goal.revision !== expected.revision
+            )
+              throw denied();
+            from = agent.session.seq;
+          },
+        },
+        () => executeCommand(agent, line, signal),
+      );
+      if (from === undefined) throw denied();
+      const events = await durable(agent, from, signal);
+      if (
+        !events.some(
+          ({ type, data }) =>
+            type === 'goal/change' &&
+            data.operation === 'clear' &&
+            data.cleared.id === expected.id &&
+            data.cleared.revision === expected.revision + 1,
+        )
+      )
+        throw denied();
+      return result;
+    },
     async readCommand(
       request: { id: string; line: string },
       signal: AbortSignal,

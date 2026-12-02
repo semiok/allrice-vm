@@ -1237,10 +1237,12 @@ export function createDEntryTaskQueue(
       activation: DEntryGoalActivation,
       pause?: Omit<DEntryGoalPauseIntent, 'scope'>,
       requireMissingMutation = false,
+      intentSignal?: AbortSignal,
     ) {
       const { scope } = activation;
       if (!sameDEntryAccountHost(host, scope.host)) return false;
       const intent = pause && goalPauseIntent.parse({ ...pause, scope });
+      intentSignal?.throwIfAborted();
       return Boolean(
         await hostTransaction(host, async (writer) => {
           const { tx } = writer;
@@ -1262,6 +1264,7 @@ export function createDEntryTaskQueue(
               return false;
             await assertGoalRowLogin(tx, host, scope, row);
           }
+          intentSignal?.throwIfAborted();
           const [fenced] = await tx<Row[]>`
           update allrice_d_entry_task_queue set state='uncertain', updated_at=clock_timestamp()
             ${
@@ -1272,6 +1275,7 @@ export function createDEntryTaskQueue(
           where id=${row.id} returning *`;
           if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
           await advance(writer, row, fenced);
+          intentSignal?.throwIfAborted();
           return true;
         }),
       );
@@ -1280,9 +1284,10 @@ export function createDEntryTaskQueue(
     listGoalActivations(
       host: DEntryTaskHost,
       filters: { nativeSessionId?: string; previousGenerations?: boolean } = {},
+      transaction?: TransactionSql,
     ) {
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-      return authority.withWriter(host, async ({ tx }) => {
+      const list = async (tx: TransactionSql) => {
         const rows = await tx<Row[]>`
           select * from allrice_d_entry_task_queue
           where source='goal' and person_id=${host.personId} and organization_id=${host.organizationId}
@@ -1294,7 +1299,10 @@ export function createDEntryTaskQueue(
           const activation = goalActivation(row);
           return activation ? [activation] : [];
         });
-      });
+      };
+      return transaction
+        ? list(transaction)
+        : authority.withWriter(host, ({ tx }) => list(tx));
     },
 
     /** Preserve a positive close while business effects settle. A later
