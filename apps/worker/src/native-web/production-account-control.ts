@@ -1,6 +1,6 @@
 import {
-  lockTeamTaskSession,
   readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
 import {
   createHash,
@@ -2342,12 +2342,12 @@ export function createProductionStageAAccountControl(input: {
               owner,
             );
           const reply = state
-            ? await getDatabase().begin(async (tx) => {
-                await tx`set local lock_timeout = '3500ms'`;
-                await lockTeamTaskSession(tx, entry.host, rootSessionId, true);
-                signal.throwIfAborted();
-                return invoke();
-              })
+            ? await withTeamTaskSessionMutation(
+                entry.host,
+                rootSessionId,
+                signal,
+                invoke,
+              )
             : await invoke();
           if ((await verify()) !== epoch) throw denied();
           await assertCurrent(context, signal);

@@ -7,7 +7,10 @@ import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm';
+import LlmRuntime, {
+  createUserMessage,
+  ToolCallId,
+} from '@deepseek-ai/dsh-llm';
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -552,14 +555,15 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         },
       },
     );
+    const readCurrent = vi.fn(async () => {
+      throw Error('No execution permitted in this test');
+    });
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
       antCollab: team,
       joinContextSections,
-      readCurrent: async () => {
-        throw Error('No execution permitted in this test');
-      },
+      readCurrent,
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
     });
@@ -692,6 +696,8 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         calls[2]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
       ).toHaveLength(9);
 
+      const oldStep = new AbortController().signal;
+      await ctx.systemPrompt.assemble({ scope: agent, agent, signal: oldStep });
       holdReference = true;
       const pending = send('请继续同样的工作。');
       await referenceStarted;
@@ -701,6 +707,25 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       await pending;
       expect(calls).toHaveLength(3);
       holdReference = false;
+
+      const list = (signal: AbortSignal) =>
+        ctx.tools.execute({
+          agent,
+          signal,
+          name: 'team_task_list',
+          callId: ToolCallId(randomUUID()),
+          arguments: {},
+        });
+      await expect(list(oldStep)).resolves.toMatchObject({ isError: true });
+      expect(readCurrent).not.toHaveBeenCalled();
+      const freshStep = new AbortController().signal;
+      await ctx.systemPrompt.assemble({
+        scope: agent,
+        agent,
+        signal: freshStep,
+      });
+      await expect(list(freshStep)).resolves.toMatchObject({ isError: true });
+      expect(readCurrent).toHaveBeenCalledOnce();
 
       grant = null;
       await send('现在只总结已经收到的材料。');

@@ -27,6 +27,7 @@ const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 const teamTaskLabel = '团队任务';
 const teamGrantRefreshMs = 2_000;
+const teamAvailabilityRefreshMs = 10_000;
 
 type NativeSessionId = TeamActionProps['sessionId'];
 
@@ -53,6 +54,7 @@ export function bindEmployeeAntCollab(
   let busy = false;
   let granted = false;
   let checkedThisEmployee = false;
+  let nextAvailabilityRead = 0;
   let renewing = false;
   let retryEntitlement = false;
   let read: AbortController | undefined;
@@ -91,7 +93,10 @@ export function bindEmployeeAntCollab(
     publish();
     let checkedGrant = false;
     try {
-      const plugin = await requestTeamTaskPlugin(target, signal);
+      const request = write
+        ? signal
+        : AbortSignal.any([signal, AbortSignal.timeout(teamGrantRefreshMs)]);
+      const plugin = await requestTeamTaskPlugin(target, request);
       if (signal.aborted) return;
       retryEntitlement = false;
       granted =
@@ -103,7 +108,7 @@ export function bindEmployeeAntCollab(
       }
       checkedGrant = true;
       checkedThisEmployee = true;
-      const response = await readOrWrite(target, wanted, signal);
+      const response = await readOrWrite(target, wanted, request);
       if (!signal.aborted) state = response;
     } catch {
       if (signal.aborted) return;
@@ -138,7 +143,14 @@ export function bindEmployeeAntCollab(
   async function renewGrant() {
     if (!current || !read || busy || renewing || document.hidden) return;
     if (!granted) {
-      if (retryEntitlement || checkedThisEmployee) void load(false);
+      if (
+        retryEntitlement ||
+        checkedThisEmployee ||
+        Date.now() >= nextAvailabilityRead
+      ) {
+        nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
+        void load(false);
+      }
       return;
     }
     const target = current.root.target;
@@ -188,10 +200,16 @@ export function bindEmployeeAntCollab(
     current?.signal.removeEventListener('abort', refresh);
     stopPluginChanges?.();
     checkedThisEmployee = false;
+    nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
     stopPluginChanges = current
-      ? watchTeamTaskPluginChanges(current.root.target, reloadEntitlement)
+      ? watchTeamTaskPluginChanges(current.root.target, () => {
+          read?.abort();
+          read = new AbortController();
+          busy = false;
+          void load(false);
+        })
       : undefined;
     reloadEntitlement();
   }

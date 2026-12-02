@@ -449,7 +449,7 @@ async function observePromptOrigins(
       observed.cursor < cursor
     )
       return null;
-    const origin = readPromptOrigins(
+    let origin = readPromptOrigins(
       observed.events,
       cursor,
       turn,
@@ -462,6 +462,22 @@ async function observePromptOrigins(
       (event, sourceTurn) =>
         delegations.isTeamRelay(live, event.data, sourceTurn),
     );
+    if (
+      purpose === 'compaction' &&
+      origin &&
+      !origin.prompts.length &&
+      isNativeOrdinaryRoot(header)
+    ) {
+      const waiting = delegations.pendingTeamPrompts(live, turn);
+      if (waiting?.length)
+        origin = {
+          ...origin,
+          prompts: waiting,
+          inherited: waiting,
+          delegated: true,
+          teamRelay: true,
+        };
+    }
     return origin &&
       (origin.scheduled
         ? isNativeOrdinaryRoot(header) &&
@@ -1461,6 +1477,33 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return claimedRecord(session, message, turn)?.teamRelay === true;
   }
 
+  function pendingTeamPrompts(session, turn) {
+    const state = turns.get(original(session));
+    if (
+      state?.turn !== turn ||
+      state.firstInput !== 'delegated' ||
+      state.unprovenClaim ||
+      state.inputs.length ||
+      state.directClaims.size
+    )
+      return null;
+    const claims = [...state.claimed.values()];
+    if (
+      !claims.length ||
+      !claims.every(
+        (record) =>
+          record.teamRelay &&
+          record.teamLifetime &&
+          !record.teamLifetime.aborted,
+      )
+    )
+      return null;
+    return collect(
+      session,
+      claims.map(({ origin }) => origin),
+    )?.prompts;
+  }
+
   function rootWake(sessionId) {
     const agent = liveAgent(sessionId);
     if (!agent) return { kind: 'clear' };
@@ -1821,6 +1864,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     root,
     claimed,
     isTeamRelay,
+    pendingTeamPrompts,
+    isTeamChild: (id) => activations.get(id)?.team === true,
     rootWake,
     searchOrigin,
     antOrigin,
@@ -2387,6 +2432,11 @@ export function applyNativeWebOwner(
                     ...(origin.teamRelay &&
                       origin.rootSessionId === found.session.id && {
                         teamRootRelay: true,
+                      }),
+                    ...(origin.rootSessionId !== found.session.id &&
+                      (origin.teamRelay ||
+                        delegations.isTeamChild(found.session.id)) && {
+                        teamChild: true,
                       }),
                     observation: origin.request && {
                       request: origin.request.request,

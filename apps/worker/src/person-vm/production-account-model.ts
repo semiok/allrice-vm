@@ -192,13 +192,15 @@ export function createProductionAccountModel(
     const attempt = await readAttempt(selector, active);
     const teamRelay =
       attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
+    const teamChild =
+      attempt && 'teamChild' in attempt && attempt.teamChild === true;
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
       (attempt.delegated !== Boolean(parent) && !teamRelay) ||
-      (teamRelay && !wanted.teamGrantEpoch) ||
+      ((teamRelay || teamChild) && !wanted.teamGrantEpoch) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -458,7 +460,6 @@ export function createProductionAccountModel(
     ) {
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx);
-      await assertTeamGrant(signal, tx);
     }
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       // The live proof already authenticated this carrier. The installed
@@ -526,6 +527,9 @@ export function createProductionAccountModel(
       assertHostCurrent,
       assertAdmission,
       lockAdmission,
+      lockTeamModelDispatch: wanted.teamGrantEpoch
+        ? assertTeamGrant
+        : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

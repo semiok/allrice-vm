@@ -264,6 +264,7 @@ function fixture(claimed = () => true) {
     teams,
     teamRelays,
     teamMounts,
+    pendingTeamPrompts: delegations.pendingTeamPrompts,
     antBusy: delegations.antBusy,
     drainAntChildren: delegations.drainAntChildren,
     agent,
@@ -432,6 +433,28 @@ it.each(['lead', 'teammate'])(
     expect(f.proof(receiver, 2)).toBeNull();
   },
 );
+
+it('pins the live Team relay during native pre-step compaction', () => {
+  const f = fixture();
+  const lead = f.agent('lead');
+  f.openRoot(lead, 1, 'origin');
+  const child = f.createChild(lead, 'teammate');
+  f.teams.set(lead, { role: 'lead', root: lead });
+  f.teams.set(child, { role: 'teammate', root: lead });
+  f.teamRelays.add(child.id + ':' + lead.id);
+  const mount = new globalThis.AbortController();
+  f.teamMounts.set(child, mount.signal);
+  const message = relay('team-wake', child);
+  f.emit('agent/inbox/inserted', { agent: lead, message });
+  f.append(lead, 'turn/end', { turn: 1 });
+  f.append(lead, 'turn/start', { turn: 2 });
+  f.emit('agent/inbox/claimed', { agent: lead, message, turn: 2 });
+  expect(f.pendingTeamPrompts(lead.session, 2)).toMatchObject([
+    { requestId: 'origin' },
+  ]);
+  mount.abort();
+  expect(f.pendingTeamPrompts(lead.session, 2)).toBeNull();
+});
 
 it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
   'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',

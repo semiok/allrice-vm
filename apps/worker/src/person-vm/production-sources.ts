@@ -52,6 +52,16 @@ async function closeSources(
 export interface ProductionNativeModelExecution {
   authority: ModelGatewayAuthority & {
     hasAccountAttribution?(binding: ModelCallBinding): boolean;
+    teamModelDispatchGuard?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+    ):
+      | ((
+          tx: NonNullable<
+            Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+          >,
+        ) => Promise<void>)
+      | undefined;
     lockAccountExecution?(
       binding: ModelCallBinding,
       signal: AbortSignal,
@@ -175,7 +185,10 @@ export function createProductionPersonVmSources(
                     () => send(transaction),
                     tx,
                     transaction || call.native.scheduledMessageIds
-                      ? undefined
+                      ? execution.authority.teamModelDispatchGuard?.(
+                          call,
+                          signal,
+                        )
                       : (locked) => {
                           if (!execution.authority.lockAccountExecution)
                             throw new ModelGatewayError('AUTHORIZATION_DENIED');

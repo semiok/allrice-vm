@@ -11,8 +11,9 @@ import {
   type TeamTaskPluginChange,
   type TeamTaskPluginView,
 } from '@allrice/contracts/team-task-plugin';
-import type { TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
@@ -78,7 +79,7 @@ export async function readTeamTaskPluginGrant(
 /** Serialize native opt-in mutations against the first model body write.
  * The Guest still owns the preference and the exact model recipient. */
 export async function lockTeamTaskSession(
-  tx: TransactionSql,
+  tx: TransactionSql | Sql,
   account: Account,
   nativeRoot: string,
   mutate = false,
@@ -96,6 +97,26 @@ export async function lockTeamTaskSession(
   const [row] = await tx<{ held: boolean }[]>`
     select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as held`;
   return row?.held === true;
+}
+
+export function withTeamTaskSessionMutation<T>(
+  account: Account,
+  nativeRoot: string,
+  signal: AbortSignal,
+  invoke: () => Promise<T>,
+) {
+  // The native control RPC reads authority through the shared pool. Holding
+  // a pool connection while waiting for it can starve both directions.
+  return withDedicatedCallerTransaction(
+    getDatabase(),
+    async (tx) => {
+      await tx`set local lock_timeout = '3500ms'`;
+      await lockTeamTaskSession(tx, account, nativeRoot, true);
+      signal.throwIfAborted();
+      return invoke();
+    },
+    signal,
+  );
 }
 
 function view(state: Setting, workspaceId: string): TeamTaskPluginView {

@@ -491,6 +491,9 @@ type Installed = Awaited<
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
+  teamModelDispatchGuard: NonNullable<
+    ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
+  >;
   lockAccountExecution: NonNullable<
     ProductionNativeModelExecution['authority']['lockAccountExecution']
   >;
@@ -596,6 +599,10 @@ export function createProductionNativeModelExecution(
       lockAccountExecution(call, signal, transaction) {
         if (!installed) return reject();
         return installed.lockAccountExecution(call, signal, transaction);
+      },
+      teamModelDispatchGuard(call, signal) {
+        if (!installed) return reject();
+        return installed.teamModelDispatchGuard(call, signal);
       },
       async assertCall(call, signal) {
         if (!installed) return reject();
@@ -3179,6 +3186,24 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        teamModelDispatchGuard(call, signal) {
+          const entry = calls.get(call.native.callId);
+          const lock = entry?.account?.lockTeamModelDispatch;
+          if (!lock) return;
+          return async (tx) => {
+            if (
+              calls.get(call.native.callId) !== entry ||
+              !entry.delivery ||
+              !entry.persisted ||
+              JSON.stringify(call) !== JSON.stringify(entry.call)
+            )
+              return reject();
+            await lock(
+              AbortSignal.any([signal, entry.delivery]),
+              tx as BusinessTransaction,
+            );
+          };
+        },
         async lockAccountExecution(call, signal, transaction) {
           const entry = calls.get(call.native.callId);
           if (

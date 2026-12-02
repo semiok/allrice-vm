@@ -708,6 +708,16 @@ export function installAccountEmployeeToolGuard(
     const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
     const previous = exec.signal;
+    if (access.ant) {
+      // The rc.2 loop hands this step's signal to its queued tool calls.
+      // A later explicit opt-in must not authorize a prior model's tools.
+      const assembled = assemblies.get(previous);
+      if (
+        assembled?.agent !== access.agent ||
+        assembled.definitions.get(exec.name) !== access.definition
+      )
+        throw Error(unavailable);
+    }
     const retiring = new AbortController();
     const signal = AbortSignal.any([
       previous,

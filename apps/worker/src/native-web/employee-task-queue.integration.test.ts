@@ -1,7 +1,7 @@
 import {
   changeTeamTaskPlugin,
-  lockTeamTaskSession,
   readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
@@ -2080,16 +2080,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
     const toggleLocked = deferred();
     const allowToggleClose = deferred();
-    const toggle = isolated.db.begin(async (tx) => {
-      await lockTeamTaskSession(tx, f.initial, f.a.nativeSessionId, true);
-      toggleLocked.resolve();
-      await allowToggleClose.promise;
-      guest.readNativeAttemptFor.mockResolvedValue({
-        ...activeRelay,
-        recipient: 'f'.repeat(43),
-      });
-    });
-    await toggleLocked.promise;
+    const toggle = withTeamTaskSessionMutation(
+      f.initial,
+      f.a.nativeSessionId,
+      signal,
+      async () => {
+        toggleLocked.resolve();
+        await allowToggleClose.promise;
+        guest.readNativeAttemptFor.mockResolvedValue({
+          ...activeRelay,
+          recipient: 'f'.repeat(43),
+        });
+      },
+    );
+    await Promise.race([toggleLocked.promise, toggle]);
     try {
       await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
         code: 'AUTHORIZATION_DENIED',
@@ -2098,6 +2102,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       allowToggleClose.resolve();
       await toggle;
     }
+    // An ordinary memory receipt can settle after its model recipient closes.
+    await expect(
+      isolated.db.begin((tx) => teamWake.assertAdmission(signal, tx)),
+    ).resolves.toBeUndefined();
     // Session switch is closed but the installed employee grant still exists.
     expect(
       await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
