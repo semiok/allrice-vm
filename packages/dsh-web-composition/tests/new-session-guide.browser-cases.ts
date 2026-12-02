@@ -237,14 +237,19 @@ export async function captureNewSessionGuide(
       for (const drawing of await drawings.all()) {
         await page.mouse.move(0, 0);
         const moving = drawing.locator('[data-guide-part]');
+        const field = drawing.locator('[data-guide-art-field]');
+        const background = () =>
+          field.evaluate((node) => getComputedStyle(node).backgroundColor);
         const transforms = () =>
           moving.evaluateAll((nodes) =>
             nodes.map((node) => getComputedStyle(node).transform),
           );
         const resting = await transforms();
+        const restingBackground = await background();
         expect(resting.length).toBeGreaterThan(1);
         await drawing.hover();
         await expect.poll(transforms).not.toEqual(resting);
+        await expect.poll(background).not.toBe(restingBackground);
       }
     }
     const card = detail
@@ -264,6 +269,12 @@ export async function captureNewSessionGuide(
       ),
     ).toBe(true);
     await page.emulateMedia({ reducedMotion: 'reduce' });
+    if (detail)
+      expect(
+        await card
+          .locator('[data-guide-art-field]')
+          .evaluate((node) => getComputedStyle(node).transitionDuration),
+      ).toBe('0s');
     expect(
       await parts.evaluateAll(
         (groups) =>

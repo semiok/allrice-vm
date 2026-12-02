@@ -276,6 +276,10 @@
   border-block-end: 1px solid var(--ar-border-subtle);
 }
 
+.row:is(:hover, :focus-visible) .preview {
+  background: color-mix(in srgb, var(--ar-surface-subtle), var(--ar-text) 3%);
+}
+
 .previewArt {
   display: block;
   inline-size: min(92%, 250px);
@@ -342,6 +346,10 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .preview {
+    transition: background-color 0.25s ease;
+  }
+
   .previewPart {
     transition:
       transform 0.62s cubic-bezier(0.3, 1.25, 0.45, 1),

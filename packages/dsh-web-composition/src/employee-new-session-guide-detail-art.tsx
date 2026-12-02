@@ -451,7 +451,7 @@ export function NewSessionGuideDetailArt({
 }) {
   const Drawing = drawings[kind];
   return (
-    <span className={css.preview} aria-hidden="true">
+    <span className={css.preview} data-guide-art-field="" aria-hidden="true">
       <svg
         className={css.previewArt}
         data-guide-illustration={kind}
