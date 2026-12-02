@@ -37,6 +37,7 @@ export function EmployeeSkillConfirmation({
   pending,
   error,
   reread,
+  accountOnly,
   disabledBindingLabel,
   onBack,
   onConfirm,
@@ -46,6 +47,7 @@ export function EmployeeSkillConfirmation({
   pending: boolean;
   error?: string;
   reread: boolean;
+  accountOnly?: boolean;
   disabledBindingLabel?: string;
   onBack: () => void;
   onConfirm: () => void;
@@ -130,6 +132,9 @@ export function EmployeeSkillConfirmation({
           </div>
         )}
       </dl>
+      {accountOnly && (
+        <p className={css.caption}>技能安装到账号后，可分别为员工启用。</p>
+      )}
       {update && preview.affectedBindings && (
         <section className={css.affected} aria-label="将影响的员工">
           <h3>将影响的员工 · {preview.affectedBindings.length}</h3>
@@ -200,6 +205,11 @@ export function EmployeeSkillSuccess({
             ? unchanged.message
             : `${update ? '已更新' : '已添加'}“${employeeSkillPreviewName(preview)}”`}
         </h3>
+        {result.receipt.accountOnly && (
+          <p className={css.caption}>
+            在「员工启停」中选择要启用此技能的员工。
+          </p>
+        )}
         {update && !result.receipt.unchanged && result.affectedBindings && (
           <p className={css.caption}>
             本次更新涉及 {result.affectedBindings.length} 位员工。

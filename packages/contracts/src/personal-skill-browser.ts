@@ -133,6 +133,7 @@ export const PersonalSkillConfirmReceiptSchema = z
     packageChecksum: ChecksumSchema.optional(),
     source: PersonalSkillSourceSchema,
     effectiveFrom: z.literal('next_task'),
+    accountOnly: z.literal(true).optional(),
     affectedBindings: PersonalSkillAffectedBindingsSchema.optional(),
     unchanged: z.boolean().optional(),
   })

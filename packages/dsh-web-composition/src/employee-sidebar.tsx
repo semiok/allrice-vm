@@ -56,6 +56,7 @@ export interface EmployeeSidebarPort {
   subscribe: (listener: () => void) => () => void;
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
+  vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
   management?: EmployeeSidebarManagement;
   /** MET-279 supplies the employee settings surface; never an admin route. */
   openEmployeeSettings: () => void;
@@ -143,6 +144,17 @@ export function EmployeeSidebar({
           closeMobile();
         }}
         automationsActive={panel.activePanelId === 'schedules'}
+        onOpenVocationalSkills={
+          port.vocationalSkillsPanel
+            ? () => {
+                ctx.layout.selectPanel(port.vocationalSkillsPanel!);
+                closeMobile();
+              }
+            : undefined
+        }
+        vocationalSkillsActive={
+          panel.activePanelId === port.vocationalSkillsPanel
+        }
         employeeTree={
           <>
             {snapshot.error && <p role="alert">{snapshot.error}</p>}

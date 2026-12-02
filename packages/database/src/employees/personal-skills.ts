@@ -10,6 +10,7 @@ import {
   PersonalSkillPinSchema,
   PersonalSkillInstallInputSchema,
   PersonalSkillManageRequestSchema,
+  VocationalSkillManageRequestSchema,
   PersonalSkillCandidateSchema,
   PersonalSkillPackageSchema,
   StorageObjectSchema,
@@ -55,6 +56,7 @@ import {
   explicitPersonalSkillCancelIntent,
 } from './personal-skill-intent.ts';
 import { exceedsEmployeeSkillBudget } from './employee-base-skills.ts';
+import { readCurrentEmployeeBaseSkills } from './employee-current-skills.ts';
 import type { ContentSql, ContentTx } from './employee-content-model.ts';
 
 import {
@@ -816,45 +818,98 @@ export async function managePersonalSkill(
   const args = PersonalSkillManageRequestSchema.parse(raw);
   if (requireCurrentAccess && args.operation !== 'disable')
     throw new DataAccessError('authorization_denied');
+  return manageSkillBinding(contextInput, args, requireCurrentAccess);
+}
+
+/** The signed-in workbench checks the original page and the independently
+ * selected employee inside the same authority transaction. */
+export function manageVocationalSkill(
+  context: RequestContext,
+  raw: unknown,
+  requireCurrentAccess: (
+    context: RequestContext,
+    tx: ContentTx,
+  ) => Promise<void>,
+) {
+  const args = VocationalSkillManageRequestSchema.parse(raw);
+  if (context.workspaceId !== args.workspaceId)
+    throw new DataAccessError('authorization_denied');
+  return manageSkillBinding(context, args, undefined, requireCurrentAccess);
+}
+
+async function manageSkillBinding(
+  contextInput: RequestContext,
+  args: ReturnType<typeof VocationalSkillManageRequestSchema.parse>,
+  requireCurrentAccess?: PersonalSkillWriteAuthority,
+  requireWorkbench?: (context: RequestContext, tx: ContentTx) => Promise<void>,
+) {
   const context = { ...contextInput, workspaceId: args.workspaceId };
   const requestInput = requireCurrentAccess
     ? { ...args, purpose: 'd-entry-browser-skill-disable-v1' }
-    : args;
+    : requireWorkbench
+      ? { ...args, purpose: 'd-entry-vocational-skill-v1' }
+      : args;
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${context.organizationId}`},0))`;
-    if (args.operation !== 'uninstall') {
-      if (!args.instanceId) return unavailable();
-      const instance = await getEmployeeInstance(context, args.instanceId, tx);
-      await tx`select id from allrice_employee_assignments where id=${instance.assignmentId} for share`;
-      await tx`select id from allrice_employee_instances where id=${instance.id} for share`;
-      await getEmployeeInstance(context, args.instanceId, tx);
+    await requireWorkbench?.(context, tx);
+    const instance =
+      args.operation === 'uninstall' || args.operation === 'install'
+        ? undefined
+        : await lockTarget();
+    async function lockTarget() {
+      if (!('instanceId' in args) || !args.instanceId) return unavailable();
+      const selected = await getEmployeeInstance(context, args.instanceId, tx);
+      await tx`select id from allrice_employee_assignments where id=${selected.assignmentId} for share`;
+      await tx`select id from allrice_employee_instances where id=${selected.id} for share`;
+      const current = await getEmployeeInstance(context, args.instanceId, tx);
       await requireCurrentAccess?.(context, args.instanceId, tx);
+      return current;
     }
     const prior = await priorReceipt(tx, context, args.requestId, requestInput);
     if (prior) return prior;
     const [row] = await tx`select * from allrice_personal_skill_installations
       where id=${args.installationId} and organization_id=${context.organizationId} and owner_id=${owner(context)} for update`;
     if (!row) return unavailable();
-    if (row.revision !== args.expectedRevision || row.state !== 'installed')
+    if (
+      row.revision !== args.expectedRevision ||
+      row.state !== (args.operation === 'install' ? 'uninstalled' : 'installed')
+    )
       throw new PersonalSkillError('conflict');
-    if (args.operation === 'uninstall') {
+    if (args.operation === 'install') {
+      const [limits] = await tx`select count(*)::int n,
+          exists(select 1 from allrice_personal_skill_bindings b where b.installation_id=${row.id} and b.enabled) enabled
+          from allrice_personal_skill_installations
+          where organization_id=${context.organizationId} and owner_id=${owner(context)} and state='installed'`;
+      if (limits?.enabled) throw new PersonalSkillError('conflict');
+      if (limits!.n >= personalSkillLimits.installations)
+        throw new PersonalSkillError('limit');
+    } else if (args.operation === 'uninstall') {
       await tx`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1,revoked_at=clock_timestamp(),updated_at=clock_timestamp() where installation_id=${row.id}`;
-    } else {
+    } else if (instance) {
       const [binding] = await tx`select * from allrice_personal_skill_bindings
-        where instance_id=${args.instanceId!} and installation_id=${args.installationId} for update`;
-      if (!binding) return unavailable();
+        where instance_id=${instance.id} and installation_id=${args.installationId} for update`;
+      if (!binding && (!requireWorkbench || args.operation !== 'enable'))
+        return unavailable();
       if (args.operation === 'enable') {
-        await assertOrdinarySkillSceneName(
-          tx,
-          context,
-          args.instanceId!,
-          row.name,
-        );
-        await assertBindingCapacity(tx, args.instanceId!, binding.enabled);
+        if (requireWorkbench) {
+          const [version] =
+            await tx`select resource_manifest from allrice_personal_skill_versions
+            where id=${row.current_version_id} and installation_id=${row.id}`;
+          if (!version || version.resource_manifest?.resources?.length)
+            throw new PersonalSkillError('source_invalid');
+          const base = await readCurrentEmployeeBaseSkills(tx, instance);
+          if (base.nativeSkills.some(({ name }) => name === row.name))
+            throw new PersonalSkillError('name_conflict');
+        }
+        await assertOrdinarySkillSceneName(tx, context, instance.id, row.name);
+        await assertBindingCapacity(tx, instance.id, !!binding?.enabled);
       }
-      if (binding.enabled !== (args.operation === 'enable'))
+      if (!binding)
+        await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+          values(${context.organizationId},${args.workspaceId},${owner(context)},${instance.id},${row.id},true)`;
+      else if (binding.enabled !== (args.operation === 'enable'))
         await tx`update allrice_personal_skill_bindings set enabled=${args.operation === 'enable'},epoch=epoch+1,
           revoked_at=case when ${args.operation === 'disable'} then clock_timestamp() else revoked_at end,
           updated_at=clock_timestamp() where id=${binding.id}`;

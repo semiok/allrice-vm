@@ -80,6 +80,7 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Substitute only Next's request-local Cookie transport. The Web routes use
@@ -1042,6 +1043,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .spyOn(storage, 'getStorageAdapter')
             .mockReturnValue(runtimeFixtureStorage(db));
           vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+          vi.stubEnv(
+            'ALLRICE_STORAGE_SIGNING_SECRET',
+            randomUUID() + randomUUID(),
+          );
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
           const {
             configuration: { connectionId },
@@ -2910,6 +2915,107 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
+            async openFromCatalog(captureVocationalCatalog) {
+              const before =
+                await db`select id from allrice_chat_sessions order by id`;
+              const navigation = page.getByRole('button', {
+                name: '职业技能',
+                exact: true,
+              });
+              expect(
+                await navigation.evaluate((element) =>
+                  element.previousElementSibling?.textContent?.trim(),
+                ),
+              ).toBe('自动化任务');
+              expect(
+                await page.getByText('AI 员工', { exact: true }).count(),
+              ).toBe(0);
+              await navigation.click();
+              const catalog = page.getByRole('region', { name: '职业技能' });
+              const add = catalog.getByRole('button', {
+                name: '添加技能',
+                exact: true,
+              });
+              await catalog
+                .getByRole('button', { name: '请员工创建', exact: true })
+                .click();
+              await catalog
+                .getByText('当前对话有草稿或正在提交，原输入已保留。')
+                .waitFor();
+              await add.click();
+              const dialog = page.getByRole('dialog');
+              await dialog
+                .getByRole('tab', { name: '压缩包', exact: true })
+                .click();
+              const zip = await createFileArchive([
+                {
+                  path: 'SKILL.md',
+                  bytes: Buffer.from(
+                    '---\nname: catalog-weekly\ndescription: Prepare a weekly summary.\n---\nPrepare a weekly summary from the supplied work.\n',
+                  ),
+                },
+              ]);
+              await dialog.getByLabel('选择 ZIP 文件').setInputFiles({
+                name: 'catalog-weekly.zip',
+                mimeType: 'application/zip',
+                buffer: Buffer.from(zip),
+              });
+              await dialog
+                .getByRole('button', { name: '读取', exact: true })
+                .click();
+              await dialog
+                .getByRole('button', { name: '确认添加', exact: true })
+                .click();
+              await dialog
+                .getByRole('button', { name: '完成', exact: true })
+                .click();
+              await dialog.waitFor({ state: 'hidden' });
+              const skill = catalog
+                .locator('article')
+                .filter({ hasText: 'catalog-weekly' });
+              await skill.getByText('已安装', { exact: true }).waitFor();
+              expect(
+                await db`select enabled from allrice_personal_skill_bindings`,
+              ).toEqual([]);
+              await captureVocationalCatalog();
+              await skill
+                .getByRole('button', { name: 'catalog-weekly', exact: true })
+                .click();
+              const switchForEmployee = dialog.getByRole('switch').first();
+              await expect
+                .poll(() => switchForEmployee.getAttribute('aria-checked'))
+                .toBe('false');
+              await switchForEmployee.click();
+              await expect
+                .poll(() => switchForEmployee.getAttribute('aria-checked'))
+                .toBe('true');
+              await dialog
+                .getByRole('button', { name: '卸载', exact: true })
+                .click();
+              await dialog
+                .getByRole('button', { name: '确认卸载', exact: true })
+                .click();
+              await skill.getByText('未安装', { exact: true }).waitFor();
+              await skill
+                .getByRole('button', { name: '安装', exact: true })
+                .click();
+              await skill.getByText('已安装', { exact: true }).waitFor();
+              expect(
+                await db`select id from allrice_chat_sessions order by id`,
+              ).toEqual(before);
+              await catalog
+                .getByRole('tab', { name: '工作流程', exact: true })
+                .click();
+              await catalog
+                .getByText('当前员工暂无已发布的工作流程。')
+                .waitFor();
+              await catalog
+                .getByRole('tab', { name: '应用插件', exact: true })
+                .click();
+              await catalog
+                .getByRole('button', { name: '打开', exact: true })
+                .click();
+            },
             async capture(state) {
               if (!brandArtifacts) return;
               for (const width of [1440, 390]) {
@@ -2933,6 +3039,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       () => document.documentElement.scrollWidth,
                     ),
                   ).toBe(width);
+                  if (state === 'vocational') {
+                    const nav = page.getByRole('button', {
+                      name: '职业技能',
+                      exact: true,
+                    });
+                    expect(
+                      (await nav.locator('svg').boundingBox())?.width,
+                    ).toBeGreaterThanOrEqual(16);
+                    const tabs = page.getByRole('tablist', {
+                      name: '职业技能类型',
+                    });
+                    expect(
+                      await tabs
+                        .getByRole('tab')
+                        .evaluateAll((items) =>
+                          items.every(
+                            (item) =>
+                              item.scrollWidth <= item.clientWidth + 1 &&
+                              item.scrollHeight <= item.clientHeight + 1,
+                          ),
+                        ),
+                    ).toBe(true);
+                  }
                   await page.screenshot({
                     animations: 'disabled',
                     path: join(

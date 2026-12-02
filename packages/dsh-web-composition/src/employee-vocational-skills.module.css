@@ -1,0 +1,188 @@
+.page {
+  min-block-size: 0;
+  block-size: 100%;
+  overflow: auto;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  font: var(--ar-font-body);
+}
+
+.inner {
+  box-sizing: border-box;
+  max-inline-size: 1248px;
+  margin-inline: auto;
+  padding: var(--ar-space-2) clamp(var(--ar-space-3), 3.2vw, var(--ar-space-10))
+    var(--ar-space-8);
+}
+
+.back {
+  margin-block-end: var(--ar-space-3);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+  margin-block-end: var(--ar-space-5);
+}
+
+.header h1 {
+  margin: 0;
+  font: var(--dsw-font-xl-24);
+}
+
+.header p {
+  margin: var(--ar-space-1) 0 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.catalogActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
+}
+
+.tabs {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+}
+
+.tabs [role='tab'] {
+  min-inline-size: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .tabs[role='tablist'] {
+    display: flex;
+    flex-wrap: wrap;
+    box-sizing: border-box;
+    inline-size: 100%;
+    gap: var(--ar-space-1);
+  }
+
+  .tabs > [aria-hidden='true'] {
+    display: none;
+  }
+
+  .tabs [role='tab'] {
+    flex: 0 1 calc(50% - var(--ar-space-1));
+    white-space: nowrap;
+  }
+
+  .tabs [role='tab'][aria-selected='true'] {
+    background: var(--dsw-alias-bg-layer-1);
+    border-color: var(--dsw-alias-border-l2);
+  }
+}
+
+.body {
+  margin-block-start: var(--ar-space-4);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: var(--ar-space-3);
+}
+
+.card,
+.person {
+  padding: var(--ar-space-4);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+}
+
+.card h2,
+.card .cardTitle {
+  font: var(--ar-font-heading);
+  margin: 0;
+}
+
+.cardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+}
+
+.badge {
+  padding: var(--ar-space-1) var(--ar-space-2);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+  white-space: nowrap;
+}
+
+.meta + button {
+  margin-block-start: var(--ar-space-2);
+}
+
+.card .cardTitle {
+  padding-inline: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+.card p {
+  margin-block: var(--ar-space-2);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.meta,
+.muted,
+.empty {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.meta {
+  font: var(--ar-font-caption);
+}
+
+.empty {
+  margin: 0;
+  padding: var(--ar-space-6) 0;
+}
+
+.people {
+  display: grid;
+  gap: var(--ar-space-2);
+}
+
+.bindings {
+  display: grid;
+  gap: var(--ar-space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.bindings li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
+  overflow-wrap: anywhere;
+}
+
+.bindings li > :last-child {
+  flex: none;
+}
+
+.notice {
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+}
+
+.workflowBody {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

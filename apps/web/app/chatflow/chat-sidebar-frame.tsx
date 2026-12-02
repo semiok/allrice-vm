@@ -5,6 +5,7 @@ import {
   Button,
   IconArchiveOutlineRegular,
   IconClockOutlineRegular,
+  IconSkillOutlineRegular,
   IconChevronRightOutlineRegular,
   IconRefreshOutlineRegular,
   Tooltip,
@@ -31,6 +32,8 @@ export interface ChatSidebarFrameProps {
   onCreateEmployee: () => void;
   onOpenAutomations?: () => void;
   automationsActive?: boolean;
+  onOpenVocationalSkills?: () => void;
+  vocationalSkillsActive?: boolean;
   onOpenArchive?: () => void;
   employeeArchiveOpen?: boolean;
 }
@@ -47,6 +50,8 @@ export function ChatSidebarFrame({
   onCreateEmployee,
   onOpenAutomations,
   automationsActive = false,
+  onOpenVocationalSkills,
+  vocationalSkillsActive = false,
   onOpenArchive,
   employeeArchiveOpen = false,
 }: ChatSidebarFrameProps) {
@@ -192,7 +197,7 @@ export function ChatSidebarFrame({
         {onOpenAutomations && (
           <Button
             size="sm"
-            className={styles.automationNavigation}
+            className={`${styles.automationNavigation} ${collapsed && onOpenVocationalSkills ? styles.catalogNavigationCollapsed : ''}`}
             type="button"
             aria-label="自动化任务"
             title="自动化任务"
@@ -201,6 +206,20 @@ export function ChatSidebarFrame({
           >
             <IconClockOutlineRegular size={18} />
             <span className={sidebarUi.newSessionLabel}>自动化任务</span>
+          </Button>
+        )}
+        {onOpenVocationalSkills && (
+          <Button
+            size="sm"
+            className={`${styles.automationNavigation} ${collapsed ? styles.catalogNavigationCollapsed : ''}`}
+            type="button"
+            aria-label="职业技能"
+            title="职业技能"
+            aria-current={vocationalSkillsActive ? 'page' : undefined}
+            onClick={onOpenVocationalSkills}
+          >
+            <IconSkillOutlineRegular size={18} />
+            <span className={sidebarUi.newSessionLabel}>职业技能</span>
           </Button>
         )}
         {showingArchive && !collapsed && (
@@ -264,7 +283,9 @@ export function ChatSidebarFrame({
           </div>
         )}
         <div className={sidebarUi.regionArea}>
-          {!collapsed && <p className={employeeSidebarCss.label}>AI 员工</p>}
+          {!collapsed && !onOpenVocationalSkills && (
+            <p className={employeeSidebarCss.label}>AI 员工</p>
+          )}
           {employeeTree}
         </div>
 
