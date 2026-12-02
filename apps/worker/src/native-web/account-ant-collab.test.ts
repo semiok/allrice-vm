@@ -102,6 +102,7 @@ function teamFixture() {
   const b = { id: 'lead-b' } as Agent;
   const live = new Set([a, b]);
   const views: Teams[] = [];
+  const scopes: Context[] = [];
   ctx.provide('agents', { list: () => [...live] });
   const byAgent = new Map<Agent, object>();
   ctx.provide('tools', {
@@ -156,9 +157,19 @@ function teamFixture() {
         inject: ['agentTeams'],
         apply(scope: Context) {
           views.push(scope.agentTeams);
+          scopes.push(scope);
+          const registered = new Map<Agent, object>();
           for (const agent of live) {
-            if (scope.agentTeams.tryMembership(agent)) byAgent.set(agent, {});
+            if (!scope.agentTeams.tryMembership(agent)) continue;
+            const definition = {};
+            registered.set(agent, definition);
+            byAgent.set(agent, definition);
           }
+          return () => {
+            for (const [agent, definition] of registered) {
+              if (byAgent.get(agent) === definition) byAgent.delete(agent);
+            }
+          };
         },
       },
       { get: (id) => records.get(id), compareAndSet, reconcile },
@@ -196,6 +207,7 @@ function teamFixture() {
       spawnTeammate,
       tryMembership,
       views,
+      scopes,
       signals,
       live,
     };
@@ -221,10 +233,19 @@ describe('scoped native Ant Collaboration composition', () => {
       expect(f.views).toHaveLength(2);
       expect(f.views[0]!.tryMembership(f.b)).toBeUndefined();
       expect(f.views[1]!.tryMembership(f.a)).toBeUndefined();
+      const toolsA = f.scopes[0]!.fiber;
+      const toolsB = f.scopes[1]!.fiber;
+      const providerA = toolsA.parent.fiber;
+      const providerB = toolsB.parent.fiber;
 
       await f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch);
       expect(owner.agentTeams.tryMembership(f.a)?.root.id).toBe(f.a.id);
       expect(owner.tools.get).toBeTypeOf('function');
+      expect(toolsA.uid).toBeNull();
+      expect(providerA.uid).toBeNull();
+      expect(toolsB.uid).not.toBeNull();
+      expect(providerB.uid).not.toBeNull();
+      expect(f.byAgent.has(f.a)).toBe(false);
       expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
 
       await f.service.set(f.b.id, { enabled: false, revision: 1 }, f.epoch);
