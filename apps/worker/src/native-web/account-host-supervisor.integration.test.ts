@@ -650,6 +650,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     jobs.set(start.host.generation, { kind: 'stopped', proof });
     const nextVm = { ...vm, leaseEpoch: 2, instanceId: randomUUID() };
     await putVm(nextVm);
+    await fixture.db`insert into person_vm_audit
+      (vm_id,person_id,organization_id,lease_epoch,request_id,action,result)
+      values (${vm.vmId},${vm.personId},${vm.organizationId},${vm.leaseEpoch},
+        ${proof.receiptId},'stop','succeeded')`;
     // Demand itself encounters the old stop receipt and must continue launch.
     expect(port.launch).toHaveBeenCalledTimes(1);
     const wakes = await Promise.all([

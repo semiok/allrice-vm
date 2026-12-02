@@ -71,11 +71,14 @@ it('keeps Standard managed while allowing the native preset and language reads',
 });
 
 it('limits the employee menu and native execution to the approved commands', () => {
-  const commands = ['file', 'plan', 'goal', 'compact', 'model'];
-  const removed = ['permission', 'export', 'feedback', 'other-command'];
+  const commands = ['file', 'plan', 'compact', 'model'];
+  const removed = ['permission', 'export', 'feedback', 'other-command', 'goal'];
   const list = [...commands, ...removed].map((name) => ({ name }));
   expect(projectEmployeePageCatalog('commands/list', list)).toEqual(
     commands.map((name) => ({ name })),
+  );
+  expect(projectEmployeePageCatalog('commands/list', list, true)).toEqual(
+    [...commands, 'goal'].map((name) => ({ name })),
   );
   const invoke = (name: string) =>
     requirePageNativeMethod(
@@ -120,6 +123,28 @@ it('admits native terminal methods with their ordinary stream uplink descriptor'
       new Set(),
     ),
   ).toBe(attach);
+});
+
+it('keeps Goal reads available while refusing the generic mutation paths', () => {
+  function require(method: string) {
+    return requirePageNativeMethod(
+      { get: () => descriptor('goals', method) },
+      `goals/${method}`,
+      'unary',
+      {},
+      new Set(),
+    );
+  }
+  expect(require('get').method).toBe('get');
+  for (const method of [
+    'create',
+    'resume',
+    'edit',
+    'pause',
+    'complete',
+    'clear',
+  ])
+    expect(() => require(method)).toThrow('此操作由平台管理');
 });
 
 it('excludes the private AllRice registry and refuses managed operations before dispatch', () => {

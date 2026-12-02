@@ -1637,6 +1637,28 @@ suite(
       expect(h.log).toEqual(before);
     });
 
+    it('retains the stopped epoch proof when Worker shutdown only joins cleanup', async () => {
+      const h = await setup();
+      const owner = new PersonVmService({
+        ...h.options,
+        ownsEgressReceipt: () => true,
+      });
+      h.states.set(h.binding.vmId, 'stopped');
+      const before = h.log.length;
+      await owner.shutdownOwned(h.binding, false);
+      expect(h.log.slice(before)).not.toContain('native:stop');
+      expect(await h.peerStore.read(h.binding.personId)).toMatchObject({
+        phase: 'stopped',
+        egressReceipt: null,
+        leaseEpoch: h.binding.leaseEpoch,
+      });
+      expect(
+        await db`select action,result from person_vm_audit where vm_id=${h.binding.vmId}
+          and lease_epoch=${h.binding.leaseEpoch}
+          and action in ('stop.owner-joined','capacity.release')`,
+      ).toEqual([{ action: 'stop.owner-joined', result: 'succeeded' }]);
+    });
+
     async function permit(
       h: Awaited<ReturnType<typeof setup>>,
       participant: 'gateway' | 'entry',

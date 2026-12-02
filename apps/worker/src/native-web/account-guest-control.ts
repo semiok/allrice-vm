@@ -1,9 +1,9 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { z as Zod } from 'zod';
-import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
@@ -12,6 +12,8 @@ import type {
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type * as NativeCommands from '@deepseek-ai/dsh-commands';
+import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   accountEmployeePresetTools,
@@ -40,6 +42,10 @@ import {
 } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
 import {
+  installAccountGoalGuest,
+  loadAccountGoalTools,
+} from './account-goal-guest.js';
+import {
   AccountAttachmentFailure,
   attachmentErrorType,
   logAccountAttachment,
@@ -62,10 +68,13 @@ export const inject = [
   'storageDomain',
   'agents',
   'attachments',
+  'commands',
   'connection',
   'fileUploads',
+  'goals',
   'sandboxPolicy',
   'sessionController',
+  'sessionPersistence',
   'sessionProjections',
   'sessions',
   'shellEnv',
@@ -93,6 +102,7 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  goalEnabled?: true;
 };
 
 type AccountModel = {
@@ -245,6 +255,9 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'read-session'
       | 'read-model'
       | 'register-child'
+      | 'authorize-goal'
+      | 'authorize-goal-round'
+      | 'record-goal-mutation'
       | 'admit-ant-collab'
       | WriteCommand,
     args: object,
@@ -255,7 +268,8 @@ export async function apply(ctx: Context, config: Configuration) {
       command === 'finish-a2-write' ||
       command === 'finish-ant-collab' ||
       command === 'finish-attachment' ||
-      command === 'discard-terminal-a2-write'
+      command === 'discard-terminal-a2-write' ||
+      command === 'record-goal-mutation'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -356,6 +370,61 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding;
     },
   });
+  const goal = config.goalEnabled === true ? await enableGoal() : undefined;
+  async function enableGoal() {
+    // rc.2 cannot prove disposal of an external child rolled back before it
+    // publishes its lifecycle events. The sealed account profile uses only
+    // continuable in-process providers for Goal families.
+    const subagents = ctx.get('subagents');
+    if (
+      subagents
+        ?.list()
+        .some((name) => !subagents.getProvider(name)?.prepareContinuable)
+    )
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    const fromCli = createRequire(config.cliPath);
+    const commands: typeof NativeCommands = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
+    );
+    const scope: typeof NativeScope = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-scope')).href
+    );
+    return installAccountGoalGuest(ctx, {
+      host,
+      lifetime: closing.signal,
+      readSession,
+      runLinux: guest.linux.run,
+      parseCommand: commands.parseCommand,
+      carrierKeyOf: scope.carrierKeyOf,
+      tools: await loadAccountGoalTools(ctx, config.cliPath),
+      authorize(args, signal) {
+        return goalControl('authorize-goal', args, signal);
+      },
+      authorizeRound(scope, signal) {
+        return goalControl('authorize-goal-round', { scope }, signal);
+      },
+      recordMutation(receipt, signal) {
+        return goalControl(
+          'record-goal-mutation',
+          { scope: receipt.scope, receipt },
+          signal,
+        );
+      },
+    });
+  }
+  async function goalControl(
+    command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
+    args: object,
+    caller: AbortSignal,
+  ) {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
+    const response = await reverse(command, args, signal);
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    }
+    signal.throwIfAborted();
+  }
   installAccountTerminalBroker(ctx, {
     guest: guest.linux,
     lifetime: closing.signal,
@@ -574,9 +643,10 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
+    goalDefinition: goal?.toolDefinition,
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
-    linux: guest.linux,
+    linux: goal ? { run: goal.runLinux } : guest.linux,
     writes: {
       register(id, operationId, signal) {
         return observeWrite('begin-a2-write', id, operationId, signal);
@@ -645,6 +715,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const commands = {
     prove: async () => ({
       host,
+      ...(goal && { goalEnabled: true }),
       toolPrompt: accountEmployeeToolPromptProof,
       providers:
         readAntBusy &&
@@ -653,6 +724,16 @@ export async function apply(ctx: Context, config: Configuration) {
           'function'
           ? accountGuestProviderProof
           : null,
+    }),
+    ...(goal && {
+      'goal-mutate': goal.mutate,
+      'goal-close': goal.close,
+      'goal-round': goal.readRound,
+      'goal-command-plan': goal.planCommand,
+      'goal-command-readonly': goal.readCommand,
+      'goal-clear': goal.clear,
+      'goal-read': ({ id }: { id: string }, signal: AbortSignal) =>
+        goal.read(id, signal),
     }),
     'ant-busy': async (args: { lead?: string }) => {
       if (args.lead !== undefined && typeof args.lead !== 'string')

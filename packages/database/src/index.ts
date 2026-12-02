@@ -43,12 +43,15 @@ export {
   DEntryNativeTurnEndSchema,
   assertDEntryNativeDeliveryRun,
   isDEntryNativeRunJournalCurrent,
+  isDEntryRetiredGoalJournalCurrent,
   listDEntryNativeRunCandidates,
+  listDEntryRetiredGoalRunCandidates,
   nextRetainedDEntryNativeRunJournalOwner,
   publishDEntryNativeRunTerminal,
   readDEntryNativeExecution,
   type DEntryNativeRunCandidate,
   type DEntryNativeRunJournalOwner,
+  type DEntryRetiredGoalJournalReader,
   type DEntryNativeTurnEnd,
 } from './d-entry-native-execution.ts';
 export * from './d-entry-authority.ts';

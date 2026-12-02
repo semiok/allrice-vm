@@ -401,6 +401,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
@@ -415,7 +416,10 @@ export function installAccountEmployeeToolGuard(
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
-    if (options.admitted().get(name) === definition)
+    if (
+      options.admitted().get(name) === definition ||
+      options.goalDefinition?.(agent, name) === definition
+    )
       return { agent, definition, ant: false };
     if (options.antCollab?.definition(agent, name) !== definition) return null;
     return { agent, definition, ant: true };
@@ -428,7 +432,7 @@ export function installAccountEmployeeToolGuard(
   // model-facing tools aligned with the definitions this account can execute.
   ctx.on(
     'system-prompt/assemble',
-    async (_assembly, { agent }, next) => {
+    async (_assembly, { agent, scope }, next) => {
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
@@ -441,9 +445,18 @@ export function installAccountEmployeeToolGuard(
             return false;
           const managed = admitted.get(schema.name);
           const ant = team?.get(schema.name);
-          if (!managed && !ant) return false;
+          const goal =
+            scope === agent
+              ? options.goalDefinition?.(agent, schema.name)
+              : undefined;
+          if (!managed && !ant && !goal) return false;
           const definition = ctx.tools.get(schema.name, agent);
-          if (!definition || (definition !== managed && definition !== ant))
+          if (
+            !definition ||
+            (definition !== managed &&
+              definition !== ant &&
+              definition !== goal)
+          )
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
@@ -552,6 +565,7 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       'definition' | 'definitions' | 'executeTool'
@@ -562,6 +576,7 @@ export async function installAccountEmployeeTools(
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    goalDefinition: input.goalDefinition,
     delegationDepthOf: input.modules.delegationDepthOf,
     ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,

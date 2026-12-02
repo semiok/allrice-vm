@@ -96,7 +96,7 @@ auditSources:
   apps/worker/src/harness/dsh-native-artifact.ts: ffe6bdf780cf13b1cc40666a5233d2a3e8b18df657195e9492a0bba56f5f71fe
   apps/worker/src/index.ts: b4eaaf3b44aac0111725d1e6e27a504efc8e59608eedf30157897245b3f7444e
   packages/dsh-web-composition/build.mjs: 963aeb456871fd52d3f1de7c4e7ff66ab4979ba22661f251cfc77b47e04d5558
-  packages/dsh-web-composition/build-web-entry.mjs: 32656721a9520a4858a49be3de9b4ccdf382c0498e3cf1fad2d6708363128ce9
+  packages/dsh-web-composition/build-web-entry.mjs: 5b15eb85eca4c9d44c866ad5981ed85909c9744d5dcaf4764c79141964bb71aa
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee
   packages/contracts/src/runtime-feature-flags.ts: 9545293314ee45ed2d42dd9393a50123fad67250c4454346c341d0955bb200f9
   packages/contracts/src/runtime-v2/cloud-command-limits.ts: a6c831b9b3c85c016e88a292cf0c2baf8ff3ebc47d00cdec6bca3dc313b1ad6f

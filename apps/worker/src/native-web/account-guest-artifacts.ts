@@ -25,6 +25,8 @@ export async function readStageAAccountGuestFiles(
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
+    'account-goal-guest.js',
+    'account-goal-service.js',
     'account-attachment-store.js',
     'attachment-diagnostics.js',
     'account-guest-runtime.js',

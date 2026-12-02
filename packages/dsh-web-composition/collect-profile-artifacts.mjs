@@ -123,6 +123,26 @@ export async function collectProfileArtifacts({
       throw new Error('Profile did not select the pinned native layout');
     if (web.host !== host)
       throw new Error('Employee profile listener mismatch');
+    const goals = root.get('goals');
+    if (!goals) throw new Error('Employee profile cannot read Goal history');
+    for (const method of [
+      'create',
+      'edit',
+      'pause',
+      'resume',
+      'complete',
+      'block',
+      'clear',
+    ]) {
+      try {
+        goals[method]();
+      } catch (error) {
+        if (error instanceof Error && error.message === 'D_ENTRY_GOAL_DISABLED')
+          continue;
+        throw error;
+      }
+      throw new Error('Employee profile enables an unadmitted Goal mutation');
+    }
     const graph = modules.graph();
     const terminalUi = graph.entries.some(
       ({ id }) => id === '@deepseek-ai/dsh-client-ui-sidebar-terminal',
