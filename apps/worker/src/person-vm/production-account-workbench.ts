@@ -30,6 +30,7 @@ import {
   createStageAAccountPersonVm,
   type StageAAccountControlPort,
 } from '../native-web/account-runtime.js';
+import { nativeSetupError } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
@@ -76,8 +77,10 @@ export function createProductionAccountWorkbench(input: {
   });
   const report = (error: unknown) =>
     console.warn('[person-vm] account Host reconciliation unconfirmed', {
+      at: new Date().toISOString(),
       code:
         error instanceof PersonVmError ? error.code : 'ACCOUNT_CONTROL_FAILED',
+      ...nativeSetupError(error),
     });
 
   async function readPhysicalStop(

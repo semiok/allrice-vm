@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Duplex } from 'node:stream';
 import type { Socket } from 'node:net';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   nativeFullSessionCatalogByteLimit,
@@ -599,6 +599,53 @@ it('rejects an actual short body and joins a caller-canceled bounded reader with
   const reason = Error('proof reader revoked by its caller');
   caller.abort(reason);
   await expect(cancellation).rejects.toBe(reason);
+});
+
+it('reports the last native Ping timing for an established abnormal close', async () => {
+  const server = createServer((_request, response) => {
+    response.writeHead(302, {
+      location: './api/remote.mux',
+      'set-cookie': 'private=synthetic-api-cookie',
+    });
+    response.end();
+  });
+  const mux = new WebSocketServer({ noServer: true });
+  const peer = latch<WebSocket>();
+  server.on('upgrade', (request, socket, head) =>
+    mux.handleUpgrade(request, socket, head, peer.resolve),
+  );
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const lost = latch<Parameters<Parameters<typeof nativeWebTransport>[2]>[0]>();
+  const transport = nativeWebTransport(
+    origin,
+    new AbortController().signal,
+    lost.resolve,
+  );
+  cleanup.push(async () => {
+    await transport.close();
+    await new Promise<void>((done) => mux.close(() => done()));
+    await new Promise<void>((done) => server.close(() => done()));
+  });
+  await transport.authenticate(origin + '/?token=synthetic-startup-token');
+  transport.createWebSocket(origin.replace('http:', 'ws:') + '/api/remote.mux');
+  const socket = await peer.promise;
+  const pong = once(socket, 'pong');
+  socket.ping('synthetic-heartbeat');
+  await pong;
+  socket.terminate();
+  const result = await lost.promise;
+  expect(result).toEqual({
+    error: undefined,
+    closeCode: 1006,
+    httpStatus: 101,
+    timing: {
+      connectedMs: expect.any(Number),
+      receivedPings: 1,
+      lastPingAgeMs: expect.any(Number),
+    },
+  });
 });
 
 for (const accepted of [false, true])
