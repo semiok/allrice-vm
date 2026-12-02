@@ -256,22 +256,31 @@ export function projectAccountBrandMediaRequest(
     !toolNames.includes(name) || (allowed && name === readTool.name);
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
+  let brandHistory = false;
   const messages = request.messages.flatMap(
     (message, index): GenerateOptions['messages'] => {
       const source = message.source;
       const allowHistory = allowed && index >= currentInput;
+      if (message.role === 'user' && source?.kind === 'user')
+        brandHistory = false;
       if (message.role === 'assistant') {
         // Native tool call IDs can repeat when a later assistant replies.
         // Associate the following results only with their owning assistant.
         revokedCalls.clear();
-        if (allowHistory) return [message];
         const calls = message.content.filter(
           (block) => block.type === 'tool-call',
         );
+        const isBrandCall = (call: (typeof calls)[number]) =>
+          toolNames.includes(call.name) ||
+          isBrandSkillCall(call.name, call.arguments, skillName);
+        brandHistory ||= calls.some(isBrandCall);
+        if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
+          // A follow-up search can quote the raw BrandMedia tool result in
+          // its query. Drop the structured call, reply and replay together.
           if (
-            !toolNames.includes(call.name) &&
-            !isBrandSkillCall(call.name, call.arguments, skillName)
+            !isBrandCall(call) &&
+            !(brandHistory && call.name === 'web_search')
           )
             return true;
           revokedCalls.add(call.id);
