@@ -1,169 +1,257 @@
 import css from './employee-new-session-guide.module.css';
 
-// Illustration paths and moving groups from the approved new-session-guide-design-v1.
-export function IndustryArt() {
+// Approved v6 illustration swatches and geometry. The card chrome uses DSH tokens.
+function illustrationPaint(accent: string) {
+  return {
+    field: accent,
+    ink: `color-mix(in srgb, ${accent} var(--guide-ink), var(--ar-text))`,
+    paper: `color-mix(in srgb, ${accent} var(--guide-paper), var(--ar-surface-raised))`,
+    tint: `color-mix(in srgb, ${accent} var(--guide-tint), var(--ar-surface-raised))`,
+  };
+}
+
+type IllustrationPaint = ReturnType<typeof illustrationPaint>;
+
+function Field({ paint }: { paint: IllustrationPaint }) {
   return (
     <svg
-      className={[css.art, css.artPortfolio].join(' ')}
-      viewBox="0 0 380 258"
+      className={css.fieldTint}
+      width="100%"
+      height="100%"
       aria-hidden="true"
       focusable="false"
     >
-      <title>桌面上的展开作品集</title>
-      <path
-        className={css.artQuiet}
-        d="M38 226H351M66 235h245M75 218v8m250-8v8"
-      />
-      <g className={[css.motion, css.rebound, css.folioSlip].join(' ')}>
-        <path className={css.paper} d="M231 34h75l14 14v81h-89z" />
-        <path className={css.tint} d="M306 34v14h14M244 56h38v11h-38z" />
-        <path d="M245 78h55m-55 11h44m-44 11h51m-51 11h36" />
-        <path className={css.traced} pathLength="1" d="M244 119h45" />
-      </g>
-      <path
-        className={css.tint}
-        d="M52 102q61-25 136 13 73-33 138-12l10 98q-69-17-145 13-68-30-151-12z"
-      />
-      <g className={[css.motion, css.folioLeft].join(' ')}>
-        <path className={css.paper} d="M58 93q62-21 131 19v96q-64-31-141-15z" />
-        <path className={css.tint} d="M72 113q40-6 84 11v37q-45-14-88-10z" />
-        <path d="M79 142l13-10 12 4 16-9 16 9 10-3" />
-        <path d="M70 168q43-6 88 10m-88 1q37-5 76 7" />
-        <path className={css.traced} pathLength="1" d="M72 187q39-5 65 5" />
-      </g>
-      <g className={[css.motion, css.folioRight].join(' ')}>
-        <path
-          className={css.paper}
-          d="M189 112q71-38 132-17l11 99q-71-14-143 14z"
-        />
-        <path d="M211 128q42-18 88-14m-88 25q42-18 91-14" />
-        <path className={css.tint} d="M213 150q43-18 90-14l3 36q-50-4-92 13z" />
-        <path
-          className={[css.growth, css.folioBars].join(' ')}
-          d="M226 169l9-3m12-3 8-2m12-1 8-1m12-1h8"
-        />
-        <path className={css.traced} pathLength="1" d="M215 194q35-13 69-15" />
-      </g>
-      <path d="M189 113v98m-10 3q9 6 21 0" />
-      <g className={[css.fade, css.folioSparks].join(' ')}>
-        <path d="M93 57v16m-8-8h16M344 69v12m-6-6h12M338 167v8m-4-4h8" />
-        <circle cx="114" cy="76" r="2" className={css.tint} />
-        <circle cx="357" cy="95" r="2" className={css.tint} />
-      </g>
+      <rect width="100%" height="100%" fill={paint.field} />
     </svg>
+  );
+}
+
+export function IndustryArt() {
+  const paint = illustrationPaint('#f97316');
+  return (
+    <>
+      <Field paint={paint} />
+      <svg
+        stroke={paint.ink}
+        className={css.art}
+        viewBox="13 7 254 136"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path className={css.quiet} d="M26 125h226m-197 8h143m13 0h20" />
+        <path
+          fill={paint.tint}
+          d="M48 26h90l12 12h31a8 8 0 0 1 8 8v65a8 8 0 0 1-8 8H48a8 8 0 0 1-8-8V34a8 8 0 0 1 8-8Z"
+        />
+        <g className={[css.piece, css.labSheet].join(' ')}>
+          <path
+            fill={paint.paper}
+            d="M56 20h87l17 17v69H56a5 5 0 0 1-5-5V25a5 5 0 0 1 5-5Z"
+          />
+          <path d="M143 20v17h17M63 30h36m-36 9h18M64 87h56m-56 8h31" />
+          <path className={css.quiet} d="M65 52v26h72" />
+          <path
+            fill={paint.tint}
+            d="M75 65h9v13h-9zM94 57h9v21h-9zM113 51h9v27h-9z"
+          />
+          <path
+            className={[css.draw, css.labTrace].join(' ')}
+            pathLength="1"
+            d="m78 59 21-10 19-6"
+          />
+        </g>
+        <path
+          fill={paint.paper}
+          d="M46 108h105v12H48a8 8 0 0 1-8-8v-8a6 6 0 0 0 6 4Z"
+        />
+        <path d="M53 114h40m10 0h13" />
+        <g className={[css.piece, css.spring, css.labSample].join(' ')}>
+          <path
+            fill={paint.paper}
+            d="M203 42v21l-29 45c-4 7 0 15 8 15h53c8 0 12-8 8-15l-29-45V42"
+          />
+          <path
+            fill={paint.tint}
+            d="M188 93c14 5 27-6 41-2l12 19c3 5 0 10-6 10h-53c-6 0-9-5-6-10Z"
+          />
+          <rect
+            fill={paint.paper}
+            x="199"
+            y="35"
+            width="19"
+            height="8"
+            rx="2.5"
+          />
+          <path d="M215 77h8m-3 8h8m1 12h7" />
+          <path
+            className={[css.draw, css.labLiquid].join(' ')}
+            pathLength="1"
+            d="M190 100q7 2 16 0t16-3"
+          />
+          <g className={[css.piece, css.fade, css.labBubbles].join(' ')}>
+            <circle cx="203" cy="109" r="2.5" />
+            <circle cx="213" cy="108" r="3" />
+            <circle cx="218" cy="98" r="2" />
+          </g>
+        </g>
+        <path
+          className={[css.fade, css.labMark].join(' ')}
+          d="M229 47v10m-5-5h10m12 14v8m-4-4h8"
+        />
+      </svg>
+    </>
   );
 }
 
 export function AppsArt() {
+  const paint = illustrationPaint('#10b981');
   return (
-    <svg
-      className={[css.art, css.artContinue].join(' ')}
-      viewBox="0 0 270 170"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <title>文件从桌面托盘进入工作窗口</title>
-      <path className={css.artQuiet} d="M17 151h234m-203 7h162" />
-      <g className={[css.motion, css.continueWindow].join(' ')}>
-        <rect
-          className={css.tint}
-          x="134"
-          y="27"
-          width="119"
-          height="104"
-          rx="8"
-        />
-        <rect
-          className={css.paper}
-          x="127"
-          y="21"
-          width="119"
-          height="104"
-          rx="8"
-        />
-        <path d="M127 39h119M157 39v86" />
-        <circle className={css.tint} cx="137" cy="30" r="1.6" />
-        <circle className={css.tint} cx="144" cy="30" r="1.6" />
-        <circle className={css.tint} cx="151" cy="30" r="1.6" />
-        <path d="M137 53h10m-10 10h10m-10 10h10" />
-        <path className={css.tint} d="M166 47h68v23h-68z" />
+    <>
+      <Field paint={paint} />
+      <svg
+        stroke={paint.ink}
+        className={css.art}
+        viewBox="0 0 280 150"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path className={css.quiet} d="M29 121h218m-196 9h182" />
+        <g className={[css.piece, css.flowBoard].join(' ')}>
+          <rect
+            fill={paint.paper}
+            x="34"
+            y="23"
+            width="212"
+            height="88"
+            rx="13"
+          />
+          <path
+            fill={paint.tint}
+            d="M34 46h212v-11q0-12-12-12H46q-12 0-12 12z"
+          />
+          <path d="M49 35h15m7 0h5m107 0h41" />
+          <path className={css.quiet} d="M70 67h46m47 0h46M94 67v22h76V67" />
+          <path
+            className={[css.draw, css.flowLink].join(' ')}
+            pathLength="1"
+            d="M76 67h38m35 0h36q10 0 10 12v9h19"
+          />
+          <path
+            className={[css.grow, css.flowLed].join(' ')}
+            d="M52 96h38m-38 6h26"
+          />
+          <rect
+            fill={paint.tint}
+            x="199"
+            y="56"
+            width="27"
+            height="23"
+            rx="5"
+          />
+          <path d="M206 67h13m-6-5v10" />
+        </g>
+        <g className={[css.piece, css.flowNode].join(' ')}>
+          <rect
+            fill={paint.paper}
+            x="57"
+            y="56"
+            width="24"
+            height="23"
+            rx="5"
+          />
+          <path d="M63 68l4 4 8-8" />
+        </g>
+        <g className={[css.piece, css.spring, css.flowBridge].join(' ')}>
+          <rect
+            fill={paint.tint}
+            x="113"
+            y="54"
+            width="35"
+            height="27"
+            rx="6"
+          />
+          <path d="M120 65h20m-17 6h14" />
+        </g>
+        <g className={[css.piece, css.flowModule].join(' ')}>
+          <rect
+            fill={paint.paper}
+            x="37"
+            y="105"
+            width="34"
+            height="22"
+            rx="6"
+          />
+          <path d="M42 111h7m7 0h5m-17 8h18" />
+        </g>
         <path
-          className={[css.growth, css.continueLines].join(' ')}
-          d="M203 81h28m-28 9h25m-25 9h27m-27 9h17"
+          className={[css.fade, css.flowPoints].join(' ')}
+          d="M15 57v11m-5-5h10m239-26v10m-5-5h10m-12 71v12m-6-6h12"
         />
-        <path className={css.artQuiet} d="M168 78h28v35h-28z" />
-      </g>
-      <path
-        className={[css.traced, css.continueRoute].join(' ')}
-        pathLength="1"
-        d="M69 100q27-81 92-51m-13-2 14 3-8-11"
-      />
-      <g className={[css.motion, css.rebound, css.continueTray].join(' ')}>
-        <path className={css.tint} d="M27 111h70l15 19v18H16v-18z" />
-        <path className={css.paper} d="M16 130h32l6 6h20l6-6h32v14H16z" />
-        <path d="M27 140h18m39 0h17" />
-        <path className={css.paper} d="M36 110l-4-13 35-10 6 22" />
-        <path d="M39 101l18-5" />
-      </g>
-      <g className={[css.motion, css.continueFile].join(' ')}>
-        <path className={css.paper} d="M50 80h22l8 8v27H50z" />
-        <path className={css.tint} d="M72 80v8h8" />
-        <path d="M55 94h18m-18 6h16m-16 6h13" />
-      </g>
-      <g className={[css.fade, css.continueSparks].join(' ')}>
-        <path d="M109 69v14m-7-7h14M252 9v12m-6-6h12M235 140v10m-5-5h10" />
-        <circle className={css.tint} cx="107" cy="98" r="2" />
-      </g>
-    </svg>
+      </svg>
+    </>
   );
 }
 
 export function GuideArt() {
+  const paint = illustrationPaint('#8b5cf6');
   return (
-    <svg
-      className={[css.art, css.artCompass].join(' ')}
-      viewBox="0 0 252 162"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <title>带方向刻度的桌面罗盘</title>
-      <path className={css.artQuiet} d="M18 142h219M31 148h178" />
-      <g className={[css.motion, css.guideBase].join(' ')}>
-        <path className={css.tint} d="M111 106l-7 24h101l-9-24z" />
-        <path className={css.paper} d="M108 124h92l9 11H99z" />
-        <path d="M116 131h78" />
-      </g>
-      <g className={[css.motion, css.rebound, css.guideDial].join(' ')}>
-        <circle className={css.tint} cx="155" cy="72" r="49" />
-        <circle className={css.paper} cx="155" cy="72" r="41" />
-        <circle className={css.artQuiet} cx="155" cy="72" r="33" />
-        <path d="M155 31v9m0 64v9m-41-41h9m64 0h9m-70-29 6 6m46 46 6 6m-58 0 6-6m46-46 6-6" />
+    <>
+      <Field paint={paint} />
+      <svg
+        stroke={paint.ink}
+        className={css.art}
+        viewBox="15 7 253 136"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path className={css.quiet} d="M29 125h222m-183 8h158" />
+        <g className={[css.piece, css.guideMap].join(' ')}>
+          <path
+            fill={paint.paper}
+            d="m32 47 35-11 37 10 35-10v73l-35 10-37-10-35 10Z"
+          />
+          <path fill={paint.tint} d="m67 36 37 10v73l-37-10Z" />
+          <path
+            className={css.quiet}
+            d="M52 62v-2m0 13v-2m0 13v-2m67-24v-2m8 0v-2m-15 49 13-4"
+          />
+          <path
+            className={css.quiet}
+            stroke-dasharray="2 4"
+            d="m47 102 29-21 18 12 25-23"
+          />
+          <path
+            className={[css.draw, css.guideRoute].join(' ')}
+            pathLength="1"
+            d="m47 102 29-21 18 12 25-23"
+          />
+          <circle fill={paint.paper} cx="47" cy="102" r="3" />
+          <path
+            fill={paint.paper}
+            d="M119 73c-3-4-6-8-6-11a6 6 0 0 1 12 0c0 3-3 7-6 11Z"
+          />
+          <circle cx="119" cy="62" r="1.3" />
+        </g>
+        <path fill={paint.tint} d="M149 20h81l12 12v81l-12 12h-81l-12-12V32Z" />
+        <path
+          fill={paint.paper}
+          d="M149 15h81l12 12v81l-12 12h-81l-12-12V27Z"
+        />
+        <circle fill={paint.tint} cx="190" cy="67.5" r="43" />
+        <circle fill={paint.paper} cx="190" cy="67.5" r="37" />
+        <path d="M190 30.5v5m0 64v5m-37-37h5m64 0h5m-63-26 4 4m44 44 4 4m0-52-4 4m-44 44-4 4" />
         <path
           className={[css.fade, css.guideTicks].join(' ')}
-          d="M140 34l3 6m24 64 3 6m-53-52 6 3m64 23 6 3m-77 0 6-3m65-24 6-3m-53 52 3-6m24-64 3-6"
+          d="m177 33 1.5 4m24.5-4-1.5 4M177 102l1.5-4m24.5 4-1.5-4m-46-44 4 1.5m64-1.5-4 1.5m4 24-4-1.5m-64 1.5 4-1.5"
         />
-        <g className={[css.motion, css.guideNeedle].join(' ')}>
-          <path className={css.tint} d="M155 45l7 27-7 27-7-27z" />
-          <path d="M155 45v54m-7-27h14" />
-          <circle className={css.paper} cx="155" cy="72" r="4" />
+        <g transform="translate(190 67.5)">
+          <g className={[css.piece, css.spring, css.guideMarker].join(' ')}>
+            <path fill={paint.paper} d="M0-28 10 0 0 28-10 0Z" />
+            <path fill={paint.ink} d="M0-28 10 0H-10Z" />
+          </g>
         </g>
-      </g>
-      <g className={[css.motion, css.guideKey].join(' ')}>
-        <path
-          className={css.paper}
-          d="M37 77l24-11 20 11-23 12zM41 90l16 9 18-9v18l-16 9-18-9z"
-        />
-        <path d="M58 90v27M39 118h41" />
-      </g>
-      <path
-        className={[css.traced, css.guideTrack].join(' ')}
-        pathLength="1"
-        d="M32 62q23-31 58-23m-6-4 8 4-6 5"
-      />
-      <path
-        className={[css.fade, css.guideSparks].join(' ')}
-        d="M220 39v12m-6-6h12M93 82v10m-5-5h10M224 105v8m-4-4h8"
-      />
-    </svg>
+        <circle fill={paint.paper} cx="190" cy="67.5" r="3" />
+      </svg>
+    </>
   );
 }

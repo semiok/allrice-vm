@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { brandMediaRelease } from '@allrice/contracts';
 import { join } from 'node:path';
 import type { Locator, Page } from 'playwright-core';
 import { expect } from 'vitest';
@@ -23,20 +25,24 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await expect
     .poll(() =>
       guide
-        .getByRole('button', { name: '返回', exact: true })
+        .getByRole('button', { name: '返回新会话', exact: true })
         .evaluate((element) => element === document.activeElement),
     )
     .toBe(true);
   for (const item of ['交付资料', '企业资料', '记忆', '职业能力', '定时任务'])
     await guide.getByRole('button', { name: new RegExp('^' + item) }).waitFor();
 
+  // Moving the caret without editing after opening the guide must win.
+  await editor.focus();
+  await editor.press('End');
+  await editor.press('ArrowLeft');
   await guide.getByRole('button', { name: /^定时任务/ }).click();
   const modal = page.getByRole('dialog', { name: '定时任务' });
   await modal.getByRole('button', { name: '用这个示例' }).click();
   await modal.waitFor({ state: 'hidden' });
   await expect
     .poll(() => editor.innerText())
-    .toBe('前文请每个工作日早上九点提醒我检查当天的日程。后文');
+    .toBe('前文后请每个工作日早上九点提醒我检查当天的日程。文');
   await expect
     .poll(() =>
       editor.evaluate((element) => element === document.activeElement),
@@ -52,30 +58,53 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await page
     .getByRole('dialog', { name: '交付资料' })
     .waitFor({ state: 'hidden' });
-  await guide.getByRole('button', { name: '返回', exact: true }).click();
+  await guide.getByRole('button', { name: '返回新会话', exact: true }).click();
   await page.getByRole('tab', { name: /^交付成果/ }).waitFor();
   await page.getByRole('button', { name: '收起右侧边栏', exact: true }).click();
   await card.waitFor();
 }
 
-export async function installGuideBrandMedia(page: Page, instanceId: string) {
-  const dock = page.locator('[data-employee-capabilities]');
-  const trigger = page.getByRole('button', { name: /^能力/ });
-  await trigger.click();
-  const picker = dock.getByRole('region', { name: '选择插件' });
-  await dock.getByRole('button', { name: '添加插件' }).click();
-  await picker.getByRole('checkbox', { name: '品牌自媒体' }).check();
-  const installed = page.waitForResponse(
-    (reply) =>
-      reply.request().method() === 'POST' &&
-      new URL(reply.url()).pathname ===
-        '/api/v1/d-entry/panels/' + instanceId + '/modules',
+export async function installGuideBrandMedia(
+  page: Page,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    viewerId: string;
+    employeeInstanceId: string;
+    threadId: string;
+  },
+) {
+  const {
+    organizationId,
+    workspaceId,
+    viewerId,
+    employeeInstanceId,
+    threadId,
+  } = scope;
+  const target = new URL(
+    '/api/v1/d-entry/panels/' + employeeInstanceId + '/modules',
+    page.url(),
   );
-  await picker.getByRole('button', { name: '添加', exact: true }).click();
-  expect((await installed).status()).toBe(200);
-  await dock.getByRole('button', { name: '打开 品牌自媒体' }).waitFor();
-  await page.getByRole('button', { name: '收起右侧边栏', exact: true }).click();
-  await dock.waitFor({ state: 'hidden' });
+  target.search = new URLSearchParams({ workspaceId, threadId }).toString();
+  const installed = await page.request.post(target.toString(), {
+    headers: {
+      origin: target.origin,
+      'x-allrice-organization-id': organizationId,
+      'x-allrice-expected-viewer-id': viewerId,
+      'x-allrice-workspace-id': workspaceId,
+    },
+    data: {
+      workspaceId,
+      instanceId: employeeInstanceId,
+      release: brandMediaRelease,
+      requestId: randomUUID(),
+    },
+  });
+  expect(installed.status(), await installed.text()).toBe(200);
+  // Reenter the workbench foreground after installation in another surface.
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event('visibilitychange')),
+  );
 }
 
 export async function captureBlankGuide(
@@ -90,18 +119,12 @@ export async function captureBlankGuide(
     enabled ? join(process.env.HOME!, '..', 'evidence', enabled) : parent,
   );
   const viewport = page.viewportSize()!;
-  const theme = await page.evaluate(() =>
-    document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light',
-  );
   const guide = blankSessionGuide(page);
   try {
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
       for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate(
-          (mode) => window.__a6Observed!.setTheme(mode),
-          mode,
-        );
+        await page.emulateMedia({ colorScheme: mode });
         await page.waitForFunction(
           (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
           mode === 'dark',
@@ -132,9 +155,7 @@ export async function captureBlankGuide(
     await card.focus();
     expect(
       await card
-        .locator('svg[viewBox]')
-        .last()
-        .locator('g')
+        .locator('svg[viewBox] g')
         .evaluateAll(
           (groups) =>
             groups.length > 0 &&
@@ -154,12 +175,12 @@ export async function captureBlankGuide(
       artifacts,
     );
   } finally {
-    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.emulateMedia({ reducedMotion: null, colorScheme: null });
     await page.setViewportSize(viewport);
-    await page.evaluate((mode) => window.__a6Observed!.setTheme(mode), theme);
     await page.waitForFunction(
-      (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
-      theme === 'dark',
+      () =>
+        document.body.hasAttribute('data-ds-dark-theme') ===
+        matchMedia('(prefers-color-scheme: dark)').matches,
     );
   }
 }

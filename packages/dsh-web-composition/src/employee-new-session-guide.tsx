@@ -49,20 +49,17 @@ import css from './employee-new-session-guide.module.css';
 const cards = {
   industry: {
     title: '行业技能包',
-    caption: 'industry',
     description: '查看当前员工可用的行业技能包。',
     Art: IndustryArt,
   },
   apps: {
-    title: '应用插件',
-    caption: 'apps',
-    description: '用当前员工已启用的插件开展工作。',
+    title: '流程与插件',
+    description: '从已启用的流程和插件开始。',
     Art: AppsArt,
   },
   guide: {
     title: '使用指南',
-    caption: 'guide',
-    description: '了解怎样使用资料、记忆、技能和定时任务。',
+    description: '找资料、看交付，熟悉工作台的常用入口。',
     Art: GuideArt,
   },
 } satisfies Record<NewSessionGuidePage, object>;
@@ -205,13 +202,32 @@ function NewSessionGuide({
   const cardButtons = useRef(new Map<NewSessionGuidePage, HTMLButtonElement>());
   const backButton = useRef<HTMLButtonElement>(null);
   const alive = useRef(false);
+  const pendingBrand = useRef<AbortController>(undefined);
 
   useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
+      pendingBrand.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    function captureLeavingInput(event: FocusEvent) {
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.isContentEditable &&
+        !root.signal.aborted &&
+        selection.getSnapshot() === root &&
+        ctx.sidebarRight.mounted.getSnapshot() === sessionId
+      )
+        draftSpan.current = inputActions.captureInsertion();
+    }
+    // Capture before the native editor handles blur and releases its selection.
+    document.addEventListener('focusout', captureLeavingInput, true);
+    return () =>
+      document.removeEventListener('focusout', captureLeavingInput, true);
+  }, [ctx, inputActions, root, selection, sessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -248,6 +264,10 @@ function NewSessionGuide({
       )?.focus();
   }, [shownPage]);
 
+  useLayoutEffect(() => {
+    if (shownDetail?.kind !== 'brand') pendingBrand.current?.abort();
+  }, [shownDetail]);
+
   useEffect(() => {
     if (page && !shownPage) setPage(undefined);
     if (detail && !shownDetail) setDetail(undefined);
@@ -266,12 +286,16 @@ function NewSessionGuide({
   }
 
   function capture() {
-    draftSpan.current = inputActions.captureInsertion();
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.isContentEditable
+    )
+      draftSpan.current = inputActions.captureInsertion();
   }
 
   function showPage(next: NewSessionGuidePage) {
     if (!current()) return;
-    if (!draftSpan.current) capture();
+    draftSpan.current ??= inputActions.captureInsertion();
     setNotice('');
     returnTo.current = next;
     setPage(next);
@@ -330,21 +354,26 @@ function NewSessionGuide({
 
   async function openBrandMedia() {
     if (!current() || !brandMedia || opening) return;
+    const operation = new AbortController();
+    pendingBrand.current = operation;
     setOpening(true);
     setNotice('');
     try {
       await ctx.allriceEmployeePluginCarrier.open(
         brandMediaRelease.moduleId,
         undefined,
-        root.signal,
+        AbortSignal.any([root.signal, operation.signal]),
       );
     } catch {
-      if (current()) {
+      if (!operation.signal.aborted && current()) {
         setDetail(undefined);
         setNotice('暂时无法打开品牌自媒体，请核对当前员工的权限。');
       }
     } finally {
-      if (alive.current) setOpening(false);
+      if (pendingBrand.current === operation) {
+        pendingBrand.current = undefined;
+        if (alive.current) setOpening(false);
+      }
     }
   }
 
@@ -381,9 +410,14 @@ function NewSessionGuide({
             icon={<IconChevronLeftOutlineRegular />}
             onClick={() => setPage(undefined)}
           >
-            返回
+            返回新会话
           </Button>
           <h2>{cards[shownPage].title}</h2>
+          {shownPage === 'guide' && (
+            <p className={css.intro}>
+              看看工作台的每个入口在哪里、能帮你做什么。
+            </p>
+          )}
           {shownPage === 'guide' && (
             <div className={css.list}>
               {guide.map(({ id, title, description, example, Icon }) => (
@@ -395,14 +429,18 @@ function NewSessionGuide({
                     showExample({ kind: id, title, description, example })
                   }
                 >
-                  <span className={css.icon}>
-                    <Icon size={18} />
+                  <span className={css.preview} aria-hidden="true">
+                    <span className={css.icon}>
+                      <Icon size={26} />
+                    </span>
                   </span>
                   <span className={css.rowCopy}>
-                    <strong>{title}</strong>
+                    <span className={css.rowTitle}>
+                      <strong>{title}</strong>
+                      <IconChevronRightOutlineRegular size={14} />
+                    </span>
                     <span>{description}</span>
                   </span>
-                  <IconChevronRightOutlineRegular size={16} />
                 </Button>
               ))}
             </div>
@@ -461,7 +499,7 @@ function NewSessionGuide({
       ) : (
         <div className={css.grid} data-guide-pages={pages.length}>
           {pages.map((item) => {
-            const { title, caption, description, Art } = cards[item];
+            const { title, description, Art } = cards[item];
             return (
               <Button
                 key={item}
@@ -475,17 +513,16 @@ function NewSessionGuide({
                 onPointerDown={capture}
                 onClick={() => showPage(item)}
               >
+                <span className={css.visualField}>
+                  <Art />
+                </span>
                 <span className={css.copy}>
                   <span className={css.title}>
                     <strong>{title}</strong>
-                    <span aria-hidden="true">{caption}</span>
+                    <IconChevronRightOutlineRegular size={14} />
                   </span>
                   <span className={css.description}>{description}</span>
                 </span>
-                <span className={css.arrow}>
-                  <IconChevronRightOutlineRegular size={20} />
-                </span>
-                <Art />
               </Button>
             );
           })}
@@ -497,7 +534,10 @@ function NewSessionGuide({
           title={shownDetail.title}
           closeLabel="关闭示例"
           className={css.dialog}
-          onClose={() => setDetail(undefined)}
+          onClose={() => {
+            pendingBrand.current?.abort();
+            setDetail(undefined);
+          }}
           footer={
             <>
               {actionItem && (
