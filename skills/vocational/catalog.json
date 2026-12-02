@@ -86,7 +86,7 @@
     {
       "id": "9de5cebd-f7f1-5031-8358-25e1a86bc409",
       "name": "skill-creator",
-      "title": "技能制作助手",
+      "title": "技能创建器",
       "shortDescription": "把重复业务步骤做成可预览、能试用的标准技能包。",
       "details": {
         "whatItDoes": "把重复业务步骤做成可预览、能试用的标准技能包。",
@@ -106,8 +106,8 @@
       "tier": "builtin",
       "version": "1.0.0",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:dd956b18303d33435675d6baa3d4ea8a11d0b78f4ad87b55cf3eb8d95ef9bdbe",
-      "contentChecksum": "sha256:4640bd8dbb1704379460f68abf3907a83663ee48f4b5256958985700eb0d2999",
+      "sourceChecksum": "sha256:216e0f84e7ddbf00a411f01d5be709fafaefbe1de935e0f89dd178fccbeb837c",
+      "contentChecksum": "sha256:5c8bd98a1f3d6ccb82a2512541cf3356a787e0439f2e108f62a56bb8b14d639f",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
