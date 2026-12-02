@@ -2179,8 +2179,10 @@ export function createProductionNativeModelExecution(
       ) =>
         run(signal, async (active) => {
           const tx =
-            transaction && 'savepoint' in transaction
-              ? (transaction as BusinessTransaction)
+            transaction &&
+            'savepoint' in transaction &&
+            typeof transaction.savepoint === 'function'
+              ? (transaction as unknown as BusinessTransaction)
               : undefined;
           const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
