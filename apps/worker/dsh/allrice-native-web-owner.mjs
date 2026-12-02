@@ -2306,6 +2306,10 @@ export function applyNativeWebOwner(
               id,
               signal,
               delegations.searchOrigin,
+              (agent, input) =>
+                ctx
+                  .get('allriceAccountGuestReady')
+                  ?.brandMediaSearchGrant?.(agent, input),
             );
           }
           const terminalAttestations = createNativeRunTerminalAttestations();

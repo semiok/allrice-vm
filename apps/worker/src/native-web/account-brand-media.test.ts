@@ -113,7 +113,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     source: 'custom',
   });
   let grant: string | null = 'sha256:' + 'a'.repeat(64);
-  const human = createUserMessage({
+  let human = createUserMessage({
     source: { kind: 'user' },
     content: [{ type: 'text', text: '看看品牌自媒体发布记录' }],
   });
@@ -186,6 +186,46 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       (await brand.prepare(options, joinContextSections)).grant,
     ).toBeUndefined();
     expect(read).toHaveBeenCalledOnce();
+    const originalGrant = 'sha256:' + 'a'.repeat(64);
+    const newGrant = 'sha256:' + 'b'.repeat(64);
+    const priorCall = createAssistantMessage({
+      content: [
+        {
+          type: 'tool-call',
+          id: 'earlier-brand-read' as ToolCallId,
+          name: wire,
+          arguments: '{}',
+        },
+      ],
+      source: { provider: 'openai', model: 'placeholder' },
+    });
+    const priorResult = createToolResultMessage({
+      callId: 'earlier-brand-read' as ToolCallId,
+      isError: false,
+      content: [{ type: 'text', text: 'Old installation private result' }],
+    });
+    grant = newGrant;
+    await brand.observe(a, signal);
+    const replay = await brand.prepare(
+      { ...options, messages: [human, priorCall, priorResult] },
+      joinContextSections,
+    );
+    expect(replay.grant).toBeUndefined();
+    expect(replay.request.messages).toEqual([human]);
+    expect(brand.searchGrant(a, human.id)).toBe(originalGrant);
+
+    human = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Read from the new installation' }],
+    });
+    await brand.observe(a, signal);
+    const fresh = await brand.prepare(
+      { ...options, messages: [priorCall, priorResult, human] },
+      joinContextSections,
+    );
+    expect(fresh.grant).toBe(newGrant);
+    expect(fresh.request.messages).toEqual([human]);
+    expect(brand.searchGrant(a, human.id)).toBe(newGrant);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();

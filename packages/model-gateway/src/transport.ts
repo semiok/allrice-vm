@@ -123,6 +123,10 @@ export async function runWithOwnedNativeFetch<T>(
   maxBytes: number,
   signal: AbortSignal,
   operation: () => Promise<T>,
+  withRequestWrite?: (
+    signal: AbortSignal,
+    write: (signal: AbortSignal) => Promise<void>,
+  ) => Promise<void>,
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
   const owner = createOwnedModelTransport(randomUUID());
   const release = installScopedFetch();
@@ -146,7 +150,19 @@ export async function runWithOwnedNativeFetch<T>(
           body,
           duplex: 'half',
         };
-        const response = await owner.fetchOwned(nativeFetch, request, dispatch);
+        const response = withRequestWrite
+          ? await fetchWithRequestWrite(
+              (guarded, signal) =>
+                owner.fetchOwned(nativeFetch, request, {
+                  ...dispatch,
+                  signal,
+                  body: guarded,
+                }),
+              body,
+              active,
+              withRequestWrite,
+            )
+          : await owner.fetchOwned(nativeFetch, request, dispatch);
         if (!response.body) return response;
         const reader = response.body.getReader();
         const chunks: Uint8Array[] = [];
@@ -185,6 +201,66 @@ export async function runWithOwnedNativeFetch<T>(
     } finally {
       release();
     }
+  }
+}
+
+async function fetchWithRequestWrite(
+  send: (
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+  ) => Promise<Response>,
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  withWrite: (
+    signal: AbortSignal,
+    write: (signal: AbortSignal) => Promise<void>,
+  ) => Promise<void>,
+) {
+  const stop = new AbortController();
+  const active = AbortSignal.any([signal, stop.signal]);
+  let releaseBody!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    releaseBody = resolve;
+  });
+  let writing: AbortSignal | undefined;
+  const wire = observeNativeClose(() => {
+    if (!writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    writing.throwIfAborted();
+  }, true);
+  const guarded = body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      async transform(chunk, controller) {
+        await waitForWire(ready, active);
+        controller.enqueue(chunk);
+      },
+    }),
+    { signal: active },
+  );
+  const sending = wire.run(() => send(guarded, active));
+  void sending.catch(() => {});
+  const stopWrites = async (error: unknown) => {
+    stop.abort(error);
+    await wire.abortRequestWrites();
+  };
+  try {
+    await waitForWire(wire.headersReady, active, sending);
+    await withWrite(active, async (proof) => {
+      if (writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      writing = AbortSignal.any([proof, active, AbortSignal.timeout(3_000)]);
+      releaseBody();
+      try {
+        await waitForWire(wire.bodyCompleted, writing, sending);
+      } catch (error) {
+        // The authorization transaction stays held until a failed write joins.
+        await stopWrites(error);
+        throw error;
+      }
+    });
+    if (!writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    return await sending;
+  } catch (error) {
+    await stopWrites(error);
+    throw error;
   }
 }
 

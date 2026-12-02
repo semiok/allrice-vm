@@ -43,7 +43,7 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v6';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v7';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';

@@ -447,17 +447,39 @@ it.skipIf(!cli)(
     const marker = 'synthetic-owned-brand-topic';
     const guideTitle = '品牌自媒体使用说明';
     const answer = deferred();
+    const ready = deferred<Awaited<ReturnType<typeof setupNativeWebFixture>>>();
     const references = new Map<
       string,
       { assistant: boolean; grant?: string }
     >();
     const reads = vi.fn();
     const grants = vi.fn();
+    const searches = vi.fn();
     let enabled = true;
     let step = 0;
     void answer.promise.catch(() => {});
     const server = createServer((request, response) => {
       void (async () => {
+        if (request.url === '/v1/web/search') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(marker);
+          const f = await ready.promise;
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof.brandMediaGrant).toBe(grant);
+            searches();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ sources: [], truncated: false }));
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
         const bytes: Buffer[] = [];
         for await (const chunk of request) bytes.push(Buffer.from(chunk));
         const body = JSON.parse(Buffer.concat(bytes).toString('utf8'));
@@ -554,20 +576,22 @@ it.skipIf(!cli)(
           expect(projected).not.toContain('allrice:brand-media');
           expect(skills).not.toContain(skillName);
         }
-        const chunk =
-          step === 1 || step === 2
-            ? {
-                type: 'tool-call-delta',
-                index: 0,
-                id: 'call-0',
-                name: step === 1 ? 'skill' : wire,
-                argumentsDelta:
-                  step === 1
-                    ? JSON.stringify({ name: skillName })
-                    : '{"view":"topics"}',
-              }
-            : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
-        respond(chunk, step === 1 || step === 2 ? 'tool-calls' : 'stop');
+        const tool = step <= 3;
+        const chunk = tool
+          ? {
+              type: 'tool-call-delta',
+              index: 0,
+              id: 'call-0',
+              name: step === 1 ? 'skill' : step === 2 ? wire : 'web_search',
+              argumentsDelta:
+                step === 1
+                  ? JSON.stringify({ name: skillName })
+                  : step === 2
+                    ? '{"view":"topics"}'
+                    : JSON.stringify({ queries: [marker] }),
+            }
+          : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+        respond(chunk, tool ? 'tool-calls' : 'stop');
         if (!enabled) answer.resolve();
       })().catch((error: unknown) => {
         answer.reject(error);
@@ -600,6 +624,7 @@ it.skipIf(!cli)(
         webSearchEnabled: true,
       },
     );
+    ready.resolve(f);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     const { sessionId } = root.value;
@@ -650,11 +675,12 @@ it.skipIf(!cli)(
       }
     }
     await prompt('看看品牌自媒体选题。');
-    expect(step).toBe(3);
+    expect(step).toBe(4);
     expect(reads).toHaveBeenCalledOnce();
+    expect(searches).toHaveBeenCalledOnce();
     enabled = false;
     await prompt('接下来整理今天的待办。');
-    expect(step).toBe(4);
+    expect(step).toBe(5);
     expect(reads).toHaveBeenCalledOnce();
   },
 );

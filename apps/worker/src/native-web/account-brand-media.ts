@@ -44,10 +44,14 @@ export function createAccountBrandMedia(
   const { readTool, toolNames, skillName, skillContent } = descriptor;
   const mounted = new WeakMap<Agent, ToolDefinition>();
   const catalog = new WeakMap<Agent, SkillProviderControl>();
-  const assembled = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
+  const assembled = new WeakMap<
+    AbortSignal,
+    { agent: Agent; grant: string | null }
+  >();
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
   const toolScope = new AsyncLocalStorage<{ agent: Agent; grant: string }>();
   const listening = new WeakMap<Agent, string>();
+  const turns = new WeakMap<Agent, { input: string; grant: string | null }>();
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
@@ -144,10 +148,10 @@ export function createAccountBrandMedia(
       const grant = await authority.grant(agent, active, 'assembly');
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
+      if (signal) assembled.set(signal, { agent, grant });
       if (!grant) return false;
       const changed = mount(agent);
       listening.set(agent, grant);
-      if (signal) assembled.set(signal, { agent, grant });
       return changed;
     },
     requiresGrant(name: string, args: unknown) {
@@ -155,6 +159,13 @@ export function createAccountBrandMedia(
         toolNames.includes(name) ||
         (name === 'skill' && hasSkillName(args, skillName))
       );
+    },
+    searchGrant(agent: Agent, input: string | undefined) {
+      const turn = turns.get(agent);
+      if (turn && turn.input === input) {
+        if (turn.grant === null) throw Error(unavailable);
+        return turn.grant;
+      }
     },
     async execute<T>(
       agent: Agent,
@@ -187,21 +198,48 @@ export function createAccountBrandMedia(
         : -1;
       const active =
         proof &&
+        proof.grant &&
+        input &&
         currentInput >= 0 &&
         proof.agent.id === request.sessionId &&
         (await authority.grant(proof.agent, signal, 'dispatch')) === proof.grant
-          ? proof
+          ? { agent: proof.agent, grant: proof.grant }
           : undefined;
-      if (active && request.signal) permitted.set(request.signal, active);
+      if (proof && input && currentInput >= 0 && request.signal) {
+        const turn = turns.get(proof.agent);
+        if (turn?.input !== input) {
+          const recovered = request.messages
+            .slice(currentInput + 1)
+            .some(
+              (message) =>
+                message.role === 'assistant' &&
+                message.content.some(
+                  (block) =>
+                    block.type === 'tool-call' &&
+                    (toolNames.includes(block.name) ||
+                      isBrandSkillCall(block.name, block.arguments, skillName)),
+                ),
+            );
+          // A restarted Guest has no proof for replayed tool calls in this
+          // turn. Keep the conversation running with the plugin projected out.
+          const grant = recovered ? null : active?.grant;
+          if (grant !== undefined) turns.set(proof.agent, { input, grant });
+        }
+        // A new installation cannot authorize output from the previous
+        // installation inside the same native turn.
+        if (active && turns.get(proof.agent)?.grant === active.grant)
+          permitted.set(request.signal, active);
+      }
+      const admitted = request.signal && permitted.get(request.signal);
       return {
         request: projectAccountBrandMediaRequest(
           request,
-          Boolean(active),
+          Boolean(admitted),
           join,
           descriptor,
           currentInput,
         ),
-        ...(active && { grant: active.grant }),
+        ...(admitted && { grant: admitted.grant }),
       };
     },
   };

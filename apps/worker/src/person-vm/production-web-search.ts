@@ -82,11 +82,15 @@ export async function readGuestSearch(
 }
 
 export type GuestSearchRequest = z.infer<typeof wireSearch>;
+type SearchRequestWrite = NonNullable<
+  Parameters<typeof runWithOwnedNativeFetch>[4]
+>;
 
 export type JoinedSearchProvider = {
   search(
     request: Parameters<WebSearchProvider['search']>[0],
     signal: AbortSignal,
+    withRequestWrite?: SearchRequestWrite,
   ): Promise<
     | {
         ok: true;
@@ -114,9 +118,13 @@ export function createHostSearchProvider(
   }));
   const endpoint = new URL(DEEPSEEK_DEFAULT_BASE_URL + '/messages');
   return {
-    search(request, signal) {
-      return runWithOwnedNativeFetch(endpoint, maxResponseBytes, signal, () =>
-        provider.search(request, signal),
+    search(request, signal, withRequestWrite) {
+      return runWithOwnedNativeFetch(
+        endpoint,
+        maxResponseBytes,
+        signal,
+        () => provider.search(request, signal),
+        withRequestWrite,
       );
     },
   };
@@ -129,6 +137,7 @@ type SearchAuthority = {
   assertCurrent(signal: AbortSignal): Promise<void>;
   closeProof(): Promise<void>;
   renewWhileRunning?: boolean;
+  withRequestWrite?: SearchRequestWrite;
 };
 
 export async function searchWhileAuthorized<T>(
@@ -195,6 +204,7 @@ export function createHostSearch({
       assertCurrent,
       closeProof,
       renewWhileRunning,
+      withRequestWrite,
     }: SearchAuthority,
     { query, maxResults }: GuestSearchRequest,
     response: ServerResponse,
@@ -238,10 +248,10 @@ export function createHostSearch({
                   const searchAndDeliver = async (active: AbortSignal) => {
                     active.throwIfAborted();
                     transportJoined = false;
-                    const upstream = await provider.search(
-                      { query, maxResults },
-                      active,
-                    );
+                    const request = { query, maxResults };
+                    const upstream = withRequestWrite
+                      ? await provider.search(request, active, withRequestWrite)
+                      : await provider.search(request, active);
                     transportJoined = true;
                     if (!upstream.ok) throw new EgressError('UNAVAILABLE');
                     const result = upstream.value;

@@ -539,6 +539,7 @@ export async function setupNativeWebFixture(
                  return () => { brandOrigin = undefined; };
                },
                prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
+               brandMediaSearchGrant: brandMedia.searchGrant,
              }),
            });
            return;

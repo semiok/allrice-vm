@@ -1460,6 +1460,7 @@ export async function apply(ctx: Context, config: Configuration) {
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (request: GenerateOptions) =>
         brandMedia.prepare(request, joinContextSections),
+      brandMediaSearchGrant: brandMedia.searchGrant,
     }),
     isAntRelay: ant.isRelay,
     teamMountSignal: ant.mountSignal,
