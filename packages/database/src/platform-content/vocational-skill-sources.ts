@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   OfficialSkillSourceSchema,
   PersonalSkillDefinitionSchema,
+  employeeToolCatalog,
   personalSkillLimits,
   type OfficialSkillSource,
 } from '@allrice/contracts';
@@ -16,16 +17,49 @@ const schema = z.strictObject({
     .length(24),
 });
 
-export async function readOfficialSkillSources(signal?: AbortSignal) {
+const knownTools = new Set<string>(
+  employeeToolCatalog.map(({ canonicalName }) => canonicalName),
+);
+const managedCatalog = z.strictObject({
+  schemaVersion: z.literal(1),
+  skills: z
+    .array(
+      OfficialSkillSourceSchema.extend({
+        requiredToolRefs: z
+          .array(z.string().refine((name) => knownTools.has(name)))
+          .min(1)
+          .max(64),
+      }),
+    )
+    .length(7),
+});
+
+export async function readOfficialSkillSources(
+  signal?: AbortSignal,
+  registeredTools?: ReadonlySet<string>,
+) {
   const read = await createPlatformSkillAssetReader(undefined, signal);
-  const { skills } = schema.parse(
+  const base = schema.parse(
     JSON.parse((await read('skills/vocational/catalog.json')).toString('utf8')),
-  );
-  for (const skill of skills) {
+  ).skills;
+  const managed = registeredTools?.size
+    ? managedCatalog.parse(
+        JSON.parse(
+          (await read('skills/vocational/managed-catalog.json')).toString(
+            'utf8',
+          ),
+        ),
+      ).skills
+    : [];
+  // A complete sealed tool set is required to offer a managed package. Its
+  // presence still does not replace the employee's current installation grant.
+  const all: OfficialSkillSource[] = [...base, ...managed];
+  for (const skill of all) {
     if (
       !['skills/' + skill.name, 'skills/vocational/' + skill.name].includes(
         skill.directory,
       ) ||
+      new Set(skill.requiredToolRefs).size !== skill.requiredToolRefs.length ||
       new Set(skill.resources.map(({ path }) => path.toLowerCase())).size !==
         skill.resources.length ||
       skill.resources.reduce((size, resource) => size + resource.bytes, 0) >
@@ -34,11 +68,16 @@ export async function readOfficialSkillSources(signal?: AbortSignal) {
       throw Error('invalid_official_skill_source');
   }
   if (
-    new Set(skills.map(({ id }) => id)).size !== skills.length ||
-    new Set(skills.map(({ name }) => name)).size !== skills.length
+    new Set(all.map(({ id }) => id)).size !== all.length ||
+    new Set(all.map(({ name }) => name)).size !== all.length
   )
     throw Error('invalid_official_skill_catalog');
-  return { skills, read };
+  return {
+    skills: all.filter(({ requiredToolRefs }) =>
+      requiredToolRefs.every((name) => registeredTools?.has(name)),
+    ),
+    read,
+  };
 }
 
 export async function readOfficialSkillDefinition(

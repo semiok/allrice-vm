@@ -7,34 +7,10 @@ import {
   readOfficialSkillSources,
 } from './vocational-skill-sources.ts';
 
-it('opens every published vocational package with the actual rc.2 personal Skill importer', async () => {
-  const { skills, read } = await readOfficialSkillSources();
-  expect(
-    skills.filter(({ tier }) => tier === 'builtin').map(({ name }) => name),
-  ).toEqual(['office', 'web-research', 'skill-creator']);
-  expect(
-    skills
-      .filter(({ tier }) => tier === 'preinstalled')
-      .map(({ name }) => name),
-  ).toEqual(['doc-coauthoring', 'research-synthesis']);
-  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(19);
-  expect(skills.every(({ requiredToolRefs }) => !requiredToolRefs.length)).toBe(
-    true,
-  );
-  const names = skills.map(({ name }) => name);
-  expect(names).toEqual(
-    expect.arrayContaining(['frontend-design', 'alphaear-stock']),
-  );
-  for (const deferred of [
-    'wechat-research',
-    'browser-research',
-    'scientific-analysis',
-    'operations-review',
-    'business-reconciliation',
-    'market-data',
-    'project-development',
-  ])
-    expect(names).not.toContain(deferred);
+async function checkImports({
+  skills,
+  read,
+}: Awaited<ReturnType<typeof readOfficialSkillSources>>) {
   for (const source of skills) {
     const raw = await read(source.directory + '/SKILL.md');
     expect(skillBytesChecksum(raw.toString('utf8')), source.name).toBe(
@@ -64,4 +40,83 @@ it('opens every published vocational package with the actual rc.2 personal Skill
     const body = await readOfficialSkillBody(source, read);
     expect(body.startsWith(candidate!.parsed!.definition.content)).toBe(true);
   }
+}
+
+it('opens every published vocational package with the actual rc.2 personal Skill importer', async () => {
+  const selected = await readOfficialSkillSources();
+  const { skills } = selected;
+  expect(
+    skills.filter(({ tier }) => tier === 'builtin').map(({ name }) => name),
+  ).toEqual(['office', 'web-research', 'skill-creator']);
+  expect(
+    skills
+      .filter(({ tier }) => tier === 'preinstalled')
+      .map(({ name }) => name),
+  ).toEqual(['doc-coauthoring', 'research-synthesis']);
+  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(19);
+  expect(skills.every(({ requiredToolRefs }) => !requiredToolRefs.length)).toBe(
+    true,
+  );
+  const names = skills.map(({ name }) => name);
+  expect(names).toEqual(
+    expect.arrayContaining(['frontend-design', 'alphaear-stock']),
+  );
+  for (const deferred of [
+    'wechat-research',
+    'browser-research',
+    'scientific-analysis',
+    'operations-review',
+    'business-reconciliation',
+    'market-data',
+    'project-development',
+  ])
+    expect(names).not.toContain(deferred);
+  await checkImports(selected);
+}, 15_000);
+
+it('validates all seven real managed packages and requires their complete tool sets', async () => {
+  const toolSets = {
+    'wechat-research': ['wechat.article.search', 'wechat.article.read'],
+    'browser-research': ['browser.workspace', 'browser.run'],
+    'scientific-analysis': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'python.execute',
+      'workspace.export.create',
+    ],
+    'operations-review': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'python.execute',
+      'workspace.export.create',
+    ],
+    'business-reconciliation': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'cloud.process.execute',
+      'workspace.reconciliation.export',
+    ],
+    'market-data': ['market.quote', 'market.history'],
+    'project-development': ['workspace.project', 'workspace.skill.read'],
+  };
+  const supported = new Set(Object.values(toolSets).flat());
+  expect(supported.size).toBe(13);
+  const enabled = await readOfficialSkillSources(undefined, supported);
+  const managed = enabled.skills.filter(
+    ({ requiredToolRefs }) => requiredToolRefs.length > 0,
+  );
+  expect(
+    Object.fromEntries(
+      managed.map(({ name, requiredToolRefs }) => [name, requiredToolRefs]),
+    ),
+  ).toEqual(toolSets);
+  await checkImports({ ...enabled, skills: managed });
+
+  supported.delete('workspace.skill.read');
+  const restricted = await readOfficialSkillSources(undefined, supported);
+  expect(
+    restricted.skills
+      .filter(({ requiredToolRefs }) => requiredToolRefs.length > 0)
+      .map(({ name }) => name),
+  ).toEqual(['wechat-research', 'browser-research', 'market-data']);
 }, 15_000);
