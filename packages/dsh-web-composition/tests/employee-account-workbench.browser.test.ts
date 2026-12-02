@@ -3654,7 +3654,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .toBe(true);
               expect(await draft.innerText()).toBe(original);
               await page.setViewportSize({ width: 1440, height: 900 });
-              if (await expandSidebar.isVisible()) await expandSidebar.click();
+              // The open desktop preference returns after AppFrame measures.
+              await brandShortcut.waitFor();
 
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
