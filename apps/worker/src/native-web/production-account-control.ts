@@ -767,6 +767,31 @@ export function createProductionStageAAccountControl(input: {
     };
   }
 
+  async function joinForegroundReattachment<T>(
+    attempt: Promise<T>,
+    signal: AbortSignal,
+  ) {
+    try {
+      const result = await attempt;
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof PersonVmError &&
+        (error.code === 'LEASE_LOST' ||
+          error.code === 'RUNTIME_NOT_READY' ||
+          error.code === 'PROVIDER_FAILED')
+      ) {
+        // The existing foreground lease wait will re-read the live job after
+        // the same backoff used by the supervisor. A failed transport probe
+        // did not settle the A3 owner or any dispatched work.
+        throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+      }
+      throw error;
+    }
+  }
+
   function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
     if (entry.reattaching) return entry.reattaching;
     if (Date.now() < (entry.nextAttachAt ?? 0)) return;
@@ -1148,8 +1173,8 @@ export function createProductionStageAAccountControl(input: {
           pending.jobId !== jobId
         )
           throw new PersonVmError('LEASE_CONFLICT');
-        if (await pending.recovery) return false;
-        signal.throwIfAborted();
+        if (await joinForegroundReattachment(pending.recovery, signal))
+          return false;
       }
       const entry = entries.get(host.personId);
       if (
@@ -1165,9 +1190,10 @@ export function createProductionStageAAccountControl(input: {
       if (entry.guest && !entry.guest.revoked?.aborted) return true;
       const attempt = requestAttachment(entry, entry.job);
       if (!attempt) throw new PersonVmError('LEASE_CONFLICT');
-      await attempt;
+      await joinForegroundReattachment(attempt, signal);
       await assertExact(entry, signal);
-      if (!entry.guest || entry.guest.revoked?.aborted) throw unavailable();
+      if (!entry.guest || entry.guest.revoked?.aborted)
+        throw new PersonVmError('LEASE_CONFLICT');
       return true;
     },
     async get(host, jobId, signal) {

@@ -682,11 +682,14 @@ export function createStageAAccountWorkbenchOwner(input: {
     async close() {
       shutdown();
       input.lifetime.removeEventListener('abort', shutdown);
-      await Promise.all([...joined]);
-      setups.clear();
-      preparations.clear();
-      for (const { timer } of expired.values()) clearTimeout(timer);
-      expired.clear();
+      try {
+        await Promise.all([...joined]);
+      } finally {
+        setups.clear();
+        preparations.clear();
+        for (const { timer } of expired.values()) clearTimeout(timer);
+        expired.clear();
+      }
     },
   });
 }

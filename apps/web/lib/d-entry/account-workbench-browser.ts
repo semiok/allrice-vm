@@ -166,7 +166,11 @@ export function createAccountWorkbenchBrowser(
       const reply = await request('status', { workspaceId }, check.signal);
       check.signal.throwIfAborted();
       if (reply.status === 403) return cancel('denied');
-      if (reply.status === 404) return cancel('renew');
+      if (reply.status === 404) {
+        // This Worker may have restarted and forgotten the document entirely.
+        // Keep the old UI fenced and let the full navigation check authority.
+        return cancel('renew');
+      }
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
