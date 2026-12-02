@@ -11,6 +11,7 @@ import {
   ArtifactPublicationParentError,
   getDatabase,
   publishDEntryNativeData,
+  stageDEntryNativeData,
   type DEntryDataAction,
 } from '@allrice/database';
 import {
@@ -59,25 +60,36 @@ export async function exportDEntryWorkspaceData(
   db = getDatabase(),
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
+  authority.signal.throwIfAborted();
+  const rendered = await generateDeliverable(args);
+  const fileName = Array.from(args.fileName, (c) =>
+    c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
+  ).join('');
+  const content = {
+    ...rendered,
+    ...args,
+    fileName: fileName.toLowerCase().endsWith(rendered.extension)
+      ? fileName
+      : fileName + rendered.extension,
+  };
+  const storage = new LocalStorageAdapter(storageRoot);
+  await stageDEntryNativeData(
+    authority,
+    'workspace.export.create',
+    storage,
+    [{ content }],
+    db,
+  );
   return db.begin((tx) =>
     publishDEntryNativeData(
       tx,
       authority,
       'workspace.export.create',
-      new LocalStorageAdapter(storageRoot),
-      async () => {
-        const rendered = await generateDeliverable(args);
-        const fileName = Array.from(args.fileName, (c) =>
-          c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
-        ).join('');
-        return {
-          ...rendered,
-          ...args,
-          fileName: fileName.toLowerCase().endsWith(rendered.extension)
-            ? fileName
-            : fileName + rendered.extension,
-        };
-      },
+      storage,
+      async () => content,
+      undefined,
+      undefined,
+      true,
     ),
   );
 }

@@ -40,14 +40,17 @@ export function runDEntryBrowserOperation(
   signal: AbortSignal,
   db = getDatabase(),
   backend = runManagedBrowserTask,
-  publish?: Parameters<
-    typeof runDEntryBrowserPhysicalOperation<
-      Awaited<ReturnType<typeof runManagedBrowserTask>>
-    >
-  >[3]['publish'],
+  publication?: Pick<
+    Parameters<
+      typeof runDEntryBrowserPhysicalOperation<
+        Awaited<ReturnType<typeof runManagedBrowserTask>>
+      >
+    >[3],
+    'preparePublication' | 'publish'
+  >,
 ) {
   return runDEntryBrowserPhysicalOperation(op, signal, db, {
-    ...(publish ? { publish } : {}),
+    ...publication,
     run: async ({ capacity, signal, deadline, onStarting, onClosed }) => {
       const { args, profile } = capacity;
       return backend(
@@ -89,6 +92,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       onClosed(): void;
       assertCurrent(): Promise<void>;
     }): Promise<Result>;
+    preparePublication?(result: Result, signal: AbortSignal): Promise<void>;
     publish?: (
       result: Result,
       tx: Parameters<
@@ -225,6 +229,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
         },
       });
       if (!closed) throw Error('BROWSER_CLOSE_UNCONFIRMED');
+      await physical.preparePublication?.(result, execution);
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
       execution.throwIfAborted();
       outcome = 'succeeded';

@@ -179,7 +179,11 @@ export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
 export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 export { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
-export { publishDEntryNativeData } from './d-entry-data-publication.ts';
+export {
+  publishDEntryNativeData,
+  stageDEntryNativeData,
+  type RenderedDEntryData,
+} from './d-entry-data-publication.ts';
 export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';

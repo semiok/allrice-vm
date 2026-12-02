@@ -259,13 +259,18 @@ export async function executeVocationalCall(input: {
       })}`;
     if (prior) throw unavailable();
     const [unsettled] = await transaction<{ id: string; status: string }[]>`
-      select op.id,op.snapshot->>'status' as status from allrice_runtime_operations op
+      select op.id,case when cloud.operation_id is not null then 'unknown'
+        else op.snapshot->>'status' end as status
+      from allrice_runtime_operations op
+      left join allrice_cloud_execution_attempts cloud on cloud.operation_id=op.id
+        and cloud.cleanup_confirmed_at is null
       join allrice_run_events claim on claim.id::text=op.snapshot->'binding'->'policy'->>'snapshotId'
         and claim.run_id=op.run_id and claim.organization_id=op.organization_id
         and claim.workspace_id=op.workspace_id and claim.event_type='harness.native'
       where op.run_id=${run.runId} and op.organization_id=${run.organizationId}
         and op.workspace_id=${run.workspaceId}
-        and op.snapshot->>'status' in ('waiting_user','ready','dispatched','running','unknown','cancel_requested')
+        and (op.snapshot->>'status' in ('waiting_user','ready','dispatched','running','unknown','cancel_requested')
+          or cloud.operation_id is not null)
         and claim.payload @> ${transaction.json({
           source: native.source,
           kind: 'claim',
@@ -317,7 +322,11 @@ export async function executeVocationalCall(input: {
       } catch (error) {
         signal.throwIfAborted();
         const [owned] = await db<{ id: string; status: string }[]>`
-          select op.id,op.snapshot->>'status' as status from allrice_runtime_operations op
+          select op.id,case when cloud.operation_id is not null then 'unknown'
+            else op.snapshot->>'status' end as status
+          from allrice_runtime_operations op
+          left join allrice_cloud_execution_attempts cloud on cloud.operation_id=op.id
+            and cloud.cleanup_confirmed_at is null
           join allrice_run_events claim on claim.id::text=op.snapshot->'binding'->'policy'->>'snapshotId'
             and claim.run_id=op.run_id and claim.organization_id=op.organization_id
             and claim.workspace_id=op.workspace_id and claim.event_type='harness.native'
@@ -339,11 +348,21 @@ export async function executeVocationalCall(input: {
     undefined,
     vocationalManagedTools,
   );
+  const resourceSource =
+    tool.ref === 'workspace.skill.read' &&
+    result &&
+    typeof result === 'object' &&
+    'skill' in result &&
+    typeof result.skill === 'string'
+      ? result.skill
+      : undefined;
   if (
-    !skills.some(({ source, revision }) =>
-      skillPins.some(
-        (pin) => pin.id === source.id && pin.revision === revision,
-      ),
+    !skills.some(
+      ({ source, revision }) =>
+        (!resourceSource || source.name === resourceSource) &&
+        skillPins.some(
+          (pin) => pin.id === source.id && pin.revision === revision,
+        ),
     )
   )
     throw unavailable();

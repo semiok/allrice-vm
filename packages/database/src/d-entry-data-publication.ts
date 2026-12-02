@@ -6,7 +6,7 @@ import {
   type StoragePort,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
-import { readArtifact, readArtifactBytes } from './artifact-review.ts';
+import { readArtifact } from './artifact-review.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
@@ -14,6 +14,12 @@ import {
   type DEntryDataAction,
   type DEntryDataTool,
 } from './d-entry-data-action.ts';
+import {
+  promoteDEntryToolStorage,
+  reserveDEntryToolStorage,
+  writeDEntryToolStorage,
+} from './d-entry-tool-storage.ts';
+import { getDatabase } from './core/client.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
 import {
@@ -21,7 +27,7 @@ import {
   runtimePolicyDigest,
 } from './runtime-policy-digest.ts';
 
-type RenderedData = {
+export type RenderedDEntryData = {
   fileName: string;
   format: DeliveryFormat;
   mediaType: string;
@@ -30,6 +36,86 @@ type RenderedData = {
   changeSummary?: string;
 };
 
+type PublicationPart = 'source' | 'report' | 'diff' | 'screenshot' | 'snapshot';
+
+function dataRequest(
+  authority: DEntryDataAction,
+  tool: DEntryDataTool,
+  publicationPart?: PublicationPart,
+) {
+  const requestId = `d-entry-data:${authority.claim.callKey}${publicationPart ? ':' + publicationPart : ''}`;
+  const requestDigest = runtimePolicyDigest({
+    tool,
+    witnessId: authority.claim.witnessId,
+    argumentsDigest: authority.claim.argumentsDigest,
+    ...(publicationPart ? { projectDelivery: publicationPart } : {}),
+  });
+  return { requestId, requestDigest };
+}
+
+function dataObject(
+  authority: DEntryDataAction,
+  requestDigest: string,
+  content: RenderedDEntryData,
+) {
+  const { organizationId, workspaceId, personId } = authority.claim.session;
+  const { runId } = authority;
+  if (!content.bytes.byteLength || content.bytes.byteLength > 8_000_000)
+    throw new RuntimePolicyError('d_entry_export_size_invalid');
+  const id = cloudStableId(`d-entry-data-object:${runId}:${requestDigest}`);
+  const checksum =
+    'sha256:' + createHash('sha256').update(content.bytes).digest('hex');
+  const object = StorageObjectSchema.parse({
+    id,
+    organizationId,
+    workspaceId,
+    ownerId: personId,
+    key: makeObjectKey({
+      organizationId,
+      workspaceId,
+      ownerId: personId,
+      category: 'exports',
+      objectId: id,
+    }),
+    mediaType: content.mediaType,
+    sizeBytes: content.bytes.byteLength,
+    checksum,
+    immutable: true,
+    deletedAt: null,
+    retentionUntil: null,
+  });
+  return object;
+}
+
+/** Reserve the complete set before writing any object, then write outside a
+ * transaction so admission and lease renewal do not share storage I/O. */
+export async function stageDEntryNativeData(
+  authority: DEntryDataAction,
+  tool: DEntryDataTool,
+  storage: StoragePort,
+  contents: readonly { content: RenderedDEntryData; part?: PublicationPart }[],
+  db = getDatabase(),
+) {
+  const { organizationId, workspaceId } = authority.claim.session;
+  const outputs = contents.map(({ content, part }) => ({
+    object: dataObject(
+      authority,
+      dataRequest(authority, tool, part).requestDigest,
+      content,
+    ),
+    bytes: content.bytes,
+  }));
+  await db.begin(async (tx) => {
+    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+    await withDEntryDataAction(tx, authority, tool, async () => {
+      for (const { object } of outputs)
+        await reserveDEntryToolStorage(tx, object);
+    });
+  });
+  for (const { object, bytes } of outputs)
+    await writeDEntryToolStorage(storage, object, bytes, authority.signal);
+}
+
 /** The same private version/CAS path applies with or without the Workbench
  * UI. The native call's exact source remains current through registration. */
 export async function publishDEntryNativeData(
@@ -37,9 +123,10 @@ export async function publishDEntryNativeData(
   authority: DEntryDataAction,
   tool: DEntryDataTool,
   storage: StoragePort,
-  render: () => Promise<RenderedData>,
+  render: () => Promise<RenderedDEntryData>,
   registered?: (version: { id: string; checksum: string }) => Promise<void>,
-  publicationPart?: 'source' | 'report' | 'diff' | 'screenshot' | 'snapshot',
+  publicationPart?: PublicationPart,
+  staged = false,
 ) {
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
@@ -51,13 +138,11 @@ export async function publishDEntryNativeData(
   };
   await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
   return withDEntryDataAction(tx, authority, tool, async () => {
-    const requestId = `d-entry-data:${authority.claim.callKey}${publicationPart ? ':' + publicationPart : ''}`;
-    const requestDigest = runtimePolicyDigest({
+    const { requestId, requestDigest } = dataRequest(
+      authority,
       tool,
-      witnessId: authority.claim.witnessId,
-      argumentsDigest: authority.claim.argumentsDigest,
-      ...(publicationPart ? { projectDelivery: publicationPart } : {}),
-    });
+      publicationPart,
+    );
     const [previous] = await tx<
       { version_id: string; request_digest: string }[]
     >`
@@ -101,32 +186,14 @@ export async function publishDEntryNativeData(
         throw new RuntimePolicyError('d_entry_export_parent_invalid');
       kind = parent.kind;
     }
-    const id = cloudStableId(`d-entry-data-object:${runId}:${requestDigest}`);
-    const checksum =
-      'sha256:' + createHash('sha256').update(content.bytes).digest('hex');
-    const object = StorageObjectSchema.parse({
-      id,
-      organizationId,
-      workspaceId,
-      ownerId: personId,
-      key: makeObjectKey({
-        organizationId,
-        workspaceId,
-        ownerId: personId,
-        category: 'exports',
-        objectId: id,
-      }),
-      mediaType: content.mediaType,
-      sizeBytes: content.bytes.byteLength,
-      checksum,
-      immutable: true,
-      deletedAt: null,
-      retentionUntil: null,
-    });
+    const object = dataObject(authority, requestDigest, content);
+    const checksum = object.checksum!;
     return withDEntryDataAction(tx, authority, tool, async () => {
+      if (staged) await promoteDEntryToolStorage(tx, object);
       const version = await registerDEntryDataExport(
         {
           object,
+          ...(staged ? { storageMode: 'existing_ready' as const } : {}),
           fileName: content.fileName,
           format: content.format,
           namePolicy: 'personal-deliverable',
@@ -141,18 +208,13 @@ export async function publishDEntryNativeData(
         tool,
         tx,
       );
-      // A rolled-back SQL registration may leave bytes under this same
-      // private key. Accept only identical bytes and never overwrite them.
-      if (await storage.exists(object)) {
-        const previous = await readArtifactBytes(storage, object, 8_000_000);
-        if (!previous.equals(content.bytes))
-          throw new RuntimePolicyError('d_entry_export_replay_conflict');
-      } else {
-        await storage.put(
+      if (!staged)
+        await writeDEntryToolStorage(
+          storage,
           object,
-          new Blob([Uint8Array.from(content.bytes)]).stream(),
+          content.bytes,
+          authority.signal,
         );
-      }
       authority.signal.throwIfAborted();
       await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,
         run_id,kind,provenance,request_id,request_digest)

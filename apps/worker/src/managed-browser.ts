@@ -921,10 +921,10 @@ async function openManagedBrowserPage(input: {
 
   const chromiumSandbox = managedBrowserChromiumSandboxEnabled();
   input.signal?.throwIfAborted();
-  input.onStarting?.();
   const proxy = await startManagedBrowserPinnedProxy({
     resolvePublicAddresses: input.resolvePublicAddresses,
   });
+  input.onStarting?.();
   const browser = await chromium
     .launch({
       executablePath,

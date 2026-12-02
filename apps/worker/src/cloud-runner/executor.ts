@@ -507,7 +507,7 @@ async function executeLeasedCloudOperation(
   const service =
     'kind' in payload && !!payload.arguments.background?.projectService;
   const cancel = () =>
-    service
+    service && (!native || leaseToken)
       ? projectServiceUserAction(
           {
             organizationId: scope.organizationId,

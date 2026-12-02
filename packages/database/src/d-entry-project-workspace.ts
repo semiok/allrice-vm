@@ -18,7 +18,10 @@ import {
   type DEntryDataAction,
 } from './d-entry-data-action.ts';
 import { publishDEntryNativeData } from './d-entry-data-publication.ts';
-import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import {
+  readDEntryOperationInputFile,
+  readDEntryRunInputFile,
+} from './d-entry-operation-files.ts';
 import {
   projectExecutionReport,
   projectSourceArchive,
@@ -390,9 +393,10 @@ export async function executeDEntryProjectWorkspace(
                 projectSourceFile(file.path, Buffer.from(file.text, 'utf8')),
               );
             } else {
-              const object = await readDEntryOperationInputFile(
+              const object = await readDEntryRunInputFile(
                 tx,
-                authority.claim.session,
+                runId,
+                authority.claim,
                 file,
               );
               const bytes = await readArtifactBytes(

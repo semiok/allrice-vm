@@ -164,9 +164,10 @@ export function openDEntryBrowserWorkspace(
       if (lifetime.aborted) closeSignal();
       try {
         lifetime.throwIfAborted();
-        onStarting();
         const driver = await open({
           profileId,
+          onStarting,
+          onClosed,
           profile: {
             ...capacity.profile,
             allowDownloads: false,

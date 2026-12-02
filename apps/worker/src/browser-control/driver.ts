@@ -16,7 +16,10 @@ export type {
   BrowserDriver,
   BrowserRequestEffect,
 } from '@allrice/browser-control';
-export type BrowserDriverOptions = Omit<RendererOptions, 'authorizeUrl'>;
+export type BrowserDriverOptions = Omit<RendererOptions, 'authorizeUrl'> & {
+  onStarting?: () => void;
+  onClosed?: () => void;
+};
 /** This only configures a new cloud context; it cannot attach to a user's Chrome. */
 export async function startBrowserControlDriver(
   options: BrowserDriverOptions,
@@ -33,16 +36,19 @@ export async function startBrowserControlDriver(
       return resolveManagedBrowserHostnamePublic(hostname);
     },
   );
+  const chromiumSandbox = managedBrowserChromiumSandboxEnabled();
+  await options.assertCurrent();
   const proxy = await startManagedBrowserPinnedProxy({
     resolvePublicAddresses,
     maximumBytes: 40000000,
   });
+  options.onStarting?.();
   let browser: Browser | undefined, context: BrowserContext | undefined;
   try {
     browser = await chromium.launch({
       executablePath,
       headless: true,
-      chromiumSandbox: managedBrowserChromiumSandboxEnabled(),
+      chromiumSandbox,
       proxy: {
         server: proxy.server,
         username: proxy.username,
@@ -68,9 +74,20 @@ export async function startBrowserControlDriver(
       proxy.close,
     );
   } catch {
-    await context?.close().catch(() => undefined);
-    await browser?.close().catch(() => undefined);
-    await proxy.close().catch(() => undefined);
+    const closed = await Promise.allSettled([
+      (async () => {
+        try {
+          await context?.close();
+        } finally {
+          await browser?.close();
+        }
+      })(),
+      proxy.close(),
+    ]);
+    // A failed launch can have crossed the process start boundary without
+    // returning a Browser. Keep the operation charged until it can be proven.
+    if (browser && closed.every(({ status }) => status === 'fulfilled'))
+      options.onClosed?.();
     throw Error('BROWSER_START_FAILED');
   }
 }

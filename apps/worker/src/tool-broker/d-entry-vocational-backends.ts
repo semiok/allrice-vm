@@ -8,6 +8,8 @@ import {
   getDatabase,
   listDEntryBrowserProfiles,
   publishDEntryNativeData,
+  stageDEntryNativeData,
+  type RenderedDEntryData,
   readArtifactBytes,
   readDEntryRunInputFile,
   readOfficialResource,
@@ -295,52 +297,66 @@ export async function prepareDEntryVocationalBackend(
         checksum: string | null;
         versionId: string;
       }[] = [];
+      type CaptureFile = {
+        part: 'snapshot' | 'screenshot';
+        content: RenderedDEntryData;
+      };
+      let captures: CaptureFile[] = [];
       const result = await runDEntryBrowserOperation(
         created,
         signal,
         db,
         runManagedBrowserTask,
-        async (capture, tx) => {
-          const publish = async (
-            bytes: Buffer,
-            part: 'snapshot' | 'screenshot',
-            format: 'json' | 'png',
-            mediaType: string,
-          ) => {
-            const artifact = await publishDEntryNativeData(
-              tx,
-              input,
+        {
+          async preparePublication(capture, active) {
+            captures = [
+              {
+                part: 'snapshot',
+                content: {
+                  bytes: capture.contentSnapshot.bytes,
+                  mediaType: 'application/json',
+                  format: 'json',
+                  fileName: 'browser-snapshot.json',
+                },
+              },
+            ];
+            if (capture.screenshot)
+              captures.push({
+                part: 'screenshot',
+                content: {
+                  bytes: capture.screenshot.bytes,
+                  mediaType: 'image/png',
+                  format: 'png',
+                  fileName: 'browser-screenshot.png',
+                },
+              });
+            await stageDEntryNativeData(
+              { ...input, signal: active },
               'browser.run',
               storage,
-              async () => ({
-                bytes,
-                mediaType,
-                format,
-                fileName: `browser-${part}.${format}`,
-              }),
-              undefined,
-              part,
+              captures,
+              db,
             );
-            artifacts.push({
-              objectId: artifact.object.id,
-              checksum: artifact.object.checksum,
-              versionId: artifact.version.id,
-            });
-          };
-          await publish(
-            capture.contentSnapshot.bytes,
-            'snapshot',
-            'json',
-            capture.contentSnapshot.mediaType,
-          );
-          if (capture.screenshot) {
-            await publish(
-              capture.screenshot.bytes,
-              'screenshot',
-              'png',
-              capture.screenshot.mediaType,
-            );
-          }
+          },
+          async publish(_result, tx) {
+            for (const { part, content } of captures) {
+              const artifact = await publishDEntryNativeData(
+                tx,
+                input,
+                'browser.run',
+                storage,
+                async () => content,
+                undefined,
+                part,
+                true,
+              );
+              artifacts.push({
+                objectId: artifact.object.id,
+                checksum: artifact.object.checksum,
+                versionId: artifact.version.id,
+              });
+            }
+          },
         },
       );
       if (
@@ -350,14 +366,17 @@ export async function prepareDEntryVocationalBackend(
       )
         return vocationalOperationStatus(result.operationId, result.status);
       const { finalUrl, title, text, actions, capturedAt } = result.result;
+      const excerpt = text.slice(0, 12_000);
       return {
         operationId: result.operationId,
+        status: 'succeeded',
         capturedAt,
         artifacts,
+        contentTruncated: excerpt.length !== text.length,
         content: managedBrowserUntrustedContent({
           url: finalUrl,
           title,
-          text,
+          text: excerpt,
           actions,
         }),
       };

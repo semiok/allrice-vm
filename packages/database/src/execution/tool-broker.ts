@@ -482,7 +482,7 @@ export function registerDEntryToolExport(
 export function registerDEntryDataExport(
   input: Omit<
     RegisterToolBrokerExportInput,
-    'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile' | 'storageMode'
+    'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile'
   >,
   authority: DEntryDataAction,
   tool: DEntryDataTool,

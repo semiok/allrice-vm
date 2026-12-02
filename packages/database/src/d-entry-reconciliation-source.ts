@@ -28,6 +28,11 @@ import {
   type DEntryOperationLease,
 } from './d-entry-operation-lease.ts';
 import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import {
+  promoteDEntryToolStorage,
+  reserveDEntryToolStorage,
+  writeDEntryToolStorage,
+} from './d-entry-tool-storage.ts';
 import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { registerDEntryToolExport } from './execution/tool-broker.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
@@ -531,7 +536,7 @@ export async function publishDEntryReconciliationExport(
       checksum: source.object.checksum!,
     });
     if (!bytes.byteLength || bytes.byteLength > 12_000_000) throw denied();
-    return await db.begin(async (tx) => {
+    const authorizePublication = async (tx: TransactionSql) => {
       await lockWorkspaceStorageQuota(
         tx,
         scope.organizationId,
@@ -565,6 +570,15 @@ export async function publishDEntryReconciliationExport(
           true,
           true,
         );
+      return {
+        original,
+        scope: { organizationId, workspaceId, personId, threadId },
+      };
+    };
+    const { object, fileName } = await db.begin(async (tx) => {
+      const {
+        scope: { organizationId, workspaceId, personId },
+      } = await authorizePublication(tx);
       const id = cloudStableId(operationId + ':xlsx');
       const object = StorageObjectSchema.parse({
         id,
@@ -591,10 +605,23 @@ export async function publishDEntryReconciliationExport(
         )
           .join('')
           .replace(/\.xlsx$/iu, '') + '.xlsx';
-      created.signal.throwIfAborted();
+      await reserveDEntryToolStorage(tx, object);
+      return { object, fileName };
+    });
+    storageAttempted = true;
+    await writeDEntryToolStorage(storage, object, bytes, created.signal);
+    // I/O has no root or operation lock. Renewal continues while the exact
+    // pending bytes are written. Only the final CAS transaction makes them visible.
+    return await db.begin(async (tx) => {
+      const {
+        original,
+        scope: { organizationId, workspaceId, personId },
+      } = await authorizePublication(tx);
+      await promoteDEntryToolStorage(tx, object);
       const version = await registerDEntryToolExport(
         {
           object,
+          storageMode: 'existing_ready',
           fileName,
           format: 'xlsx',
           namePolicy: 'personal-deliverable',
@@ -607,10 +634,6 @@ export async function publishDEntryReconciliationExport(
         lease,
         tx,
       );
-      created.signal.throwIfAborted();
-      storageAttempted = true;
-      await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
-      created.signal.throwIfAborted();
       const evidence = {
         sourceObjectId: source.object.id,
         sourceChecksum: source.object.checksum,
