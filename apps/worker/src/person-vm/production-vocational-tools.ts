@@ -68,7 +68,7 @@ export async function prepareVocationalAdmission(
   signal: AbortSignal,
 ) {
   const tools = observed?.vocationalToolVersions;
-  if (!tools?.length) return;
+  if (!observed || !tools?.length) return;
   const source = account.vocationalSource;
   if (
     !account.memoryPrompt ||

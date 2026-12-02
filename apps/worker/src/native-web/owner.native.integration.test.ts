@@ -42,6 +42,7 @@ import { openNativeWebOwner } from './owner.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { readGuestSearch } from '../person-vm/production-web-search.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import * as SkillSource from './skill-source.js';
 import {
   waitForPromptFact,
@@ -430,6 +431,196 @@ it.skipIf(!cli)(
       releaseFirstModel.resolve();
       await proof.close();
     }
+  },
+);
+
+it.skipIf(!cli)(
+  'uses the account vocational registry and owner carrier for a real rc.2 call, then removes the tool',
+  { tags: [tag], timeout: 45_000 },
+  async () => {
+    const signal = AbortSignal.timeout(40_000);
+    const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    const failure = deferred<never>();
+    void failure.promise.catch(() => {});
+    const capability = randomBytes(32).toString('base64url');
+    const callId = randomUUID();
+    const requestId = randomUUID();
+    const args = { symbol: 'AAPL' };
+    const tool = vocationalTools.find(({ ref }) => ref === 'market.quote')!;
+    const wire = new Map<string, boolean>();
+    let offeredSession: string | undefined;
+    let allowed = true;
+    let executed = false;
+    let afterResult = false;
+    const server = createServer((request, response) => {
+      void (async () => {
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        if (request.url === '/fixture-vocational-grants') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              tools:
+                allowed && body.id === offeredSession
+                  ? ['market.quote', 'market.history']
+                  : [],
+            }),
+          );
+          return;
+        }
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          const mayOffer =
+            request.url === '/v1/reference' &&
+            body.sessionId === offeredSession &&
+            allowed &&
+            !executed;
+          if (mayOffer) {
+            const f = await ready.promise;
+            const attempt = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(body.sessionId) },
+              signal,
+            );
+            expect(attempt?.recipient).toBe(body.recipient);
+            expect(attempt?.observation?.vocationalToolVersions).toEqual(
+              expect.arrayContaining([
+                { name: tool.name, version: tool.version },
+              ]),
+            );
+            const [occurrence] = attempt!.prompts;
+            const observer = await f.owner.accountMemoryPrompt(
+              occurrence!,
+              signal,
+            );
+            expect(observer).not.toBeNull();
+            observer!.register(attempt!.id, async (fact, active, data) => {
+              active.throwIfAborted();
+              expect(fact).toMatchObject({
+                name: tool.name,
+                callId,
+                executionSessionRef: offeredSession,
+                dispatch: { kind: 'sealed-handler', version: tool.version },
+              });
+              expect(fact.sequence).toBeGreaterThan(fact.assistantSequence);
+              expect(data?.value).toEqual(args);
+              executed = true;
+              return { outcome: 'result', text: 'isolated vocational result' };
+            });
+          }
+          const reference = randomBytes(32).toString('base64url');
+          wire.set(reference, mayOffer);
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const offer = wire.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        expect(offer).toBeDefined();
+        const tools = (body.tools ?? []).map(
+          ({ name }: { name: string }) => name,
+        );
+        if (offer) expect(tools).toContain(tool.name);
+        if (!allowed) expect(tools).not.toContain(tool.name);
+        if (Buffer.concat(bytes).includes('isolated vocational result'))
+          afterResult = true;
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            offer
+              ? {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: callId,
+                  name: tool.name,
+                  argumentsDelta: JSON.stringify(args),
+                }
+              : { type: 'text-delta', index: 0, text: 'Done.' },
+            { type: 'finish', reason: { kind: offer ? 'tool-calls' : 'stop' } },
+          ]
+            .map((frame) => JSON.stringify(frame) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        failure.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        vocationalTools,
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    offeredSession = root.value.sessionId;
+    async function invoke(id: string) {
+      const sessionId = root.value.sessionId;
+      const principal = await openPromptScope(f, sessionId, signal);
+      const proof = f.owner.observeAccountPrompt(
+        {
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId: id,
+          scopeId: principal.issue.scopeId,
+        },
+        f.owner.revoked,
+        false,
+        true,
+      );
+      try {
+        await proof.ready;
+        await principal.scope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: principal.issue.scopeId,
+            args: NATIVE_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  requestId: id,
+                  content: [{ type: 'text', text: 'Read the public quote.' }],
+                  mode: 'queue',
+                },
+              }),
+          },
+          signal,
+        );
+        await expect(
+          Promise.race([proof.settled, failure.promise]),
+        ).resolves.toBe('ended');
+      } finally {
+        await proof.close();
+        await principal.activity.close();
+      }
+    }
+    await invoke(requestId);
+    expect(executed).toBe(true);
+    expect(afterResult).toBe(true);
+    allowed = false;
+    await invoke(randomUUID());
   },
 );
 

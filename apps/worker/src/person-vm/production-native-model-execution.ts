@@ -213,7 +213,7 @@ async function persistExecution(
     accountDelegated?: true;
     accountSchedule?: DEntryTaskScheduleTurn;
     accountGoal?: DEntryGoalModelReceipt;
-    managedTools?: Parameters<typeof recordNativeExecutionRequest>[6];
+    managedTools?: Parameters<typeof recordNativeExecutionRequest>[7];
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,

@@ -369,7 +369,11 @@ export async function setupNativeWebFixture(
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
-          if (isolated.nativeMemoryEnabled || managedModel?.webSearchEnabled) {
+          if (
+            isolated.nativeMemoryEnabled ||
+            managedModel?.webSearchEnabled ||
+            managedModel?.vocationalTools?.length
+          ) {
             // This fixture does not provision employee presets on macOS.
             // Use the production tool roster for its stock stand-in preset.
             const standard = composed.find(
@@ -468,8 +472,10 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
+       import { createAccountVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
-         ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : [])];
+         ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'systemPrompt'] : [])];
        export async function apply(ctx, config) {
          const goalEnabled = config.goalEnabled === true;
          if (goalEnabled !== ${isolated.accountGoalEnabled === true})
@@ -479,16 +485,25 @@ export async function setupNativeWebFixture(
            await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
          }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
-         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled) {
+         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(managedModel?.vocationalTools?.length)}) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
+           const vocational = ${Boolean(managedModel?.vocationalTools?.length)} &&
+             createAccountVocationalTools(ctx, ${JSON.stringify(cliPath)}, lifetime.signal, async (agent, signal) => {
+               const response = await fetch(new URL('/fixture-vocational-grants', config.reverseOrigin), {
+                 method: 'POST', body: JSON.stringify({ id: agent.id }), signal,
+               });
+               if (!response.ok) throw Error('Fixture unavailable');
+               return (await response.json()).tools;
+             });
            const { admitMemoryTools } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              webSearchEnabled: config.webSearchEnabled,
+             ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
              async readCurrent(agent) {
@@ -499,7 +514,12 @@ export async function setupNativeWebFixture(
              if (typeof ctx.systemPrompt.section !== 'function' || ctx.tools.get('create_goal'))
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
-           ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+           ctx.provide('allriceAccountGuestReady', {
+             admitMemoryTools, ...(vocational && {
+               ...vocational.tools,
+               async prepareTeamModelRequest(request) { return { request }; },
+             }),
+           });
            return;
          }
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {

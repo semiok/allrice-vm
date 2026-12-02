@@ -1139,6 +1139,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 name,
                 sequence: event.seq,
                 argumentsJson: event.data.arguments,
+                assistantArgumentsJson: blocks[0].arguments,
               },
         );
       },
@@ -1201,7 +1202,15 @@ export function observeNativePrompts(scope, lifetime, capture) {
           } catch {
             return false;
           }
-          if (!isDeepStrictEqual(originalArgs, args)) return false;
+          try {
+            if (
+              !isDeepStrictEqual(originalArgs, args) ||
+              !isDeepStrictEqual(JSON.parse(call.assistantArgumentsJson), args)
+            )
+              return false;
+          } catch {
+            return false;
+          }
           return observer
             .publishMemoryCall(
               {
