@@ -1,5 +1,6 @@
 import {
   getWorkbenchArtifact,
+  getDatabase,
   publishDEntryReconciliationExport,
   publishReconciliationWorkbook,
   readArtifactBytes,
@@ -15,6 +16,7 @@ import type { RiceToolHandler } from '../types.js';
 export async function exportDEntryReconciliation(
   operation: Awaited<ReturnType<typeof createDEntryReconciliationExport>>,
   storageRoot: string,
+  db = getDatabase(),
 ) {
   const published = await publishDEntryReconciliationExport(
     operation,
@@ -26,6 +28,7 @@ export async function exportDEntryReconciliation(
           source,
         )
       ).bytes,
+    db,
   );
   return {
     artifactId: published.version.id,

@@ -52,6 +52,7 @@ import {
 } from '../cloud-runner/executor.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
+import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 
@@ -778,11 +779,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               cleanupConfirmed: true,
             });
           } else {
-            const stored = await exportDEntryWorkspaceData(
-              authority,
-              isolated.storageRoot,
-              db,
+            const dispatch = await db.begin((transaction) =>
+              prepareDEntryVocationalBackend(
+                {
+                  ...authority,
+                  transaction,
+                  workerId,
+                  storageRoot: isolated.storageRoot,
+                },
+                { db },
+              ),
             );
+            expect(
+              await db`select version_id from allrice_workbench_artifacts where run_id=${runId}`,
+            ).toHaveLength(0);
+            const stored = (await dispatch()) as Awaited<
+              ReturnType<typeof exportDEntryWorkspaceData>
+            >;
             expect(stored.version.fileName).toBe('summary.txt');
             expect(
               await new Response(await storage.get(stored.object)).text(),

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   StorageObjectSchema,
   makeObjectKey,
@@ -6,7 +6,8 @@ import {
   type StoragePort,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
-import { readArtifact } from './artifact-review.ts';
+import { readArtifact, readArtifactBytes } from './artifact-review.ts';
+import { cloudStableId } from './cloud-execution.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   withDEntryDataAction,
@@ -97,7 +98,7 @@ export async function publishDEntryNativeData(
         throw new RuntimePolicyError('d_entry_export_parent_invalid');
       kind = parent.kind;
     }
-    const id = randomUUID();
+    const id = cloudStableId(`d-entry-data-object:${runId}:${requestDigest}`);
     const checksum =
       'sha256:' + createHash('sha256').update(content.bytes).digest('hex');
     const object = StorageObjectSchema.parse({
@@ -120,10 +121,18 @@ export async function publishDEntryNativeData(
       retentionUntil: null,
     });
     return withDEntryDataAction(tx, authority, tool, async () => {
-      await storage.put(
-        object,
-        new Blob([Uint8Array.from(content.bytes)]).stream(),
-      );
+      // A rolled-back SQL registration may leave bytes under this same
+      // private key. Accept only identical bytes and never overwrite them.
+      if (await storage.exists(object)) {
+        const previous = await readArtifactBytes(storage, object, 8_000_000);
+        if (!previous.equals(content.bytes))
+          throw new RuntimePolicyError('d_entry_export_replay_conflict');
+      } else {
+        await storage.put(
+          object,
+          new Blob([Uint8Array.from(content.bytes)]).stream(),
+        );
+      }
       authority.signal.throwIfAborted();
       const version = await registerDEntryDataExport(
         {
