@@ -4534,6 +4534,47 @@ suite(
         expect(send).not.toHaveBeenCalled();
       });
 
+      it('edits a selected image in ordinary chat while the BrandMedia binding remains current', async () => {
+        const a = await generationActor();
+        const uploaded = await uploadedImage(a);
+        const session = await createChatSession(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          title: '普通聊天改图',
+        });
+        const sent = await sendChatMessage(
+          a.context,
+          a.scope.workspaceId,
+          session.id,
+          {
+            text: '请修改这张图片，其他细节不变。',
+            clientMessageId: randomUUID(),
+          },
+        );
+        const run = await execution(a, sent);
+        const write = vi.fn(async () => {});
+        imageProvider.generate.mockImplementationOnce(
+          async (input: {
+            source?: unknown;
+            dispatchBrandMedia?: (send: () => Promise<void>) => Promise<void>;
+          }) => {
+            expect(input.source).toBeDefined();
+            expect(input.dispatchBrandMedia).toBeTypeOf('function');
+            await input.dispatchBrandMedia!(write);
+            return providerReceipt;
+          },
+        );
+        await broker(run, 'image.edit', {
+          ...imageArgs,
+          source: uploaded.file,
+        });
+        expect(write).toHaveBeenCalledOnce();
+        const [operation] = await f.db`
+          select status from allrice_image_operations where run_id=${sent.run.id}
+        `;
+        expect(operation?.status).toBe('succeeded');
+      });
+
       it('serializes the original Run claim while the provider is pending, refuses altered images/edit/source, and requires real human message/attempt/lease', async () => {
         const a = await generationActor(),
           article = await draft(a),

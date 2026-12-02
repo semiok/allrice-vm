@@ -160,11 +160,17 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
   expect(output.tools).toEqual([tools[0]]);
   expect(output.messages[0]?.content).toEqual(content);
   expect(output.messages).toHaveLength(3);
+  const ordinaryContext = [
+    { name: 'ordinary', text: 'ordinary runtime context' },
+  ];
   expect(output.messages[1]?.source).toEqual({
     kind: 'runtime-context',
     form: 'snapshot',
-    sections: [{ name: 'ordinary', text: 'ordinary runtime context' }],
+    sections: ordinaryContext,
   });
+  expect(output.messages[1]?.content).toEqual([
+    { type: 'text', text: joinContextSections(ordinaryContext) },
+  ]);
   expect(JSON.stringify(output)).toContain('ordinary: retain');
   expect(JSON.stringify(output)).not.toContain('BrandMedia');
 });
