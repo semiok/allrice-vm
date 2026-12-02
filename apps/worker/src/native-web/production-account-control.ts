@@ -339,7 +339,13 @@ export function createProductionStageAAccountControl(input: {
     allowStarting = false,
   ) {
     entry.stop.signal.throwIfAborted();
-    await assertPhysical(entry.host, signal);
+    let busy: AccountAuthorityLeaseBusy | undefined;
+    try {
+      await assertPhysical(entry.host, signal);
+    } catch (error) {
+      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+      busy = error;
+    }
     const row = await input.store.read(entry.host.personId);
     if (
       entries.get(entry.host.personId) !== entry ||
@@ -351,6 +357,7 @@ export function createProductionStageAAccountControl(input: {
     )
       throw unavailable();
     signal.throwIfAborted();
+    if (busy) throw busy;
   }
 
   // A restarted Worker loses upload grants. The trusted Guest's finish

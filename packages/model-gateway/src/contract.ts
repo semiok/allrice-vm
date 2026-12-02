@@ -102,6 +102,7 @@ export interface ModelGatewayAuthority {
         readonly signal: AbortSignal;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
+        retryBeforeDispatch?(error: unknown): boolean;
         /** Guard the synchronous response write after pending proof settles. */
         deliver?(
           signal: AbortSignal,

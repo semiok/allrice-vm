@@ -1,4 +1,5 @@
 import {
+  accountAuthorityTemporarilyUnavailable,
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
 } from '../d-entry/account-stream-authority.js';
@@ -2177,12 +2178,15 @@ export function createProductionNativeModelExecution(
             owned.delivery,
             AbortSignal.timeout(5000),
           ]);
-          const verify = async (current: AbortSignal) => {
+          const verify = async (
+            current: AbortSignal,
+            tx?: BusinessTransaction,
+          ) => {
             current.throwIfAborted();
             owned.scope.assertObservedNow();
             if (owned.account) {
               if (calls.get(call.native.callId) !== owned) return reject();
-              return owned.account.assertHostCurrent(current);
+              return owned.account.assertHostCurrent(current, tx);
             }
             const now = host.startup.catalog(call.vm, call.employeeInstanceId);
             now.revoked.throwIfAborted();
@@ -2193,22 +2197,26 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
-          const verifyAndDispatch = async (current: AbortSignal) => {
+          const verifyAndDispatch = async (
+            current: AbortSignal,
+            tx?: BusinessTransaction,
+          ) => {
+            const observe = (checking: AbortSignal) => verify(checking, tx);
             await assertOwnerSchedule(
               profile.owner,
-              verify,
+              observe,
               call.native.sessionId,
               owned.scheduled!,
               current,
             );
-            await verify(current);
+            await observe(current);
             await dispatch(current);
           };
           if (owned.business) {
             if (transaction && !('savepoint' in transaction)) return reject();
             await owned.business.withDispatch(
               locked,
-              (_tx, current) => verifyAndDispatch(current),
+              (tx, current) => verifyAndDispatch(current, tx),
               transaction as BusinessTransaction | undefined,
             );
             return;
@@ -3233,6 +3241,7 @@ export function createProductionNativeModelExecution(
             canDispatch() {
               return entry.canDispatchDelivery?.() ?? false;
             },
+            retryBeforeDispatch: accountAuthorityTemporarilyUnavailable,
             async deliver(active, write) {
               if (!entry.deliveryAuthority) return reject();
               const proof = await waitForPromptFact(

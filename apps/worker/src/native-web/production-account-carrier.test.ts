@@ -214,21 +214,23 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
       replied = resolve;
     });
     const send = vi.fn<(frame: string) => Promise<void>>(async () => replied());
-    await carrier.mux({
-      signal: stop.signal,
-      current: vi.fn(async () => input.context),
-      publish: vi.fn(),
-      send,
-      incoming: (async function* () {
-        yield {
-          type: 'open' as const,
-          streamId: 'child-job-catalog',
-          endpoint: 'job/list',
-          payload: { args: { request: { sessionId: childId } } },
-        };
-        await reply;
-      })(),
-    });
+    await expect(
+      carrier.mux({
+        signal: stop.signal,
+        current: vi.fn(async () => input.context),
+        publish: vi.fn(),
+        send,
+        incoming: (async function* () {
+          yield {
+            type: 'open' as const,
+            streamId: 'child-job-catalog',
+            endpoint: 'job/list',
+            payload: { args: { request: { sessionId: childId } } },
+          };
+          await reply;
+        })(),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
     expect(
       origins.mock.calls.map(([address]) => address.nativeSessionId),
     ).toEqual([childId, root.nativeSessionId]);

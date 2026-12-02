@@ -661,6 +661,8 @@ export function createModelGateway(options: {
                 canDispatchModel:
                   ownedDelivery?.canDispatch?.bind(ownedDelivery),
                 waitForModelDelivery: Boolean(ownedDelivery?.deliver),
+                retryModelDelivery:
+                  ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(

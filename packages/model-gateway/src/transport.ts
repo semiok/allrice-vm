@@ -206,6 +206,7 @@ export function createMeteredTransport(options: {
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
   waitForModelDelivery?: boolean;
+  retryModelDelivery?(error: unknown): boolean;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -512,7 +513,8 @@ export function createMeteredTransport(options: {
               }
             };
             for (let retried = false; ; retried = true) {
-              await options.observeModelDelivery?.(requestSignal);
+              const observed = options.observeModelDelivery?.(requestSignal);
+              if (observed) await waitForWire(observed, sending, requestSignal);
               try {
                 await options.withContextCurrent(
                   requestSignal,
@@ -533,7 +535,8 @@ export function createMeteredTransport(options: {
                 // Join a fresh proof after the locked grant rolls back. Once
                 // body release begins, never retry this request.
                 if (
-                  error !== proofPending ||
+                  (error !== proofPending &&
+                    !options.retryModelDelivery?.(error)) ||
                   authorized ||
                   nativeClose.wroteBody ||
                   (retried && !options.waitForModelDelivery)

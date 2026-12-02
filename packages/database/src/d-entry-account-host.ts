@@ -147,6 +147,8 @@ async function lockCurrentVm(
   if (row.lease_owner !== null && !row.lease_live) denied();
 }
 
+export { lockCurrentVm as assertDEntryAccountPhysicalWriter };
+
 async function lockHost(tx: TransactionSql, personId: string) {
   const [row] = await tx<HostRow[]>`select * from allrice_d_entry_account_hosts
     where person_id=${personId} for update`;
@@ -177,13 +179,20 @@ export async function assertDEntryAccountHostWriter(
   requireCutover = false,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
-  await lockCurrentVm(tx, key);
+  let busy: DEntryAccountHostLeaseBusy | undefined;
+  try {
+    await lockCurrentVm(tx, key);
+  } catch (error) {
+    if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
+    busy = error;
+  }
   const [row] = await tx`select generation from allrice_d_entry_account_hosts
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
       and phase='running' and job_id is not null for share`;
   if (!row) denied();
+  if (busy) throw busy;
 }
 
 async function canReclaimIdleDispatch(

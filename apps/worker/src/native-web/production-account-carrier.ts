@@ -1506,6 +1506,7 @@ export function createProductionAccountCarrier(
                                   assertObserved();
                                   stream.send(frame);
                                 },
+                                active,
                               );
                             };
                           }
@@ -1515,14 +1516,13 @@ export function createProductionAccountCarrier(
                               !isRemoteJsonValue(item.value)
                             )
                               throw denied();
-                            await authority.deliver((assertObserved) =>
-                              send(
-                                { type: 'item', streamId, value: item.value },
-                                () => {
-                                  active.throwIfAborted();
-                                  assertObserved();
-                                },
-                              ),
+                            await authority.deliver(
+                              (assertObserved) =>
+                                send(
+                                  { type: 'item', streamId, value: item.value },
+                                  assertObserved,
+                                ),
+                              active,
                             );
                           }
                         } finally {
@@ -1628,12 +1628,15 @@ export function createProductionAccountCarrier(
                             );
                             const projected = JSON.stringify(value);
                             if (projected === previous) continue;
-                            await authority.deliver((assertObserved) =>
-                              send({ type: 'item', streamId, value }, () => {
-                                active.throwIfAborted();
-                                rows.revoked?.throwIfAborted();
-                                assertObserved();
-                              }),
+                            await authority.deliver(
+                              (assertObserved) =>
+                                send(
+                                  { type: 'item', streamId, value },
+                                  assertObserved,
+                                ),
+                              rows.revoked
+                                ? AbortSignal.any([active, rows.revoked])
+                                : active,
                             );
                             previous = projected;
                           }
@@ -1912,20 +1915,19 @@ export function createProductionAccountCarrier(
                           if (authority) {
                             if (!confirm) throw denied();
                             value = z.json().parse(item.value);
+                            const delivery =
+                              'revoked' in stream && stream.revoked
+                                ? AbortSignal.any([active, stream.revoked])
+                                : active;
                             await authority.deliver(async (guard) => {
                               // A frame can wait on the Guest transport even
                               // when the Worker did not see a buffered item.
                               await confirm(true);
                               await send(
                                 { type: 'item', streamId, value },
-                                () => {
-                                  active.throwIfAborted();
-                                  if ('revoked' in stream)
-                                    stream.revoked?.throwIfAborted();
-                                  guard();
-                                },
+                                guard,
                               );
-                            });
+                            }, delivery);
                           } else
                             value = projectAccountCatalog(
                               endpoint,

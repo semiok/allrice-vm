@@ -477,10 +477,12 @@ it('reads the exact grant again after the scoped commit feed reconnects', async 
   const watch = await f.open({ workbenchDelivery: true });
   const afterReconnect = vi.fn(async () => {});
   const restoredClose = vi.fn();
-  vi.mocked(subscribeDEntryScopedChanges).mockImplementationOnce(async () => ({
-    close: restoredClose,
-    throughCommit: afterReconnect,
-  }));
+  vi.mocked(subscribeDEntryScopedChanges)
+    .mockRejectedValueOnce(Error('Connection terminated unexpectedly'))
+    .mockImplementationOnce(async () => ({
+      close: restoredClose,
+      throughCommit: afterReconnect,
+    }));
   try {
     const revoked = Error('login revoked while the feed was offline');
     f.verify.mockResolvedValueOnce(undefined).mockRejectedValueOnce(revoked);

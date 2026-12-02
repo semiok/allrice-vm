@@ -452,14 +452,17 @@ export function createStageAAccountWorkbenchOwner(input: {
         try {
           await runtime.service.assertCurrentBinding(next, binding, active);
         } catch (error) {
-          if (error instanceof PersonVmError && error.code === 'LEASE_CONFLICT')
-            // The generic Person VM read also returns LEASE_CONFLICT for
-            // stopped instances. Only the exact account reader can reclassify
-            // this as a temporary lease on this still-running binding.
-            await runtime.runningControl(binding, active);
-          throw error;
+          if (
+            !(error instanceof PersonVmError) ||
+            error.code !== 'LEASE_CONFLICT'
+          )
+            throw error;
+          // The generic Person VM read also returns LEASE_CONFLICT for
+          // stopped instances. Check the exact Host before reading again.
+          await runtime.runningControl(binding, active, control);
+          await runtime.service.assertCurrentBinding(next, binding, active);
         }
-        const current = await runtime.runningControl(binding, active);
+        const current = await runtime.runningControl(binding, active, control);
         if (
           !sameDEntryAccountHost(current.host, control.host) ||
           current.jobId !== control.jobId

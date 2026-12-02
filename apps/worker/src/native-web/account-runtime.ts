@@ -660,9 +660,19 @@ export function createStageAAccountRuntime(input: {
     return joined;
   }
 
-  async function runningControl(binding: PersonVmBinding, signal: AbortSignal) {
+  async function runningControl(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    expected?: { host: DEntryAccountHostKey; jobId: string },
+  ) {
     if (requireCutover) await assertDEntryCutoverOpen('account');
-    await assertPhysical(binding, signal);
+    let busy: AccountAuthorityLeaseBusy | undefined;
+    try {
+      await assertPhysical(binding, signal);
+    } catch (error) {
+      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+      busy = error;
+    }
     const row = await store.read(binding.personId);
     if (
       !row?.jobId ||
@@ -670,6 +680,15 @@ export function createStageAAccountRuntime(input: {
       !sameDEntryAccountVm(row.key, binding)
     )
       return unavailable();
+    if (busy) {
+      if (
+        expected &&
+        (!sameDEntryAccountHost(row.key, expected.host) ||
+          row.jobId !== expected.jobId)
+      )
+        return unavailable();
+      throw busy;
+    }
     const port = await exactControl(row.key, row.jobId, signal);
     return port ?? unavailable();
   }

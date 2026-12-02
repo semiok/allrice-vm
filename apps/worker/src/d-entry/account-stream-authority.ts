@@ -16,7 +16,15 @@ export class AccountAuthorityLeaseBusy extends PersonVmError {
 }
 
 function authorityConnectionBusy(error: unknown) {
-  if (!(error instanceof Error) || !('code' in error)) return false;
+  if (!(error instanceof Error)) return false;
+  if (!('code' in error)) {
+    // pg emits these code-less connection and query errors.
+    return [
+      'Connection terminated unexpectedly',
+      'timeout expired',
+      'Query read timeout',
+    ].includes(error.message);
+  }
   const { code } = error;
   return (
     typeof code === 'string' &&
@@ -37,6 +45,17 @@ function authorityConnectionBusy(error: unknown) {
   );
 }
 
+export function accountAuthorityTemporarilyUnavailable(error: unknown) {
+  const reason =
+    error instanceof Error && error.name === 'AbortError' ? error.cause : error;
+  return (
+    (reason instanceof DOMException && reason.name === 'TimeoutError') ||
+    error instanceof AccountAuthorityLeaseBusy ||
+    error instanceof DEntryAccountHostLeaseBusy ||
+    authorityConnectionBusy(reason)
+  );
+}
+
 export async function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
@@ -49,17 +68,7 @@ export async function awaitAccountAuthorityRead<T>(
       return result;
     } catch (error) {
       signal.throwIfAborted();
-      const reason =
-        error instanceof Error && error.name === 'AbortError'
-          ? error.cause
-          : error;
-      if (
-        !(reason instanceof DOMException && reason.name === 'TimeoutError') &&
-        !(error instanceof AccountAuthorityLeaseBusy) &&
-        !(error instanceof DEntryAccountHostLeaseBusy) &&
-        !authorityConnectionBusy(reason)
-      )
-        throw error;
+      if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
       // These reads have no side effects. Recheck the exact grant after the
       // temporary deadline or physical lease, without forwarding any bytes.
       await delay(100, undefined, { signal });
