@@ -2697,36 +2697,42 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: false,
               revision: 2,
             });
-            const grantRequested = Promise.withResolvers<void>();
-            const releaseGrant = Promise.withResolvers<void>();
-            await page.route(
-              /\/team-task-plugin\?/,
-              async (route) => {
-                grantRequested.resolve();
-                await releaseGrant.promise;
-                await route.continue();
-              },
-              { times: 1 },
-            );
-            try {
+            for (const action of ['switch', 'example'] as const) {
+              const grantRequested = Promise.withResolvers<void>();
+              const releaseGrant = Promise.withResolvers<void>();
+              await page.route(
+                /\/team-task-plugin\?/,
+                async (route) => {
+                  grantRequested.resolve();
+                  await releaseGrant.promise;
+                  await route.continue();
+                },
+                { times: 1 },
+              );
+              try {
+                await openTeamGuide();
+                await (
+                  action === 'switch'
+                    ? antToggle
+                    : teamGuide.getByRole('button', { name: '开启并填入示例' })
+                ).click();
+                await grantRequested.promise;
+                await page.keyboard.press('Escape');
+                await teamGuide.waitFor({ state: 'hidden' });
+              } finally {
+                releaseGrant.resolve();
+              }
               await openTeamGuide();
-              await teamGuide
-                .getByRole('button', { name: '开启并填入示例' })
-                .click();
-              await grantRequested.promise;
+              await antToggle.and(page.locator(':enabled')).waitFor();
+              expect(await antToggle.getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              expect(await composerTeam.count()).toBe(0);
+              expect(
+                antPreferences.get(roots[0]!.nativeSessionId)?.revision,
+              ).toBe(2);
               await page.keyboard.press('Escape');
-              await teamGuide.waitFor({ state: 'hidden' });
-            } finally {
-              releaseGrant.resolve();
             }
-            await openTeamGuide();
-            await antToggle.and(page.locator(':enabled')).waitFor();
-            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            expect(await composerTeam.count()).toBe(0);
-            expect(
-              antPreferences.get(roots[0]!.nativeSessionId)?.revision,
-            ).toBe(2);
-            await page.keyboard.press('Escape');
 
             // Start the example at the caret and keep the rest of the draft.
             const draft = editor(roots[0]!);
@@ -3514,6 +3520,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.keyboard.press('Shift+ArrowRight');
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              const refreshedGrant = page.waitForResponse(
+                (reply) =>
+                  heldDirectory.test(reply.url()) &&
+                  reply.request().method() === 'GET' &&
+                  reply.ok(),
+              );
+              await page.evaluate(() =>
+                window.dispatchEvent(
+                  new Event('allrice.employee-plugin-directory-changed'),
+                ),
+              );
+              await refreshedGrant;
+              expect(await brandGuide.isVisible()).toBe(true);
+
               const sends = calls.filter(
                 ({ method }) => method === 'session/prompt',
               ).length;
