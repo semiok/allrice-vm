@@ -3746,7 +3746,7 @@ export function createProductionNativeModelExecution(
                       await assertFileSkill(scoped, scopedTx);
                       await dispatch(current);
                     },
-                    current as BusinessTransaction,
+                    current as unknown as BusinessTransaction,
                   );
                 };
                 if (prepared)
@@ -3756,7 +3756,7 @@ export function createProductionNativeModelExecution(
               if (!transaction) await getDatabase().begin(guard);
               else {
                 if (!('savepoint' in transaction)) return reject();
-                await guard(transaction as BusinessTransaction);
+                await guard(transaction as unknown as BusinessTransaction);
               }
             },
           };
