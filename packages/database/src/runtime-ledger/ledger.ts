@@ -383,8 +383,8 @@ export async function cancelDEntryToolOperationsForSkill(
   stillPermitted: (source: {
     workspaceId: string;
     instanceId: string;
-    tool: string;
-    skillPins: unknown;
+    claim: unknown;
+    binding: RuntimeActionBinding;
   }) => Promise<boolean>,
 ) {
   const candidates = await tx<
@@ -392,13 +392,13 @@ export async function cancelDEntryToolOperationsForSkill(
       id: string;
       workspace_id: string;
       instance_id: string;
-      tool: string;
-      skill_pins: unknown;
+      claim: unknown;
+      snapshot: RuntimeOperationSnapshot;
       scope: RuntimeScope;
     }[]
   >`
     select o.id,o.workspace_id,event.payload#>>'{session,employeeInstanceId}' as instance_id,
-      event.payload->>'tool' as tool,event.payload->'skillPins' as skill_pins,
+      event.payload as claim,o.snapshot,
       o.snapshot#>'{binding,task,scope}' as scope
     from allrice_runtime_operations o
     join allrice_run_events event on event.id::text=o.snapshot#>>'{binding,policy,snapshotId}'
@@ -427,8 +427,8 @@ export async function cancelDEntryToolOperationsForSkill(
       await stillPermitted({
         workspaceId: candidate.workspace_id,
         instanceId: candidate.instance_id,
-        tool: candidate.tool,
-        skillPins: candidate.skill_pins,
+        claim: candidate.claim,
+        binding: candidate.snapshot.binding,
       })
     )
       continue;

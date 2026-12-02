@@ -1,8 +1,6 @@
 import {
-  ChecksumSchema,
   OfficialSkillWriteSchema,
   OfficialSkillViewSchema,
-  UuidSchema,
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
@@ -22,7 +20,14 @@ import {
   readOfficialSkillSources,
   verifyOfficialSkillPackage,
 } from '../platform-content/vocational-skill-sources.ts';
-import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
+import {
+  runtimePolicyDigest,
+  RuntimePolicyError,
+} from '../runtime-policy-digest.ts';
+import {
+  assertDEntryToolClaimWitness,
+  dEntryToolOperationClaim,
+} from '../d-entry-tool-operation-claim.ts';
 import { cancelDEntryToolOperationsForSkill } from '../runtime-ledger/ledger.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import {
@@ -186,11 +191,6 @@ export async function readActiveOfficialSkills(
   };
 }
 
-const skillPins = z
-  .array(z.strictObject({ id: UuidSchema, revision: ChecksumSchema }))
-  .min(1)
-  .max(32);
-
 async function cancelRemovedOfficialOperations(
   tx: ContentTx,
   context: RequestContext,
@@ -217,10 +217,26 @@ async function cancelRemovedOfficialOperations(
       skillId: args.installationId,
       requestId: args.requestId,
     },
-    async ({ workspaceId, instanceId, tool, skillPins: pins }) => {
-      const proof = skillPins.safeParse(pins);
-      if (!proof.success) return false;
-      const key = workspaceId + ':' + instanceId;
+    async ({ workspaceId, instanceId, binding, claim }) => {
+      const proof = dEntryToolOperationClaim.safeParse(claim);
+      if (
+        !proof.success ||
+        binding.policy.source !== 'd-entry-a5' ||
+        binding.policy.digest !== runtimePolicyDigest(proof.data)
+      )
+        return false;
+      let tools: ReadonlySet<string>;
+      try {
+        tools = await assertDEntryToolClaimWitness(tx, binding, proof.data);
+      } catch (error) {
+        if (
+          error instanceof RuntimePolicyError &&
+          error.code === 'd_entry_tool_authority_unavailable'
+        )
+          return false;
+        throw error;
+      }
+      const key = JSON.stringify([workspaceId, instanceId, [...tools].sort()]);
       let candidates = active.get(key);
       if (!candidates) {
         try {
@@ -229,6 +245,7 @@ async function cancelRemovedOfficialOperations(
             instanceId,
             AbortSignal.timeout(3_000),
             tx,
+            tools,
           ));
         } catch (error) {
           if (!(
@@ -246,8 +263,8 @@ async function cancelRemovedOfficialOperations(
       active.set(key, candidates);
       return candidates.some(
         ({ source, revision }) =>
-          source.requiredToolRefs.some((name) => name === tool) &&
-          proof.data.some(
+          source.requiredToolRefs.some((name) => name === proof.data.tool) &&
+          proof.data.skillPins.some(
             (pin) => pin.id === source.id && pin.revision === revision,
           ),
       );

@@ -30,7 +30,6 @@ export async function pinDEntryToolOperationFixture(
   const digest = runtimePolicyDigest(tool);
   const witness = {
     executionId,
-    nativeSessionId,
     attemptId,
     turn,
     cursor: 1,
@@ -107,7 +106,7 @@ export async function pinDEntryToolOperationFixture(
       values(${randomUUID()},${scope.organizationId},${scope.workspaceId},${runId},${sequence},
         'harness.native',${tx.json(request)}),
       (${witnessId},${scope.organizationId},${scope.workspaceId},${runId},${sequence + 1},
-        'harness.native',${tx.json({ ...witness, source: claim.source, kind: 'witness' })})`;
+        'harness.native',${tx.json({ ...witness, nativeSessionId, source: claim.source, kind: 'witness' })})`;
   });
   return claim;
 }

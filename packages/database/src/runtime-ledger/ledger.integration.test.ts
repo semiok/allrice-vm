@@ -26,7 +26,10 @@ import {
   hasUnfinishedDEntryHostToolOperations,
   unsettledDEntryToolOperations,
 } from '../d-entry-business-authority.ts';
-import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
+import {
+  dEntryToolOperationClaim,
+  type DEntryToolOperationClaim,
+} from '../d-entry-tool-operation-claim.ts';
 import { pinDEntryToolOperationFixture } from '../d-entry-tool-operation.fixture.ts';
 
 const integration =
@@ -705,6 +708,66 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     ).toHaveLength(1);
   });
 
+  it('requires the same persisted browser input on A5 operation replay', async () => {
+    const thread = randomUUID();
+    const f = await fixture(10, thread);
+    const { organizationId, workspaceId, runId, userId, targetId } = f.ids;
+    const input = f.make();
+    const { binding } = input.snapshot;
+    const operation = binding.attempt.operationId;
+    const browserWorkspace = randomUUID();
+    const profile = randomUUID();
+    const payload = {
+      version: 1,
+      workspaceId: browserWorkspace,
+      profileId: profile,
+      actor: 'agent',
+      fence: 1,
+      observationId: null,
+      action: { type: 'observe' },
+    } as const;
+    binding.execution = {
+      ...binding.execution,
+      targetKind: 'rice_bridge',
+      deviceId: randomUUID(),
+    };
+    binding.action = 'local.browser.observe';
+    binding.inputDigest = runtimeLedgerInputDigest(payload);
+    await db`update allrice_execution_targets set kind='rice_bridge' where id=${targetId}`;
+    await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
+    const grant = binding.execution.grantId;
+    await db`insert into allrice_browser_control_grants
+      (id,organization_id,workspace_id,owner_id,target_id,version,profile,transport)
+      values(${grant},${organizationId},${workspaceId},${userId},${targetId},1,'{}','local')`;
+    const claim = await pinDEntryToolOperationFixture(db, binding, {
+      tool: 'browser.run',
+    });
+    const governed = {
+      ...input,
+      localBrowserPayload: payload,
+      dEntrySource: {
+        claim,
+        async registerBackendInputs(tx: RuntimeLedgerTransaction) {
+          await tx`insert into allrice_browser_workspaces
+            (id,organization_id,workspace_id,owner_id,run_id,session_id,worker_id,
+              grant_id,grant_version,profile_id,profile,execution_context,expires_at,a5_call_id,transport)
+            values(${browserWorkspace},${organizationId},${workspaceId},${userId},${runId},${thread},
+              ${randomUUID()},${grant},1,${profile},'{}','{}',clock_timestamp()+interval '1 minute',
+              ${binding.policy.snapshotId},'local')`;
+          await tx`insert into allrice_browser_operation_inputs
+            (operation_id,browser_workspace_id,binding,payload)
+            values(${operation},${browserWorkspace},${tx.json(binding)},${tx.json(payload)})`;
+        },
+      },
+    };
+    expect((await ledger().createOperation(governed)).status).toBe('ready');
+    expect((await ledger().createOperation(governed)).status).toBe('ready');
+    await db`delete from allrice_browser_operation_inputs where operation_id=${operation}`;
+    await expect(ledger().createOperation(governed)).rejects.toThrow(
+      'scope_mismatch',
+    );
+  });
+
   it('revokes only operations that lost their last pinned Skill in the selected employee', async () => {
     const f = await fixture(10, randomUUID());
     const first = randomUUID();
@@ -761,8 +824,10 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
             skillId,
             requestId: randomUUID(),
           },
-          async ({ skillPins }) =>
-            Array.isArray(skillPins) && skillPins.some(({ id }) => id === kept),
+          async ({ claim }) =>
+            dEntryToolOperationClaim
+              .parse(claim)
+              .skillPins.some(({ id }) => id === kept),
         );
       });
     let unlock!: () => void;
