@@ -231,10 +231,34 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
         round: 1,
       },
     });
+    const assemble = () =>
+      ctx.agents.withInitiator(agent, () =>
+        ctx.systemPrompt.assemble({ scope: agent, signal }),
+      );
     native.emit('agent/inbox/claimed', { message, turn: 1 });
-    const assembly = await ctx.agents.withInitiator(agent, () =>
-      ctx.systemPrompt.assemble({ scope: agent, signal }),
-    );
+    native.emit('agent/inbox/claimed', {
+      message: createUserMessage({
+        content: [{ type: 'text', text: 'Ordinary request' }],
+        source: { kind: 'user' },
+      }),
+      turn: 1,
+    });
+    expect((await assemble()).tools).toEqual([]);
+    expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
+
+    const assemblyFailure = Error('Tool assembly did not complete');
+    const transform = vi.fn(() => {
+      throw assemblyFailure;
+    });
+    const unregister = ctx.on('system-prompt/assemble', transform);
+    native.emit('agent/inbox/claimed', { message, turn: 1 });
+    await expect(assemble()).rejects.toBe(assemblyFailure);
+    expect(transform).toHaveBeenCalledOnce();
+    unregister();
+    expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
+
+    native.emit('agent/inbox/claimed', { message, turn: 1 });
+    const assembly = await assemble();
     expect(assembly.tools.map(({ name }) => name)).toEqual(
       expect.arrayContaining(['get_goal', 'update_goal']),
     );
