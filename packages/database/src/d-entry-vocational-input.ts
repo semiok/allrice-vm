@@ -7,7 +7,7 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { cloudStableId } from './cloud-execution.ts';
-import { getDatabase } from './core/client.ts';
+import { createDedicatedDatabase, getDatabase } from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   promoteDEntryToolStorage,
@@ -29,6 +29,24 @@ type Authority = Pick<
   DEntryToolOperationClaim,
   'session' | 'taskId' | 'taskClaimId'
 >;
+
+/** Host preflight borrows from the main pool before it joins this transaction. */
+export async function withDEntryVocationalInputTransaction<T>(
+  work: (tx: TransactionSql) => Promise<T>,
+  signal: AbortSignal,
+  db = getDatabase(),
+) {
+  signal.throwIfAborted();
+  const owned = createDedicatedDatabase(db);
+  try {
+    return await owned.begin(async (tx) => {
+      signal.throwIfAborted();
+      return work(tx);
+    });
+  } finally {
+    await owned.end({ timeout: 2 });
+  }
+}
 
 export async function lockDEntryVocationalInputSkills(
   tx: TransactionSql,
@@ -155,41 +173,49 @@ export async function publishDEntryVocationalInputs(
       signal.throwIfAborted();
     });
   }
-  await db.begin((tx) =>
-    scoped(tx, async () => {
-      for (const { object } of inputs)
-        await reserveDEntryToolStorage(tx, object, 'uploads');
-    }),
+  await withDEntryVocationalInputTransaction(
+    (tx) =>
+      scoped(tx, async () => {
+        for (const { object } of inputs)
+          await reserveDEntryToolStorage(tx, object, 'uploads');
+      }),
+    signal,
+    db,
   );
   for (const { object, bytes } of inputs)
     await writeDEntryToolStorage(storage, object, bytes, signal);
-  await db.begin((tx) =>
-    scoped(tx, async () => {
-      for (const { object, name } of inputs) {
-        const id = cloudStableId(vocationalInputSource + ':event:' + object.id);
-        const payload = {
-          source: vocationalInputSource,
-          taskId,
-          messageId,
-          nativeSessionId,
-          employeeInstanceId,
-          threadId,
-          objectId: object.id,
-          checksum: object.checksum,
-        };
-        const [published] =
-          await tx`select 1 from allrice_run_events where id=${id} and run_id=${runId}
+  await withDEntryVocationalInputTransaction(
+    (tx) =>
+      scoped(tx, async () => {
+        for (const { object, name } of inputs) {
+          const id = cloudStableId(
+            vocationalInputSource + ':event:' + object.id,
+          );
+          const payload = {
+            source: vocationalInputSource,
+            taskId,
+            messageId,
+            nativeSessionId,
+            employeeInstanceId,
+            threadId,
+            objectId: object.id,
+            checksum: object.checksum,
+          };
+          const [published] =
+            await tx`select 1 from allrice_run_events where id=${id} and run_id=${runId}
         and organization_id=${organizationId} and workspace_id=${workspaceId}
         and event_type='harness.native' and payload=${tx.json(payload)}`;
-        if (published) continue;
-        await promoteDEntryToolStorage(tx, object, 'uploads');
-        await tx`insert into allrice_file_references(organization_id,workspace_id,object_id,session_id,owner_id,file_name)
+          if (published) continue;
+          await promoteDEntryToolStorage(tx, object, 'uploads');
+          await tx`insert into allrice_file_references(organization_id,workspace_id,object_id,session_id,owner_id,file_name)
         values(${organizationId},${workspaceId},${object.id},${threadId},${personId},${name})`;
-        await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
         select ${id},${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),
           'harness.native',${tx.json(payload)} from allrice_run_events where run_id=${runId}`;
-      }
-    }),
+        }
+      }),
+    signal,
+    db,
   );
   return inputs.map(({ object, name }) => ({
     name,

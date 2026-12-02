@@ -40,6 +40,7 @@ import {
   getDatabase,
   publishDEntryVocationalInputs,
   lockDEntryVocationalInputSkills,
+  withDEntryVocationalInputTransaction,
   readActiveOfficialSkills,
   watchDEntryNativeRosterAuthority,
   requireCurrentPlatformAdmin,
@@ -3753,7 +3754,8 @@ export function createProductionNativeModelExecution(
                   await prepared.withCurrent(signal, authority, send, joined);
                 else await send();
               };
-              if (!transaction) await getDatabase().begin(guard);
+              if (!transaction)
+                await withDEntryVocationalInputTransaction(guard, signal);
               else {
                 if (!('savepoint' in transaction)) return reject();
                 await guard(transaction as unknown as BusinessTransaction);
