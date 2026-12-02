@@ -48,7 +48,9 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
       editor.evaluate((element) => element === document.activeElement),
     )
     .toBe(true);
-  await editor.fill('');
+  await editor.press('ControlOrMeta+a');
+  await editor.press('Backspace');
+  await expect.poll(() => editor.innerText()).toBe('');
 
   await guide.getByRole('button', { name: /^交付资料/ }).click();
   await page
@@ -119,6 +121,14 @@ export async function captureBlankGuide(
     enabled ? join(process.env.HOME!, '..', 'evidence', enabled) : parent,
   );
   const viewport = page.viewportSize()!;
+  const media = await page.evaluate(() => ({
+    colorScheme: matchMedia('(prefers-color-scheme: dark)').matches
+      ? ('dark' as const)
+      : ('light' as const),
+    reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? ('reduce' as const)
+      : ('no-preference' as const),
+  }));
   const guide = blankSessionGuide(page);
   try {
     for (const width of [1440, 390]) {
@@ -175,7 +185,7 @@ export async function captureBlankGuide(
       artifacts,
     );
   } finally {
-    await page.emulateMedia({ reducedMotion: null, colorScheme: null });
+    await page.emulateMedia(media);
     await page.setViewportSize(viewport);
     await page.waitForFunction(
       () =>

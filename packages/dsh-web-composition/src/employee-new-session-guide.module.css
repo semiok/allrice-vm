@@ -67,6 +67,7 @@
 }
 
 .copy {
+  box-sizing: border-box;
   display: grid;
   inline-size: 100%;
   min-inline-size: 0;
@@ -101,6 +102,7 @@
 }
 
 .visualField {
+  box-sizing: border-box;
   position: relative;
   display: grid;
   place-items: center;
