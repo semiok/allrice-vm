@@ -52,6 +52,7 @@ import {
 import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
 import { cloudStableId } from './cloud-execution.ts';
+import { checkDEntryBrowserRun } from './d-entry-browser-run.ts';
 import {
   sealBrowserDirectInput,
   openBrowserDirectInput,
@@ -246,7 +247,11 @@ export function createBrowserOperationLedger(
       transaction: Parameters<typeof checkBrowserBindingAuthority>[0];
       binding: RuntimeActionBinding;
     }) =>
-      (await checkBrowserBindingAuthority(transaction, ctx, binding)).binding,
+      (
+        await (binding.policy.source === 'd-entry-a5'
+          ? checkDEntryBrowserRun(transaction, ctx, binding)
+          : checkBrowserBindingAuthority(transaction, ctx, binding))
+      ).binding,
   };
   const ledger = createRuntimeOperationLedger({
     database: db,

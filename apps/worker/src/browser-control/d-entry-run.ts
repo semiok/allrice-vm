@@ -1,0 +1,222 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  cloudStableId,
+  createRuntimePolicyAdmission,
+  finishDEntryBrowserRun,
+  getDatabase,
+  requestRuntimeActionApproval,
+  reserveDEntryBrowserRun,
+  runtimePolicyDigest,
+  subscribeDEntryScopedChanges,
+  type createDEntryBrowserRun,
+} from '@allrice/database';
+import {
+  browserOriginAllowed,
+  type RuntimeOperationSignal,
+} from '@allrice/contracts';
+import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
+import { runManagedBrowserTask } from '../managed-browser.js';
+
+/** Replay of an already-dispatched finite call cannot start a second Chromium.
+ * The ledger grants one physical start; closure uses its private token. */
+export async function runDEntryBrowserOperation(
+  op: Awaited<ReturnType<typeof createDEntryBrowserRun>>,
+  signal: AbortSignal,
+  db = getDatabase(),
+  backend = runManagedBrowserTask,
+) {
+  const { binding } = op.snapshot;
+  const { scope } = binding.task;
+  const { operationId } = binding.attempt;
+  const authorityLost = new AbortController();
+  const lifetime = AbortSignal.any([
+    signal,
+    authorityLost.signal,
+    AbortSignal.timeout(
+      Math.max(1, Date.parse(op.claim.expiresAt) - Date.now()),
+    ),
+  ]);
+  const stop = () => authorityLost.abort(Error('BROWSER_AUTHORITY_LOST'));
+  const pending = new Set<Promise<void>>();
+  const admit = createRuntimePolicyAdmission(op.ledger.policyOptions);
+  const assertCurrent = inFlightHeartbeat(async () => {
+    lifetime.throwIfAborted();
+    await db.begin(async (transaction) => {
+      const [live] = await transaction`select id from allrice_runtime_operations
+        where id=${operationId} and run_id=${binding.task.runId}
+          and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+          and snapshot->'binding'=${transaction.json(binding)}
+          and snapshot->>'cancelRequestId' is null
+          and snapshot->>'status' in ('ready','waiting_user','dispatched','running')`;
+      if (!live) throw Error('BROWSER_AUTHORITY_LOST');
+      await admit({ transaction, binding, phase: 'replay', now: new Date() });
+    });
+    lifetime.throwIfAborted();
+  });
+  const subscription = await subscribeDEntryScopedChanges(
+    op.claim.session,
+    op.claim.loginSessionId,
+    lifetime,
+    () => {
+      const current = assertCurrent().catch(stop);
+      pending.add(current);
+      void current.finally(() => pending.delete(current));
+    },
+    stop,
+    op.claim.session.threadId,
+    true,
+  );
+  const cancel = () =>
+    op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
+  try {
+    if (op.snapshot.status === 'waiting_user')
+      await requestRuntimeActionApproval(
+        op.ledger.policyOptions,
+        binding,
+        undefined,
+        db,
+      );
+    const lease = await (async () => {
+      while (true) {
+        lifetime.throwIfAborted();
+        try {
+          return await op.ledger.dispatch({
+            scope,
+            operationId,
+            leaseOwner: op.workerId,
+            leaseMs: 15_000,
+          });
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !['approval_required', 'approval_invalid_or_stale'].includes(
+              error.message,
+            )
+          )
+            throw error;
+          await delay(250, undefined, { signal: lifetime });
+        }
+      }
+    })();
+    const receipt = {
+      scope,
+      operationId,
+      leaseToken: lease.leaseToken,
+      attempt: binding.attempt,
+    };
+    const started = await op.ledger.startOperation({
+      ...receipt,
+      receiptId: cloudStableId(operationId + ':start'),
+    });
+    if (!started.mayExecute) throw Error('BROWSER_ATTEMPT_ALREADY_STARTED');
+    let result: Awaited<ReturnType<typeof runManagedBrowserTask>> | undefined;
+    let closed = true;
+    let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';
+    const keepLease = inFlightHeartbeat(async () => {
+      lifetime.throwIfAborted();
+      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+    });
+    const monitor = setInterval(() => {
+      const current = keepLease().catch(stop);
+      pending.add(current);
+      void current.finally(() => pending.delete(current));
+    }, 250);
+    monitor.unref();
+    try {
+      let capacity;
+      do {
+        lifetime.throwIfAborted();
+        await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+        capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
+        if (!capacity) await delay(300, undefined, { signal: lifetime });
+      } while (!capacity);
+      const { args, profile } = capacity;
+      const deadline = Date.parse(capacity.deadlineAt) - Date.now();
+      const execution = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(Math.max(1, deadline)),
+      ]);
+      closed = false;
+      result = await backend(
+        {
+          startUrl: args.url,
+          allowedDomains: [new URL(args.url).hostname],
+          steps: args.steps,
+          captureScreenshot: args.captureScreenshot,
+          maxCharacters: args.maxCharacters,
+          navigationTimeoutMs: Math.max(1, deadline),
+          signal: execution,
+        },
+        {},
+        {
+          assertRequest: (url) => {
+            execution.throwIfAborted();
+            if (!browserOriginAllowed(url, profile))
+              throw Error('BROWSER_ORIGIN_DENIED');
+          },
+          onClosed: () => {
+            closed = true;
+          },
+        },
+      );
+      if (!closed) throw Error('BROWSER_CLOSE_UNCONFIRMED');
+      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+      execution.throwIfAborted();
+      outcome = 'succeeded';
+    } catch {
+      outcome = closed ? (lifetime.aborted ? 'canceled' : 'failed') : 'unknown';
+    } finally {
+      clearInterval(monitor);
+      subscription.close();
+      await Promise.all(pending);
+    }
+    if (outcome === 'succeeded' && lifetime.aborted) outcome = 'canceled';
+    if (outcome === 'canceled') await cancel();
+    const evidence = {
+      id: cloudStableId(operationId + ':browser-evidence'),
+      recordedAt: new Date().toISOString(),
+      digest: runtimePolicyDigest({ outcome, closed }),
+    };
+    const event: RuntimeOperationSignal =
+      outcome === 'unknown'
+        ? { type: 'operation.uncertain', reason: 'receipt_missing' }
+        : outcome === 'canceled'
+          ? { type: 'operation.stopped', effects: 'none', evidence }
+          : {
+              type: 'operation.outcome',
+              result: { status: outcome, effects: 'none', evidence },
+            };
+    const sealed = {
+      ...receipt,
+      receiptId: cloudStableId(operationId + ':browser-outcome'),
+      signal: event,
+      evidence: { physicallyStopped: closed, outcome },
+    };
+    await finishDEntryBrowserRun(op, lease.leaseToken, outcome, sealed, db);
+    const recorded = await op.ledger.recordReceipt(sealed);
+    if (
+      recorded.disposition !== 'applied' ||
+      outcome !== 'succeeded' ||
+      recorded.snapshot.status !== 'succeeded'
+    )
+      return {
+        operationId,
+        status: recorded.snapshot.status,
+        physicallyStopped: closed,
+      };
+    lifetime.throwIfAborted();
+    return {
+      operationId,
+      status: 'succeeded' as const,
+      physicallyStopped: true,
+      result,
+    };
+  } catch (error) {
+    if (lifetime.aborted) await cancel();
+    throw error;
+  } finally {
+    subscription.close();
+    await Promise.all(pending);
+  }
+}

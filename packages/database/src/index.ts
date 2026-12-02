@@ -160,6 +160,11 @@ export * from './browser-control.ts';
 export * from './browser-control-management.ts';
 export * from './browser-control-artifact.ts';
 export * from './browser-control-authority.ts';
+export {
+  createDEntryBrowserRun,
+  reserveDEntryBrowserRun,
+  finishDEntryBrowserRun,
+} from './d-entry-browser-run.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';
 export * from './local-browser-operations.ts';

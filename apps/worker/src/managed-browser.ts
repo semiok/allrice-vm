@@ -98,6 +98,7 @@ interface PreparedManagedBrowserTask extends Omit<
     options?: { documentNavigation?: boolean },
   ) => Promise<URL | null>;
   resolvePublicAddresses: (hostname: string) => Promise<HostnameAddress[]>;
+  onClosed?: () => void;
 }
 
 export type ManagedBrowserRunner = (
@@ -906,6 +907,7 @@ async function openManagedBrowserPage(input: {
   resolvePublicAddresses: (hostname: string) => Promise<HostnameAddress[]>;
   navigationTimeoutMs: number;
   signal?: AbortSignal;
+  onClosed?: () => void;
 }) {
   const executablePath = await resolveManagedBrowserExecutable();
   if (!executablePath) {
@@ -974,6 +976,7 @@ async function openManagedBrowserPage(input: {
           await proxy.close();
         }
       }
+      input.onClosed?.();
     })());
   const abort = () => {
     void close().catch(() => undefined);
@@ -1148,13 +1151,21 @@ async function defaultManagedBrowserRunner(
       true,
     );
   } finally {
-    await close().catch(() => undefined);
+    if (input.onClosed) {
+      await close();
+    } else {
+      await close().catch(() => undefined);
+    }
   }
 }
 
 export async function runManagedBrowserTask(
   input: ManagedBrowserTaskInput,
   dependencies: ManagedBrowserDependencies = {},
+  authority?: {
+    assertRequest: (url: string) => void;
+    onClosed: () => void;
+  },
 ) {
   throwIfAborted(input.signal);
   const allowedDomains = [
@@ -1169,13 +1180,17 @@ export async function runManagedBrowserTask(
   const resolvePublicAddresses = createManagedBrowserPinnedAddressResolver(
     dependencies.resolveHostnamePublic ?? resolveManagedBrowserHostnamePublic,
   );
-  const assertRequestAllowed = createRequestValidator(
+  const validateRequest = createRequestValidator(
     allowedDomains,
     dependencies.assertHostnamePublic ??
       (async (hostname) => {
         await resolvePublicAddresses(hostname);
       }),
   );
+  const assertRequestAllowed: typeof validateRequest = async (url, options) => {
+    authority?.assertRequest(url);
+    return validateRequest(url, options);
+  };
   const startUrl = (
     await assertRequestAllowed(input.startUrl, { documentNavigation: true })
   )?.toString();
@@ -1202,6 +1217,7 @@ export async function runManagedBrowserTask(
     navigationTimeoutMs,
     assertRequestAllowed,
     resolvePublicAddresses,
+    ...(authority ? { onClosed: authority.onClosed } : {}),
   });
 }
 
