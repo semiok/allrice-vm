@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { once } from 'node:events';
+import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
@@ -101,7 +102,7 @@ function fixture(limit = 1, provider?: JoinedSearchProvider) {
   const checkBinding = vi.fn(async () => {});
   const assertCurrent = vi.fn(async () => {});
   const dispatch = createHostSearch({
-    provider: provider ?? { search },
+    provider: provider ?? { codex: true, search },
     vm: { assertAdmissionBinding: checkBinding },
     admission,
     requestsPerPersonPerMinute: limit,
@@ -124,11 +125,14 @@ function fixture(limit = 1, provider?: JoinedSearchProvider) {
 }
 
 async function local<T>(
-  handle: (response: ServerResponse) => Promise<void>,
+  handle: (response: ServerResponse, caller: AbortSignal) => Promise<void>,
   run: (origin: string) => Promise<T>,
 ) {
   const server = createServer((_request, response) => {
-    void handle(response).catch((error: unknown) => {
+    const disconnected = new AbortController();
+    response.once('close', () => disconnected.abort());
+    void handle(response, disconnected.signal).catch((error: unknown) => {
+      if (response.writableFinished) return;
       const failure =
         error instanceof EgressError
           ? error.code
@@ -187,6 +191,38 @@ it('checks the exact binding before and after search and shares the rate limit a
     expect.any(AbortSignal),
   );
   expect(f.release).toHaveBeenCalledTimes(2);
+});
+
+it('joins a successfully finished HTTP response when the gateway closes its caller signal', async () => {
+  const f = fixture();
+  const completed = Promise.withResolvers<unknown>();
+  await local(
+    async (response, caller) => {
+      try {
+        await f.dispatch(
+          { ...f.authority, renewWhileRunning: true },
+          wire,
+          response,
+          caller,
+        );
+        completed.resolve({ ok: true, aborted: caller.aborted });
+      } catch (error) {
+        completed.resolve({ ok: false, error });
+      }
+    },
+    async (origin) => {
+      const result = await fetch(origin);
+      expect(result.status).toBe(200);
+      await expect(result.json()).resolves.toMatchObject({
+        sources: [{ url: 'https://one.example' }],
+      });
+      await expect(completed.promise).resolves.toEqual({
+        ok: true,
+        aborted: true,
+      });
+    },
+  );
+  expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
 
 it('cancels the upstream and does not emit a result after revocation', async () => {
@@ -293,10 +329,31 @@ it('expires the original lease when a temporary renewal failure persists', async
   expect(expired).toHaveBeenCalledExactlyOnceWith(busy);
 });
 
+it('checks the lease against the clock before a delayed timer can run', async () => {
+  const started = performance.now();
+  await expect(
+    searchWhileAuthorized(
+      async (_signal, assertLease) => {
+        const clock = vi
+          .spyOn(performance, 'now')
+          .mockReturnValue(started + 2_001);
+        try {
+          assertLease();
+        } finally {
+          clock.mockRestore();
+        }
+      },
+      new AbortController().signal,
+      async () => {},
+      started,
+    ),
+  ).rejects.toThrow('WEB_SEARCH_AUTHORITY_EXPIRED');
+});
+
 it('withholds an already joined result if the pinned slot changes during final binding verification', async () => {
   const f = fixture();
   const slot = new AbortController();
-  const changed = new Error('platform slot changed');
+  const changed = new EgressError('DENIED');
   f.search.mockResolvedValueOnce({
     ok: true,
     value: { sources: [{ url: 'https://one.example' }], truncated: false },
@@ -312,20 +369,34 @@ it('withholds an already joined result if the pinned slot changes during final b
     .mockImplementationOnce(async () => {
       slot.abort(changed);
     });
-  await local(
-    (response) =>
-      f.dispatch(
-        { ...f.authority, renewWhileRunning: true },
-        wire,
-        response,
-        new AbortController().signal,
-      ),
-    async (origin) => {
-      const response = await fetch(origin);
-      expect(response.status).toBe(403);
-      expect(await response.text()).toBe('Error');
-    },
-  );
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await local(
+      (response) =>
+        f.dispatch(
+          { ...f.authority, renewWhileRunning: true },
+          wire,
+          response,
+          new AbortController().signal,
+        ),
+      async (origin) => {
+        const response = await fetch(origin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('DENIED');
+      },
+    );
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      '[person-vm.web-search] failed',
+      {
+        stage: 'slot_renew',
+        errorCode: 'DENIED',
+        elapsedMs: expect.any(Number),
+        aborted: true,
+      },
+    );
+  } finally {
+    warning.mockRestore();
+  }
   expect(f.checkBinding).toHaveBeenCalledTimes(2);
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });

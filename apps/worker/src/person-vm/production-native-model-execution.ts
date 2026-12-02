@@ -100,6 +100,7 @@ import {
 } from './production-vocational-tools.js';
 import {
   createHostSearch,
+  logSearchFailure,
   readGuestSearch,
   webSearchPath,
   webSearchRoute,
@@ -2437,17 +2438,37 @@ export function createProductionNativeModelExecution(
                 if (!assertNoCapability) throw new EgressError('DENIED');
                 assertNoCapability(wanted.query);
                 if (authorizeAccountSearch) {
+                  const started = performance.now();
+                  const failInit = (
+                    error: unknown,
+                    aborted: boolean,
+                  ): never => {
+                    if (provider.codex)
+                      logSearchFailure(
+                        {
+                          stage: 'authority_init',
+                          error,
+                          aborted,
+                        },
+                        started,
+                      );
+                    throw error;
+                  };
                   const authority = await authorizeAccountSearch(
                     binding,
                     wanted,
                     active,
-                  );
+                  ).catch((error: unknown) => failInit(error, active.aborted));
                   try {
-                    bind(
-                      authority.context,
-                      binding,
-                      signal,
-                      authority.assertCurrent,
+                    bind(authority.context, binding, signal, (current) =>
+                      authority
+                        .assertCurrent(current)
+                        .catch((error: unknown) =>
+                          failInit(
+                            error,
+                            current.aborted || authority.signal.aborted,
+                          ),
+                        ),
                     );
                     return {
                       context: authority.context,
@@ -2457,7 +2478,7 @@ export function createProductionNativeModelExecution(
                     };
                   } catch (error) {
                     await authority.closeProof();
-                    throw error;
+                    return failInit(error, active.aborted);
                   }
                 }
                 const checked = new Set<string>();

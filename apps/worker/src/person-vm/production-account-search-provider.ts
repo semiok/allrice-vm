@@ -59,6 +59,7 @@ export function selectAccountSearchProvider(
 ): JoinedSearchProvider | undefined {
   if (deepSeek || !resolveSlot) return deepSeek;
   return {
+    codex: true,
     async search(
       { query, maxResults },
       signal,

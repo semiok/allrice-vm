@@ -122,13 +122,14 @@ const diagnosticCodes = new Set([
   'D_ENTRY_ACCOUNT_HOST_FENCE',
   'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
   'ABORT_ERR',
+  'WEB_SEARCH_AUTHORITY_EXPIRED',
   'AbortError',
   'TimeoutError',
   '55P03',
   '57014',
 ]);
 
-function logSearchFailure(
+export function logSearchFailure(
   { stage, error, aborted }: SearchFailure,
   started: number,
 ) {
@@ -161,6 +162,7 @@ function logSearchFailure(
 }
 
 export type JoinedSearchProvider = {
+  readonly codex?: true;
   search(
     request: Parameters<WebSearchProvider['search']>[0],
     signal: AbortSignal,
@@ -216,7 +218,7 @@ type SearchAuthority = {
 };
 
 export async function searchWhileAuthorized<T>(
-  search: (signal: AbortSignal) => Promise<T>,
+  search: (signal: AbortSignal, assertLease: () => void) => Promise<T>,
   signal: AbortSignal,
   assertCurrent: SearchAuthority['assertCurrent'],
   checkedAt: number,
@@ -227,6 +229,12 @@ export async function searchWhileAuthorized<T>(
   const active = AbortSignal.any([signal, retiring.signal]);
   const watching = AbortSignal.any([active, joined.signal]);
   let lastReadError: unknown;
+  let expiresAt = Infinity;
+  const assertLease = () => {
+    if (performance.now() >= expiresAt)
+      retiring.abort(Error('WEB_SEARCH_AUTHORITY_EXPIRED'));
+    active.throwIfAborted();
+  };
   const ready = superviseToolAuthority(
     // A temporary read failure can recover within the original proof lease.
     // Retirement aborts the retry at the same deadline as the running search.
@@ -243,11 +251,14 @@ export async function searchWhileAuthorized<T>(
     checkedAt,
     watching,
     retiring,
+    (expiry) => {
+      expiresAt = expiry;
+    },
   );
   try {
-    active.throwIfAborted();
-    const result = await search(active);
-    active.throwIfAborted();
+    assertLease();
+    const result = await search(active, assertLease);
+    assertLease();
     return result;
   } catch (error) {
     if (retiring.signal.aborted && !signal.aborted)
@@ -334,6 +345,8 @@ export function createHostSearch({
                 let transportJoined = true;
                 let stage: SearchFailureStage = 'authority_init';
                 let failure: SearchFailure | undefined;
+                let slotRevoked: AbortSignal | undefined;
+                let delivered = false;
                 try {
                   const checkedAt = performance.now();
                   await assertCurrent(current);
@@ -341,7 +354,10 @@ export function createHostSearch({
                   current.throwIfAborted();
                   spend(binding.personId);
                   stage = 'deliver';
-                  const searchAndDeliver = async (active: AbortSignal) => {
+                  const searchAndDeliver = async (
+                    active: AbortSignal,
+                    assertLease = () => active.throwIfAborted(),
+                  ) => {
                     active.throwIfAborted();
                     transportJoined = false;
                     const request = { query, maxResults };
@@ -362,6 +378,7 @@ export function createHostSearch({
                       };
                       throw new EgressError('UNAVAILABLE');
                     }
+                    slotRevoked = upstream.authority?.revoked;
                     const result = upstream.value;
                     const sources = result.sources.slice(0, maxResults ?? 20);
                     const body = Buffer.from(
@@ -375,14 +392,20 @@ export function createHostSearch({
                     );
                     if (body.byteLength > maxResponseBytes)
                       throw new EgressError('LIMIT_EXCEEDED');
-                    const deliver = async (signal: AbortSignal) => {
+                    const deliver = async (
+                      signal: AbortSignal,
+                      assertSlotLease?: () => void,
+                    ) => {
                       await assertCurrent(signal);
+                      assertLease();
+                      assertSlotLease?.();
                       signal.throwIfAborted();
                       await sendEgressResponse(
                         response,
                         { status: 200, contentType: 'application/json', body },
                         signal,
                       );
+                      delivered = true;
                     };
                     await vm.assertAdmissionBinding(context, binding, active);
                     if (upstream.authority) {
@@ -426,10 +449,21 @@ export function createHostSearch({
                   else await searchAndDeliver(current);
                   return { ok: true as const };
                 } catch (error) {
-                  logSearchFailure(
-                    failure ?? { stage, error, aborted: current.aborted },
-                    started,
-                  );
+                  // A normal HTTP close can abort the gateway's caller signal
+                  // after the response has already finished successfully.
+                  if (delivered) return { ok: true as const };
+                  if (provider.codex)
+                    logSearchFailure(
+                      failure ??
+                        (slotRevoked?.aborted
+                          ? {
+                              stage: 'slot_renew',
+                              error: slotRevoked.reason,
+                              aborted: true,
+                            }
+                          : { stage, error, aborted: current.aborted }),
+                      started,
+                    );
                   if (!transportJoined) throw error;
                   return { ok: false as const, error };
                 }
