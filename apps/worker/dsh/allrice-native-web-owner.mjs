@@ -866,7 +866,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     ...empty,
     human: latest?.proof ?? null,
     vocationalFiles,
-    originalHuman: latest?.textOnly ? originalHuman : null,
+    originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
       !vocationalFiles &&
       !!originalHuman &&
