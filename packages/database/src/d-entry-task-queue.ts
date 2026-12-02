@@ -757,7 +757,8 @@ async function settleGoalEvidence(
           where vm_id=a.vm_id and native_session_id=a.native_session_id)`;
     if (!purged) return null;
   }
-  await tx`update allrice_d_entry_task_queue set state=${release ? 'failed' : 'uncertain'},
+  const outcome = evidence?.close?.completion ? 'succeeded' : 'failed';
+  await tx`update allrice_d_entry_task_queue set state=${release ? outcome : 'uncertain'},
     ${
       release
         ? tx`claim_id=null, claim_generation=null, claim_epoch=null, claim_instance_id=null,
@@ -1381,7 +1382,7 @@ export function createDEntryTaskQueue(
         if (!row) {
           const [finished] = await tx`
             select q.id from allrice_d_entry_task_queue q
-            where ${exactGoalScope(tx, scope)} and q.state='failed'
+            where ${exactGoalScope(tx, scope)} and q.state in ('succeeded','failed')
               and (${disposition === 'pause'} or jsonb_typeof(q.input->'goal'->'pause') is distinct from 'object')
               and q.input->'goal'->'close'=${tx.json(receipt)}`;
           return finished ? ('settled' as const) : null;

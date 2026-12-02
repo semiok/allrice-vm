@@ -187,7 +187,7 @@ export function closedGoalEvidence(
   evidence: GoalEvidence,
   proof: DEntryGoalCloseReceipt,
 ): GoalEvidence | null {
-  const { mutation, acceptance } = proof;
+  const { mutation, acceptance, completion } = proof;
   if (
     !sameGoalScope(scope, proof.scope) ||
     (evidence.close && !isDeepStrictEqual(evidence.close, proof)) ||
@@ -197,6 +197,14 @@ export function closedGoalEvidence(
     return null;
   const receipts = acceptance.kind === 'accepted' ? acceptance.receipts : [];
   if (receipts.length < evidence.rounds.length) return null;
+  if (
+    completion &&
+    (!mutation ||
+      completion.goalId !== mutation.goalId ||
+      completion.revision !== mutation.revision + 1 ||
+      completion.nativeTurn !== receipts.at(-1)?.nativeTurn)
+  )
+    return null;
   const rounds: DEntryGoalRoundReceipt[] = [];
   for (const receipt of receipts) {
     const prior = evidence.rounds[rounds.length];

@@ -1562,6 +1562,7 @@ export function installAccountGoalGuest(
       fenceFamily(retiring, false);
       let receipts: DEntryGoalRoundReceipt[] = [];
       let terminal: GoalView | undefined;
+      let completion: DEntryGoalCloseReceipt['completion'];
       if (retiring.mutationCursor !== undefined) {
         const agent = ownAgent(retiring);
         await Promise.all([agent.whenIdle(), retiring.childDrain]);
@@ -1613,6 +1614,22 @@ export function installAccountGoalGuest(
           )
         )
           terminal = final;
+        const lastRound = receipts.at(-1);
+        if (
+          terminal?.phase === 'complete' &&
+          lastRound &&
+          events.some(
+            ({ type, data }) =>
+              type === 'turn/end' &&
+              data.turn === lastRound.nativeTurn &&
+              data.reason.kind === 'completed',
+          )
+        )
+          completion = {
+            goalId: terminal.id,
+            revision: terminal.revision,
+            nativeTurn: lastRound.nativeTurn,
+          };
       }
       const receipt: DEntryGoalCloseReceipt = {
         scope,
@@ -1628,6 +1645,7 @@ export function installAccountGoalGuest(
           ]),
           joined: true,
         },
+        ...(completion && { completion }),
       };
       const joined = {
         receipt,
