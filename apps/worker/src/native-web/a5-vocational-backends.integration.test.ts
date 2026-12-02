@@ -29,6 +29,7 @@ import {
   dEntryReleasePolicyKey,
   executeDEntryProjectWorkspace,
   finishDEntryBrowserRun,
+  hasUnfinishedDEntryHostToolOperations,
   manageOfficialVocationalSkill,
   markStorageReady,
   publishDEntryReconciliationExport,
@@ -1150,6 +1151,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   port: 5173,
                   backend: 'cloud',
                 });
+                expect(
+                  await hasUnfinishedDEntryHostToolOperations(f.initial, db),
+                ).toBe(true);
                 await revokeSession(f.login.token);
                 await expect(
                   projectServicePreviewTarget(principal, id, db),

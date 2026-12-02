@@ -914,9 +914,7 @@ export function createDEntryTaskQueue(
           },
           to === 'succeeded' &&
             previous.source === 'prompt' &&
-            previous.state === 'running'
-            ? previous.id
-            : undefined,
+            previous.state === 'running',
         ))
       )
         return null;
