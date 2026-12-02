@@ -148,11 +148,14 @@ describe('Research Tool Broker handlers', () => {
     async (name, args) => {
       const controller = new AbortController();
       const revoked = Error('employee tool authority revoked');
-      const entered = Promise.withResolvers<AbortSignal>();
+      let enter!: (signal: AbortSignal) => void;
+      const entered = new Promise<AbortSignal>((resolve) => {
+        enter = resolve;
+      });
       const request = vi.fn((_url: unknown, init?: RequestInit) => {
         const signal = init?.signal;
         if (!signal) throw Error('missing provider signal');
-        entered.resolve(signal);
+        enter(signal);
         return new Promise<Response>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason), {
             once: true,
@@ -167,7 +170,7 @@ describe('Research Tool Broker handlers', () => {
           signal: controller.signal,
         });
         const refusal = expect(result).rejects.toBe(revoked);
-        const wire = await entered.promise;
+        const wire = await entered;
         expect(wire.aborted).toBe(false);
         controller.abort(revoked);
         await refusal;
