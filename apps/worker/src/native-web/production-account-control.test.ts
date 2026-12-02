@@ -7,6 +7,7 @@ import { createProductionStageAAccountControl } from './production-account-contr
 
 it.each([
   ['PROVIDER_FAILED', 'LEASE_CONFLICT'],
+  ['TimeoutError', 'LEASE_CONFLICT'],
   ['CLEANUP_INCOMPLETE', 'CLEANUP_INCOMPLETE'],
   ['AUTHORIZATION_DENIED', 'AUTHORIZATION_DENIED'],
 ] as const)(
@@ -40,24 +41,26 @@ it.each([
       },
       prepareGuestModelAdapter: vi.fn(),
     });
+    const { recoverRetained, reattachExisting } = account.control;
+    if (!recoverRetained || !reattachExisting)
+      throw Error('Missing account control operations');
     const jobId = randomUUID();
-    const recovery = account.control.recoverRetained(
-      host,
-      jobId,
-      signal,
-      () => read.promise,
+    const recovery = recoverRetained(host, jobId, signal, () => read.promise);
+    const join = reattachExisting(host, jobId, signal);
+    const recoveryCheck = expect(recovery).rejects.toMatchObject(
+      failure === 'TimeoutError' ? { name: failure } : { code: failure },
     );
-    const join = account.control.reattachExisting(host, jobId, signal);
-    const recoveryCheck = expect(recovery).rejects.toMatchObject({
-      code: failure,
-    });
     const expectedJoin = expect(join).rejects.toMatchObject({ code: expected });
     try {
       await expect(
-        account.control.reattachExisting(host, randomUUID(), signal),
+        reattachExisting(host, randomUUID(), signal),
       ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
     } finally {
-      read.reject(new PersonVmError(failure));
+      read.reject(
+        failure === 'TimeoutError'
+          ? new DOMException('', failure)
+          : new PersonVmError(failure),
+      );
       await Promise.all([recoveryCheck, expectedJoin]);
       await account.close();
     }

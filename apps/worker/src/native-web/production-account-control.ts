@@ -778,10 +778,11 @@ export function createProductionStageAAccountControl(input: {
     } catch (error) {
       signal.throwIfAborted();
       if (
-        error instanceof PersonVmError &&
-        (error.code === 'LEASE_LOST' ||
-          error.code === 'RUNTIME_NOT_READY' ||
-          error.code === 'PROVIDER_FAILED')
+        (error instanceof DOMException && error.name === 'TimeoutError') ||
+        (error instanceof PersonVmError &&
+          (error.code === 'LEASE_LOST' ||
+            error.code === 'RUNTIME_NOT_READY' ||
+            error.code === 'PROVIDER_FAILED'))
       ) {
         // The existing foreground lease wait will re-read the live job after
         // the same backoff used by the supervisor. A failed transport probe
