@@ -79,6 +79,7 @@ export function selectAccountSearchProvider(
       }
       let stage: 'slot_resolve' | 'slot_renew' | 'codex_broker' =
         'slot_resolve';
+      let active = signal;
       let revoked: AbortSignal | undefined;
       let renewalFailure: { error: unknown; aborted: boolean } | undefined;
       try {
@@ -86,7 +87,7 @@ export function selectAccountSearchProvider(
         const checkedAt = performance.now();
         const selected = await resolveSlot(signal);
         revoked = selected.revoked;
-        const active = AbortSignal.any([signal, selected.revoked]);
+        active = AbortSignal.any([signal, selected.revoked]);
         stage = 'slot_renew';
         active.throwIfAborted();
         async function assertCurrent(current: AbortSignal) {
@@ -128,13 +129,22 @@ export function selectAccountSearchProvider(
           },
         );
       } catch (error) {
-        if (renewalFailure || revoked?.aborted) stage = 'slot_renew';
-        reportFailure?.({
-          stage,
-          error: renewalFailure?.error ?? error,
-          aborted:
-            signal.aborted || !!revoked?.aborted || !!renewalFailure?.aborted,
-        });
+        if (
+          renewalFailure ||
+          (revoked?.aborted && active.reason === revoked.reason)
+        )
+          stage = 'slot_renew';
+        // The Host owns classification when its caller signal canceled this broker.
+        if (
+          renewalFailure ||
+          !signal.aborted ||
+          active.reason !== signal.reason
+        )
+          reportFailure?.({
+            stage,
+            error: renewalFailure?.error ?? error,
+            aborted: active.aborted || !!renewalFailure?.aborted,
+          });
         if (error instanceof DshClientCleanupError) throw error;
         return { ok: false, error };
       }

@@ -21,6 +21,7 @@ import type { WebSearchProvider } from '@deepseek-ai/dsh-web';
 import { z } from 'zod';
 import { awaitAccountAuthorityRead } from '../d-entry/account-stream-authority.js';
 import { HandlerError } from '../errors.js';
+import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
 import { superviseToolAuthority } from '../native-web/account-employee-tool-guard.js';
 
 export const webSearchRoute = 'web-search';
@@ -121,12 +122,18 @@ const diagnosticCodes = new Set([
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
   'D_ENTRY_ACCOUNT_HOST_FENCE',
   'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+  'LEASE_LOST',
+  'LEASE_CONFLICT',
   'ABORT_ERR',
   'WEB_SEARCH_AUTHORITY_EXPIRED',
   'AbortError',
   'TimeoutError',
   '55P03',
   '57014',
+  '57P01',
+  'CONNECT_TIMEOUT',
+  'CONNECTION_CLOSED',
+  'ECONNRESET',
 ]);
 
 export function logSearchFailure(
@@ -138,7 +145,9 @@ export function logSearchFailure(
   for (
     let cause = error, depth = 0;
     cause instanceof Error && depth < 4;
-    cause = cause.cause, depth++
+    cause =
+      cause instanceof DshClientCleanupError ? cause.errors[0] : cause.cause,
+      depth++
   ) {
     if (cause instanceof HandlerError && cause.code === 'DSH_REQUEST_FAILED') {
       // The RPC error preserves the broker's fixed HTTP status message.
@@ -154,7 +163,7 @@ export function logSearchFailure(
   }
   console.warn('[person-vm.web-search] failed', {
     stage,
-    errorCode,
+    errorCode: error instanceof DshClientCleanupError ? error.code : errorCode,
     ...(httpStatus !== undefined && { httpStatus }),
     elapsedMs: Math.round(performance.now() - started),
     aborted,
@@ -222,7 +231,7 @@ export async function searchWhileAuthorized<T>(
   signal: AbortSignal,
   assertCurrent: SearchAuthority['assertCurrent'],
   checkedAt: number,
-  onRenewalFailure?: (error: unknown) => void,
+  onRenewalFailure?: (error: unknown, reason: unknown) => void,
 ): Promise<T> {
   const joined = new AbortController();
   const retiring = new AbortController();
@@ -261,8 +270,11 @@ export async function searchWhileAuthorized<T>(
     assertLease();
     return result;
   } catch (error) {
-    if (retiring.signal.aborted && !signal.aborted)
-      onRenewalFailure?.(lastReadError ?? retiring.signal.reason);
+    if (retiring.signal.aborted && active.reason === retiring.signal.reason)
+      onRenewalFailure?.(
+        lastReadError ?? retiring.signal.reason,
+        retiring.signal.reason,
+      );
     throw error;
   } finally {
     joined.abort();
@@ -337,12 +349,12 @@ export function createHostSearch({
       report({ stage: 'authority_init', error, aborted: active.aborted });
       throw error;
     }
+    let entered = false;
     try {
       if (permit.disposition !== 'queued') throw new EgressError('UNAVAILABLE');
       const outcome = await admission.queued(
         permit,
         async (queued) => {
-          let entered = false;
           try {
             return await admission.activate(
               permit,
@@ -358,7 +370,14 @@ export function createHostSearch({
                 let stage: SearchFailureStage = 'authority_init';
                 let failure: SearchFailure | undefined;
                 let slotRevoked: AbortSignal | undefined;
+                let effective = current;
                 let delivered = false;
+                const observeRenewal =
+                  (renewalStage: 'slot_renew' | 'authority_renew') =>
+                  (error: unknown, reason: unknown) => {
+                    if (!effective.aborted || effective.reason === reason)
+                      failure ??= { stage: renewalStage, error, aborted: true };
+                  };
                 try {
                   const checkedAt = performance.now();
                   await assertCurrent(current);
@@ -370,6 +389,7 @@ export function createHostSearch({
                     active: AbortSignal,
                     assertLease = () => active.throwIfAborted(),
                   ) => {
+                    effective = active;
                     active.throwIfAborted();
                     transportJoined = false;
                     const request = { query, maxResults };
@@ -383,11 +403,12 @@ export function createHostSearch({
                     );
                     transportJoined = true;
                     if (!upstream.ok) {
-                      failure ??= {
-                        stage,
-                        error: upstream.error,
-                        aborted: active.aborted,
-                      };
+                      if (!active.aborted)
+                        failure ??= {
+                          stage,
+                          error: upstream.error,
+                          aborted: false,
+                        };
                       throw new EgressError('UNAVAILABLE');
                     }
                     slotRevoked = upstream.authority?.revoked;
@@ -408,6 +429,7 @@ export function createHostSearch({
                       signal: AbortSignal,
                       assertSlotLease?: () => void,
                     ) => {
+                      effective = signal;
                       await assertCurrent(signal);
                       assertLease();
                       assertSlotLease?.();
@@ -419,12 +441,12 @@ export function createHostSearch({
                       );
                       delivered = true;
                     };
-                    await vm.assertAdmissionBinding(context, binding, active);
+                    const pinned = slotRevoked
+                      ? AbortSignal.any([active, slotRevoked])
+                      : active;
+                    effective = pinned;
+                    await vm.assertAdmissionBinding(context, binding, pinned);
                     if (upstream.authority) {
-                      const pinned = AbortSignal.any([
-                        active,
-                        upstream.authority.revoked,
-                      ]);
                       const checkedAt = performance.now();
                       stage = 'slot_renew';
                       await upstream.authority.assertCurrent(pinned);
@@ -434,13 +456,7 @@ export function createHostSearch({
                         pinned,
                         upstream.authority.assertCurrent,
                         checkedAt,
-                        (error) => {
-                          failure = {
-                            stage: 'slot_renew',
-                            error,
-                            aborted: true,
-                          };
-                        },
+                        observeRenewal('slot_renew'),
                       );
                     } else await deliver(active);
                   };
@@ -450,13 +466,7 @@ export function createHostSearch({
                       current,
                       assertCurrent,
                       checkedAt,
-                      (error) => {
-                        failure = {
-                          stage: 'authority_renew',
-                          error,
-                          aborted: true,
-                        };
-                      },
+                      observeRenewal('authority_renew'),
                     );
                   else await searchAndDeliver(current);
                   return { ok: true as const };
@@ -464,20 +474,23 @@ export function createHostSearch({
                   // A normal HTTP close can abort the gateway's caller signal
                   // after the response has already finished successfully.
                   if (delivered) return { ok: true as const };
-                  if (stage !== 'authority_init' && current.aborted) {
-                    failure = {
-                      stage: caller.aborted ? 'deliver' : 'authority_renew',
-                      error: current.reason,
-                      aborted: true,
-                    };
-                  } else if (slotRevoked?.aborted && !failure) {
-                    failure = {
-                      stage: 'slot_renew',
-                      error: slotRevoked.reason,
-                      aborted: true,
-                    };
+                  if (
+                    !failure &&
+                    stage !== 'authority_init' &&
+                    effective.aborted
+                  ) {
+                    const reason = effective.reason;
+                    if (slotRevoked?.aborted && slotRevoked.reason === reason)
+                      stage = 'slot_renew';
+                    else if (caller.aborted && caller.reason === reason)
+                      stage = 'deliver';
+                    else if (current.aborted && current.reason === reason)
+                      stage = 'authority_renew';
+                    failure = { stage, error: reason, aborted: true };
                   }
-                  report(failure ?? { stage, error, aborted: current.aborted });
+                  report(
+                    failure ?? { stage, error, aborted: effective.aborted },
+                  );
                   if (!transportJoined) throw error;
                   return { ok: false as const, error };
                 }
@@ -494,19 +507,18 @@ export function createHostSearch({
       if (!outcome.ok) throw outcome.error;
     } catch (error) {
       report({
-        stage: 'authority_init',
+        stage: entered ? 'deliver' : 'authority_init',
         error,
         aborted: active.aborted || permit.signal.aborted,
       });
       throw error;
     } finally {
-      try {
-        await closeProof();
-        await admission.finish(permit);
-      } catch (error) {
-        report({ stage: 'deliver', error, aborted: active.aborted });
-        throw error;
-      }
+      await closeProof()
+        .then(() => admission.finish(permit))
+        .catch((error: unknown) => {
+          report({ stage: 'deliver', error, aborted: active.aborted });
+          throw error;
+        });
     }
   };
 }

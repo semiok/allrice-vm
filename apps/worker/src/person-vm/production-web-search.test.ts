@@ -16,6 +16,7 @@ import type {
 } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import { HandlerError } from '../errors.js';
+import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
 import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import {
   createHostSearch,
@@ -228,6 +229,62 @@ it('joins a successfully finished HTTP response when the gateway closes its call
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
 
+it.each(['authority_renew', 'slot_renew'] as const)(
+  'keeps %s as the first revocation during an interrupted response write',
+  async (stage) => {
+    const f = fixture();
+    const slot = new AbortController();
+    const denied = new EgressError('DENIED');
+    f.search.mockResolvedValue({
+      ok: true,
+      value: { sources: [], truncated: false },
+      authority: { revoked: slot.signal, async assertCurrent() {} },
+    });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    try {
+      await local(
+        async (response, caller) => {
+          vi.spyOn(response, 'end').mockImplementationOnce(() => {
+            (stage === 'slot_renew' ? slot : f.stop).abort(denied);
+            return response;
+          });
+          try {
+            await f.dispatch(
+              { ...f.authority, renewWhileRunning: true },
+              wire,
+              response,
+              caller,
+            );
+          } catch {
+            // The fixture waits for the real close and diagnostic below.
+          } finally {
+            settle();
+          }
+        },
+        async (origin) => {
+          await expect(fetch(origin)).rejects.toThrow();
+          await settled;
+        },
+      );
+      expect(warning).toHaveBeenCalledExactlyOnceWith(
+        '[person-vm.web-search] failed',
+        {
+          stage,
+          errorCode: 'DENIED',
+          elapsedMs: expect.any(Number),
+          aborted: true,
+        },
+      );
+    } finally {
+      warning.mockRestore();
+    }
+  },
+);
+
 it('cancels the upstream and does not emit a result after revocation', async () => {
   const f = fixture();
   let upstreamAborted = false;
@@ -374,7 +431,7 @@ it('expires the original lease when a temporary renewal failure persists', async
     ),
   ).rejects.toMatchObject({ name: 'AbortError' });
   expect(refresh.mock.calls.length).toBeGreaterThan(1);
-  expect(expired).toHaveBeenCalledExactlyOnceWith(busy);
+  expect(expired).toHaveBeenCalledExactlyOnceWith(busy, expect.any(Error));
 });
 
 it('checks the lease against the clock before a delayed timer can run', async () => {
@@ -488,9 +545,14 @@ it('closes the native proof before the admitted permit is finished', async () =>
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
 
-it.each([429, 503, undefined])(
-  'logs one redacted broker failure with upstream status %s',
-  async (status) => {
+it.each([
+  [429, false],
+  [503, false],
+  [undefined, false],
+  [429, true],
+] as const)(
+  'logs one redacted broker failure with upstream status %s and uncertain cleanup %s',
+  async (status, cleanup) => {
     const signal = new AbortController().signal;
     const provider = selectAccountSearchProvider(
       undefined,
@@ -501,7 +563,7 @@ it.each([429, 503, undefined])(
         async assertCurrent() {},
       }),
       async () => {
-        throw status
+        const error = status
           ? new HandlerError(
               'DSH_REQUEST_FAILED',
               `Codex search failed with HTTP ${status}`,
@@ -510,6 +572,9 @@ it.each([429, 503, undefined])(
           : Object.assign(Error('query, cookie and token must never appear'), {
               code: 'SYNTHETIC_PRIVATE_VALUE',
             });
+        if (cleanup)
+          throw new DshClientCleanupError(Error('uncertain'), { error });
+        throw error;
       },
     );
     const f = fixture(1, provider);
@@ -517,12 +582,18 @@ it.each([429, 503, undefined])(
     try {
       await expect(
         f.dispatch(f.authority, wire, {} as ServerResponse, signal),
-      ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+      ).rejects.toMatchObject({
+        code: cleanup ? 'DSH_CLIENT_CLEANUP_UNCONFIRMED' : 'UNAVAILABLE',
+      });
       expect(warning).toHaveBeenCalledExactlyOnceWith(
         '[person-vm.web-search] failed',
         {
           stage: 'codex_broker',
-          errorCode: status ? 'DSH_REQUEST_FAILED' : 'UNKNOWN',
+          errorCode: cleanup
+            ? 'DSH_CLIENT_CLEANUP_UNCONFIRMED'
+            : status
+              ? 'DSH_REQUEST_FAILED'
+              : 'UNKNOWN',
           ...(status && { httpStatus: status }),
           elapsedMs: expect.any(Number),
           aborted: false,
