@@ -1219,8 +1219,8 @@
         },
         {
           "path": "scripts/public_snapshot.py",
-          "bytes": 6813,
-          "checksum": "sha256:407e2e00089ff22e41881bf17e1ce945ba8906cf98790547f9cbd040a713411a"
+          "bytes": 7031,
+          "checksum": "sha256:864bdfae331439bbd89538766bf4f9717b11912c3c1a8a9345e3747007582298"
         }
       ],
       "directory": "skills/vocational/alphaear-stock"

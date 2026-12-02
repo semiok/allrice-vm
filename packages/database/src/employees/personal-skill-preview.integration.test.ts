@@ -609,6 +609,49 @@ suite('browser Skill source preview and confirmation', () => {
       const installed = await perform(install);
       expect(installed.enabledEmployeeIds).toEqual([]);
       expect(await perform(install)).toEqual(installed);
+      const privatePreview = await panelPreview(
+        s,
+        undefined,
+        undefined,
+        await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              '---\nname: alphaear-stock\ndescription: Private fixture\n---\nPrivate employee notes.\n',
+            ),
+          },
+        ]),
+      );
+      const privateResponse = await panelWrite(s, threadId, privatePreview, {
+        vocational: true,
+      });
+      expect(privateResponse.status).toBe(200);
+      const { skill: privateSkill } = PersonalSkillConfirmResponseSchema.parse(
+        await privateResponse.json(),
+      );
+      expect(
+        (
+          await POST(
+            request(s.owner.context, {
+              workspaceId: s.owner.workspaceId,
+              requestId: randomUUID(),
+              installationId: privateSkill.id,
+              expectedRevision: privateSkill.revision,
+              instanceId: s.assigned.id,
+              operation: 'enable',
+            }),
+            { params },
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await POST(
+            request(s.owner.context, input(installed, 'enable', s.assigned.id)),
+            { params },
+          )
+        ).status,
+      ).toBe(409);
       const enabled = await perform(input(installed, 'enable', sibling.id));
       catalog = await active(sibling.id);
       const pack = catalog.skills.find(
@@ -626,7 +669,9 @@ suite('browser Skill source preview and confirmation', () => {
       expect(
         (await active(sibling.id)).skills.map(({ source }) => source.name),
       ).not.toContain(alpha.name);
-      expect(await listPersonalSkills(s.owner.context)).toEqual([]);
+      expect(
+        (await listPersonalSkills(s.owner.context)).map(({ id }) => id),
+      ).toEqual([privateSkill.id]);
     } finally {
       await setPanelRelease();
     }

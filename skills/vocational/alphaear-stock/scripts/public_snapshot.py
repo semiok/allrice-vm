@@ -49,6 +49,8 @@ def quote(payload, ticker):
     meta = item["meta"]
     if meta.get("symbol") != ticker or not meta.get("currency") or not meta.get("exchangeName"):
         raise ValueError("quote_identity_mismatch")
+    if meta.get("dataGranularity") != "1d":
+        raise ValueError("quote_granularity_mismatch")
     blocks = item["indicators"]["quote"]
     if len(blocks) != 1:
         raise ValueError("ambiguous_price_series")
@@ -129,8 +131,11 @@ def main():
         symbol = urllib.parse.quote(identity, safe="")
         source = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d"
         transform = quote
-    receipt = {"source": source, "retrievedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+    receipt = {"source": None if args.input_json else source,
+               "retrievedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                "inputMode": "local-response" if args.input_json else "public-endpoint"}
+    if args.input_json:
+        receipt["expectedPublicEndpoint"] = source
     try:
         if args.input_json:
             with args.input_json.open("rb") as file:

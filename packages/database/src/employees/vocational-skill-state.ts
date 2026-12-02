@@ -4,7 +4,6 @@ import {
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
-import { z } from 'zod';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
@@ -24,56 +23,14 @@ import {
 } from './employee-instances.ts';
 import type { ContentSql, ContentTx } from './employee-content-model.ts';
 import { PersonalSkillError, owner } from './personal-skill-model.ts';
-
-const selection = z.strictObject({
-  revision: z.int().positive(),
-  installed: z.boolean(),
-  defaultEnabled: z.boolean(),
-  installationRevision: z.int().nonnegative(),
-  employees: z.record(
-    z.uuid(),
-    z.strictObject({
-      enabled: z.boolean(),
-      revision: z.int().positive(),
-    }),
-  ),
-});
-const stored = z.record(z.uuid(), selection);
-type Stored = z.infer<typeof stored>;
-type Selection = z.infer<typeof selection>;
-const userKey = (context: RequestContext) =>
-  'vocational-skill-v1:' + context.organizationId;
-
-async function readSelections(tx: ContentSql, context: RequestContext) {
-  const [row] = await tx<{ value: unknown }[]>`
-    select value from allrice_settings where scope_type='user'
-      and scope_id=${owner(context)} and key=${userKey(context)}`;
-  return row ? stored.parse(row.value) : {};
-}
-
-function current(source: OfficialSkillSource, states: Stored) {
-  return (
-    states[source.id] ?? {
-      revision: 0,
-      installed: source.tier === 'preinstalled',
-      defaultEnabled: source.tier === 'preinstalled',
-      installationRevision: 0,
-      employees: {},
-    }
-  );
-}
-
-function active(
-  source: OfficialSkillSource,
-  state: Selection,
-  instanceId: string,
-) {
-  return (
-    source.tier === 'builtin' ||
-    (state.installed &&
-      (state.employees[instanceId]?.enabled ?? state.defaultEnabled))
-  );
-}
+import { readPersonalSceneNames } from './personal-scene-names.ts';
+import {
+  active,
+  current,
+  readSelections,
+  userKey,
+  type Selection,
+} from './vocational-skill-selection.ts';
 
 function project(
   source: OfficialSkillSource,
@@ -199,6 +156,21 @@ export async function manageOfficialVocationalSkill(
       previous.installed === (args.operation === 'install')
     )
       throw new PersonalSkillError('conflict');
+    if (args.operation === 'enable' && args.instanceId) {
+      const [privateSkill] = await tx`
+        select 1 from allrice_personal_skill_bindings b
+        join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
+        where b.instance_id=${args.instanceId} and b.organization_id=${context.organizationId}
+          and b.owner_id=${personId} and b.workspace_id=${args.workspaceId} and b.enabled
+          and i.name=${source.name}`;
+      if (
+        privateSkill ||
+        (await readPersonalSceneNames(tx, context, args.instanceId)).some(
+          ({ name }) => name === source.name,
+        )
+      )
+        throw new PersonalSkillError('name_conflict');
+    }
     if (args.operation === 'install' || args.operation === 'enable')
       await verifyOfficialSkillPackage(source, read);
     const revision = previous.revision + 1;

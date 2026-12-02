@@ -224,6 +224,7 @@ export async function subscribeDEntryScopedChanges(
   changed: () => void,
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
+  includeOfficialSkillChanges = false,
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -263,8 +264,8 @@ export async function subscribeDEntryScopedChanges(
         if (change.personId && change.personId !== identity.personId) return;
         if (
           change.table === dEntryOfficialSkillChange &&
-          change.id &&
-          change.id !== identity.employeeInstanceId
+          (!includeOfficialSkillChanges ||
+            (change.id && change.id !== identity.employeeInstanceId))
         )
           return;
         if (
@@ -288,7 +289,21 @@ export async function subscribeDEntryScopedChanges(
   return { close, throughCommit: feed.observeThroughCommit };
 }
 
-export const subscribeDEntrySkillChanges = subscribeDEntryScopedChanges;
+export function subscribeDEntrySkillChanges(
+  ...[identity, loginId, signal, changed, lost]: Parameters<
+    typeof subscribeDEntryScopedChanges
+  >
+) {
+  return subscribeDEntryScopedChanges(
+    identity,
+    loginId,
+    signal,
+    changed,
+    lost,
+    undefined,
+    true,
+  );
+}
 
 export async function closeDEntryAuthorityFeeds() {
   const results = await Promise.allSettled(

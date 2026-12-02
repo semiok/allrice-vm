@@ -9,6 +9,7 @@ import type { ContentSql } from './employee-content-model.ts';
 import { EmployeeContentError } from './employee-content-model.ts';
 import { PersonalSkillError } from './personal-skill-model.ts';
 import { readCurrentEmployeeBaseSkills } from './employee-current-skills.ts';
+import { activeOfficialSkillNames } from './vocational-skill-selection.ts';
 
 /** Read only immutable package identity. This is a collision check, never a
  * content grant. Callers authorize the instance first and serialize writes on
@@ -65,7 +66,8 @@ export async function assertOrdinarySkillSceneName(
   if (
     (await readPersonalSceneNames(sql, context, instanceId)).some(
       (scene) => scene.name === name,
-    )
+    ) ||
+    (await activeOfficialSkillNames(sql, context, instanceId)).includes(name)
   )
     throw new PersonalSkillError('name_conflict');
 }
@@ -86,7 +88,9 @@ export async function assertPersonalSceneNames(
     if (prior?.authorName && prior.authorName !== scene.authorName)
       throw new EmployeeContentError('version_conflict');
   }
-  await assertPersonalSceneNamespace(tx, context, instance, names);
+  await assertPersonalSceneNamespace(tx, context, instance, names, {
+    includeOfficial: true,
+  });
 }
 
 /** Current catalogs can change after an author saves. Check the native names
@@ -98,6 +102,7 @@ export async function assertPersonalSceneNamespace(
   context: ContentIdentity,
   instance: EmployeeInstance,
   names: readonly { sceneId: string; name: string }[],
+  { includeOfficial = false } = {},
 ) {
   if (!names.length) return;
   const base = await readCurrentEmployeeBaseSkills(tx, instance);
@@ -110,6 +115,10 @@ export async function assertPersonalSceneNamespace(
   const occupied = new Map<string, string | null>(
     [...base.nativeSkills, ...ordinary].map((skill) => [skill.name, null]),
   );
+  if (includeOfficial)
+    for (const name of await activeOfficialSkillNames(tx, context, instance.id))
+      occupied.set(name, null);
+
   for (const scene of names) {
     if (occupied.has(scene.name) && occupied.get(scene.name) !== scene.sceneId)
       throw new EmployeeContentError('version_conflict');
