@@ -11,6 +11,7 @@ import {
 import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
+  cloudStableId,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryBrowserRun,
@@ -24,11 +25,13 @@ import {
   dEntryOperationResourceObserver,
   dEntryReleasePolicyKey,
   executeDEntryProjectWorkspace,
+  finishDEntryBrowserRun,
   manageOfficialVocationalSkill,
   markStorageReady,
   publishDEntryReconciliationExport,
   readActiveOfficialSkills,
   recordDEntryBusinessRunOrigin,
+  reserveDEntryBrowserRun,
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
@@ -237,6 +240,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['cloud', 'recover'],
     ['browser', 'completed'],
     ['browser', 'revoked'],
+    ['browser', 'late_grant_revoked'],
     ['reconciliation', 'completed'],
     ['project', 'completed'],
     ['export', 'completed'],
@@ -911,6 +915,69 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             job_id: null,
             a5_call_id: created.snapshot.binding.policy.snapshotId,
           });
+          if (outcome === 'late_grant_revoked') {
+            const { binding } = created.snapshot;
+            const scope = binding.task.scope;
+            const operationId = binding.attempt.operationId;
+            const { leaseToken } = await created.ledger.dispatch({
+              scope,
+              operationId,
+              leaseOwner: created.workerId,
+              leaseMs: 15_000,
+            });
+            const attempt = {
+              scope,
+              operationId,
+              leaseToken,
+              attempt: binding.attempt,
+            };
+            expect(
+              await created.ledger.startOperation({
+                ...attempt,
+                receiptId: cloudStableId(operationId + ':start'),
+              }),
+            ).toMatchObject({ mayExecute: true });
+            expect(
+              await reserveDEntryBrowserRun(created, leaseToken, db),
+            ).not.toBeNull();
+            await created.ledger.heartbeat({ ...attempt, leaseMs: 15_000 });
+            await db`update allrice_browser_control_grants set enabled=false,revoked_at=clock_timestamp()
+              where id=${binding.execution.grantId!}`;
+            const close = await finishDEntryBrowserRun(
+              created,
+              leaseToken,
+              'succeeded',
+              {
+                ...attempt,
+                receiptId: cloudStableId(operationId + ':browser-outcome'),
+                signal: {
+                  type: 'operation.outcome',
+                  result: {
+                    status: 'succeeded',
+                    effects: 'none',
+                    evidence: {
+                      id: cloudStableId(operationId + ':browser-evidence'),
+                      recordedAt: new Date().toISOString(),
+                      digest: runtimePolicyDigest({ physicallyStopped: true }),
+                    },
+                  },
+                },
+                evidence: { physicallyStopped: true, outcome: 'succeeded' },
+              },
+              db,
+            );
+            expect(close).toMatchObject({
+              disposition: 'applied',
+              snapshot: { status: 'canceled' },
+            });
+            expect(
+              await db`
+              select w.state, t.status, w.stopped_at is not null as stopped
+              from allrice_browser_workspaces w join allrice_managed_browser_tasks t on t.id=w.task_id
+              where w.id=${created.workspaceId}`,
+            ).toEqual([{ state: 'closed', status: 'canceled', stopped: true }]);
+            return;
+          }
           const entered = deferred();
           const release = deferred();
           const capture = vi.fn<typeof runManagedBrowserTask>(

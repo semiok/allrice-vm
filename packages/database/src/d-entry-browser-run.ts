@@ -462,13 +462,43 @@ export function finishDEntryBrowserRun(
       where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} for update`;
     if (outcome === 'succeeded') {
-      await assertDEntryOperationLease(tx, { binding, leaseToken });
-      await createRuntimePolicyAdmission(op.ledger.policyOptions)({
-        transaction: tx,
-        binding,
-        now: new Date(),
-        phase: 'heartbeat',
-      });
+      try {
+        await tx.savepoint(async (check) => {
+          await assertDEntryOperationLease(check, { binding, leaseToken });
+          await createRuntimePolicyAdmission(op.ledger.policyOptions)({
+            transaction: check,
+            binding,
+            now: new Date(),
+            phase: 'heartbeat',
+          });
+        });
+      } catch {
+        // A completed renderer may lose authority between closing Chromium
+        // and committing its result. Keep the exact close proof, never publish
+        // the capture, and settle only the original leased operation.
+        outcome = 'canceled';
+        const stop = { physicallyStopped: true, outcome };
+        const { operationId } = binding.attempt;
+        await op.ledger.cancelDEntryOperation(
+          scope,
+          operationId,
+          cloudStableId(operationId + ':browser-close-authority-lost'),
+          tx,
+        );
+        receipt = {
+          ...receipt,
+          signal: {
+            type: 'operation.stopped',
+            effects: 'none',
+            evidence: {
+              id: cloudStableId(operationId + ':browser-evidence'),
+              recordedAt: new Date().toISOString(),
+              digest: digest(stop),
+            },
+          },
+          evidence: stop,
+        };
+      }
     }
     const [owned] = await tx`
       select w.id from allrice_browser_workspaces w
