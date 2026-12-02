@@ -357,19 +357,22 @@ it.skipIf(!cli)(
           {
             endpoint: 'session/prompt',
             scopeId: issue.scopeId,
-            args: {
-              request: {
-                sessionId,
-                requestId,
-                content: [
-                  {
-                    type: 'text',
-                    text: 'Search the web to confirm the IANA reserved example domains.',
-                  },
-                ],
-                mode: 'queue',
-              },
-            },
+            args: NATIVE_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  requestId,
+                  content: [
+                    {
+                      type: 'text',
+                      text: 'Search the web to confirm the IANA reserved example domains.',
+                    },
+                  ],
+                  mode: 'queue',
+                },
+              }),
           },
           signal,
         ),

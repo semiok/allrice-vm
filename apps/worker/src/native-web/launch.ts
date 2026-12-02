@@ -396,7 +396,7 @@ export const inject = [...nativeInject, 'allriceAccountGuestReady'];`
 export function apply(ctx, config) {
   return applyNativeWebOwner(ctx, config, registerManagedGatewayAdapter, {
     async applyManagedSearch(scope, settings) {
-      const require = createRequire(settings.cliPath);
+      const require = createRequire(createRequire(settings.cliPath).resolve('@deepseek-ai/dsh-web-app/package.json'));
       const { WebError } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-web')).href);
       return applyManagedSearch(scope, settings, WebError);
     },
