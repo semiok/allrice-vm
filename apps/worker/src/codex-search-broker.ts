@@ -14,7 +14,11 @@ import {
   codexSubscriptionHome,
 } from './codex-subscription-home.js';
 
-type PinnedSearchSlot = Readonly<{ slot: 1 | 2; model: string }>;
+type PinnedSearchSlot = Readonly<{
+  slot: 1 | 2;
+  model: string;
+  assertCurrent?(signal: AbortSignal): Promise<void>;
+}>;
 
 function searchEnvironment(root: string, home: string, model: string) {
   return {
@@ -108,7 +112,9 @@ export async function searchCodexHostedWeb(
     'codex-hosted-search',
     selection && { selection, signal },
   );
-  return withDshClient(client, () =>
-    client.searchCodexWeb(query, maxResults, signal),
-  );
+  return withDshClient(client, async () => {
+    await selection?.assertCurrent?.(signal);
+    signal.throwIfAborted();
+    return client.searchCodexWeb(query, maxResults, signal);
+  });
 }

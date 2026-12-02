@@ -81,7 +81,7 @@ it('projects real search text and only portable citation fields from the pinned 
     'IANA example domains',
     3,
     expect.any(AbortSignal),
-    { slot: 2, model: 'gpt-6.2-sol' },
+    expect.objectContaining({ slot: 2, model: 'gpt-6.2-sol', assertCurrent }),
   );
   expect(assertCurrent).toHaveBeenCalledOnce();
 });

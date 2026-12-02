@@ -677,6 +677,12 @@ export async function setupNativeWebFixture(
         },
       );
       child.stderr?.setEncoding('utf8');
+      if (managedModel?.webSearchEnabled)
+        child.stderr?.on('data', (data: string) =>
+          process.stderr.write(
+            data.replaceAll(managedModel.capability, '[fixture capability]'),
+          ),
+        );
       child.stderr?.on('data', (text: string) => {
         for (const code of text.matchAll(/\bERR_[A-Z_]+\b/g))
           diagnostics.add(code[0]);

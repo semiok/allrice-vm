@@ -124,9 +124,8 @@ type SearchAuthority = {
   renewWhileRunning?: boolean;
 };
 
-async function searchWhileAuthorized(
-  provider: JoinedSearchProvider,
-  request: Parameters<JoinedSearchProvider['search']>[0],
+export async function searchWhileAuthorized(
+  search: (signal: AbortSignal) => ReturnType<JoinedSearchProvider['search']>,
   signal: AbortSignal,
   assertCurrent: SearchAuthority['assertCurrent'],
   checkedAt: number,
@@ -143,7 +142,7 @@ async function searchWhileAuthorized(
   );
   try {
     if (active.aborted) return { ok: false, error: active.reason };
-    const result = await provider.search(request, active);
+    const result = await search(active);
     return retiring.signal.aborted
       ? { ok: false, error: retiring.signal.reason }
       : result;
@@ -233,8 +232,8 @@ export function createHostSearch({
                   transportJoined = false;
                   const upstream = renewWhileRunning
                     ? await searchWhileAuthorized(
-                        provider,
-                        { query, maxResults },
+                        (active) =>
+                          provider.search({ query, maxResults }, active),
                         current,
                         assertCurrent,
                         checkedAt,

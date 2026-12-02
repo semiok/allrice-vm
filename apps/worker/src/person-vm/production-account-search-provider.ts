@@ -1,6 +1,9 @@
 import type { WebSearchSource } from '@deepseek-ai/dsh-web';
 import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
-import type { JoinedSearchProvider } from './production-web-search.js';
+import {
+  searchWhileAuthorized,
+  type JoinedSearchProvider,
+} from './production-web-search.js';
 
 export type AccountCodexSearchSlot = Readonly<{
   slot: 1 | 2;
@@ -13,7 +16,7 @@ type CodexSearch = (
   query: string,
   maxResults: number,
   signal: AbortSignal,
-  selection: Pick<AccountCodexSearchSlot, 'slot' | 'model'>,
+  selection: Pick<AccountCodexSearchSlot, 'slot' | 'model' | 'assertCurrent'>,
 ) => Promise<{
   output: string;
   results: readonly unknown[];
@@ -58,27 +61,37 @@ export function selectAccountSearchProvider(
     async search({ query, maxResults }, signal) {
       try {
         signal.throwIfAborted();
+        const checkedAt = performance.now();
         const selected = await resolveSlot(signal);
         const active = AbortSignal.any([signal, selected.revoked]);
         active.throwIfAborted();
-        const result = await searchCodex(query, maxResults ?? 10, active, {
-          slot: selected.slot,
-          model: selected.model,
-        });
-        await selected.assertCurrent(active);
-        active.throwIfAborted();
-        const sources = result.results.flatMap((value) => {
-          const source = sourceFromCodex(value);
-          return source ? [source] : [];
-        });
-        return {
-          ok: true,
-          value: {
-            content: optionalText(result.output),
-            sources,
-            truncated: result.truncated === true,
+        return await searchWhileAuthorized(
+          async (running) => {
+            const result = await searchCodex(
+              query,
+              maxResults ?? 10,
+              running,
+              selected,
+            );
+            await selected.assertCurrent(running);
+            running.throwIfAborted();
+            const sources = result.results.flatMap((value) => {
+              const source = sourceFromCodex(value);
+              return source ? [source] : [];
+            });
+            return {
+              ok: true,
+              value: {
+                content: optionalText(result.output),
+                sources,
+                truncated: result.truncated === true,
+              },
+            };
           },
-        };
+          active,
+          selected.assertCurrent,
+          checkedAt,
+        );
       } catch (error) {
         if (error instanceof DshClientCleanupError) throw error;
         return { ok: false, error };
