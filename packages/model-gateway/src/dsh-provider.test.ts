@@ -285,6 +285,48 @@ it('reads retained model context with current image capability without exposing 
   expect(resolveCallReference).not.toHaveBeenCalled();
 });
 
+it('registers history-only provider metadata without a routable model', async () => {
+  const modelInfo = {
+    provider: 'openai',
+    id: 'gpt-6.2-sol',
+    name: 'Fixture history',
+    context: { contextWindow: 1_050_000 },
+  };
+  const context = new Context();
+  await context.plugin(Llm).await();
+  const resolveCallReference = vi.fn(async () => '');
+  const adapter = new GatewayLlmAdapter(endpoint, 'synthetic', {
+    provider: modelInfo.provider,
+    model: modelInfo.id,
+    modelInfo,
+    models: [],
+    historicalModels: [modelInfo],
+    resolveCallReference,
+  });
+  const remove = context.llm.registerAdapter([modelInfo.provider], adapter);
+  try {
+    await expect(context.llm.listModels(modelInfo.provider)).resolves.toEqual(
+      [],
+    );
+    await expect(
+      context.llm.resolveModelInfo(modelInfo.provider, modelInfo.id),
+    ).resolves.toMatchObject(modelInfo);
+    await expect(
+      collect(adapter, {
+        ...input(),
+        provider: modelInfo.provider,
+        model: modelInfo.id,
+        sessionId: modelBinding().native
+          .sessionId as GenerateOptions['sessionId'],
+      }),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+    expect(resolveCallReference).not.toHaveBeenCalled();
+  } finally {
+    remove();
+    await context.fiber.dispose();
+  }
+});
+
 it('binds the one-use reference to its exact adapter response recipient', async () => {
   const controller = new AbortController();
   const binding = modelBinding();

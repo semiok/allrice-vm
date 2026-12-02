@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { TransactionSql } from 'postgres';
 
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   EmployeeModelPolicySchema,
   ModelCatalogEntrySchema,
   ModelConnectionSchema,
@@ -247,7 +248,7 @@ export async function listModelPool(context: RequestContext) {
       select id, provider_key, name, harness, auth_mode, enabled,
         created_at, updated_at
       from allrice_model_providers
-      where enabled
+      where enabled and provider_key <> ${ACCOUNT_OPENAI_SOL_HIGH.providerKey}
       order by name, id
     `,
     sql<ConnectionRow[]>`
@@ -263,7 +264,11 @@ export async function listModelPool(context: RequestContext) {
         reasoning_efforts, default_reasoning_effort, input_modalities,
         output_modalities, enabled, stability, created_at, updated_at
       from allrice_model_catalog_entries
-      where enabled
+      where enabled and not exists (
+        select 1 from allrice_model_providers p
+        where p.id = allrice_model_catalog_entries.provider_id
+          and p.provider_key = ${ACCOUNT_OPENAI_SOL_HIGH.providerKey}
+      )
       order by display_name, id
     `,
   ]);

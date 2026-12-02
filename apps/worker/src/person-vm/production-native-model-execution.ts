@@ -1062,11 +1062,19 @@ export function createProductionNativeModelExecution(
           active,
         );
         active.throwIfAborted();
+        const routing = input.scoped;
         return {
           ...access,
           ...(scoped ? { scoped } : {}),
-          ...(input.scoped?.accountModelSelection && {
-            accountModelSelection: input.scoped.accountModelSelection,
+          ...(routing?.accountModelSelection && {
+            accountModelSelection: {
+              ...routing.accountModelSelection,
+              // The Guest catalog is sealed at launch. Recheck any offer from
+              // that launch before using it on the long-lived Host.
+              ...(routing.offersOpenAiSolHigh(binding) && {
+                openAiSolHigh: () => routing.offersOpenAiSolHigh(binding),
+              }),
+            },
           }),
           provider: input.route.provider,
           model: input.route.model,
@@ -2624,7 +2632,10 @@ export function createProductionNativeModelExecution(
               const preference = canChoose
                 ? await resolveAccountModelRoute(
                     session,
-                    option.connectionId,
+                    {
+                      ...option,
+                      openAiSolHigh: accountAdmission.openAiSolHigh,
+                    },
                     maintenance
                       ? (input.scoped?.accountModelPin(binding, native) ??
                           wanted)
@@ -2636,7 +2647,7 @@ export function createProductionNativeModelExecution(
                   )
                 : null;
               if (canChoose && !preference) return reject();
-              const route = preference ?? fallback;
+              const route = preference?.selected ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
               matched = {
                 scope: {
@@ -2676,8 +2687,8 @@ export function createProductionNativeModelExecution(
                   ...(option &&
                     preference && {
                       accountModelSelection: {
-                        connectionId: option.connectionId,
-                        reasoningEffort: preference.reasoningEffort,
+                        connectionId: preference.connectionId,
+                        reasoningEffort: preference.selected.reasoningEffort,
                       },
                     }),
                 },

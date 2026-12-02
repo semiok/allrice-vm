@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
@@ -9,7 +10,10 @@ import {
   updatePlatformModelSettings,
   PlatformModelSettingsConflict,
 } from './providers/platform-model-settings.ts';
-import { freezeSessionModelSnapshot } from './providers/model-pool.ts';
+import {
+  freezeSessionModelSnapshot,
+  listModelPool,
+} from './providers/model-pool.ts';
 import { getEmployeeWorkspace } from './workspace/service.ts';
 import { authenticateSession, createSession } from './identity.ts';
 
@@ -63,13 +67,30 @@ integration('platform-wide model inheritance', () => {
         configuration: { workModel: nextModel, reasoningEffort: 'high' },
       });
       const [entry] = await f.db`
-        select display_name,default_reasoning_effort from allrice_model_catalog_entries
-        where model=${nextModel}
+        select m.display_name,m.default_reasoning_effort from allrice_model_catalog_entries m
+        join allrice_model_connections c on c.provider_id=m.provider_id
+        where c.id=${updated.configuration.connectionId} and m.model=${nextModel}
       `;
       expect(entry).toEqual({
         display_name: 'GPT-6.2 Sol',
         default_reasoning_effort: 'high',
       });
+      const pool = await withFixturePlatformAdministrator(f.ownerId, () =>
+        listModelPool(context),
+      );
+      expect(
+        pool.providers.some(
+          ({ key }) => key === ACCOUNT_OPENAI_SOL_HIGH.providerKey,
+        ),
+      ).toBe(false);
+      expect(
+        pool.connections.some(
+          ({ id }) => id === ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+        ),
+      ).toBe(false);
+      expect(pool.models.filter(({ model }) => model === nextModel)).toEqual([
+        expect.objectContaining({ displayName: 'GPT-6.2 Sol' }),
+      ]);
       const [audit] = await f.db`
         select decision,metadata from allrice_audit_events
         where action='platform_models.update' and actor_id=${f.ownerId}
