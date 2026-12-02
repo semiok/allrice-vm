@@ -170,7 +170,7 @@ export async function createProductionModelRouting(
   lifetime: AbortSignal,
   ownerId: string,
   readModelImage: ReadProductionModelImage,
-  accountHost = false,
+  { accountHost = false, accountCodexSearch = false } = {},
 ) {
   const config = readConfig();
   const revocationPath = process.env.ALLRICE_DSH_MODEL_REVOCATIONS_FILE;
@@ -204,6 +204,8 @@ export async function createProductionModelRouting(
     ['default', fallback.route],
   ]);
   const retired = new Set<Runtime>();
+  let searchOnly:
+    Awaited<ReturnType<typeof createProductionCodexRuntime>> | undefined;
   const watchStop = new AbortController();
   let watching: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
@@ -211,6 +213,7 @@ export async function createProductionModelRouting(
     watchStop.abort();
     return (closing ??= Promise.allSettled([
       ...runtimes.map((runtime) => runtime.close()),
+      searchOnly?.close(),
       watching,
     ]).then((results) => {
       const failures = results.flatMap((result) =>
@@ -261,6 +264,17 @@ export async function createProductionModelRouting(
         );
       }
     }
+    // A conversation's scoped route cannot choose the platform search slot.
+    if (accountCodexSearch && !('readSearchSlot' in fallback))
+      searchOnly = await createProductionCodexRuntime(
+        lifetime,
+        ownerId + ':web-search',
+      );
+    const accountSearch = accountCodexSearch
+      ? 'readSearchSlot' in fallback
+        ? fallback
+        : searchOnly
+      : undefined;
     function rulesFor(binding: VmOwner) {
       return (config?.rules ?? [])
         .filter(
@@ -420,6 +434,7 @@ export async function createProductionModelRouting(
       close,
       scoped: config !== undefined || accountModelSelection !== undefined,
       accountModelSelection,
+      readAccountSearchSlot: accountSearch?.readSearchSlot,
       allowsAccountSelection,
       accountModelPin,
       matches,

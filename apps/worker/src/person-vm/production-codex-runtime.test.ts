@@ -264,12 +264,20 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     ).toEqual({ kind: 'auth-refresh', protocol: 'opaque' });
     expect(host.route.classify(model, { method: 'GET' })).toBeNull();
     expect(
+      host.route.classify(
+        'https://chatgpt.com/backend-api/codex/alpha/search',
+        { method: 'POST' },
+      ),
+    ).toBeNull();
+    expect(
       host.route.classify(model + '?different=1', { method: 'POST' }),
     ).toBeNull();
     expect(
       host.route.classify(model.replace('https:', 'http:'), { method: 'POST' }),
     ).toBeNull();
     const old = await host.assertCurrent();
+    const slot = await host.readSearchSlot(controller().signal);
+    expect(slot).toMatchObject({ slot: 1, model: 'gpt-6.2-sol', revoked: old });
     state.subscription.mockResolvedValue([{ slot: 2, revision: '3' }]);
     await expect(host.assertCurrent()).rejects.toMatchObject({
       code: 'AUTHORIZATION_DENIED',
@@ -279,6 +287,11 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     const current = await host.assertCurrent();
     expect(current).not.toBe(old);
     expect(current.aborted).toBe(false);
+    await expect(slot.assertCurrent(controller().signal)).rejects.toMatchObject(
+      {
+        code: 'AUTHORIZATION_DENIED',
+      },
+    );
     state.subscription.mockRejectedValueOnce(Error('synthetic SQL failure'));
     await expect(host.assertCurrent()).rejects.toThrow('synthetic SQL failure');
     expect(current.aborted).toBe(true);

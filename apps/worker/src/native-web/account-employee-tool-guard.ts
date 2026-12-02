@@ -44,6 +44,7 @@ type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
 export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v6';
+export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -58,6 +59,7 @@ const nativeTools = [
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
   ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
+  ['@deepseek-ai/dsh-tool-web', ['web_search']],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];
 
@@ -97,6 +99,7 @@ export type AccountEmployeeToolModules = {
 
 export async function loadAccountEmployeeToolModules(
   cliPath: string,
+  webSearchEnabled = false,
 ): Promise<AccountEmployeeToolModules> {
   const cliRequire = createRequire(cliPath);
   const webRequire = createRequire(
@@ -115,6 +118,7 @@ export async function loadAccountEmployeeToolModules(
   ).default as ShellExecutorClass;
   const tools = new Map<NativeToolPackage, CordisPlugin>();
   for (const [name] of nativeTools) {
+    if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
@@ -379,7 +383,7 @@ type ReadCurrent = (
 const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
-async function superviseToolAuthority(
+export async function superviseToolAuthority(
   assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
@@ -390,6 +394,7 @@ async function superviseToolAuthority(
       // Count from the start of the previous read. A slow response cannot
       // extend the lease, and a hung renewal still stops the execution.
       const expiresAt = checkedAt + authorityLeaseMs;
+      if (performance.now() >= expiresAt) throw Error(unavailable);
       const expiry = setTimeout(
         () => retiring.abort(Error(unavailable)),
         Math.max(0, expiresAt - performance.now()),
@@ -565,6 +570,8 @@ export function installAccountEmployeeToolGuard(
   }
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
+    if (name === 'web_search' && options.delegationDepthOf(agent) > 0)
+      return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
     if (
@@ -651,7 +658,11 @@ export function installAccountEmployeeToolGuard(
             ),
           }),
         tools: prompt.tools.filter((schema) => {
-          if (delegated && scheduleTools.some((name) => name === schema.name))
+          if (
+            delegated &&
+            (schema.name === 'web_search' ||
+              scheduleTools.some((name) => name === schema.name))
+          )
             return false;
           const managed = admitted.get(schema.name);
           const ant = team?.get(schema.name);
@@ -764,7 +775,7 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const observed = shell || access.ant;
+      const observed = shell || access.ant || exec.name === 'web_search';
       const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
@@ -906,6 +917,7 @@ export async function installAccountEmployeeTools(
   ctx: Context,
   input: {
     modules: AccountEmployeeToolModules;
+    webSearchEnabled?: boolean;
     joinContextSections?: typeof joinContextSections;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
@@ -964,7 +976,9 @@ export async function installAccountEmployeeTools(
             enableRunInBackground: false,
             promoteOnTimeout: false,
           }
-        : source.config,
+        : pkg === '@deepseek-ai/dsh-tool-web'
+          ? { ...source.config, search: true, fetch: false }
+          : source.config,
     );
     for (const name of names) {
       const actual = ctx.tools.get(name);
@@ -976,6 +990,8 @@ export async function installAccountEmployeeTools(
     });
   }
   for (const [pkg, names] of nativeTools) {
+    if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
+      continue;
     if (pkg === '@deepseek-ai/dsh-tool-schedule') {
       // Its native service follows account-ready publication. Keep rc.2's
       // dynamic service subscription so the dependency cannot deadlock startup.
@@ -1001,5 +1017,14 @@ export async function installAccountEmployeeTools(
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
   }
-  return { admitMemoryTools, prepareTeamModelRequest };
+  return {
+    admitMemoryTools,
+    prepareTeamModelRequest,
+    hasManagedWebSearch() {
+      const definition = admitted.get('web_search');
+      return (
+        definition !== undefined && ctx.tools.get('web_search') === definition
+      );
+    },
+  };
 }

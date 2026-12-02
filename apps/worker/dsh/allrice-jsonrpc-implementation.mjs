@@ -1907,7 +1907,11 @@ export async function createAllRiceRuntime(
       const models = createModels({
         credentials: codexCredentialStore(this.ctx),
       });
-      models.setProvider(openaiCodexProvider());
+      const provider = openaiCodexProvider();
+      if (provider.baseUrl !== 'https://chatgpt.com/backend-api') {
+        throw new Error('Unexpected Codex hosted provider endpoint');
+      }
+      models.setProvider(provider);
       this.codexModels = models;
       return models;
     }

@@ -28,6 +28,7 @@ export interface ChatSidebarFrameProps {
   style?: CSSProperties;
   employeeTree: ReactNode;
   settings: ReactNode;
+  pluginShortcuts?: ReactNode;
   onCollapsedChange: (collapsed: boolean) => void;
   onCreateEmployee: () => void;
   onOpenAutomations?: () => void;
@@ -46,6 +47,7 @@ export function ChatSidebarFrame({
   style,
   employeeTree,
   settings,
+  pluginShortcuts,
   onCollapsedChange,
   onCreateEmployee,
   onOpenAutomations,
@@ -222,6 +224,7 @@ export function ChatSidebarFrame({
             <span className={sidebarUi.newSessionLabel}>职业技能</span>
           </Button>
         )}
+        {!collapsed && pluginShortcuts}
         {showingArchive && !collapsed && (
           <div className={archiveCss.archiveHeader}>
             <Button

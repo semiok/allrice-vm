@@ -1815,6 +1815,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         rootSessionId: origin.root.id,
         claims: origin.claims,
         turn: state.turn,
+        cursor: origin.root.seq - 1,
       },
     };
   }

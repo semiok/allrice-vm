@@ -270,6 +270,7 @@ export function createProductionPersonVmHost(input: {
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
   account?: {
+    accountWebSearchEnabled?(): boolean;
     waitForStartupMemory?: VmStartupMemoryWait;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
@@ -1135,6 +1136,7 @@ export function createProductionPersonVmHost(input: {
           lifetime,
           readEgress: providers.egressInstallation.readAccess,
           prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
+          accountWebSearchEnabled: input.account.accountWebSearchEnabled,
         });
         accountWorkbench = createProductionAccountWorkbench({
           providers,
