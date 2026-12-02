@@ -1542,6 +1542,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
           let holdTeamRenewal: Promise<void> | undefined;
+          let holdVocationalCatalog: Promise<void> | undefined;
           let offerOfficialApi = true;
           const modelSelection = {
             connectionId,
@@ -2268,6 +2269,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   'application/json',
                   upload.status,
                 );
+              }
+              if (request.method === 'GET' && holdVocationalCatalog) {
+                if (url.pathname.endsWith('/vocational-skills')) {
+                  await holdVocationalCatalog;
+                  if (response.destroyed) return;
+                }
+                if (url.pathname.endsWith('/scene-skills')) {
+                  return send('{}', 'application/json', 503);
+                }
               }
               if (
                 await accountCookie.run(
@@ -4109,10 +4119,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await page.getByText('AI 员工', { exact: true }).count(),
               ).toBe(0);
-              await navigation.click();
+              const catalogRead = Promise.withResolvers<void>();
+              holdVocationalCatalog = catalogRead.promise;
               const catalog = page.getByRole('region', { name: '职业技能' });
+              const workflowTab = catalog.getByRole('tab', {
+                name: '工作流程',
+                exact: true,
+              });
+              try {
+                await navigation.click();
+                await workflowTab.click();
+                await catalog
+                  .getByText('暂时无法读取已发布的工作流程。')
+                  .waitFor();
+                await catalog
+                  .getByText('正在读取职业技能…', { exact: true })
+                  .waitFor();
+              } finally {
+                holdVocationalCatalog = undefined;
+                catalogRead.resolve();
+              }
+              await catalog
+                .getByRole('button', { name: '重试', exact: true })
+                .click();
+              await catalog
+                .getByRole('tab', { name: '通用技能', exact: true })
+                .click();
               const cards = catalog.locator('article');
               await expect.poll(() => cards.count()).toBe(31);
+              const brandTitle = page.getByRole('button', {
+                name: '品牌选题',
+                exact: true,
+              });
+              expect(await brandTitle.count()).toBe(0);
               expect(
                 await cards.getByText('内置', { exact: true }).count(),
               ).toBe(3);
@@ -4202,7 +4241,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await db`select enabled from allrice_personal_skill_bindings`,
               ).toEqual([]);
-              await captureVocationalCatalog();
+              await captureVocationalCatalog('vocational');
               await skill
                 .getByRole('button', { name: 'catalog-weekly', exact: true })
                 .click();
@@ -4231,9 +4270,115 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog
                 .getByRole('tab', { name: '工作流程', exact: true })
                 .click();
-              await catalog
-                .getByText('当前员工暂无已发布的工作流程。')
+              const brandTopic = cards.filter({ has: brandTitle });
+              await brandTopic.getByText('未安装', { exact: true }).waitFor();
+              expect(await brandTopic.count()).toBe(1);
+              await captureVocationalCatalog('brand-topic');
+              await brandTitle.click();
+              const brandDetails = page.getByRole('dialog', {
+                name: '品牌选题',
+                exact: true,
+              });
+              await expect
+                .poll(() => brandDetails.getByRole('listitem').count())
+                .toBe(6);
+              expect(
+                await brandDetails
+                  .getByText('需要你确认', { exact: true })
+                  .count(),
+              ).toBe(2);
+              const exampleTask =
+                '根据这份产品资料，为公众号给我三个选题，分别说明适合的读者。';
+              const useBrandExample = brandDetails.getByRole('button', {
+                name: exampleTask,
+                exact: true,
+              });
+              await useBrandExample.click();
+              const brandInstall = page.getByRole('dialog', {
+                name: '安装品牌选题',
+              });
+              await brandInstall
+                .getByRole('button', { name: '取消', exact: true })
+                .click();
+              await brandDetails
+                .getByRole('button', { name: '@ 带入', exact: true })
                 .waitFor();
+              expect(
+                await brandDetails
+                  .getByText('待填入：', { exact: false })
+                  .count(),
+              ).toBe(0);
+              await useBrandExample.click();
+              await brandInstall
+                .getByRole('button', { name: '仅安装', exact: true })
+                .click();
+              await brandTopic.getByText('已安装', { exact: true }).waitFor();
+              await brandDetails
+                .getByText(`待填入：${exampleTask}`, { exact: false })
+                .waitFor();
+              const configureBrand = brandDetails.getByRole('button', {
+                name: '启用到员工…',
+                exact: true,
+              });
+              const brandEmployees = page.getByRole('dialog', {
+                name: '启用到员工',
+                exact: true,
+              });
+              const brandToggle = brandEmployees.getByRole('checkbox', {
+                name: /^产品策划(?:（当前员工）)?$/,
+              });
+              const saveBrandEmployees = brandEmployees.getByRole('button', {
+                name: '保存',
+                exact: true,
+              });
+              expect(await brandDetails.getByRole('checkbox').count()).toBe(0);
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(false);
+              await brandToggle.check();
+              const dataEmployee = brandEmployees.getByRole('checkbox', {
+                name: /数据分析/,
+              });
+              await dataEmployee.check();
+              let droppedBrandReceipt = false;
+              await page.route(
+                (url) => url.pathname.endsWith('/vocational-skills'),
+                async (route) => {
+                  if (
+                    droppedBrandReceipt ||
+                    route.request().method() !== 'POST'
+                  )
+                    return route.fallback();
+                  droppedBrandReceipt = true;
+                  const reply = await route.fetch();
+                  await route.fulfill(
+                    reply.ok() ? { status: 503 } : { response: reply },
+                  );
+                },
+              );
+              await saveBrandEmployees.click();
+              await brandEmployees
+                .getByRole('button', { name: '核对上次操作', exact: true })
+                .click();
+              await configureBrand.and(page.locator(':enabled')).waitFor();
+              await brandDetails
+                .getByRole('button', { name: '填入草稿', exact: true })
+                .waitFor();
+              await captureVocationalCatalog('brand-topic-details');
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(true);
+              expect(await dataEmployee.isChecked()).toBe(true);
+              await brandToggle.uncheck();
+              await dataEmployee.uncheck();
+              await saveBrandEmployees.click();
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(false);
+              await brandEmployees
+                .getByRole('button', { name: '取消', exact: true })
+                .click();
+              await brandDetails
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+              await brandDetails.waitFor({ state: 'hidden' });
               await catalog
                 .getByRole('tab', { name: '应用插件', exact: true })
                 .click();
