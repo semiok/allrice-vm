@@ -1205,17 +1205,17 @@ export class CloudProjectServiceStartError extends Error {
   readonly callId: string;
   readonly operationId: string;
   constructor(
-    created: LegacyCreated,
+    created: Created,
     readonly result: Awaited<ReturnType<typeof runCloudCommandOperation>>,
   ) {
     super('CLOUD_SERVICE_NOT_READY');
-    this.runId = created.context.runId;
+    this.runId = created.snapshot.binding.task.runId;
     this.callId = created.callId;
     this.operationId = created.snapshot.binding.attempt.operationId;
   }
 }
 export async function startCloudProjectService(
-  created: LegacyCreated,
+  created: Created,
   options: {
     storage: StoragePort;
     backend?: CloudRunnerBackend;
@@ -1348,7 +1348,16 @@ function interruptedCloudAttempts(db: Db) {
         and (ps.stop_requested or ps.expires_at<=clock_timestamp()
           or ps.heartbeat_at<clock_timestamp()-interval '5 seconds'
           or o.lease_expires_at<=clock_timestamp()))
-      or r.cancel_request_id is not null or r.deadline_at<=clock_timestamp()
+      or r.cancel_request_id is not null or (
+        r.deadline_at<=clock_timestamp() and (
+          i.a5_call_id is null or not exists(
+            select 1 from allrice_project_services active
+            where active.id=o.id and active.backend='cloud' and not active.stop_requested
+              and active.expires_at>clock_timestamp() and active.hard_deadline_at>clock_timestamp()
+              and active.heartbeat_at>clock_timestamp()-interval '5 seconds'
+          )
+        )
+      )
       or case when i.a5_call_id is not null then
         not coalesce(
           o.snapshot#>>'{binding,policy,source}'='d-entry-a5'

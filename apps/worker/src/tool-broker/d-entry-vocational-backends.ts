@@ -2,13 +2,22 @@ import {
   createDEntryBrowserRun,
   createDEntryCloudOperation,
   createDEntryReconciliationExport,
+  controlDEntryProjectService,
   executeDEntryProjectWorkspace,
   getDatabase,
 } from '@allrice/database';
-import { ProjectWorkspaceCommandSchema } from '@allrice/contracts';
+import {
+  ProjectWorkspaceCommandSchema,
+  ProjectServiceControlInputSchema,
+} from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
-import { runCloudCommandOperation } from '../cloud-runner/executor.js';
+import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
+import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.js';
+import {
+  runCloudCommandOperation,
+  startCloudProjectService,
+} from '../cloud-runner/executor.js';
 import type { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import { HandlerError } from '../errors.js';
 import { exportDEntryWorkspaceData } from './handlers/delivery.js';
@@ -67,17 +76,41 @@ export async function prepareDEntryVocationalBackend(
       };
     };
   }
+  if (claim.tool === 'browser.workspace') {
+    const args = BrowserWorkspaceToolInputSchema.parse(input.arguments);
+    if (args.command === 'verify') {
+      const created = await createDEntryBrowserRun(input, db);
+      return () =>
+        verifyDEntryStaticBrowser(created, storage, signal, db, options.cloud);
+    }
+  }
   if (
     claim.tool === 'workspace.project' &&
     ProjectWorkspaceCommandSchema.safeParse(input.arguments).success
   )
     return () => executeDEntryProjectWorkspace(input, storage, db);
   if (
+    claim.tool === 'workspace.project' &&
+    ProjectServiceControlInputSchema.safeParse(input.arguments).success
+  )
+    return () => controlDEntryProjectService(input, db);
+  if (
     ['cloud.process.execute', 'python.execute', 'workspace.project'].includes(
       claim.tool,
     )
   ) {
     const created = await createDEntryCloudOperation({ ...input, storage }, db);
+    if (
+      'kind' in created.payload &&
+      created.payload.arguments.background?.projectService
+    )
+      return () =>
+        startCloudProjectService(created, {
+          storage,
+          database: db,
+          signal,
+          ...(options.cloud ? { backend: options.cloud } : {}),
+        });
     return async () => {
       const result = await runCloudCommandOperation(created, {
         storage,

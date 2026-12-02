@@ -524,6 +524,11 @@ async function cancelOperationRows(
               and a5_call_id=${binding.policy.snapshotId}
               and organization_id=${organizationId} and workspace_id=${workspaceId}
               and status='queued'`;
+        await tx`update allrice_static_browser_verifications
+          set state='failed',completed_at=clock_timestamp()
+          where id=${row.id} and a5_call_id=${binding.policy.snapshotId}
+            and organization_id=${organizationId} and workspace_id=${workspaceId}
+            and state='admitted' and container_id is null`;
       }
       if (
         row.snapshot.agentInstanceId !== null ||

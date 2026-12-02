@@ -17,14 +17,66 @@ import {
 } from '@allrice/contracts';
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { runManagedBrowserTask } from '../managed-browser.js';
+type BrowserOperation = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
+type Capacity = NonNullable<
+  Awaited<ReturnType<typeof reserveDEntryBrowserRun>>
+>;
 
 /** Replay of an already-dispatched finite call cannot start a second Chromium.
  * The ledger grants one physical start; closure uses its private token. */
-export async function runDEntryBrowserOperation(
-  op: Awaited<ReturnType<typeof createDEntryBrowserRun>>,
+export function runDEntryBrowserOperation(
+  op: BrowserOperation,
   signal: AbortSignal,
   db = getDatabase(),
   backend = runManagedBrowserTask,
+) {
+  return runDEntryBrowserPhysicalOperation(op, signal, db, {
+    run: async ({ capacity, signal, deadline, onClosed }) => {
+      const { args, profile } = capacity;
+      return backend(
+        {
+          startUrl: args.url,
+          allowedDomains: [new URL(args.url).hostname],
+          steps: args.steps,
+          captureScreenshot: args.captureScreenshot,
+          maxCharacters: args.maxCharacters,
+          navigationTimeoutMs: Math.max(1, deadline),
+          signal,
+        },
+        {},
+        {
+          assertRequest: (url) => {
+            signal.throwIfAborted();
+            if (!browserOriginAllowed(url, profile))
+              throw Error('BROWSER_ORIGIN_DENIED');
+          },
+          onClosed,
+        },
+      );
+    },
+  });
+}
+
+export async function runDEntryBrowserPhysicalOperation<Result>(
+  op: BrowserOperation,
+  signal: AbortSignal,
+  db: ReturnType<typeof getDatabase>,
+  physical: {
+    run(input: {
+      capacity: Capacity;
+      signal: AbortSignal;
+      deadline: number;
+      leaseToken: string;
+      onClosed(): void;
+      assertCurrent(): Promise<void>;
+    }): Promise<Result>;
+    publish?: (
+      result: Result,
+      tx: Parameters<
+        NonNullable<Parameters<typeof finishDEntryBrowserRun>[5]>
+      >[0],
+    ) => ReturnType<NonNullable<Parameters<typeof finishDEntryBrowserRun>[5]>>;
+  },
 ) {
   const { binding } = op.snapshot;
   const { scope } = binding.task;
@@ -110,7 +162,7 @@ export async function runDEntryBrowserOperation(
       receiptId: cloudStableId(operationId + ':start'),
     });
     if (!started.mayExecute) throw Error('BROWSER_ATTEMPT_ALREADY_STARTED');
-    let result: Awaited<ReturnType<typeof runManagedBrowserTask>> | undefined;
+    let result: Result | undefined;
     let closed = true;
     let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';
     const keepLease = inFlightHeartbeat(async () => {
@@ -131,35 +183,22 @@ export async function runDEntryBrowserOperation(
         capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
         if (!capacity) await delay(300, undefined, { signal: lifetime });
       } while (!capacity);
-      const { args, profile } = capacity;
       const deadline = Date.parse(capacity.deadlineAt) - Date.now();
       const execution = AbortSignal.any([
         lifetime,
         AbortSignal.timeout(Math.max(1, deadline)),
       ]);
       closed = false;
-      result = await backend(
-        {
-          startUrl: args.url,
-          allowedDomains: [new URL(args.url).hostname],
-          steps: args.steps,
-          captureScreenshot: args.captureScreenshot,
-          maxCharacters: args.maxCharacters,
-          navigationTimeoutMs: Math.max(1, deadline),
-          signal: execution,
+      result = await physical.run({
+        capacity,
+        signal: execution,
+        deadline,
+        leaseToken: lease.leaseToken,
+        assertCurrent,
+        onClosed: () => {
+          closed = true;
         },
-        {},
-        {
-          assertRequest: (url) => {
-            execution.throwIfAborted();
-            if (!browserOriginAllowed(url, profile))
-              throw Error('BROWSER_ORIGIN_DENIED');
-          },
-          onClosed: () => {
-            closed = true;
-          },
-        },
-      );
+      });
       if (!closed) throw Error('BROWSER_CLOSE_UNCONFIRMED');
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
       execution.throwIfAborted();
@@ -199,6 +238,9 @@ export async function runDEntryBrowserOperation(
       outcome,
       sealed,
       db,
+      result !== undefined && physical.publish
+        ? (tx) => physical.publish!(result!, tx)
+        : undefined,
     );
     if (
       recorded.disposition !== 'applied' ||

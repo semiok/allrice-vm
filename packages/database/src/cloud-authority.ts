@@ -244,7 +244,11 @@ export async function checkCloudBindingAuthority(
     throw new RuntimePolicyError('cloud_input_changed');
   const payload = CloudExecutionPayloadSchema.parse(stored.payload);
   if (binding.policy.source === 'd-entry-a5') {
-    if (continuingService || stored.a5_call_id !== binding.policy.snapshotId)
+    if (
+      stored.a5_call_id !== binding.policy.snapshotId ||
+      (continuingService &&
+        (!('kind' in payload) || !payload.arguments.background?.projectService))
+    )
       throw new RuntimePolicyError('cloud_input_changed');
     return checkDEntryCloudCommand(
       tx,
@@ -252,6 +256,7 @@ export async function checkCloudBindingAuthority(
       binding,
       payload,
       stored.original_arguments,
+      continuingService,
     );
   }
   if (stored.a5_call_id || !stored.job_id || !stored.job_lease_token)
@@ -643,6 +648,7 @@ async function checkDEntryCloudCommand(
   binding: RuntimeActionBinding,
   payload: CloudExecutionPayload,
   original: unknown,
+  continuingService = false,
 ) {
   if (
     payload.network !== 'none' ||
@@ -663,7 +669,6 @@ async function checkDEntryCloudCommand(
         const content = [payload.arguments.projectSource.project.snapshot];
         if (
           claim.tool !== 'workspace.project' ||
-          payload.arguments.background ||
           digest(payload) !== binding.inputDigest ||
           !runtimeContractEqual(
             binding.command,
@@ -740,5 +745,6 @@ async function checkDEntryCloudCommand(
       );
       return { binding, payload, profile, files };
     },
+    continuingService ? { continuingProjectLease: true } : undefined,
   );
 }

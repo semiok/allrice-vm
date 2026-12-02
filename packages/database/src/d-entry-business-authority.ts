@@ -266,11 +266,13 @@ export function unsettledDEntryToolOperations(
     workspaceId: string | Fragment;
     runId: string | Fragment;
   },
+  continuingServiceIds: string[] = [],
 ) {
   return tx`(exists (
     select 1 from allrice_runtime_operations op
     where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
       and op.run_id=${scope.runId}
+      and not (op.id=any(${continuingServiceIds}::uuid[]))
       and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
       and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
         or exists (select 1 from allrice_cloud_execution_attempts cloud
@@ -904,8 +906,14 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
+  allowCompletedProjectService = false,
 ) {
-  const stored = await readRunOrigin(tx, runId, scope.origin.session, true);
+  const stored = await readRunOrigin(
+    tx,
+    runId,
+    scope.origin.session,
+    !allowCompletedProjectService,
+  );
   if (
     !sameOrigin(scope.origin, stored.employee) ||
     (source.kind === 'resume'

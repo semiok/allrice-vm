@@ -43,6 +43,10 @@ import {
 } from './artifact-review.ts';
 import { readProjectSource } from './saved-project-authority.ts';
 import { checkContinuingCloudProjectAuthority } from './cloud-authority.ts';
+import {
+  withDEntryDataAction,
+  type DEntryDataAction,
+} from './d-entry-data-action.ts';
 import { bridgeSettingsView } from './bridge-settings.ts';
 import { isPlatformQualityServiceAuthorized } from './platform-quality.ts';
 
@@ -132,17 +136,22 @@ export async function initializeProjectServiceLease(
   if (!config) return null;
   const b = snapshot.binding,
     source = command.arguments.projectSource;
-  if (
-    !source ||
-    'source' in source.origin ||
-    command.arguments.projectPreparation?.manager !== 'pnpm'
-  )
+  if (!source || command.arguments.projectPreparation?.manager !== 'pnpm')
     denied();
-  const [origin] = await tx<
-    { session_id: string }[]
-  >`select session_id from allrice_employee_runs
-    where run_id=${b.task.runId} and organization_id=${b.task.scope.organizationId}
-      and workspace_id=${b.task.scope.workspaceId} and owner_id=${b.requestedBy.id}`;
+  const [origin] =
+    'source' in source.origin
+      ? await tx<{ session_id: string }[]>`
+        select c.binding#>>'{task,chatSessionId}' as session_id
+        from allrice_cloud_execution_inputs c
+        where c.operation_id=${b.attempt.operationId} and c.a5_call_id=${b.policy.snapshotId}
+          and c.run_id=${b.task.runId} and c.organization_id=${b.task.scope.organizationId}
+          and c.workspace_id=${b.task.scope.workspaceId} and c.owner_id=${b.requestedBy.id}
+          and c.binding=${json(tx, b)} and c.job_id is null`
+      : await tx<
+          { session_id: string }[]
+        >`select session_id from allrice_employee_runs
+        where run_id=${b.task.runId} and organization_id=${b.task.scope.organizationId}
+          and workspace_id=${b.task.scope.workspaceId} and owner_id=${b.requestedBy.id}`;
   if (!origin) denied();
   await tx`insert into allrice_project_services(id,organization_id,workspace_id,owner_id,run_id,session_id,
       backend,device_id,project_ref,source_digest,configuration,expires_at,hard_deadline_at)
@@ -187,13 +196,14 @@ export async function currentProjectService(
       cloud_payload: unknown;
       clock: Date;
       run_state: string;
-      policy_expires: Date;
+      policy_expires: Date | null;
+      a5_call_id: string | null;
       execution_snapshot: unknown;
       active_job: boolean;
     })[]
   >`
     select s.*,o.snapshot,o.bridge_payload,ci.payload as cloud_payload,clock_timestamp() as clock,r.state as run_state,
-      p.expires_at as policy_expires,e.execution_snapshot,
+      p.expires_at as policy_expires,e.execution_snapshot,ci.a5_call_id,
       exists(select 1 from allrice_jobs j join allrice_conversation_runtimes c on c.session_id=e.session_id
         and c.organization_id=r.organization_id and c.workspace_id=r.workspace_id and c.owner_id=r.owner_id
         where j.run_id=r.id and j.status='running' and j.cancel_requested_at is null
@@ -202,17 +212,22 @@ export async function currentProjectService(
     from allrice_project_services s join allrice_runtime_operations o on o.id=s.id
     left join allrice_cloud_execution_inputs ci on ci.operation_id=s.id
     join allrice_runs r on r.id=s.run_id and r.organization_id=s.organization_id and r.workspace_id=s.workspace_id and r.owner_id=s.owner_id
-    join allrice_employee_runs e on e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id and e.owner_id=r.owner_id
-    join allrice_employee_assignments a on a.id=e.employee_assignment_id and a.organization_id=s.organization_id and a.workspace_id=s.workspace_id and a.user_id=s.owner_id and a.active
-    join allrice_employees employee on employee.id=a.employee_id and employee.organization_id=s.organization_id and employee.workspace_id=s.workspace_id and employee.status='active'
-    join allrice_policy_snapshots p on p.id=r.policy_snapshot_id and p.organization_id=s.organization_id and p.subject_id=s.owner_id
+    left join allrice_employee_runs e on e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id and e.owner_id=r.owner_id
+    left join allrice_employee_assignments a on a.id=e.employee_assignment_id and a.organization_id=s.organization_id and a.workspace_id=s.workspace_id and a.user_id=s.owner_id and a.active
+    left join allrice_employees employee on employee.id=a.employee_id and employee.organization_id=s.organization_id and employee.workspace_id=s.workspace_id and employee.status='active'
+    left join allrice_policy_snapshots p on p.id=r.policy_snapshot_id and p.organization_id=s.organization_id and p.subject_id=s.owner_id
     where s.id=${id} and not s.stop_requested and s.expires_at>clock_timestamp() and s.hard_deadline_at>clock_timestamp()
+      and (ci.a5_call_id is not null or (employee.id is not null and p.id is not null))
       and (${!requireHeartbeat} or s.heartbeat_at between clock_timestamp()-interval '5 seconds' and clock_timestamp())`;
   if (!row) denied('service_not_current');
-  if (row.policy_expires <= row.clock) denied('policy_expired');
+  if (
+    !row.a5_call_id &&
+    (!row.policy_expires || row.policy_expires <= row.clock)
+  )
+    denied('policy_expired');
   if (!(
     row.run_state === 'succeeded' ||
-    (row.run_state === 'running' && row.active_job)
+    (row.run_state === 'running' && (row.active_job || row.a5_call_id !== null))
   ))
     denied('run_not_continuing');
   if (!(await isPlatformQualityServiceAuthorized(tx, row)))
@@ -253,8 +268,17 @@ export async function currentProjectService(
         ? CloudProjectCommandSchema.parse(row.cloud_payload)
         : RuntimeLocalCommandSchema.parse(row.bridge_payload),
     origin = command.arguments.projectSource?.origin;
-  if (!origin || 'source' in origin) denied();
-  if (row.run_state === 'running') {
+  if (!origin) denied();
+  const native = 'source' in origin;
+  if (
+    native !== (row.a5_call_id !== null) ||
+    (native &&
+      (binding.policy.source !== 'd-entry-a5' ||
+        binding.policy.snapshotId !== row.a5_call_id ||
+        row.backend !== 'cloud'))
+  )
+    denied();
+  if (!native && row.run_state === 'running') {
     const [job] = await tx<
       { lease_token: string }[]
     >`select lease_token from allrice_jobs
@@ -268,11 +292,17 @@ export async function currentProjectService(
     )
       denied('worker_lease_changed');
   }
-  const frozen = EmployeeExecutionSnapshotSchema.parse(row.execution_snapshot);
-  if (
-    !frozen.capabilitySnapshot.bindings.toolNames.includes('workspace.project')
-  )
-    denied('project_capability_unavailable');
+  if (!native) {
+    const frozen = EmployeeExecutionSnapshotSchema.parse(
+      row.execution_snapshot,
+    );
+    if (
+      !frozen.capabilitySnapshot.bindings.toolNames.includes(
+        'workspace.project',
+      )
+    )
+      denied('project_capability_unavailable');
+  }
   const [policy] = await tx<
     { version: number; controls: unknown }[]
   >`select version,controls from allrice_runtime_policy_controls
@@ -670,6 +700,45 @@ export async function projectServiceWorkerControl(
     await authorizeControl(tx);
   });
   return readProjectService(p, args.serviceId, db);
+}
+
+export async function controlDEntryProjectService(
+  authority: DEntryDataAction,
+  db: DB = getDatabase(),
+) {
+  const args = ProjectServiceControlInputSchema.parse(authority.arguments);
+  if (args.action === 'service_sync') denied();
+  const { organizationId, workspaceId, personId, threadId } =
+    authority.claim.session;
+  const principal: Principal = {
+    organizationId,
+    workspaceId,
+    actor: { type: 'user', id: personId },
+  };
+  return projectServiceUserAction(
+    principal,
+    args.serviceId,
+    args.action === 'service_status'
+      ? { action: 'status' }
+      : args.action === 'service_stop'
+        ? { action: 'stop' }
+        : { action: 'renew', requestId: args.requestId, leaseMs: args.leaseMs },
+    db,
+    async (tx) =>
+      withDEntryDataAction(tx, authority, 'workspace.project', async () => {
+        const [owned] = await tx`
+        select s.id from allrice_project_services s
+        join allrice_cloud_execution_inputs i on i.operation_id=s.id and i.run_id=s.run_id
+          and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
+        join allrice_run_events claim on claim.id=i.a5_call_id and claim.run_id=i.run_id
+          and claim.organization_id=i.organization_id and claim.workspace_id=i.workspace_id
+        where s.id=${args.serviceId} and s.organization_id=${organizationId} and s.workspace_id=${workspaceId}
+          and s.owner_id=${personId} and s.session_id=${threadId}
+          and claim.payload#>>'{session,employeeInstanceId}'=${authority.claim.session.employeeInstanceId}
+        for share of claim`;
+        if (!owned) denied();
+      }),
+  );
 }
 
 /** Receipt-only source updates cannot extend the lease or invent a new version. */

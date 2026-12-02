@@ -1,7 +1,14 @@
 import {
   BrowserCommandSchema,
+  BrowserNavigationUrlSchema,
   BrowserProfileSchema,
   BrowserUrlSchema,
+  BrowserVerificationPlanSchema,
+  ExecutionLocationSchema,
+  StaticBrowserReferenceSchema,
+  StaticBrowserTargetSchema,
+  staticBrowserDocumentUrl,
+  runtimePolicyActionDecision,
   browserOriginAllowed,
   RuntimeActionBindingSchema,
   RuntimeOperationSnapshotSchema,
@@ -12,6 +19,7 @@ import {
   type BrowserProfile,
   type RuntimeActionBinding,
   type RuntimeUsageObservation,
+  type BrowserVerificationOutcome,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
@@ -30,12 +38,17 @@ import {
 import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { assertDEntryOperationLease } from './d-entry-operation-lease.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
+import { readArtifact } from './artifact-review.ts';
+import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
+import { readWorkAutomation } from './work-automation.ts';
 import {
   RuntimePolicyError,
   runtimePolicyDigest as digest,
 } from './runtime-policy-digest.ts';
 import {
   createRuntimePolicyAdmission,
+  readRuntimePolicyControls,
   type RuntimePolicyPrincipal,
 } from './runtime-policy.ts';
 
@@ -66,9 +79,26 @@ const runArguments = z.strictObject({
   maxCharacters: z.int().positive().max(100_000).default(30_000),
 });
 const source = z.strictObject({
-  kind: z.literal('d-entry-a5-browser-run'),
+  kind: z.enum([
+    'd-entry-a5-browser-run',
+    'd-entry-a5-browser-workspace',
+    'd-entry-a5-static-browser',
+  ]),
   operationId: UuidSchema,
   arguments: z.unknown(),
+});
+const workspaceOpen = z.strictObject({
+  command: z.literal('open'),
+  url: BrowserNavigationUrlSchema,
+  grantId: UuidSchema.optional(),
+  location: ExecutionLocationSchema.optional(),
+  requireLocalInputs: z.boolean().optional(),
+});
+const staticVerify = z.strictObject({
+  command: z.literal('verify'),
+  artifact: StaticBrowserReferenceSchema,
+  plan: BrowserVerificationPlanSchema,
+  location: ExecutionLocationSchema.optional(),
 });
 const denied = () => new RuntimePolicyError('browser_authority_unavailable');
 type Database = ReturnType<typeof getDatabase>;
@@ -81,14 +111,86 @@ function allowed(profile: BrowserProfile, url: string) {
   );
 }
 
+function permittedIntent(
+  profile: BrowserProfile,
+  intent: Awaited<ReturnType<typeof browserIntent>>,
+) {
+  return intent.kind === 'd-entry-a5-static-browser'
+    ? profile.network !== 'local_sites' &&
+        browserOriginAllowed(intent.args.url, profile)
+    : allowed(profile, intent.args.url);
+}
+
 function commandBinding(
   command: BrowserCommand,
   profile: BrowserProfile,
-  args: z.infer<typeof runArguments>,
+  args: unknown,
 ) {
   return {
     ...browserCommandBinding(command, profile, 'cloud'),
     argumentsDigest: digest({ command, args }),
+  };
+}
+
+async function browserIntent(
+  tx: TransactionSql,
+  claim: Pick<DEntryToolOperationClaim, 'tool' | 'session'>,
+  input: unknown,
+) {
+  if (claim.tool === 'browser.run') {
+    const args = runArguments.parse(input);
+    return {
+      kind: 'd-entry-a5-browser-run' as const,
+      args,
+      input: args,
+      grantId: null,
+    };
+  }
+  if (claim.tool !== 'browser.workspace') throw denied();
+  const open = workspaceOpen.safeParse(input);
+  if (open.success) {
+    if (open.data.location === 'local' || open.data.requireLocalInputs)
+      throw denied();
+    return {
+      kind: 'd-entry-a5-browser-workspace' as const,
+      args: runArguments.parse({ url: open.data.url }),
+      input: open.data,
+      grantId: open.data.grantId ?? null,
+    };
+  }
+  const verify = staticVerify.parse(input);
+  if (verify.location === 'local') throw denied();
+  const { organizationId, workspaceId, personId, threadId } = claim.session;
+  const artifact = await readArtifact(
+    tx,
+    {
+      actor: { type: 'user', id: personId },
+      organizationId,
+      workspaceId,
+    },
+    threadId,
+    verify.artifact.versionId,
+  );
+  const object = await readDEntryOperationInputFile(tx, claim.session, {
+    objectId: artifact.object.id,
+    checksum: verify.artifact.checksum,
+  });
+  const target = StaticBrowserTargetSchema.parse({
+    ...verify.artifact,
+    version: 1,
+    objectId: object.id,
+    sizeBytes: object.sizeBytes,
+    mediaType: object.mediaType,
+    fileName: artifact.version.fileName,
+    sourceOperationId: artifact.provenance.operationId,
+    sourceSessionId: threadId,
+  });
+  return {
+    kind: 'd-entry-a5-static-browser' as const,
+    args: runArguments.parse({ url: staticBrowserDocumentUrl(target) }),
+    input: { ...verify, target },
+    object,
+    grantId: null,
   };
 }
 
@@ -154,7 +256,6 @@ export async function checkDEntryBrowserRun(
     for share of w,task,g,t`;
   if (!row) throw denied();
   const recorded = source.parse(row.execution_context);
-  const args = runArguments.parse(recorded.arguments);
   const profile = BrowserProfileSchema.parse(row.profile);
   return withDEntryToolOperationPolicy(
     tx,
@@ -162,9 +263,11 @@ export async function checkDEntryBrowserRun(
     ctx.requestId,
     async ({ claim }) => {
       const operationId = binding.attempt.operationId;
+      const intent = await browserIntent(tx, claim, recorded.arguments);
+      const { args } = intent;
       if (
-        claim.tool !== 'browser.run' ||
         !claim.skillPins.length ||
+        intent.kind !== recorded.kind ||
         recorded.operationId !== operationId ||
         claim.argumentsDigest !== digest(recorded.arguments) ||
         binding.inputDigest !== digest(command) ||
@@ -174,7 +277,7 @@ export async function checkDEntryBrowserRun(
         command.observationId !== null ||
         command.action.type !== 'navigate' ||
         command.action.url !== args.url ||
-        !allowed(profile, args.url) ||
+        !permittedIntent(profile, intent) ||
         binding.execution.targetKind !== 'cloud_sandbox' ||
         binding.execution.targetId !== row.target_id ||
         binding.execution.grantId !== row.grant_id ||
@@ -184,15 +287,45 @@ export async function checkDEntryBrowserRun(
         binding.execution.workCopy.id !== row.profile_id ||
         !runtimeContractEqual(
           binding.command,
-          commandBinding(command, profile, args),
+          commandBinding(command, profile, intent.input),
         )
       )
         throw denied();
+      if (intent.kind === 'd-entry-a5-static-browser') {
+        const [verification] = await tx`
+          select id from allrice_static_browser_verifications
+          where id=${operationId} and a5_call_id=${binding.policy.snapshotId}
+            and state in ('admitted','running') and deadline_at>clock_timestamp()
+            and target=${tx.json(intent.input.target)} and plan=${tx.json(intent.input.plan)}
+            and target_id=${row.target_id} and parent_grant_id=${row.grant_id}
+          for share`;
+        if (!verification) throw denied();
+        const controls = await readRuntimePolicyControls(tx, ctx, true);
+        const automation = await readWorkAutomation(
+          tx,
+          {
+            organizationId: claim.session.organizationId,
+            workspaceId: claim.session.workspaceId,
+            userId: claim.session.personId,
+          },
+          true,
+        );
+        if (
+          runtimePolicyActionDecision(
+            controls,
+            'cloud.browser.observe',
+            [],
+            automation.settings,
+          ).effect !== 'allow'
+        )
+          throw denied();
+      }
       return {
         binding,
         payload: command,
         profile,
         args,
+        intent,
         taskId: row.task_id,
         deadlineAt: row.deadline.toISOString(),
       };
@@ -218,11 +351,10 @@ export async function createDEntryBrowserRun(
   const { organizationId, workspaceId, personId, threadId } = claim.session;
   if (
     !browserControlEnabled() ||
-    claim.tool !== 'browser.run' ||
+    !['browser.run', 'browser.workspace'].includes(claim.tool) ||
     claim.argumentsDigest !== digest(input.arguments)
   )
     throw denied();
-  const args = runArguments.parse(input.arguments);
   const workerId = UuidSchema.parse(input.workerId);
   const ctx = {
     actor: { type: 'user' as const, id: personId },
@@ -251,6 +383,8 @@ export async function createDEntryBrowserRun(
       },
     });
     await assertDEntryToolClaimWitness(tx, { task }, claim);
+    const intent = await browserIntent(tx, claim, input.arguments);
+    const { args } = intent;
     const key = `d-entry-browser-run:${runId}:${claim.callKey}`;
     const operationId = cloudStableId(key);
     const id = cloudStableId(key + ':workspace');
@@ -271,9 +405,10 @@ export async function createDEntryBrowserRun(
         and g.owner_id=${personId} and g.enabled and g.revoked_at is null and g.transport='cloud'
         and t.kind='cloud_sandbox' and t.state='online' and t.capabilities ? 'browser.navigate'
         and (${previous?.grant_id ?? null}::uuid is null or g.id=${previous?.grant_id ?? null}::uuid)
+        and (${intent.grantId}::uuid is null or g.id=${intent.grantId}::uuid)
       order by g.created_at desc,g.id`;
     const grant = grants.find((g) =>
-      allowed(BrowserProfileSchema.parse(g.profile), args.url),
+      permittedIntent(BrowserProfileSchema.parse(g.profile), intent),
     );
     if (!grant) throw denied();
     const profile = BrowserProfileSchema.parse(grant.profile);
@@ -307,7 +442,7 @@ export async function createDEntryBrowserRun(
       },
       action: 'cloud.browser.act',
       inputDigest: digest(command),
-      command: commandBinding(command, profile, args),
+      command: commandBinding(command, profile, intent.input),
       baseline: [],
       dataScope: [],
     };
@@ -360,7 +495,7 @@ export async function createDEntryBrowserRun(
           claim: proof,
           async registerBackendInputs(transaction) {
             const frozen = source.parse({
-              kind: 'd-entry-a5-browser-run',
+              kind: intent.kind,
               operationId,
               arguments: input.arguments,
             });
@@ -394,6 +529,17 @@ export async function createDEntryBrowserRun(
             await transaction`insert into allrice_browser_operation_inputs
             (operation_id,browser_workspace_id,binding,payload)
             values(${operationId},${id},${transaction.json(binding)},${transaction.json(command)})`;
+            if (intent.kind === 'd-entry-a5-static-browser') {
+              await transaction`insert into allrice_static_browser_verifications
+                (id,organization_id,workspace_id,owner_id,run_id,session_id,worker_id,a5_call_id,
+                 call_id,request_digest,target,plan,execution_context,location,execution_reason,
+                 target_id,parent_grant_id,parent_grant_version,attempt_id,deadline_at)
+                values(${operationId},${organizationId},${workspaceId},${personId},${runId},${threadId},
+                 ${workerId},${binding.policy.snapshotId},${claim.callId},${claim.argumentsDigest},
+                 ${transaction.json(intent.input.target)},${transaction.json(intent.input.plan)},${transaction.json(frozen as Parameters<TransactionSql['json']>[0])},
+                 'cloud','bound_execution',${grant.target_id},${grant.id},${grant.version},
+                 ${binding.attempt.attemptId},${claim.expiresAt})`;
+            }
           },
         },
       },
@@ -405,7 +551,9 @@ export async function createDEntryBrowserRun(
       ledger,
       ctx,
       claim,
+      arguments: input.arguments,
       args,
+      intent,
       profile,
       workerId,
       taskId,
@@ -443,6 +591,13 @@ export function reserveDEntryBrowserRun(
         and a5_call_id=${binding.policy.snapshotId} and status='queued'
         and cancel_requested_at is null returning id`;
     if (!reserved) throw denied();
+    if (current.intent.kind === 'd-entry-a5-static-browser') {
+      const [started] = await tx`update allrice_static_browser_verifications
+        set state='running',started_at=clock_timestamp()
+        where id=${binding.attempt.operationId} and a5_call_id=${binding.policy.snapshotId}
+          and state='admitted' returning id`;
+      if (!started) throw denied();
+    }
     return current;
   });
 }
@@ -455,13 +610,26 @@ export function finishDEntryBrowserRun(
   outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown',
   receipt: Parameters<Created['ledger']['recordReceipt']>[0],
   db: Database = getDatabase(),
+  staticResult?: (tx: TransactionSql) => Promise<{
+    outcome: BrowserVerificationOutcome;
+    reportId: string;
+    screenshotId: string;
+  }>,
 ) {
   const { binding } = op.snapshot;
   return db.begin(async (tx) => {
     const { scope } = binding.task;
+    if (op.intent.kind === 'd-entry-a5-static-browser')
+      await lockWorkspaceStorageQuota(
+        tx,
+        scope.organizationId,
+        scope.workspaceId,
+      );
     await tx`select root_run_id from allrice_runtime_roots
       where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} for update`;
+    let verified:
+      Awaited<ReturnType<NonNullable<typeof staticResult>>> | undefined;
     if (outcome === 'succeeded') {
       try {
         await tx.savepoint(async (check) => {
@@ -472,11 +640,16 @@ export function finishDEntryBrowserRun(
             now: new Date(),
             phase: 'heartbeat',
           });
+          if (op.intent.kind === 'd-entry-a5-static-browser') {
+            if (!staticResult) throw denied();
+            verified = await staticResult(check);
+          }
         });
       } catch {
         // A completed renderer may lose authority between closing Chromium
         // and committing its result. Keep the exact close proof, never publish
         // the capture, and settle only the original leased operation.
+        verified = undefined;
         outcome = 'canceled';
         const stop = { physicallyStopped: true, outcome };
         const { operationId } = binding.attempt;
@@ -529,6 +702,16 @@ export function finishDEntryBrowserRun(
         set status=${outcome},completed_at=clock_timestamp()
         where id=${op.taskId} and a5_call_id=${binding.policy.snapshotId}
           and status in ('queued','running')`;
+    if (op.intent.kind === 'd-entry-a5-static-browser') {
+      const [updated] = await tx`update allrice_static_browser_verifications
+        set state=${outcome === 'unknown' ? 'unknown' : verified ? 'completed' : 'failed'},
+          completed_at=${stopped ? new Date() : null},
+          outcome=${verified ? tx.json(verified.outcome) : null},
+          report_version_id=${verified?.reportId ?? null},screenshot_version_id=${verified?.screenshotId ?? null}
+        where id=${binding.attempt.operationId} and a5_call_id=${binding.policy.snapshotId}
+          and state in ('admitted','running') returning id`;
+      if (!updated) throw denied();
+    }
     const recorded = await op.ledger.recordReceipt(receipt, tx);
     if (stopped && recorded.disposition === 'applied') {
       const { operationId } = binding.attempt;

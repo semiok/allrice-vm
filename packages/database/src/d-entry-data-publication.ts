@@ -12,6 +12,7 @@ import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   withDEntryDataAction,
   type DEntryDataAction,
+  type DEntryDataTool,
 } from './d-entry-data-action.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
@@ -34,11 +35,11 @@ type RenderedData = {
 export async function publishDEntryNativeData(
   tx: TransactionSql,
   authority: DEntryDataAction,
-  tool: 'workspace.project' | 'workspace.export.create',
+  tool: DEntryDataTool,
   storage: StoragePort,
   render: () => Promise<RenderedData>,
   registered?: (version: { id: string; checksum: string }) => Promise<void>,
-  projectDelivery?: 'source' | 'report' | 'diff',
+  publicationPart?: 'source' | 'report' | 'diff' | 'screenshot',
 ) {
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
@@ -50,12 +51,12 @@ export async function publishDEntryNativeData(
   };
   await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
   return withDEntryDataAction(tx, authority, tool, async () => {
-    const requestId = `d-entry-data:${authority.claim.callKey}${projectDelivery ? ':' + projectDelivery : ''}`;
+    const requestId = `d-entry-data:${authority.claim.callKey}${publicationPart ? ':' + publicationPart : ''}`;
     const requestDigest = runtimePolicyDigest({
       tool,
       witnessId: authority.claim.witnessId,
       argumentsDigest: authority.claim.argumentsDigest,
-      ...(projectDelivery ? { projectDelivery } : {}),
+      ...(publicationPart ? { projectDelivery: publicationPart } : {}),
     });
     const [previous] = await tx<
       { version_id: string; request_digest: string }[]
@@ -94,7 +95,7 @@ export async function publishDEntryNativeData(
       if (
         !parent.immutable ||
         (parent.provenance_kind === 'project_snapshot') !==
-          (tool === 'workspace.project' && !projectDelivery) ||
+          (tool === 'workspace.project' && !publicationPart) ||
         (parent.kind !== 'document' && parent.kind !== 'file')
       )
         throw new RuntimePolicyError('d_entry_export_parent_invalid');
@@ -158,11 +159,11 @@ export async function publishDEntryNativeData(
         values(${version.id},${organizationId},${workspaceId},${personId},${runId},${kind},
           ${tx.json({
             kind:
-              tool === 'workspace.project'
-                ? projectDelivery
+              tool === 'workspace.project' && !publicationPart
+                ? 'project_snapshot'
+                : publicationPart
                   ? 'tool_result'
-                  : 'project_snapshot'
-                : 'model_proposal',
+                  : 'model_proposal',
             runId,
             operationId: null,
             stepId: null,

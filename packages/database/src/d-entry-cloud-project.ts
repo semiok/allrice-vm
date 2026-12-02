@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import {
   CloudProjectCommandSchema,
   ProjectExecuteInputSchema,
+  ProjectServiceStartInputSchema,
   cloudPlatform,
   cloudPythonImageV1,
   cloudToolchainImageV1,
   projectRuntimeCacheIdentity,
   runtimeContractEqual,
+  projectServiceLimits,
   type CloudExecutionProfile,
   type CloudProjectCommand,
   type RuntimeTaskRef,
@@ -31,7 +33,11 @@ type NativeCall = Omit<
   DEntryToolOperationClaim,
   'operationId' | 'operationDigest'
 >;
-type Args = z.infer<typeof ProjectExecuteInputSchema>;
+const projectCommand = z.union([
+  ProjectExecuteInputSchema,
+  ProjectServiceStartInputSchema,
+]);
+type Args = z.infer<typeof projectCommand>;
 type Document = CloudProjectCommand['arguments']['projectSource']['snapshot'];
 
 async function requireOfflineCloudProject(
@@ -39,13 +45,12 @@ async function requireOfflineCloudProject(
   original: unknown,
   claim: NativeCall,
 ) {
-  const args = ProjectExecuteInputSchema.parse(original);
+  const args = projectCommand.parse(original);
   if (
     claim.tool !== 'workspace.project' ||
     digest(original) !== claim.argumentsDigest ||
     args.location === 'local' ||
-    args.network ||
-    args.execution ||
+    (args.action === 'execute' && (args.network || args.execution)) ||
     !args.projectPreparation.offline
   )
     throw denied();
@@ -117,7 +122,29 @@ function command(
       args: args.args,
       path: args.path,
       projectPreparation: spec,
-      ...(args.outputs ? { outputs: args.outputs } : {}),
+      ...(args.action === 'execute' && args.outputs
+        ? { outputs: args.outputs }
+        : {}),
+      ...(args.action === 'service_start'
+        ? {
+            background: {
+              durationMs: projectServiceLimits.maximumLifetimeMs,
+              readiness: {
+                kind: 'http',
+                port: args.service.port,
+                path: args.service.path,
+                timeoutMs: args.service.readinessTimeoutMs,
+              },
+              stdin: {
+                mode: 'none',
+                maxRequests: 1,
+                maxBytes: 1,
+                requestTimeoutMs: 1000,
+              },
+              projectService: args.service,
+            },
+          }
+        : {}),
       limits: args.limits,
       imageDigest,
       files: document.files.map(({ path, sha256 }) => ({ path, sha256 })),

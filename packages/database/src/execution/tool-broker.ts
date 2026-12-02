@@ -30,6 +30,7 @@ import { withDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
 import {
   withDEntryDataAction,
   type DEntryDataAction,
+  type DEntryDataTool,
 } from '../d-entry-data-action.ts';
 import {
   getCompanyMaterialForExecution,
@@ -484,7 +485,7 @@ export function registerDEntryDataExport(
     'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile' | 'storageMode'
   >,
   authority: DEntryDataAction,
-  tool: 'workspace.project' | 'workspace.export.create',
+  tool: DEntryDataTool,
   tx: TransactionSql,
 ) {
   const { organizationId, workspaceId, personId, threadId } =

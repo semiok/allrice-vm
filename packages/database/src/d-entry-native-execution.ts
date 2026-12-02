@@ -15,6 +15,7 @@ import {
 } from '@allrice/contracts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
 import { DataAccessError } from './data.ts';
 import {
   assertDEntryAccountHostWriter,
@@ -1188,11 +1189,13 @@ export async function publishDEntryNativeRunTerminal(
         and r.execution_spec=${tx.json(candidate.prompt)}
       for no key update`;
     if (!currentRun) return false;
+    const continuing =
+      state === 'succeeded' ? await continuingProjectServiceIds(tx, runId) : [];
     const [row] = await tx`
       update allrice_runs r set state=${state},
         completed_at=${end.occurredAt},updated_at=clock_timestamp()
       where r.id=${runId}
-        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId })}
+        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId }, continuing)}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
         ) or not ${unsettledDEntryModelAttempts(tx, {

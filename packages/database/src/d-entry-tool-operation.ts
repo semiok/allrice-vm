@@ -58,24 +58,54 @@ export async function withDEntryToolOperationPolicy<T>(
   binding: RuntimeActionBinding,
   requestId: string,
   use: (input: CurrentNativeToolCall<DEntryToolOperationClaim>) => Promise<T>,
+  options?: { continuingProjectLease: true },
 ) {
   if (binding.policy.source !== 'd-entry-a5') throw denied();
   const { scope, runId } = binding.task;
   const [record] = await tx<
-    { payload: unknown; occurred_at: Date; execution_spec: unknown }[]
+    {
+      payload: unknown;
+      occurred_at: Date;
+      execution_spec: unknown;
+      service_expires: Date | null;
+    }[]
   >`
-    select event.payload,event.occurred_at,run.execution_spec
+    select event.payload,event.occurred_at,run.execution_spec,
+      case when ${options?.continuingProjectLease === true}
+        then (select least(s.expires_at,s.hard_deadline_at)
+          from allrice_project_services s
+          join allrice_runtime_operations o on o.id=s.id and o.run_id=s.run_id
+            and o.organization_id=s.organization_id and o.workspace_id=s.workspace_id
+          join allrice_cloud_execution_attempts a on a.operation_id=s.id
+          where s.id=${binding.attempt.operationId} and s.run_id=run.id
+            and s.organization_id=run.organization_id and s.workspace_id=run.workspace_id
+            and s.owner_id=run.owner_id and s.session_id=${binding.task.chatSessionId}
+            and s.backend='cloud' and not s.stop_requested and a.outcome is null
+            and a.cleanup_confirmed_at is null
+            and o.snapshot->'binding'=${tx.json(binding)} and o.snapshot->>'status'='running'
+            and o.snapshot->>'cancelRequestId' is null
+            and o.lease_expires_at>clock_timestamp()
+            and least(s.expires_at,s.hard_deadline_at)>clock_timestamp()
+          for share of s,a)
+        else null end as service_expires
     from allrice_run_events event
     join allrice_runs run on run.id=event.run_id
     where event.id=${binding.policy.snapshotId} and event.run_id=${runId}
       and event.organization_id=${scope.organizationId}
       and event.workspace_id=${scope.workspaceId} and event.event_type='harness.native'
-      and run.owner_id=${binding.requestedBy.id} and run.state='running'
+      and run.owner_id=${binding.requestedBy.id}
+      and (run.state='running' or (${options?.continuingProjectLease === true} and run.state='succeeded'))
       and run.execution_spec->>'generation'='4.0'
-      and (event.payload->>'expiresAt')::timestamptz>clock_timestamp()
+      and (${options?.continuingProjectLease === true} or (event.payload->>'expiresAt')::timestamptz>clock_timestamp())
     for share of event,run`;
   const claim = dEntryToolOperationClaim.safeParse(record?.payload);
-  if (!claim.success || !record) throw denied();
+  if (
+    !claim.success ||
+    !record ||
+    (options?.continuingProjectLease &&
+      (!record.service_expires || claim.data.tool !== 'workspace.project'))
+  )
+    throw denied();
   const proof = claim.data;
   const { session } = proof;
   const expiresAt = new Date(proof.expiresAt);
@@ -101,6 +131,7 @@ export async function withDEntryToolOperationPolicy<T>(
     proof,
     requestId,
     use,
+    record.service_expires ?? undefined,
   );
 }
 
@@ -115,6 +146,7 @@ export async function withDEntryNativeToolCallAuthority<
   proof: Claim,
   requestId: string,
   use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
+  projectLeaseExpiry?: Date,
 ) {
   const { session } = proof;
   const { scope, runId } = task;
@@ -127,7 +159,7 @@ export async function withDEntryNativeToolCallAuthority<
       session.preset.employeeVersionId
   )
     throw denied();
-  const expiresAt = new Date(proof.expiresAt);
+  const expiresAt = projectLeaseExpiry ?? new Date(proof.expiresAt);
   const declaredTools = await assertDEntryToolClaimWitness(tx, { task }, proof);
   const host = {
     personId: session.personId,
@@ -158,13 +190,21 @@ export async function withDEntryNativeToolCallAuthority<
     { address: session, host, source },
     signal,
     async (current, transaction, active) => {
-      await assertDEntryBusinessRunOrigin(transaction, current, runId, source);
+      await assertDEntryBusinessRunOrigin(
+        transaction,
+        current,
+        runId,
+        source,
+        !!projectLeaseExpiry,
+      );
       if (
         current.currentEmployeeRelease !==
         task.frozenConfiguration.employeeVersionId
       )
         throw denied();
-      const [exact] = await transaction`
+      const [exact] = projectLeaseExpiry
+        ? [true]
+        : await transaction`
         select queue.id from allrice_d_entry_task_queue queue
         join allrice_d_entry_account_execution_fences fence
           on fence.person_id=queue.person_id and fence.organization_id=queue.organization_id

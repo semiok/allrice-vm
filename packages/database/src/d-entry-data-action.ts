@@ -14,13 +14,15 @@ export type DEntryDataAction = {
   arguments: unknown;
   signal: AbortSignal;
 };
+export type DEntryDataTool =
+  'workspace.project' | 'workspace.export.create' | 'browser.workspace';
 
 /** A data-only effect belongs to the authenticated native call and its
  * canonical argument bytes. The scoped Run lock is also the event/CAS fence. */
 export async function withDEntryDataAction<T>(
   tx: TransactionSql,
   input: DEntryDataAction,
-  tool: 'workspace.project' | 'workspace.export.create',
+  tool: DEntryDataTool,
   execute: (task: ReturnType<typeof RuntimeTaskRefSchema.parse>) => Promise<T>,
 ) {
   const { runId, claim, signal } = input;
