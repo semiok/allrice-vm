@@ -22,6 +22,8 @@ rc.2 不公开 pi-ai 的请求及原始事件钩子。新 API 路由只通过 DS
 
 **个人 VM 的联网搜索。** `allrice-managed-web-search-v1` 复用 rc.2 公开 `ctx.web.registerSearchProvider`、`deepseek-official` 和宿主的原生 DeepSeek provider。原有工具、输出与界面沿用 DSH。宿主通过现有 VM 网关、原生会话和准入接口校验当前人、组织和 VM 代次，随授权撤销终止请求。宿主使用 `DEEPSEEK_API_KEY`，VM 只获现有网关 capability。配额当前为单宿主进程每人每分钟 10 次，进程重启重置。这段接入只提供 Search，个人 VM 的出站规则沿用原配置。
 
+**4.1 账号 Host 的联网搜索。** 同一个原生 `web_search` 走现有 `/v1/web/search`。普通用户主动发送的员工根会话通过 A3 账号 Host、A1 会话根、A4 任务及 A5 Run 续验。配置了 DeepSeek 密钥就使用 DeepSeek，否则由服务端固定到当前平台 Codex OAuth 槽和修订。账号授权与槽位校验保持到结果返回，撤权会取消宿主请求。凭据留在宿主，Guest 继续使用 `--unshare-net`。子会话、自动目标及定时执行沿用各自的工具边界。
+
 ## MET-221：只用一代 DSH
 
 2026-10-25 起，AllRice 任何时候只依赖一代 DSH（当前 `0.2.1-rc.2` / `687f282`）。升级时 Worker、Web、Bridge、Office 与维护工具一次性换到新一代，不保留旧包、旧补丁或独立的旧版服务。

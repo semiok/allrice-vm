@@ -108,7 +108,10 @@ import {
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
-import { accountEmployeeToolPromptProof } from './account-employee-tool-guard.js';
+import {
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
+} from './account-employee-tool-guard.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -137,12 +140,17 @@ export async function requireAccountGuestProviders(
   stopExactJob: () => Promise<unknown>,
   active: AbortSignal,
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
+  webSearchEnabled?: boolean,
 ) {
+  const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
     (requiredToolPrompt === undefined ||
-      ('toolPrompt' in evidence && evidence.toolPrompt === requiredToolPrompt))
+      ('toolPrompt' in evidence &&
+        evidence.toolPrompt === requiredToolPrompt)) &&
+    (webSearchEnabled === undefined ||
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -306,6 +314,7 @@ export function createProductionStageAAccountControl(input: {
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<NativeWebModelAdapter>;
+  accountWebSearchEnabled?(): boolean;
 }) {
   const entries = new Map<string, Entry>();
   const uploads = new Map<
@@ -815,6 +824,9 @@ export function createProductionStageAAccountControl(input: {
         () => job.cancelAndWait(active),
         active,
         accountEmployeeToolPromptProof,
+        input.accountWebSearchEnabled?.() ??
+          entry.adapter?.webSearchEnabled ??
+          false,
       );
       const goalAvailable = z
         .object({ goalEnabled: z.literal(true) })

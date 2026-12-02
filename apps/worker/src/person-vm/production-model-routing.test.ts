@@ -135,6 +135,28 @@ function routeFixture() {
   return { base, root, chat, responses };
 }
 
+it('keeps account search on the platform Codex slot when the default conversation uses OpenAI', async () => {
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
+  vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-4.1-mini');
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', openAiKey);
+  vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', undefined);
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
+  vi.stubEnv('DEEPSEEK_API_KEY', undefined);
+  const routing = await createProductionModelRouting(
+    new AbortController().signal,
+    'account-search-with-openai',
+    async () => {
+      throw Error('fixture does not read images');
+    },
+    true,
+  );
+  cleanups.push(routing.close);
+  expect(routing.fallback.route).toMatchObject(modelRoutes.openai);
+  expect(routing.readAccountSearchSlot).toBeTypeOf('function');
+  expect(routing.accountModelSelection).toBeUndefined();
+  expect(routing.matches({ ...modelBinding(), ...fallback })).toBe(false);
+});
+
 it('selects only trusted tenant/person rules in order for exact sessions, child trees and task tiers', async () => {
   const { base, root, chat, responses } = routeFixture();
   const routing = await createProductionModelRouting(

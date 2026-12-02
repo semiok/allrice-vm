@@ -74,7 +74,7 @@ export function createProductionAccountSearchAuthority(
     };
     const entry = await readDEntryEmployeeSessionOrigin(address);
     scope.throwIfAborted();
-    if (!entry) throw deny();
+    if (!entry || entry.binding.parentNativeSessionId !== null) throw deny();
     const session = entry.binding;
     // The initial A3 lookup is internal. Only an accepted human task may
     // supply the authenticated login used for egress or employee access.
@@ -99,6 +99,7 @@ export function createProductionAccountSearchAuthority(
       const { cursor } = proof;
       if (
         proof.sessionId !== wanted.sessionId ||
+        proof.rootSessionId !== wanted.sessionId ||
         proof.claims.length !== 1 ||
         !claim ||
         claim.parentSessionId !== undefined ||
@@ -106,29 +107,16 @@ export function createProductionAccountSearchAuthority(
         typeof cursor !== 'number' ||
         !Number.isSafeInteger(cursor) ||
         cursor < 0 ||
-        (proof.sessionId === proof.rootSessionId && proof.turn !== claim.turn)
+        proof.turn !== claim.turn
       )
         throw deny();
       const rootCursor = cursor;
-      const root = await readDEntryEmployeeSessionOrigin({
-        ...address,
-        nativeSessionId: proof.rootSessionId,
-      });
-      if (
-        !root ||
-        root.binding.parentNativeSessionId !== null ||
-        root.binding.threadId !== session.threadId ||
-        root.binding.workspaceId !== session.workspaceId ||
-        root.binding.employeeInstanceId !== session.employeeInstanceId
-      )
-        throw deny();
-      const rootBinding = root.binding;
       const { requestId: nativeRequestId, messageId } = claim;
       const signal = AbortSignal.any([scope, watch.signal]);
       signal.throwIfAborted();
       const task = await queue.readModelAdmission(
         key,
-        rootBinding,
+        session,
         'prompt',
         messageId,
         rootCursor,
@@ -138,7 +126,7 @@ export function createProductionAccountSearchAuthority(
       const { id: taskId, claimId } = task;
       const context = await readCurrentWorkspaceWriteContext(
         { ...selector, sessionId: task.loginSessionId },
-        rootBinding.workspaceId,
+        session.workspaceId,
       );
       const gate = createDEntryEmployeeSessionGate(sessions);
       const source = { kind: 'human' as const, context };
@@ -151,7 +139,7 @@ export function createProductionAccountSearchAuthority(
         await gate.assertPreset(session, active);
         await withDEntryBusinessAuthority(
           {
-            address: rootBinding,
+            address: session,
             host: binding,
             source,
           },
@@ -161,7 +149,7 @@ export function createProductionAccountSearchAuthority(
             const leaf = await readDEntryEmployeeSessionOrigin(address, tx);
             const renewed = await queue.readModelAdmission(
               key,
-              rootBinding,
+              session,
               'prompt',
               messageId,
               rootCursor,

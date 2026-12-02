@@ -80,7 +80,8 @@ export function selectAccountSearchProvider(
               return source ? [source] : [];
             });
             return {
-              ok: true,
+              ok: true as const,
+              authority: selected,
               value: {
                 content: optionalText(result.output),
                 sources,

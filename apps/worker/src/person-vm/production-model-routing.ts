@@ -204,6 +204,8 @@ export async function createProductionModelRouting(
     ['default', fallback.route],
   ]);
   const retired = new Set<Runtime>();
+  let searchOnly:
+    Awaited<ReturnType<typeof createProductionCodexRuntime>> | undefined;
   const watchStop = new AbortController();
   let watching: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
@@ -211,6 +213,7 @@ export async function createProductionModelRouting(
     watchStop.abort();
     return (closing ??= Promise.allSettled([
       ...runtimes.map((runtime) => runtime.close()),
+      searchOnly?.close(),
       watching,
     ]).then((results) => {
       const failures = results.flatMap((result) =>
@@ -260,6 +263,26 @@ export async function createProductionModelRouting(
           ),
         );
       }
+    }
+    let accountSearch = accountHost
+      ? runtimes.find(
+          (
+            runtime,
+          ): runtime is Awaited<
+            ReturnType<typeof createProductionCodexRuntime>
+          > => 'readSearchSlot' in runtime,
+        )
+      : undefined;
+    if (
+      accountHost &&
+      !accountSearch &&
+      !process.env.DEEPSEEK_API_KEY?.trim()
+    ) {
+      searchOnly = await createProductionCodexRuntime(
+        lifetime,
+        ownerId + ':web-search',
+      );
+      accountSearch = searchOnly;
     }
     function rulesFor(binding: VmOwner) {
       return (config?.rules ?? [])
@@ -420,6 +443,7 @@ export async function createProductionModelRouting(
       close,
       scoped: config !== undefined || accountModelSelection !== undefined,
       accountModelSelection,
+      readAccountSearchSlot: accountSearch?.readSearchSlot,
       allowsAccountSelection,
       accountModelPin,
       matches,

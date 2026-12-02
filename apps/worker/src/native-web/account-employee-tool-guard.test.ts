@@ -19,6 +19,7 @@ import { expect, it, vi } from 'vitest';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
+  accountWebSearchProof,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
@@ -390,6 +391,54 @@ it('joins a retained Guest that has current follow providers but old model tool 
   expect(rejected).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
   );
+});
+
+it('joins retained account Hosts whose installed search capability differs from the deployment', async () => {
+  const base = {
+    providers: accountGuestProviderProof,
+    toolPrompt: accountEmployeeToolPromptProof,
+  };
+  const present = { ...base, webSearch: accountWebSearchProof };
+  const stop = vi.fn(async () => {});
+  const signal = new AbortController().signal;
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+    ),
+  ).resolves.toBeUndefined();
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      true,
+    ),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      true,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(stop).toHaveBeenCalledTimes(2);
 });
 
 it('offers and executes the pinned native skill loader only for the scoped employee', async () => {

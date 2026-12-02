@@ -224,9 +224,7 @@ export function createProductionPersonVmSources(
         const provider = host.account
           ? selectAccountSearchProvider(
               deepSeek,
-              'readSearchSlot' in modelRuntime
-                ? modelRuntime.readSearchSlot
-                : undefined,
+              routing.readAccountSearchSlot,
               searchCodexHostedWeb,
             )
           : deepSeek;

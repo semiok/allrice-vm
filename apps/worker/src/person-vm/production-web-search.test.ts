@@ -270,6 +270,43 @@ it('renews account authority and joins a canceled upstream before returning the 
   expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
 });
 
+it('withholds an already joined result if the pinned slot changes during final binding verification', async () => {
+  const f = fixture();
+  const slot = new AbortController();
+  const changed = new Error('platform slot changed');
+  f.search.mockResolvedValueOnce({
+    ok: true,
+    value: { sources: [{ url: 'https://one.example' }], truncated: false },
+    authority: {
+      revoked: slot.signal,
+      async assertCurrent(signal) {
+        signal.throwIfAborted();
+      },
+    },
+  });
+  f.checkBinding
+    .mockResolvedValueOnce(undefined)
+    .mockImplementationOnce(async () => {
+      slot.abort(changed);
+    });
+  await local(
+    (response) =>
+      f.dispatch(
+        { ...f.authority, renewWhileRunning: true },
+        wire,
+        response,
+        new AbortController().signal,
+      ),
+    async (origin) => {
+      const response = await fetch(origin);
+      expect(response.status).toBe(403);
+      expect(await response.text()).toBe('Error');
+    },
+  );
+  expect(f.checkBinding).toHaveBeenCalledTimes(2);
+  expect(f.authority.closeProof).toHaveBeenCalledBefore(f.release);
+});
+
 it('leaves transport closure failures unknown instead of certifying the activation joined', async () => {
   const f = fixture();
   const failure = new Error('dispatcher closure unknown');

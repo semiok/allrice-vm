@@ -517,6 +517,7 @@ async function readSelection(request: IncomingMessage, signal: AbortSignal) {
 type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
+  accountWebSearchEnabled: boolean;
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
   lockAccountExecution: NonNullable<
@@ -602,6 +603,7 @@ export function createProductionNativeModelExecution(
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<NativeWebModelAdapter>;
+  accountWebSearchEnabled(): boolean;
 } {
   let guestModelAdapter:
     | ((
@@ -614,6 +616,7 @@ export function createProductionNativeModelExecution(
   const scheduledRoot = account?.scheduledRoot ?? getDEntryScheduledRootPin;
 
   return {
+    accountWebSearchEnabled: () => installed?.accountWebSearchEnabled ?? false,
     prepareGuestModelAdapter(binding, signal) {
       if (!installed || !guestModelAdapter) return reject();
       return guestModelAdapter(binding, signal);
@@ -3489,6 +3492,7 @@ export function createProductionNativeModelExecution(
           });
         },
         references: [...references, ...searchService()],
+        accountWebSearchEnabled: authorizeAccountSearch !== undefined,
         readMemoryIndex,
         async prepareReferences(call, messages, signal) {
           const entry = calls.get(call.native.callId);

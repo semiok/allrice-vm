@@ -25,6 +25,7 @@ type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
 export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v2';
+export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -418,6 +419,8 @@ export function installAccountEmployeeToolGuard(
 ) {
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
+    if (name === 'web_search' && options.delegationDepthOf(agent) > 0)
+      return null;
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
     if (
@@ -445,7 +448,11 @@ export function installAccountEmployeeToolGuard(
       return {
         ...prompt,
         tools: prompt.tools.filter((schema) => {
-          if (delegated && scheduleTools.some((name) => name === schema.name))
+          if (
+            delegated &&
+            (schema.name === 'web_search' ||
+              scheduleTools.some((name) => name === schema.name))
+          )
             return false;
           const managed = admitted.get(schema.name);
           const ant = team?.get(schema.name);
@@ -635,7 +642,7 @@ export async function installAccountEmployeeTools(
       ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
     } else await mount(ctx, pkg, names);
   }
-  return function admitMemoryTools(tools: readonly ToolDefinition[]) {
+  function admitMemoryTools(tools: readonly ToolDefinition[]) {
     const names = [
       'mcp__allrice__memory_read',
       'mcp__allrice__memory_remember',
@@ -653,5 +660,13 @@ export async function installAccountEmployeeTools(
     )
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
-  };
+  }
+  return Object.assign(admitMemoryTools, {
+    hasManagedWebSearch() {
+      const definition = admitted.get('web_search');
+      return (
+        definition !== undefined && ctx.tools.get('web_search') === definition
+      );
+    },
+  });
 }

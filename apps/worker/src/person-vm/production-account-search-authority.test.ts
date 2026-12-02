@@ -185,11 +185,7 @@ it('closes a consumed receipt if its accepted task or employee does not match', 
   await expect(
     f.resolve(f.key, f.request, f.caller.signal),
   ).rejects.toMatchObject({ code: 'DENIED' });
-  database.origin
-    .mockResolvedValueOnce({ binding: f.binding })
-    .mockResolvedValueOnce({
-      binding: { ...f.binding, employeeInstanceId: randomUUID() },
-    });
+  f.proof.rootSessionId = 'another-employee-root';
   await expect(
     f.resolve(f.key, f.request, f.caller.signal),
   ).rejects.toMatchObject({ code: 'DENIED' });
