@@ -42,6 +42,7 @@ export function createProductionAccountWorkbench(input: {
   control: StageAAccountControlPort;
   openCarrier: OpenAccountNativeCarrier;
   lifetime: AbortSignal;
+  waitForStartupMemory?: ((signal: AbortSignal) => Promise<void>) | undefined;
   recover?: RuntimeOptions['recover'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
   idle?: {
@@ -168,6 +169,7 @@ export function createProductionAccountWorkbench(input: {
     runtime,
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
+    waitForStartupMemory: input.waitForStartupMemory,
     async startFirstVm(context, signal) {
       const workspaceId = context.workspaceId;
       if (!workspaceId) throw new PersonVmError('AUTHORIZATION_DENIED');

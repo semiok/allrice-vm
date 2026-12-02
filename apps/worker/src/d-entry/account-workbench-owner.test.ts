@@ -8,6 +8,11 @@ import type {
 import * as database from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
+import {
+  createMemoryGate,
+  memoryGateSettings,
+  waitForVmStartupMemory,
+} from '../memory-gate.js';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { deferred } from './native-entry.fixture.js';
@@ -20,7 +25,9 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntryAccountDirectory: vi.fn(),
 }));
 
-async function fixture() {
+async function fixture(
+  waitForStartupMemory?: (signal: AbortSignal) => Promise<void>,
+) {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
     employeeInstanceId: randomUUID(),
@@ -106,6 +113,7 @@ async function fixture() {
     runtime,
     lifetime,
     startFirstVm: start,
+    waitForStartupMemory,
     openCarrier: async () => ({
       host,
       jobId,
@@ -291,6 +299,70 @@ it('keeps a first-entry wake through an idle lease without waiting for a second 
     await f.owner.close();
   }
 });
+
+it.each(['first account', 'retained employee account'] as const)(
+  'keeps a %s queued under host memory pressure and starts it once after recovery',
+  async (mode) => {
+    let pressure: 'warn' | 'normal' = 'warn';
+    const gate = createMemoryGate({
+      sampleMs: 0,
+      settings: memoryGateSettings({}),
+      read: async () => ({
+        availableBytes: 1967 * 1024 * 1024,
+        source: 'memorystatus',
+        pressure,
+      }),
+      log() {},
+    });
+    const f = await fixture((signal) => waitForVmStartupMemory(gate, signal));
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const prepare = (signal: AbortSignal) =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            f.context,
+            { phase: 'prepare', workspaceId: selection.workspaceId },
+            signal,
+          )
+        : f.owner.prepare(f.context, { selection }, signal);
+    const original = new AbortController();
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    f.start.mockImplementation(async (_, signal) => {
+      signal.throwIfAborted();
+      f.resolve.mockResolvedValue(f.host);
+    });
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.useFakeTimers();
+    try {
+      await expect(prepare(original.signal)).resolves.toEqual({
+        state: 'preparing',
+      });
+      original.abort();
+      await vi.advanceTimersByTimeAsync(302_000);
+      await expect(prepare(f.lifetime)).resolves.toEqual({
+        state: 'preparing',
+      });
+      expect(f.start).not.toHaveBeenCalled();
+      pressure = 'normal';
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(prepare(f.lifetime)).resolves.toMatchObject({
+        state: 'ready',
+      });
+      expect(f.start).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.owner.close();
+      vi.useRealTimers();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    }
+  },
+);
 
 it.each([
   {

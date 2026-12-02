@@ -269,6 +269,7 @@ export function createProductionPersonVmHost(input: {
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
   account?: {
+    waitForStartupMemory?: (signal: AbortSignal) => Promise<void>;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
     >[0]['prepareGuestModelAdapter'];
@@ -1139,6 +1140,7 @@ export function createProductionPersonVmHost(input: {
           vm: vmOptions,
           store: accountStore,
           control: accountControl.control,
+          waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
           restoreEgress: restoreAccountEgress,
           ...(providers.configuration.lifecycle.idleStopEnabled === true && {

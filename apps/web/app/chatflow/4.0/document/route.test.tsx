@@ -6,6 +6,7 @@ import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
 import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
+import { DEntryDependencyUnavailable } from '../../../../lib/d-entry/release-policy';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
 
@@ -256,22 +257,47 @@ it(
   },
 );
 
-it('keeps a Worker failure visible and logs only the document stage and status', async () => {
+async function workerUnavailable() {
   const worker = await vi.importActual<typeof NativeWorker>(
     '../../../../lib/d-entry/native-worker',
   );
+  return new worker.DEntryWorkerProblem(503, {
+    error: {
+      code: 'DEPENDENCY_UNAVAILABLE',
+      message: 'private provider diagnostic',
+      requestId: accountId,
+      retryable: false,
+    },
+  });
+}
+
+it.each(['upstream unavailable', 'transport timeout'] as const)(
+  'opens the selected document after one transient %s',
+  async (problem) => {
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockRejectedValueOnce(
+        problem === 'upstream unavailable'
+          ? await workerUnavailable()
+          : new DEntryDependencyUnavailable('native-route', {
+              cause: new DOMException('Synthetic timeout', 'TimeoutError'),
+            }),
+      );
+    const response = await account(request());
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('allrice-account-bootstrap');
+    expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
+      ['prepare', 'bootstrap', 'bootstrap'],
+    );
+  },
+);
+
+it('surfaces a persistent Worker failure with only the document stage and status', async () => {
+  const unavailable = await workerUnavailable();
   requestAccount
     .mockResolvedValueOnce(Response.json({ state: 'ready' }))
-    .mockRejectedValueOnce(
-      new worker.DEntryWorkerProblem(503, {
-        error: {
-          code: 'DEPENDENCY_UNAVAILABLE',
-          message: 'private provider diagnostic',
-          requestId: accountId,
-          retryable: false,
-        },
-      }),
-    );
+    .mockRejectedValueOnce(unavailable)
+    .mockRejectedValueOnce(unavailable);
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
     const response = await account(request());

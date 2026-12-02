@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntrySelectionInputSchema,
   UuidSchema,
@@ -350,17 +351,29 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     // A ready Host can still need to enroll the first employee and bind the
     // native root. The Worker adapter bounds this separately from cold wake.
     stage = 'bootstrap';
-    const upstream = await requestAccountWorkbench(input, 'bootstrap', {
-      selection,
-    });
-    if (upstream.status === 202) {
-      await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
-      return waiting();
+    async function openDocument() {
+      const upstream = await requestAccountWorkbench(input, 'bootstrap', {
+        selection,
+      });
+      if (upstream.status === 202) {
+        await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
+        return;
+      }
+      return readDEntryWorkerJson(upstream, accountBootstrapSchema.parse);
     }
-    const bootstrap = await readDEntryWorkerJson(
-      upstream,
-      accountBootstrapSchema.parse,
-    );
+    const bootstrap = await openDocument().catch(async (error: unknown) => {
+      input.signal.throwIfAborted();
+      if (!(
+        (error instanceof DEntryWorkerProblem && error.status === 503) ||
+        accountDocumentTransportTimeout(error)
+      ))
+        throw error;
+      // Bootstrap rechecks authority and uses the existing business thread.
+      // Give a recently ready Host one more chance before surfacing failure.
+      await delay(1_000, undefined, { signal: input.signal });
+      return openDocument();
+    });
+    if (!bootstrap) return waiting();
     assertInitialScope(input, selection, bootstrap);
     stage = 'sealed-assets';
     const assets = await readReleasedProfileAssets(
@@ -406,10 +419,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         stage,
         status: response.status,
         transportTimeout:
-          stage !== 'sealed-assets' &&
-          error instanceof DEntryDependencyUnavailable &&
-          error.cause instanceof Error &&
-          error.cause.name === 'TimeoutError',
+          stage !== 'sealed-assets' && accountDocumentTransportTimeout(error),
       });
     }
     const query = new URL(request.url).searchParams;
@@ -433,4 +443,12 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }),
     );
   }
+}
+
+function accountDocumentTransportTimeout(error: unknown) {
+  return (
+    error instanceof DEntryDependencyUnavailable &&
+    error.cause instanceof Error &&
+    ['TimeoutError', 'AbortError'].includes(error.cause.name)
+  );
 }

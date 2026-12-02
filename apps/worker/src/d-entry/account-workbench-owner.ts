@@ -89,6 +89,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     signal: AbortSignal,
   ) => Promise<unknown>;
   lifetime: AbortSignal;
+  waitForStartupMemory?: ((signal: AbortSignal) => Promise<void>) | undefined;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -139,6 +140,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         await delay(1000, undefined, { signal, ref: false });
       }
     }
+  }
+
+  async function waitForBootSignal() {
+    await input.waitForStartupMemory?.(lifetime);
+    lifetime.throwIfAborted();
+    return AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
   }
 
   async function firstHost(context: RequestContext, signal: AbortSignal) {
@@ -222,9 +229,9 @@ export function createStageAAccountWorkbenchOwner(input: {
         logins: new Set(),
       };
       setups.set(key, attempt);
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
+          const boot = await waitForBootSignal();
           await startAfterLease(boot, () => start(context, boot));
           const { host, jobId } = await firstHost(context, boot);
           attempt.ready = { host, jobId };
@@ -287,9 +294,9 @@ export function createStageAAccountWorkbenchOwner(input: {
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
       // connection owns only its observation, including on a cold document GET.
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
+          const boot = await waitForBootSignal();
           await startAfterLease(boot, () =>
             start
               ? start(context, identity, boot)

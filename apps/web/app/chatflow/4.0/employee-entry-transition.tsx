@@ -72,6 +72,27 @@ function useAccountAssetWarmup(urls: readonly string[] | undefined) {
   return { warm, stop };
 }
 
+async function waitForAccountPreparation<T extends { state: string }>(
+  read: (retry: boolean) => Promise<T | undefined>,
+  signal: AbortSignal,
+  retry: boolean,
+) {
+  const connectionBudgetMs = 310_000;
+  let deadline = performance.now() + connectionBudgetMs;
+  let next = await read(retry);
+  for (let delay = 1_000; !next || next.state === 'preparing'; delay = 3_000) {
+    // A live Worker can keep an account queued for memory. The deadline
+    // applies to loss of contact, so a confirmed queue state renews it.
+    if (next) deadline = performance.now() + connectionBudgetMs;
+    if (performance.now() >= deadline)
+      throw Error('Account preparation connection unavailable');
+    await waitForPrewarmPoll(delay, signal);
+    next = await read(false);
+  }
+  signal.throwIfAborted();
+  return next;
+}
+
 export function EmployeeAccountOpening({
   href,
   selection,
@@ -92,12 +113,13 @@ export function EmployeeAccountOpening({
     const controller = new AbortController();
     const { signal } = controller;
     async function prepare(retry = false) {
+      const timeout = AbortSignal.timeout(4_500);
       const response = await fetch('/api/v1/d-entry/account/prepare', {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(4_500)]),
+        signal: AbortSignal.any([signal, timeout]),
         headers: {
           'content-type': 'application/json',
           'x-allrice-organization-id': organizationId,
@@ -110,7 +132,7 @@ export function EmployeeAccountOpening({
         return undefined;
       });
       signal.throwIfAborted();
-      if (!response || response.status >= 500) return 'preparing';
+      if (!response || response.status >= 500) return;
       if (
         response.status === 401 ||
         response.status === 403 ||
@@ -125,21 +147,19 @@ export function EmployeeAccountOpening({
         controller.abort();
       }
       if (!response.ok) throw Error('Account preparation unavailable');
-      return accountPreparationResult.parse(await response.json()).state;
+      const json: unknown = await response.json().catch((error: unknown) => {
+        signal.throwIfAborted();
+        if (!timeout.aborted) throw error;
+      });
+      if (!timeout.aborted) return accountPreparationResult.parse(json);
     }
     async function open() {
       warm();
-      const deadline = performance.now() + 310_000;
-      let state = await prepare(attempt > 0);
-      for (
-        let delay = 1000;
-        state === 'preparing' && performance.now() < deadline;
-        delay = 3000
-      ) {
-        await waitForPrewarmPoll(delay, signal);
-        state = await prepare();
-      }
-      signal.throwIfAborted();
+      const { state } = await waitForAccountPreparation(
+        prepare,
+        signal,
+        attempt > 0,
+      );
       if (state !== 'ready') throw Error('Account preparation failed');
       window.location.replace(href);
     }
@@ -191,12 +211,13 @@ export function EmployeeAccountInitialSetup({
       phase: 'prepare' | 'create',
       fields: { retry?: true; proofId?: string } = {},
     ) {
+      const timeout = AbortSignal.timeout(4_500);
       const response = await fetch('/api/v1/d-entry/account/first-entry', {
         method: 'POST',
         credentials: 'same-origin',
         redirect: 'error',
         cache: 'no-store',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(4_500)]),
+        signal: AbortSignal.any([signal, timeout]),
         headers: {
           'content-type': 'application/json',
           'x-allrice-organization-id': organizationId,
@@ -209,11 +230,10 @@ export function EmployeeAccountInitialSetup({
           ...fields,
         }),
       }).catch((error: unknown) => {
-        if (signal.aborted || phase === 'create') throw error;
+        if (signal.aborted) throw error;
         return undefined;
       });
-      if (!response || (phase === 'prepare' && response.status >= 500))
-        return { state: 'preparing' } as const;
+      if (!response || response.status >= 500) return;
       if (response.status === 401 || response.status === 403) {
         signal.throwIfAborted();
         window.location.replace(
@@ -224,24 +244,35 @@ export function EmployeeAccountInitialSetup({
         controller.abort();
       }
       if (!response.ok) throw Error('Account setup unavailable');
-      return accountFirstEntryResult.parse(await response.json());
+      const json: unknown = await response.json().catch((error: unknown) => {
+        signal.throwIfAborted();
+        if (!timeout.aborted) throw error;
+      });
+      if (!timeout.aborted) return accountFirstEntryResult.parse(json);
     }
     async function setup() {
       warm();
-      const deadline = performance.now() + 310_000;
-      let next = await request('prepare', attempt > 0 ? { retry: true } : {});
-      for (
-        let delay = 1000;
-        next.state === 'preparing' && performance.now() < deadline;
-        delay = 3000
-      ) {
-        await waitForPrewarmPoll(delay, signal);
-        next = await request('prepare');
-      }
-      signal.throwIfAborted();
+      const readPreparation = (retry: boolean) =>
+        request('prepare', retry ? { retry: true } : {});
+      let next = await waitForAccountPreparation(
+        readPreparation,
+        signal,
+        attempt > 0,
+      );
       if (next.state === 'ready') {
         setStatus('first-employee-creating');
-        next = await request('create', { proofId: next.proofId });
+        const created = await request('create', { proofId: next.proofId });
+        if (created) next = created;
+        else {
+          // A timed-out write may have committed. Ask the owner for fresh
+          // authority and reconcile that result before retrying the write.
+          next = await waitForAccountPreparation(readPreparation, signal, true);
+          if (next.state === 'ready') {
+            const retried = await request('create', { proofId: next.proofId });
+            if (!retried) throw Error('Account setup unavailable');
+            next = retried;
+          }
+        }
       }
       signal.throwIfAborted();
       if (next.state === 'existing')

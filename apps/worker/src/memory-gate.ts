@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   readHostMemory,
   type HostMemory,
@@ -169,6 +170,20 @@ export function createMemoryGate(input: {
   };
 }
 export type MemoryGate = ReturnType<typeof createMemoryGate>;
+
+export async function waitForVmStartupMemory(
+  gate: MemoryGate,
+  signal: AbortSignal,
+) {
+  for (;;) {
+    signal.throwIfAborted();
+    const admission = await gate.admission();
+    signal.throwIfAborted();
+    if (admission.claim === 'all') return;
+    // A VM is an indivisible claim. Wait before taking its physical lease.
+    await delay(darwinSampleMs, undefined, { signal, ref: false });
+  }
+}
 
 /** One queue tick: claim until the slots are full, the queue is empty or
  * memory says stop. Background work also keeps one slot for foreground. */

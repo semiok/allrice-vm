@@ -76,11 +76,24 @@ suite('4.1 single-document workbench entry', () => {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
+        let prepareCalls = 0;
+        let createCalls = 0;
         const attempts: string[] = [];
         let releaseCreation: () => void;
         const createReceipt = new Promise<void>((resolve) => {
           releaseCreation = resolve;
         });
+        let acknowledgeTimedOutCreate: () => void;
+        const observedTimedOutCreate = new Promise<void>((resolve) => {
+          acknowledgeTimedOutCreate = resolve;
+        });
+        const recoveredSelection = {
+          workspaceId: '11111111-1111-4111-8111-111111111111',
+          employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+          threadId: '33333333-3333-4333-8333-333333333333',
+        };
+        const originalProof = '44444444-4444-4444-8444-444444444444';
+        const renewedProof = '55555555-5555-4555-8555-555555555555';
         try {
           await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
@@ -91,28 +104,48 @@ suite('4.1 single-document workbench entry', () => {
               ).toBe('login');
               attempts.push(body.phase);
               if (body.phase === 'prepare') {
-                if (attempts.length > 1) expect(body.retry).toBe(true);
+                prepareCalls++;
+                if (prepareCalls === 1)
+                  return route.fulfill({ json: { state: 'failed' } });
+                if (prepareCalls === 2) expect(body.retry).toBe(true);
+                if (width === 1440 && prepareCalls === 2) {
+                  await page.evaluate(() => {
+                    const originalNow = performance.now.bind(performance);
+                    performance.now = () => originalNow() + 311_000;
+                  });
+                  return route.fulfill({ json: { state: 'preparing' } });
+                }
+                if (createCalls === 1) {
+                  expect(body.retry).toBe(true);
+                  if (width === 1440) {
+                    acknowledgeTimedOutCreate!();
+                    return route.fulfill({ json: { state: 'existing' } });
+                  }
+                  return route.fulfill({
+                    json: { state: 'ready', proofId: renewedProof },
+                  });
+                }
                 return route.fulfill({
-                  json:
-                    attempts.length === 1
-                      ? { state: 'failed' }
-                      : {
-                          state: 'ready',
-                          proofId: '44444444-4444-4444-8444-444444444444',
-                        },
+                  json: { state: 'ready', proofId: originalProof },
                 });
               }
-              expect(body.proofId).toBe('44444444-4444-4444-8444-444444444444');
+              createCalls++;
+              expect(body.proofId).toBe(
+                createCalls === 1 ? originalProof : renewedProof,
+              );
               await createReceipt;
+              if (createCalls === 1) {
+                if (width === 1440) {
+                  // The browser abandons this response after 4.5 seconds.
+                  // The Worker has already committed the selection.
+                  await observedTimedOutCreate;
+                  await route.abort().catch(() => {});
+                  return;
+                }
+                return route.fulfill({ status: 503 });
+              }
               return route.fulfill({
-                json: {
-                  state: 'created',
-                  selection: {
-                    workspaceId: body.workspaceId,
-                    employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-                    threadId: '33333333-3333-4333-8333-333333333333',
-                  },
-                },
+                json: { state: 'created', selection: recoveredSelection },
               });
             }
             if (path === '/api/v1/d-entry/account/prepare')
@@ -124,6 +157,15 @@ suite('4.1 single-document workbench entry', () => {
                 body: '<!doctype html><h1>员工工作台</h1>',
               });
             }
+            if (path === '/chatflow/4.0')
+              return route.fulfill({
+                status: 307,
+                headers: {
+                  location:
+                    '/chatflow/4.0/account?' +
+                    new URLSearchParams(recoveredSelection),
+                },
+              });
             if (path === '/entry.js')
               return route.fulfill({
                 contentType: 'text/javascript',
@@ -252,8 +294,14 @@ suite('4.1 single-document workbench entry', () => {
             (url) =>
               url.searchParams.get('threadId') ===
               '33333333-3333-4333-8333-333333333333',
+            { timeout: 12_000 },
           );
-          expect(attempts).toEqual(['prepare', 'prepare', 'create']);
+          expect(attempts).toEqual(
+            width === 1440
+              ? ['prepare', 'prepare', 'prepare', 'create', 'prepare']
+              : ['prepare', 'prepare', 'create', 'prepare', 'create'],
+          );
+          expect(await page.getByRole('alert').count()).toBe(0);
           expect(requests).toBe(2);
         } catch (cause) {
           throw new Error(
@@ -263,6 +311,7 @@ suite('4.1 single-document workbench entry', () => {
             },
           );
         } finally {
+          acknowledgeTimedOutCreate!();
           await page.close();
         }
       }
