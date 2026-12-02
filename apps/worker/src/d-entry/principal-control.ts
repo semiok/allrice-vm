@@ -49,8 +49,12 @@ function deferred<T>() {
 }
 type FollowDelivery = {
   stop: AbortController;
-  check?: ReturnType<typeof deferred<number | undefined>>;
+  check?: ReturnType<typeof deferred<FollowTiming>>;
 };
+type FollowTiming = Pick<
+  Extract<ScopeFrame, { type: 'follow-delivery-confirmed' }>,
+  'validForMs' | 'processedForMs'
+>;
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
 type TerminalIdentity = { key: string; agentId: string; id: string };
 type TerminalHold = {
@@ -688,7 +692,7 @@ export function createDEntryPrincipalControl(
                   return false;
                 }
                 if (frame.type === 'follow-delivery-confirmed' && published) {
-                  follows.get(frame.followId)?.check?.resolve(frame.validForMs);
+                  follows.get(frame.followId)?.check?.resolve(frame);
                   return false;
                 }
                 if (frame.type === 'follow-revoked' && published) {
@@ -997,17 +1001,23 @@ export function createDEntryPrincipalControl(
                 const confirm = async () => {
                   delivery.throwIfAborted();
                   if (!follow || !followId || follow.check) throw unknown();
-                  const check = deferred<number | undefined>();
+                  const check = deferred<FollowTiming>();
                   const sentAt = performance.now();
                   follow.check = check;
                   try {
                     handle.send({ type: 'confirm-follow-delivery', followId });
-                    const validForMs = await check.promise;
-                    // Deduct the entire round trip to stay conservative
-                    // without assuming synchronized Worker and Guest clocks.
+                    const { validForMs, processedForMs = 0 } =
+                      await check.promise;
+                    // Deduct both transit legs. The Guest's measured work
+                    // predates the reported remaining window.
+                    const elapsed = performance.now() - sentAt;
+                    const processed = Math.max(
+                      0,
+                      Math.min(processedForMs, elapsed),
+                    );
                     return validForMs === undefined
                       ? undefined
-                      : sentAt + validForMs;
+                      : sentAt + processed + validForMs;
                   } finally {
                     follow.check = undefined;
                   }

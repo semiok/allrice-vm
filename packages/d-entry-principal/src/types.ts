@@ -92,6 +92,7 @@ export type ScopeFrame =
       scopeId: string;
       followId: string;
       validForMs?: number;
+      processedForMs?: number;
     }>
   | Readonly<{
       type: 'skill-read';

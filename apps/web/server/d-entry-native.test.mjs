@@ -150,10 +150,11 @@ it.for([
   { closeCode: 4403, backpressured: false },
   { closeCode: 1012, backpressured: false },
   { closeCode: 4403, backpressured: true },
+  { closeCode: 4403, backpressured: true, announce: true },
   { closeCode: 4401, backpressured: true },
 ])(
-  'relays account mux close $closeCode (backpressure: $backpressured)',
-  async ({ closeCode, backpressured }) => {
+  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce)',
+  async ({ closeCode, backpressured, announce }) => {
     let upstream;
     const f = await fixture((url, options) => {
       upstream = new WebSocket(url, options);
@@ -237,11 +238,27 @@ it.for([
         if (frames.length === (closeCode === 4403 ? 2 : 1)) resolve();
       });
     });
+    const firstReply = backpressured ? undefined : once(browser, 'message');
     peer.send('native reply frame');
     if (backpressured) {
       await held.promise;
       peer.send('queued private frame');
+      if (announce) {
+        const seen = deferred();
+        const revocation = 'allrice-account-v1 {"type":"revoked"}';
+        const notice = (message) => {
+          if (message.toString() !== revocation) return;
+          upstream.off('message', notice);
+          seen.resolve();
+        };
+        upstream.on('message', notice);
+        peer.send(revocation);
+        await seen.promise;
+        release.resolve();
+        await done;
+      }
     } else {
+      await firstReply;
       if (closeCode === 4403)
         peer.send('allrice-account-v1 {"type":"revoked"}');
       await done;
@@ -254,7 +271,7 @@ it.for([
     expect((await closed)[0]).toBe(closeCode);
     expect(frames).toEqual([
       'native reply frame',
-      ...(closeCode === 4403 && !backpressured
+      ...(closeCode === 4403 && (!backpressured || announce)
         ? ['allrice-account-v1 {"type":"revoked"}']
         : []),
     ]);

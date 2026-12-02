@@ -303,7 +303,7 @@ it('holds workbench delivery during multiple slow reads caused by committed chan
     signal.throwIfAborted();
   });
   try {
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_300);
     f.invalidate();
     await vi.advanceTimersByTimeAsync(425);
     f.invalidate();
@@ -355,9 +355,9 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
     () => new Promise<void>((resolve) => (complete = resolve)),
   );
   try {
-    await vi.advanceTimersByTimeAsync(650);
-    expect(watch.canDispatch()).toBe(false);
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(949);
+    expect(watch.canDispatch()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
     expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
     expect(watch.canDispatch()).toBe(false);
     expect(f.lost).not.toHaveBeenCalled();
@@ -384,7 +384,7 @@ it('allows a canceled gateway permit to stop waiting while the authority still j
   const permit = new AbortController();
   const canceled = Error('permit closed');
   try {
-    await vi.advanceTimersByTimeAsync(650);
+    await vi.advanceTimersByTimeAsync(950);
     const wait = watch.pending(permit.signal);
     expect(wait).toBeDefined();
     permit.abort(canceled);
@@ -441,7 +441,7 @@ it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
     );
     const delivered = vi.fn();
     try {
-      await vi.advanceTimersByTimeAsync(650);
+      await vi.advanceTimersByTimeAsync(950);
       const sending = watch.deliver(async (assertObserved) => {
         assertObserved();
         delivered();
@@ -539,7 +539,7 @@ it('schedules a successful but slow renewal relative to the last check start', a
 });
 
 it.each([
-  { duration: 640, nextRead: 940 },
+  { duration: 500, nextRead: 950 },
   { duration: 700, nextRead: 950 },
 ])(
   'lets a successful $duration ms proof complete a slow dispatch check',

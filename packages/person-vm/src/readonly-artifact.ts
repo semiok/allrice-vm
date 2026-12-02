@@ -12,7 +12,11 @@ import {
 import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import {
+  PersonVmAccountAttestationFailed,
+  PersonVmError,
+  type PersonVmBinding,
+} from './contract.ts';
 import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
@@ -952,9 +956,9 @@ export async function readonlyArtifactReference(
   type Reference = ReturnType<typeof reference>;
   async function check(expected: Reference) {
     const raw = await metadataFile(path, MANIFEST_BYTES, signal);
-    const saved = object(JSON.parse(raw.toString('utf8')));
-    keys(saved, Object.keys(expected));
-    if (!isDeepStrictEqual(saved, expected)) invalid();
+    const saved: unknown = JSON.parse(raw.toString('utf8'));
+    if (!isDeepStrictEqual(saved, expected))
+      throw new PersonVmAccountAttestationFailed();
   }
   async function write(
     target: string,
@@ -1016,7 +1020,8 @@ export async function readonlyArtifactReference(
       await syncHome();
     }
     await check(reference(disk));
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }

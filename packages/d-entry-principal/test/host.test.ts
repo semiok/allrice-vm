@@ -1055,7 +1055,7 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         const otherFrames = otherFollow?.[Symbol.asyncIterator]();
         const otherBaseline = otherFrames?.next();
         if (transition === 'account-aged' || transition === 'account-transient')
-          await vi.advanceTimersByTimeAsync(650);
+          await vi.advanceTimersByTimeAsync(950);
         else if (!otherFollow) fixture.host.emit('api-session/removed', child);
         await refreshEntered.promise;
         if (account)
@@ -1074,7 +1074,7 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
           });
           const periodic = vi.fn(async () => {});
           fixture.catalog.beforeList = periodic;
-          await vi.advanceTimersByTimeAsync(account ? 650 : 5_000);
+          await vi.advanceTimersByTimeAsync(account ? 950 : 5_000);
           expect(periodic).toHaveBeenCalledTimes(1);
           const next = frames.next();
           sendSecond.resolve();

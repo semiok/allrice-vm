@@ -224,7 +224,6 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
-const accountFollowCatalogIntervalMs = 650;
 const accountFollowCatalogMaxAgeMs = 950;
 
 function transientFollowCatalogError(error: unknown) {
@@ -288,10 +287,15 @@ class Scope implements Projection {
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
   private followObservedAt = -Infinity;
-  private readonly notices: Exclude<
-    ScopeFrame,
-    { type: 'closed' | 'opened' | 'revoked' }
-  >[] = [];
+  private readonly notices: (
+    | Exclude<
+        ScopeFrame,
+        { type: 'closed' | 'opened' | 'revoked' | 'follow-delivery-confirmed' }
+      >
+    | (Extract<ScopeFrame, { type: 'follow-delivery-confirmed' }> & {
+        requestedAt: number;
+      })
+  )[] = [];
   readonly skills: PrincipalSkillClient;
   private wakeFollowWithdrawal?: () => void;
   constructor(
@@ -554,13 +558,13 @@ class Scope implements Projection {
       if (follow.followId === followId) return follow;
     }
   }
-  canDeliverFollowConfirmation(followId: string) {
+  canDeliverFollowConfirmation(followId: string, requestedAt: number) {
     const follow = this.deliveryFollow(followId);
     if (!follow || follow.signal.aborted) return false;
     if (this.pendingFollowRead()) {
       // A hint or another catalog read can start after the reply is queued.
       // Recheck off the control pump before handing the reply to the wire.
-      this.confirmFollowDelivery(followId);
+      this.confirmFollowDelivery(followId, requestedAt);
       return false;
     }
     if (this.archivedFollow(follow.chain)) {
@@ -569,18 +573,18 @@ class Scope implements Projection {
     }
     return true;
   }
-  followDeliveryValidity() {
+  followDeliveryTiming(requestedAt: number) {
     if (!this.ctx.get('allriceAccountWorkspaceScope')) return undefined;
-    return Math.max(
-      0,
-      Math.floor(
-        this.followObservedAt +
-          accountFollowCatalogMaxAgeMs -
-          performance.now(),
+    const now = performance.now();
+    return {
+      validForMs: Math.max(
+        0,
+        Math.floor(this.followObservedAt + accountFollowCatalogMaxAgeMs - now),
       ),
-    );
+      processedForMs: Math.floor(now - requestedAt),
+    };
   }
-  confirmFollowDelivery(followId: string) {
+  confirmFollowDelivery(followId: string, requestedAt = performance.now()) {
     const follow = this.deliveryFollow(followId);
     if (!follow) {
       this.notice({
@@ -609,6 +613,7 @@ class Scope implements Projection {
             type: 'follow-delivery-confirmed',
             scopeId: this.issue.scopeId,
             followId,
+            requestedAt,
           });
       } finally {
         follow.checkingDelivery = false;
@@ -664,18 +669,8 @@ class Scope implements Projection {
     )
       return;
     const account = !!this.ctx.get('allriceAccountWorkspaceScope');
-    const now = performance.now();
     const delay = account
-      ? Math.max(
-          0,
-          Math.min(
-            since + accountFollowCatalogMaxAgeMs - now,
-            Math.max(
-              since + accountFollowCatalogIntervalMs - now,
-              accountFollowCatalogMaxAgeMs - accountFollowCatalogIntervalMs,
-            ),
-          ),
-        )
+      ? Math.max(0, since + accountFollowCatalogMaxAgeMs - performance.now())
       : followCatalogIntervalMs;
     this.followTimer = setTimeout(() => this.startFollowRead(), delay);
     this.followTimer.unref();
@@ -1227,9 +1222,10 @@ class PrincipalService extends TypertRemoteService {
         }
         if (gate.abort.signal.aborted) break;
         if (notice.type === 'follow-delivery-confirmed') {
-          if (!scope.canDeliverFollowConfirmation(notice.followId)) continue;
-          const validForMs = scope.followDeliveryValidity();
-          yield validForMs === undefined ? notice : { ...notice, validForMs };
+          const { requestedAt, ...confirmation } = notice;
+          if (!scope.canDeliverFollowConfirmation(notice.followId, requestedAt))
+            continue;
+          yield { ...confirmation, ...scope.followDeliveryTiming(requestedAt) };
         } else yield notice;
       }
       if (opened && withdrawn && !signal.aborted)

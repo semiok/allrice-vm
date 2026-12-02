@@ -134,19 +134,13 @@ export async function openFollowAuthority(
         else {
           const now = performance.now();
           const due = lease && validUntil - lease.expiresMs + lease.refreshMs;
-          // Give a successful proof time to pass through the locked writer
-          // or Guest confirmation. A change hint still fences immediately.
+          // A successfully observed grant remains usable through its full
+          // freshness window. A change hint still fences synchronously.
           const delayMs =
             due === undefined
               ? continuityIntervalMs
               : lease?.retryAgedProof
-                ? Math.max(
-                    0,
-                    Math.min(
-                      validUntil - now,
-                      Math.max(due - now, lease.expiresMs - lease.refreshMs),
-                    ),
-                  )
+                ? Math.max(0, validUntil - now)
                 : Math.max(0, due - now);
           timer = setTimeout(scheduleCheck, delayMs);
           timer.unref();

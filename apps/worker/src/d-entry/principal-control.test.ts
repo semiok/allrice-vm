@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
@@ -263,7 +264,7 @@ it('releases a certain rc.2 blank prompt rejection without using a generic gatew
 });
 
 describe('Node control uses the real generated issuer over the same native Peer carrier', () => {
-  it('reads a bounded Guest delivery proof from the real account follow', async () => {
+  it('reads a bounded Guest delivery proof after a slow account catalog read', async () => {
     const f = await setup();
     f.host.provide('allriceAccountWorkspaceScope', {
       permits: async () => true,
@@ -289,8 +290,19 @@ describe('Node control uses the real generated issuer over the same native Peer 
       expect(await frames.next()).toMatchObject({
         value: { value: { type: 'snapshot' } },
       });
+      const reading = deferred();
+      f.catalog.beforeList = async () => {
+        reading.resolve();
+        await delay(700);
+      };
+      f.host.emit(
+        'api-session/removed',
+        SessionId('unrelated-fixture-session'),
+      );
+      await reading.promise;
       const requested = performance.now();
       const validUntil = await follow.confirmDelivery?.(true);
+      expect(performance.now() - requested).toBeGreaterThan(650);
       expect(validUntil).toBeGreaterThan(performance.now());
       expect(validUntil).toBeLessThanOrEqual(requested + 951);
       await frames.return?.();

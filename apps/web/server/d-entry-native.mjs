@@ -4,6 +4,7 @@ import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  accountFramePrefix,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryPageMuxQuerySchema,
@@ -15,6 +16,9 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
+
+const accountRevocation =
+  accountFramePrefix + JSON.stringify({ type: 'revoked' });
 
 /** Web transports only to its fixed Worker. The Worker decodes and authorizes
  * EVERY logical Mux open; this is never a browser-to-guest opaque WS tunnel. */
@@ -237,6 +241,13 @@ export function createDEntryNativeGateway({
           // read as the Worker Upgrade, before the browser peer has opened.
           const accountDownlink = account ? messages(worker) : undefined;
           let accountCloseCode = 1000;
+          if (account)
+            worker.on('message', (message, binary) => {
+              // Observe the trusted Worker notice even when an earlier
+              // browser send is still backpressured.
+              if (!binary && message.toString() === accountRevocation)
+                accountCloseCode = 4403;
+            });
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
           // permits the browser to send the newer commands.
@@ -355,7 +366,14 @@ export function createDEntryNativeGateway({
                 // A typed account close retires the remaining downlink. Any
                 // frame already handed off can finish, but queued frames must
                 // never start a browser write after the Worker has fenced it.
-                if (to === peer && accountCloseCode !== 1000) return;
+                if (
+                  to === peer &&
+                  accountCloseCode !== 1000 &&
+                  (accountCloseCode !== 4403 ||
+                    binary ||
+                    message.toString() !== accountRevocation)
+                )
+                  continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
                 await new Promise((resolve, reject) =>

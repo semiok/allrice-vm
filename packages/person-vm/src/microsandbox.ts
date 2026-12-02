@@ -1023,7 +1023,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     for (const directory of [target, paths.userHome]) {
       const stat = await lstat(directory);
       if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
     }
     const hasAlias = await this.hasSocketAlias(home, target);
     if (!hasAlias && !restoreSocketAlias)
@@ -1040,18 +1040,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         (stat.mode & 0o777) !== 0o600 ||
         stat.size !== Buffer.byteLength(expected)
       )
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       const saved = await config.readFile('utf8');
       if (saved !== expected) {
         // Preflight opens the retained CLI configuration read-only. A sealed
         // memory change takes effect later, under the startup reservation.
         if (!this.options.restartMemory)
-          throw new PersonVmError('PROVIDER_FAILED');
+          throw new PersonVmAccountAttestationFailed();
         let previous: unknown;
         try {
           previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
         } catch (cause) {
-          throw new PersonVmError('PROVIDER_FAILED', { cause });
+          throw new PersonVmAccountAttestationFailed(cause);
         }
         const memory =
           PlatformPersonVmPolicySchema.shape.memoryMiB.safeParse(previous);
@@ -1059,7 +1059,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           !memory.success ||
           saved !== this.configurationBytes(home, target, memory.data)
         )
-          throw new PersonVmError('PROVIDER_FAILED');
+          throw new PersonVmAccountAttestationFailed();
       }
     } finally {
       await config.close();
