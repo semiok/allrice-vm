@@ -1,4 +1,7 @@
-import { unsettledDEntryModelAttempts } from './d-entry-business-authority.ts';
+import {
+  unsettledDEntryModelAttempts,
+  unsettledDEntryToolOperations,
+} from './d-entry-business-authority.ts';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { DEntryNativeDeliveryClaim } from './d-entry-native-delivery.ts';
@@ -900,6 +903,7 @@ export async function publishDEntryNativeRunTerminal(
         and r.workspace_id=${workspaceId} and r.owner_id=${ownerId}
         and r.visibility='private' and r.state='running'
         and r.execution_spec=${tx.json(candidate.prompt)}
+        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId })}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
         ) or not ${unsettledDEntryModelAttempts(tx, { organizationId, personId: ownerId, runId })})

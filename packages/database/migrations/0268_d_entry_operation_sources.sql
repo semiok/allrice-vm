@@ -17,6 +17,10 @@ create unique index allrice_run_events_a5_call_once
     and payload->>'source' = 'dsh-native-tool-operation-v1'
     and payload->>'kind' = 'claim';
 
+create index allrice_runtime_operations_a5_run
+  on allrice_runtime_operations (organization_id, workspace_id, run_id)
+  where snapshot#>>'{binding,policy,source}' = 'd-entry-a5';
+
 create function allrice_a5_tool_call_immutable()
 returns trigger language plpgsql as $$
 begin

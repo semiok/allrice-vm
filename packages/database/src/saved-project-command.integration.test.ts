@@ -566,12 +566,12 @@ suite('MET166 PR3b exact saved-source local command — real PostgreSQL', () => 
       await f.db`select bridge_payload from allrice_runtime_operations where id=${op.snapshot.binding.attempt.operationId}`;
     const payload = RuntimeLocalCommandSchema.parse(stored!.bridge_payload);
     expect(payload.arguments.projectSource?.snapshot.files).toHaveLength(3);
-    expect(payload.arguments.projectSource?.origin.attempt).toBe(
-      f.worker.attempt,
-    );
-    expect(payload.arguments.projectSource?.origin.leaseTokenDigest).toBe(
-      createHash('sha256').update(f.worker.leaseToken).digest('hex'),
-    );
+    expect(payload.arguments.projectSource?.origin).toMatchObject({
+      attempt: f.worker.attempt,
+      leaseTokenDigest: createHash('sha256')
+        .update(f.worker.leaseToken)
+        .digest('hex'),
+    });
   });
   it('older claims cannot receive a saved-source operation; declared support uses the same ledger', async () => {
     const f = await setup(),

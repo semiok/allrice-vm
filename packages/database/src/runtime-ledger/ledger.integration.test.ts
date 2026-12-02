@@ -397,7 +397,7 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const sibling = f.make();
     const lease = await dispatch(active);
     await ledger().createOperation(planned);
-    await ledger().createOperation(sibling);
+    const siblingReady = await ledger().createOperation(sibling);
     const activeId = active.snapshot.binding.attempt.operationId;
     const plannedId = planned.snapshot.binding.attempt.operationId;
     const siblingId = sibling.snapshot.binding.attempt.operationId;
@@ -407,7 +407,7 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     expect((await cancel(plannedId)).status).toBe('canceled');
     await expect(cancel(siblingId)).rejects.toThrow('scope_mismatch');
     expect((await ledger().readOperation(f.scope, siblingId)).status).toBe(
-      'planned',
+      siblingReady.status,
     );
     expect(
       (await ledger().readBudget(f.scope, f.ids.runId)).budgets[0]?.reserved,

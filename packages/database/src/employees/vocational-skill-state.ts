@@ -128,23 +128,26 @@ export async function readActiveOfficialSkills(
   context: RequestContext,
   instanceId: string,
   signal: AbortSignal,
+  tx?: ContentTx,
 ) {
   const { skills, read } = await readOfficialSkillSources(signal);
-  const db = getDatabase();
-  const selection = await db.begin(
-    'isolation level repeatable read read only',
-    async (tx) => {
-      if ((await readDEntryCutoverState(tx)) !== 'new-open') return null;
-      const states = await readSelections(tx, context);
-      const occupied = await invocableSkillNames(
-        tx,
-        context,
-        instanceId,
-        signal,
+  const select = async (transaction: ContentTx) => {
+    if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
+    const states = await readSelections(transaction, context);
+    const occupied = await invocableSkillNames(
+      transaction,
+      context,
+      instanceId,
+      signal,
+    );
+    return { states, occupied };
+  };
+  const selection = tx
+    ? await select(tx)
+    : await getDatabase().begin(
+        'isolation level repeatable read read only',
+        select,
       );
-      return { states, occupied };
-    },
-  );
   signal.throwIfAborted();
   if (!selection) return { read, managedNames: new Set<string>(), skills: [] };
   const { states, occupied } = selection;

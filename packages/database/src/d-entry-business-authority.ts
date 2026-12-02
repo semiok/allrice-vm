@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import type { Fragment, TransactionSql } from 'postgres';
 import {
   UuidSchema,
   supportsEmployeeFileMentionText,
@@ -235,6 +235,31 @@ export function unsettledDEntryModelAttempts(
   )`;
 }
 
+/** Native turn end does not prove that a separately leased backend operation
+ * has settled. Unknown outcomes remain fenced across Host replacement. */
+export function unsettledDEntryToolOperations(
+  tx: TransactionSql,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    runId: string | Fragment;
+  },
+) {
+  return tx`exists (
+    select 1 from allrice_runtime_operations op
+    where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
+      and op.run_id=${scope.runId}
+      and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+        or exists (select 1 from allrice_cloud_execution_attempts cloud
+          where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null)
+        or exists (select 1 from allrice_browser_workspaces browser
+          where browser.a5_call_id=(op.snapshot#>>'{binding,policy,snapshotId}')::uuid
+            and browser.run_id=op.run_id and browser.organization_id=op.organization_id
+            and browser.workspace_id=op.workspace_id and browser.stopped_at is null))
+  )`;
+}
+
 /** Call under the account writer before advancing an A4 terminal or accepting
  * recovery. A native terminal event cannot settle the business Run or any
  * gateway attempt of the root or its delegated descendants. */
@@ -253,7 +278,9 @@ export async function hasUnsettledDEntryRootEffects(
       and o.origin->'employee'->'session'->>'vmId'=${root.vmId}
       and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
       and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
-      and (r.state in ('queued','running','waiting_approval','needs_attention') or exists (
+      and (r.state in ('queued','running','waiting_approval','needs_attention')
+        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` })}
+        or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
         where c.organization_id=r.organization_id and c.person_id=r.owner_id

@@ -37,6 +37,7 @@ import {
   requireTenantAdministrationTarget,
 } from './tenant-administration.ts';
 import { checkCloudBindingAuthority } from './cloud-authority.ts';
+import { requireDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { checkMcpBindingAuthority } from './mcp-authority.ts';
 import { assertLocalMcpApprovalAuthority } from './local-mcp-connections.ts';
 import {
@@ -335,6 +336,27 @@ async function checkBindingAuthority(
     binding.requestedBy.id !== context.actor.id
   )
     throw new RuntimePolicyError('binding_scope_mismatch');
+  if (binding.policy.source === 'd-entry-a5') {
+    const policyExpiresAt = await requireDEntryToolOperationPolicy(
+      transaction,
+      binding,
+      context.requestId,
+    );
+    await assertPolicyTarget(transaction, context, binding);
+    if (
+      binding.action === 'cloud.browser.act' ||
+      binding.action === 'cloud.browser.observe' ||
+      binding.action === 'local.browser.act' ||
+      binding.action === 'local.browser.observe'
+    ) {
+      await checkBrowserBindingAuthority(transaction, context, binding);
+    } else if (binding.execution.targetKind === 'cloud_sandbox') {
+      await checkCloudBindingAuthority(transaction, context, binding);
+    } else {
+      throw new RuntimePolicyError('resource_adapter_not_registered');
+    }
+    return { binding, policyExpiresAt };
+  }
   const [run] = await transaction<
     {
       owner_id: string;
@@ -400,16 +422,7 @@ async function checkBindingAuthority(
     )
   )
     throw new RuntimePolicyError('frozen_policy_permission_denied');
-  const [target] = await transaction<{ kind: string; state: string }[]>`
-    select kind, state from allrice_execution_targets where id = ${binding.execution.targetId}
-      and organization_id = ${context.organizationId} and workspace_id = ${context.workspaceId} for share
-  `;
-  if (
-    !target ||
-    target.kind !== binding.execution.targetKind ||
-    !['online', 'degraded'].includes(target.state)
-  )
-    throw new RuntimePolicyError('target_unavailable');
+  await assertPolicyTarget(transaction, context, binding);
   if (
     binding.action === 'cloud.browser.act' ||
     binding.action === 'cloud.browser.observe' ||
@@ -509,6 +522,23 @@ async function checkBindingAuthority(
   )
     throw new RuntimePolicyError('grant_revoked_or_changed');
   return { binding, policyExpiresAt: snapshot.expires_at };
+}
+
+async function assertPolicyTarget(
+  transaction: Transaction,
+  context: RuntimePolicyPrincipal,
+  binding: RuntimeActionBinding,
+) {
+  const [target] = await transaction<{ kind: string; state: string }[]>`
+    select kind, state from allrice_execution_targets where id = ${binding.execution.targetId}
+      and organization_id = ${context.organizationId} and workspace_id = ${context.workspaceId} for share
+  `;
+  if (
+    !target ||
+    target.kind !== binding.execution.targetKind ||
+    !['online', 'degraded'].includes(target.state)
+  )
+    throw new RuntimePolicyError('target_unavailable');
 }
 
 async function checkBinding(

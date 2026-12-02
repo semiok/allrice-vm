@@ -1084,7 +1084,35 @@ export async function recoverCloudCommandOperations(
       payload: unknown;
       outcome: CloudRunResult | null;
     }[]
-  >`select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome from allrice_cloud_execution_attempts a join allrice_runtime_operations o on o.id=a.operation_id join allrice_cloud_execution_inputs i on i.operation_id=o.id join allrice_runtime_roots r on r.root_run_id=o.root_run_id where a.cleanup_confirmed_at is null and (exists(select 1 from allrice_project_services ps where ps.id=o.id and ps.backend='cloud' and (ps.stop_requested or ps.expires_at<=clock_timestamp() or ps.heartbeat_at<clock_timestamp()-interval '5 seconds' or o.lease_expires_at<=clock_timestamp())) or r.cancel_request_id is not null or r.deadline_at<=clock_timestamp() or not exists(select 1 from allrice_jobs j where j.id=i.job_id and j.run_id=o.run_id and j.worker_id=i.worker_id and j.lease_token=i.job_lease_token and j.status='running' and j.lease_expires_at>clock_timestamp() and j.cancel_requested_at is null)) order by a.created_at limit 20`;
+  >`
+    select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome
+    from allrice_cloud_execution_attempts a
+    join allrice_runtime_operations o on o.id=a.operation_id
+    join allrice_cloud_execution_inputs i on i.operation_id=o.id
+    join allrice_runtime_roots r on r.root_run_id=o.root_run_id
+    where a.cleanup_confirmed_at is null and (
+      exists(select 1 from allrice_project_services ps where ps.id=o.id and ps.backend='cloud'
+        and (ps.stop_requested or ps.expires_at<=clock_timestamp()
+          or ps.heartbeat_at<clock_timestamp()-interval '5 seconds'
+          or o.lease_expires_at<=clock_timestamp()))
+      or r.cancel_request_id is not null or r.deadline_at<=clock_timestamp()
+      or case when i.a5_call_id is not null then
+        not coalesce(
+          o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+          and o.snapshot#>>'{binding,policy,snapshotId}'=i.a5_call_id::text
+          and o.lease_expires_at>clock_timestamp()
+          and o.snapshot->>'status' in ('dispatched','running')
+          and o.snapshot->>'cancelRequestId' is null,
+          false
+        )
+      else
+        not exists(select 1 from allrice_jobs j
+          where j.id=i.job_id and j.run_id=o.run_id and j.worker_id=i.worker_id
+            and j.lease_token=i.job_lease_token and j.status='running'
+            and j.lease_expires_at>clock_timestamp() and j.cancel_requested_at is null)
+      end
+    )
+    order by a.created_at limit 20`;
   let recovered = 0,
     failed = 0;
   for (const row of rows) {

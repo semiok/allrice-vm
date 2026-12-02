@@ -126,6 +126,7 @@ export async function assertSavedProjectAuthority(
   lock = true,
 ) {
   if (
+    'source' in origin ||
     ctx.jobId !== origin.jobId ||
     ctx.worker.id !== origin.workerId ||
     !ctx.workspaceId ||
@@ -195,6 +196,7 @@ export async function savedProjectContext(
   binding: RuntimeActionBinding,
   source: RuntimeSavedProjectSource,
 ) {
+  if ('source' in source.origin) fail('run_unavailable');
   const [p] = await tx<
     {
       id: string;
