@@ -2565,26 +2565,42 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(rereadForOtherEmployee).toBe(false);
             expect(await panel.isVisible()).toBe(true);
 
-            const checkRequested = Promise.withResolvers<void>();
-            const allowCheck = Promise.withResolvers<void>();
-            const pluginCheckUrl = /\/team-task-plugin\?/;
-            await page.route(pluginCheckUrl, async (route) => {
-              checkRequested.resolve();
-              await allowCheck.promise;
-              await route.continue();
-            });
             try {
               await page.evaluate((topic) => {
+                const testWindow = window as Window & {
+                  releaseTeamCheck?: () => void;
+                };
+                const previous = window.fetch;
+                const held = Promise.withResolvers<void>();
+                testWindow.releaseTeamCheck = () => {
+                  window.fetch = previous;
+                  held.resolve();
+                };
+                window.fetch = async (input, init) => {
+                  if (String(input).includes('/team-task-plugin?')) {
+                    document.body.dataset.teamCheckPending = 'true';
+                    await held.promise;
+                  }
+                  return previous(input, init);
+                };
                 const channel = new BroadcastChannel(topic);
                 channel.postMessage(null);
                 channel.close();
               }, teamPluginTopic);
-              await checkRequested.promise;
+              await page
+                .locator('body[data-team-check-pending="true"]')
+                .waitFor();
               await panel.waitFor({ state: 'hidden', timeout: 2_000 });
               expect(await antToggle.count()).toBe(0);
             } finally {
-              allowCheck.resolve();
-              await page.unroute(pluginCheckUrl);
+              await page.evaluate(() => {
+                const testWindow = window as Window & {
+                  releaseTeamCheck?: () => void;
+                };
+                testWindow.releaseTeamCheck?.();
+                delete testWindow.releaseTeamCheck;
+                delete document.body.dataset.teamCheckPending;
+              });
             }
             await nativeTeam.waitFor();
             await nativeTeam.click();
@@ -3552,6 +3568,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify({ calls, consoleErrors }),
           ).toEqual([
             { phase: 'first', method: 'allrice-ant-collab/read', status: 503 },
+            // The account queue accepted the submission, while direct native
+            // prompt dispatch remains temporarily unavailable during the switch.
+            { phase: 'switch', method: 'session/prompt', status: 503 },
           ]);
           expect(
             calls.some(({ method }) =>
