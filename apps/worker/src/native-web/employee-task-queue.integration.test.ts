@@ -45,14 +45,24 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
+import {
+  createToolResultMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createEveryScheduleRecord,
   renderRecurringReminderBatchFraming,
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+} from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -63,7 +73,9 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { nativeInboxFacts } from './account-guest-control.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { readNativeProfileActivity } from './activity.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -1119,6 +1131,144 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).resolves.toBe(true);
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
+  }, 30_000);
+
+  it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const worker = f.worker();
+    const root = SessionId(f.a.nativeSessionId);
+    const events: SessionEvent[] = [];
+    const cursor = () => ({
+      seq: SessionSeq(events.length),
+      time: events.length,
+    });
+    const nextTurn = ['memory', 'skill', 'memory', 'workspace'];
+    const tickets = [];
+    for (const tool of nextTurn)
+      tickets.push(await f.prompt(f.a, randomUUID(), tool));
+
+    const reads: Parameters<typeof readNativeProfileActivity>[0] = {
+      holdsTerminal: (sessions) => sessions === undefined || sessions.has(root),
+      sessions: async () => [
+        {
+          sessionId: root,
+          agentAvailable: true,
+          updatedAt: events.length,
+          running: false,
+          blank: false,
+        },
+      ],
+      jobs: async () => ({ type: 'rows', jobs: [] }),
+      projections: async () => ({
+        kind: 'sequenced',
+        asOfSeq: events.length,
+        values: { inbox: { 'next-turn': [], 'next-step': [] } },
+      }),
+      goal: async () => undefined,
+    };
+    f.send.mockImplementation(async (task) => {
+      const turn = f.send.mock.calls.length;
+      const message = createUserMessage({
+        content: [{ type: 'text', text: nextTurn[turn - 1]! }],
+        source: { kind: 'user', rpcId: task.requestId as SessionRequestId },
+      });
+      const accepted = cursor();
+      events.push({
+        ...accepted,
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: [message] },
+      });
+      events.push({ ...cursor(), type: 'turn/start', data: { turn } });
+      events.push({
+        ...cursor(),
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: message,
+      });
+      const callId = ToolCallId(randomUUID());
+      const name = nextTurn[turn - 1]!;
+      events.push({
+        ...cursor(),
+        type: 'tool/call',
+        data: { turn, step: 1, callId, name, arguments: '{}' },
+      });
+      events.push({
+        ...cursor(),
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: {
+          turn,
+          step: 1,
+          message: createToolResultMessage({
+            callId,
+            isError: false,
+            content: [{ type: 'text', text: 'fixture tool result' }],
+          }),
+        },
+      });
+      return {
+        ...acceptance(task),
+        messageId: message.id,
+        cursor: accepted.seq,
+      };
+    });
+    f.observe.mockImplementation(async (task, active) => {
+      const attempt = task.attempt!;
+      const fact = nativeInboxFacts(
+        { events, inheritedEventCount: SessionLogOffset(0) },
+        {
+          messageId: attempt.messageId!,
+          source: 'prompt',
+          requestId: task.requestId,
+        },
+      );
+      if (!fact?.terminal || fact.cursor !== attempt.cursor)
+        return { kind: 'unknown' };
+      const activity = await readNativeProfileActivity(
+        reads,
+        active,
+        root,
+        'task-settlement',
+      );
+      if (!activity.complete) return { kind: 'unknown' };
+      return {
+        executionId: task.id,
+        attemptId: attempt.attemptId,
+        receiptId: attempt.receiptId!,
+        kind: fact.terminal,
+        acceptance: {
+          receiptId: attempt.receiptId!,
+          messageId: fact.messageId,
+          cursor: fact.cursor,
+        },
+      };
+    });
+
+    for (const [index, ticket] of tickets.entries()) {
+      expect(await worker.dispatchOne(signal)).toBe(true);
+      expect(f.send.mock.lastCall![0].id).toBe(ticket.id);
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('running');
+      expect(await worker.dispatchOne(signal)).toBe(false);
+
+      events.push({
+        ...cursor(),
+        type: 'turn/end',
+        data: { turn: index + 1, reason: { kind: 'completed' } },
+      });
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('succeeded');
+    }
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(await readNativeProfileActivity(reads, signal, root)).toEqual({
+      complete: false,
+      work: new Set(['job']),
+    });
   }, 30_000);
 
   it('accepts only login-bound Goal source records and keeps them out of legacy dispatch', async () => {

@@ -1671,8 +1671,8 @@ export function createProductionStageAAccountControl(input: {
             },
           };
         }
-        // A root terminal record is insufficient while delegated native
-        // descendants or PTY/jobs may still be running on its acceptance.
+        // The matching native turn must end and any delegated Agents and
+        // owned Jobs must settle before releasing this root's queue slot.
         const teamBefore = await antActivity(
           entry,
           owner,
@@ -1684,6 +1684,7 @@ export function createProductionStageAAccountControl(input: {
           verify,
           signal,
           task.nativeSessionId,
+          'task-settlement',
         );
         const teamAfter = await antActivity(
           entry,

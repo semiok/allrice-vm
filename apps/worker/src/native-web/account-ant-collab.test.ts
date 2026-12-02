@@ -92,6 +92,11 @@ it('opens and persists team preferences in the released DSH JSON storage domain'
 type Teams = Context['agentTeams'];
 
 function fixture() {
+  const { ctx, control } = teamFixture();
+  return control(ctx);
+}
+
+function teamFixture() {
   const ctx = new Context();
   const a = { id: 'lead-a' } as Agent;
   const b = { id: 'lead-b' } as Agent;
@@ -128,74 +133,112 @@ function fixture() {
       });
     },
   });
-  const records = new Map<
-    string,
-    NonNullable<ReturnType<AntCollabStore['get']>>
-  >();
-  const compareAndSet = vi.fn(
-    async (id: string, expected: number, value: AntCollabPreference) => {
-      if ((records.get(id)?.revision ?? 0) !== expected) throw Error('CAS');
-      records.set(id, value);
-    },
-  );
-  const reconcile = vi.fn<(id: string) => Promise<void>>(async () => {});
-  const generation = new AbortController();
-  const epoch = randomUUID();
-  const readGrant = vi.fn<
-    (id: string, signal: AbortSignal) => Promise<string | null>
-  >(async () => epoch);
-  const service = createAccountAntCollab(
-    ctx,
-    {
-      inject: ['agentTeams'],
-      apply(scope: Context) {
-        views.push(scope.agentTeams);
-        for (const agent of live) {
-          if (scope.agentTeams.tryMembership(agent)) byAgent.set(agent, {});
-        }
+  function control(owner: Context) {
+    const records = new Map<
+      string,
+      NonNullable<ReturnType<AntCollabStore['get']>>
+    >();
+    const compareAndSet = vi.fn(
+      async (id: string, expected: number, value: AntCollabPreference) => {
+        if ((records.get(id)?.revision ?? 0) !== expected) throw Error('CAS');
+        records.set(id, value);
       },
-    },
-    { get: (id) => records.get(id), compareAndSet, reconcile },
-    { assertExecution, readGrant, signal: generation.signal },
-  );
-  const signals = {
-    spawn: {
-      name: 'child',
-      description: 'Fixture',
-      prompt: [],
-      provider: 'spawn',
-      context: 'fresh' as const,
-      signal: new AbortController().signal,
-    },
-    relay: {
-      target: 'child',
-      content: [],
-      signal: new AbortController().signal,
-    },
-  };
-  return {
-    a,
-    b,
-    assertExecution,
-    readGrant,
-    epoch,
-    finish,
-    byAgent,
-    compareAndSet,
-    reconcile,
-    records,
-    generation,
-    service,
-    sendMessage,
-    spawnTeammate,
-    tryMembership,
-    views,
-    signals,
-    live,
-  };
+    );
+    const reconcile = vi.fn<(id: string) => Promise<void>>(async () => {});
+    const generation = new AbortController();
+    const epoch = randomUUID();
+    const readGrant = vi.fn<
+      (id: string, signal: AbortSignal) => Promise<string | null>
+    >(async () => epoch);
+    const service = createAccountAntCollab(
+      owner,
+      {
+        inject: ['agentTeams'],
+        apply(scope: Context) {
+          views.push(scope.agentTeams);
+          for (const agent of live) {
+            if (scope.agentTeams.tryMembership(agent)) byAgent.set(agent, {});
+          }
+        },
+      },
+      { get: (id) => records.get(id), compareAndSet, reconcile },
+      { assertExecution, readGrant, signal: generation.signal },
+    );
+    const signals = {
+      spawn: {
+        name: 'child',
+        description: 'Fixture',
+        prompt: [],
+        provider: 'spawn',
+        context: 'fresh' as const,
+        signal: new AbortController().signal,
+      },
+      relay: {
+        target: 'child',
+        content: [],
+        signal: new AbortController().signal,
+      },
+    };
+    return {
+      a,
+      b,
+      assertExecution,
+      readGrant,
+      epoch,
+      finish,
+      byAgent,
+      compareAndSet,
+      reconcile,
+      records,
+      generation,
+      service,
+      sendMessage,
+      spawnTeammate,
+      tryMembership,
+      views,
+      signals,
+      live,
+    };
+  }
+  return { ctx, control };
 }
 
 describe('scoped native Ant Collaboration composition', () => {
+  it('keeps required Host services intact while independent team mounts are removed', async () => {
+    const { ctx, control } = teamFixture();
+    const originalTeams = ctx.agentTeams;
+    let owner!: Context;
+    await ctx.plugin({
+      inject: ['agentTeams', 'agents', 'tools'],
+      apply(scope) {
+        owner = scope;
+      },
+    });
+    const f = control(owner);
+    try {
+      await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
+      await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.epoch);
+      expect(f.views).toHaveLength(2);
+      expect(f.views[0]!.tryMembership(f.b)).toBeUndefined();
+      expect(f.views[1]!.tryMembership(f.a)).toBeUndefined();
+
+      await f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch);
+      expect(owner.agentTeams.tryMembership(f.a)?.root.id).toBe(f.a.id);
+      expect(owner.tools.get).toBeTypeOf('function');
+      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+
+      await f.service.set(f.b.id, { enabled: false, revision: 1 }, f.epoch);
+      expect(owner.agentTeams.listMembers(f.b)).toEqual(
+        originalTeams.listMembers(f.b),
+      );
+      await f.service.set(f.a.id, { enabled: true, revision: 2 }, f.epoch);
+      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
+    } finally {
+      await f.service.close();
+      await ctx.fiber.dispose();
+    }
+  });
+
   it('refuses legacy opt-ins and does not resurrect a session after employee re-enable', async () => {
     const f = fixture();
     try {
