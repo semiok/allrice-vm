@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
   DEntryAccountWorkbenchRoot,
@@ -462,6 +463,55 @@ it.each(['ready', 'failed'] as const)(
     }
   },
 );
+
+it('bounds a stuck retained gateway inspection without waiting for cold admission', async () => {
+  const wait = vi.fn(async () => {});
+  const entered = deferred<AbortSignal>();
+  const f = await fixture(wait, async (_, signal) => {
+    entered.resolve(signal);
+    return delay(3_600_000, false, { signal, ref: false });
+  });
+  const timeout = new AbortController();
+  const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const clock = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockImplementation((ms) =>
+      ms === 300_000 ? timeout.signal : nativeTimeout(ms),
+    );
+  f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  const prepare = () =>
+    f.owner.prepare!(
+      f.context,
+      {
+        selection: {
+          workspaceId: f.root.workspaceId,
+          employeeInstanceId: f.root.employeeInstanceId,
+          threadId: f.root.threadId,
+        },
+      },
+      f.lifetime,
+    );
+  try {
+    await expect(prepare()).resolves.toEqual({ state: 'preparing' });
+    const attempt = await entered.promise;
+    expect(clock).toHaveBeenCalledWith(300_000);
+    const reason = new DOMException(
+      'Native inspection deadline',
+      'TimeoutError',
+    );
+    timeout.abort(reason);
+    expect(attempt.reason).toBe(reason);
+    await expect.poll(prepare).toEqual({ state: 'failed' });
+    expect(wait).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  } finally {
+    timeout.abort();
+    clock.mockRestore();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
 
 it(
   'observes a recovered Host while the account is still queued for memory',
