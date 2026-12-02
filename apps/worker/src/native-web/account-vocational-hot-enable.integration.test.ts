@@ -438,7 +438,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await tx`insert into allrice_d_entry_account_hosts
           (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
           values (${user},${org},${host.vmId},${host.instanceId},${host.leaseEpoch},
-            ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+            ${host.generation},'running',${fixture.owner.nativeInstanceId},clock_timestamp())`;
         await claimDEntryEmployeeSessionRoot(tx, exact, {
           ...preset,
           instructions: 'Market fixture',
