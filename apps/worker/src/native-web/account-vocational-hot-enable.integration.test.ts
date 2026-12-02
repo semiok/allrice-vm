@@ -1,0 +1,665 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import {
+  dEntryEmployeeAgentPresetId,
+  vocationalManagedTools,
+} from '@allrice/contracts';
+import {
+  authenticateSession,
+  claimDEntryEmployeeSessionRoot,
+  closeDEntryAuthorityFeeds,
+  createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
+  createEmployeeInstance,
+  createSession,
+  dEntryReleasePolicyKey,
+  isDEntryNativeRunJournalCurrent,
+  listDEntryNativeRunCandidates,
+  manageOfficialVocationalSkill,
+  pinDEntryEmployeeSession,
+  publishDEntryNativeRunTerminal,
+  readActiveOfficialSkills,
+  requireEmployeePanelsAccess,
+  type DEntryTaskClaim,
+} from '@allrice/database';
+import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { expect, it, vi } from 'vitest';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import {
+  readOfficialSkillBody,
+  readOfficialSkillSources,
+} from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import {
+  closeServer,
+  deferred,
+  listen,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
+import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
+import { withAccountPromptScope } from './account-prompt-scope.js';
+import { setupNativeWebFixture } from './owner.native.fixture.js';
+import {
+  AccountGuestReadSessionRequestSchema,
+  readAccountGuestSession,
+  readCurrentAccountGuestSessionOrigin,
+} from './production-account-control.js';
+import { waitForPromptFact } from './prompt-observation.js';
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'mounts a newly installed and enabled market Skill on the same running rc.2 account conversation',
+  { timeout: 120_000 },
+  async () => {
+    const signal = AbortSignal.timeout(110_000);
+    const isolated = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+    });
+    const { db } = isolated;
+    const getDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const roots: string[] = [];
+    const cleanup: (() => Promise<void>)[] = [];
+    const firstError = deferred<never>();
+    void firstError.promise.catch(() => {});
+    const failures: unknown[] = [];
+    try {
+      const gate = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41' as const,
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+      const { user, org, workspace } = await createRunAuthorityFixture(db, {
+        configure: false,
+      });
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system', ${dEntryReleasePolicyKey}, ${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: org, personId: user }],
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const login = await createSession(user);
+      const authenticated = await authenticateSession(login.token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!authenticated?.sessionId) throw Error('Missing fixture login');
+      const context = authenticated;
+      const loginSessionId = context.sessionId;
+      const employee = await createEmployeeInstance(context, {
+        expectedOwnerId: user,
+        workspaceId: workspace,
+        requestId: randomUUID(),
+        profile: { name: 'Market hot-enable employee' },
+      });
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          title: 'Market hot-enable chat',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const selection = {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+      };
+      const identity = await requireEmployeePanelsAccess(context, selection);
+      const { skills, read } = await readOfficialSkillSources(
+        signal,
+        vocationalManagedTools,
+      );
+      const market = skills.find(({ name }) => name === 'market-data')!;
+      const definitions = vocationalTools.filter(({ ref }) =>
+        market.requiredToolRefs.includes(ref),
+      );
+      const instructions = await readOfficialSkillBody(market, read);
+      expect(definitions).toHaveLength(2);
+      for (const { name } of definitions) expect(instructions).toContain(name);
+      const quote = definitions.find(({ ref }) => ref === 'market.quote')!;
+      const marketNames = new Set(definitions.map(({ name }) => name));
+      const marketRefs = new Set(market.requiredToolRefs);
+      const quoteArgs = { symbol: 'AAPL' };
+
+      const lookup = vi.fn(async () =>
+        Response.json({
+          chart: {
+            result: [{ meta: { currency: 'USD', regularMarketPrice: 123 } }],
+          },
+        }),
+      );
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          input instanceof Request ? input.url : input.toString(),
+        );
+        if (url.hostname !== 'query1.finance.yahoo.com')
+          return realFetch(input, init);
+        expect(url.pathname).toBe('/v8/finance/chart/AAPL');
+        return lookup();
+      });
+
+      let revision = 0;
+      async function change(operation: 'install' | 'enable' | 'disable') {
+        const updated = await manageOfficialVocationalSkill(
+          context,
+          {
+            source: 'official',
+            workspaceId: workspace,
+            installationId: market.id,
+            requestId: randomUUID(),
+            expectedRevision: revision,
+            operation,
+            ...(operation !== 'install' && { instanceId: employee.id }),
+          },
+          async (candidate, tx) => {
+            await requireEmployeePanelsAccess(candidate, selection, tx, {
+              activeThread: true,
+            });
+          },
+          vocationalManagedTools,
+        );
+        revision = updated.revision;
+        expect(updated.enabledEmployeeIds.includes(employee.id)).toBe(
+          operation === 'enable',
+        );
+      }
+
+      const grantReads: { refs?: string[]; failure?: string }[] = [];
+      const resultSeen = vi.fn();
+      let turn: {
+        expected: boolean;
+        frames: number;
+        callId: string;
+        armed?: DEntryTaskClaim;
+        accepted?: boolean;
+      };
+      const issued = new Map<string, boolean>();
+      const server = createServer((request, response) => {
+        void (async () => {
+          if (request.url === '/v1/reference') {
+            const armed = turn.armed;
+            if (!armed) throw Error('Missing armed A4 task');
+            if (!turn.accepted) {
+              const attempt = await fixture.owner.readNativeAttemptFor(
+                context,
+                { kind: 'session', sessionId: SessionId(sessionId) },
+                signal,
+              );
+              const occurrence = attempt?.prompts[0];
+              if (!attempt || !occurrence)
+                throw Error('Expected an adopted native human prompt');
+              expect(
+                await queue.accepted(host, armed, {
+                  receiptId: randomUUID(),
+                  messageId: occurrence.messageId,
+                  cursor: attempt.cursor,
+                }),
+              ).toBe(true);
+              turn.accepted = true;
+            }
+            if (!resolveReference)
+              throw Error('Missing production model reference route');
+            const resolved = await resolveReference(request, binding, signal);
+            if (!resolved) throw Error('Production model reference denied');
+            await resolved.dispatch(response, signal);
+            return;
+          }
+          const parts: Buffer[] = [];
+          for await (const chunk of request) parts.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+          const json = (value: unknown, status = 200) =>
+            response
+              .writeHead(status, { 'content-type': 'application/json' })
+              .end(JSON.stringify(value));
+          if (request.url === '/v1/account-control') {
+            const input = AccountGuestReadSessionRequestSchema.parse(body);
+            expect(request.headers.authorization).toBe(
+              'Bearer ' + adapter.capability,
+            );
+            expect(request.headers['x-allrice-account-control']).toBe(
+              '3'.repeat(64),
+            );
+            expect(input.generation).toBe(host.generation);
+            expect(input.args).toEqual({ id: sessionId, vocational: true });
+            const origin = await readCurrentAccountGuestSessionOrigin(
+              host,
+              input.args.id,
+            );
+            if (!origin) return json(null, 403);
+            const projection = await readAccountGuestSession({
+              session: origin.binding,
+              request: input.args,
+              adapter,
+              requestId: randomUUID(),
+              signal,
+            }).catch((error: unknown) => {
+              grantReads.push({
+                failure: error instanceof Error ? error.message : String(error),
+              });
+              return undefined;
+            });
+            if (!projection) return json(null, 403);
+            expect(projection.binding).toEqual(session);
+            grantReads.push({ refs: projection.vocational });
+            return json(projection);
+          }
+          if (request.url === '/v1/reference/session-title') {
+            const reference = randomBytes(32).toString('base64url');
+            issued.set(reference, false);
+            return json({ reference });
+          }
+          expect(request.url).toBe('/v1/stream');
+          const reference = request.headers['x-allrice-model-call-reference'];
+          expect(typeof reference).toBe('string');
+          const assistant = issued.get(String(reference));
+          expect(assistant).not.toBeUndefined();
+          issued.delete(String(reference));
+          let callQuote = false;
+          if (assistant) {
+            turn.frames++;
+            const seen = (body.tools ?? [])
+              .map(({ name }: { name: string }) => name)
+              .filter((name: string) => marketNames.has(name))
+              .sort();
+            expect(seen, JSON.stringify(grantReads)).toEqual(
+              turn.expected ? definitions.map(({ name }) => name).sort() : [],
+            );
+            callQuote = turn.expected && turn.frames === 1;
+            if (turn.expected && !callQuote) {
+              const result = body.messages.find(
+                (message: { role: string; toolCallId?: string }) =>
+                  message.role === 'tool' && message.toolCallId === turn.callId,
+              );
+              expect(result).toMatchObject({ isError: false });
+              expect(JSON.stringify(result)).toContain('yahoo-finance-public');
+              expect(JSON.stringify(result)).toContain('AAPL');
+              resultSeen();
+            }
+          }
+          const chunk = callQuote
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: turn.callId,
+                name: quote.name,
+                argumentsDelta: JSON.stringify(quoteArgs),
+              }
+            : {
+                type: 'text-delta',
+                index: 0,
+                text: 'Isolated prompt finished.',
+              };
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            [
+              chunk,
+              {
+                type: 'finish',
+                reason: { kind: callQuote ? 'tool-calls' : 'stop' },
+              },
+            ]
+              .map((entry) => JSON.stringify(entry))
+              .join('\n') + '\n',
+          );
+        })().catch((error: unknown) => {
+          firstError.reject(error);
+          response.destroy();
+        });
+      });
+      const origin = await listen(server);
+      cleanup.push(() => closeServer(server));
+      const installed = createRequire(
+        new URL(
+          '../../../../packages/dsh-web-composition/package.json',
+          import.meta.url,
+        ),
+      ).resolve('@deepseek-ai/dsh/package.json');
+      const model = 'market-hot-enable-fixture';
+      const adapter = {
+        origin,
+        model,
+        provider: 'openai-codex' as const,
+        capability: randomBytes(32).toString('base64url'),
+        vocationalTools,
+        modelInfo: { provider: 'openai-codex', id: model, name: model },
+      };
+      const fixture = await setupNativeWebFixture(
+        join(dirname(installed), 'lib/bin.js'),
+        roots,
+        cleanup,
+        undefined,
+        {
+          accountHost: true,
+          accountVocationalControl: true,
+          identity,
+          loginSessionId,
+          startupTimeoutMs: 20_000,
+        },
+        adapter,
+      );
+      const root = await fixture.owner.createRootFor(context, {}, signal);
+      if (!root.ok) throw Error('Missing native root');
+      const sessionId = root.value.sessionId;
+      const { binding } = fixture.scope;
+      const { employeeRevision, employeeVersionId } = identity;
+      const preset = {
+        employeeRevision,
+        employeeVersionId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          employeeRevision,
+          employeeVersionId,
+        ),
+      };
+      const exact = {
+        vmId: binding.vmId,
+        personId: user,
+        organizationId: org,
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employees/' + employee.id,
+      };
+      const accountHost = fixture.accountHost;
+      if (!accountHost) throw Error('Missing rc.2 account Host generation');
+      const host = accountHost;
+      const queue = createDEntryTaskQueue(db, createDEntryAccountHostStore(db));
+      const session = await db.begin(async (tx) => {
+        await tx`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${user},${binding.vmId},${org},'running','warm',true,${binding.instanceId},${binding.leaseEpoch},'{}')`;
+        await tx`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${user},${org},${host.vmId},${host.instanceId},${host.leaseEpoch},
+            ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+        await claimDEntryEmployeeSessionRoot(tx, exact, {
+          ...preset,
+          instructions: 'Market fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...exact,
+          nativeSessionId: sessionId,
+          parentNativeSessionId: null,
+          preset,
+        });
+      });
+      const modelExecution = createProductionNativeModelExecution(
+        undefined,
+        undefined,
+        { workerId: randomUUID(), storageRoot: isolated.storageRoot },
+      );
+      type Attach = typeof modelExecution.attach;
+      const account = {
+        runJournalOwners: () => [],
+        async currentModel() {
+          return {
+            key: host,
+            guest: fixture.owner,
+            async readAcceptedMessage() {
+              return null;
+            },
+            sessions: {
+              async inspect(id: string) {
+                expect(id).toBe(sessionId);
+                return {
+                  ...session,
+                  agentPreset: preset.agentPreset,
+                  liveAgentPreset: preset.agentPreset,
+                  started: true,
+                  subagent: false,
+                };
+              },
+            },
+          };
+        },
+      };
+      const life = fixture.lifetime.signal;
+      const attached = await modelExecution.attach(
+        {
+          account,
+          current: createProductionPersonVmAuthority(life),
+          lifetime: life,
+          providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
+          issueReference: (async (_call, active, issue) =>
+            issue(active)) satisfies Parameters<Attach>[0]['issueReference'],
+          async reserveNativeModelCall() {},
+        } as unknown as Parameters<Attach>[0],
+        {
+          route: {
+            provider: 'openai-codex',
+            model,
+            transport: 'sse',
+            classify() {
+              throw Error(
+                'No provider response classification in this fixture',
+              );
+            },
+          },
+          async readModelMetadata() {
+            throw Error('No provider metadata lookup in this fixture');
+          },
+          async confirmTransportStopped() {
+            throw Error('No provider transport in this fixture');
+          },
+          routeRevoked: life,
+          async assertRouteCurrent() {
+            return life;
+          },
+          bindReference() {},
+          async issueCall() {
+            const reference = randomBytes(32).toString('base64url');
+            issued.set(reference, true);
+            return reference;
+          },
+        },
+      );
+      cleanup.push(() => attached.close());
+      const resolveReference = attached.references?.find(
+        ({ path }) => path === '/v1/reference',
+      )?.resolve;
+      if (!resolveReference)
+        throw Error('Missing production model reference route');
+      const journalOwner = {
+        ...binding,
+        vmInstanceId: binding.instanceId,
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+        employeeRelease: employeeVersionId,
+      };
+      const originalPid = fixture.child.pid;
+      async function prompt(expected: boolean) {
+        turn = { expected, frames: 0, callId: randomUUID() };
+        const requestId = randomUUID();
+        const input = {
+          request: {
+            sessionId,
+            requestId,
+            mode: 'queue' as const,
+            content: [
+              {
+                type: 'text' as const,
+                text: '只用已启用的 market_quote 查 AAPL。',
+              },
+            ],
+          },
+        };
+        await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId, input },
+          signal,
+        );
+        const reserved = await queue.reserve(host);
+        if (!reserved) throw Error('Expected A4 task reservation');
+        const armed = await queue.arm(host, reserved, 'dispatch');
+        if (!armed) throw Error('Expected A4 dispatch');
+        turn.armed = armed;
+        const dispatch = new AbortController();
+        const issue: DEntryPrincipalIssue = {
+          scopeId: randomUUID(),
+          access: 'execute',
+          identity,
+          root: {
+            nativeSessionId: SessionId(sessionId),
+            rootOriginDigest: 'fixture-native-create-proof',
+            rootBindingRef: 'fixture-owner-root',
+          },
+        };
+        const ack = await withAccountPromptScope(
+          fixture.owner,
+          issue,
+          context,
+          requestId,
+          { memory: false, vocational: true },
+          AbortSignal.any([signal, dispatch.signal]),
+          async (scope, observer) => {
+            await scope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId: issue.scopeId,
+                args: TYPERT_REMOTE.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse(input),
+              },
+              signal,
+            );
+            expect(await observer.readInsertedMessageId(signal)).toBeTruthy();
+            return { kind: 'accepted', settled: observer.settled };
+          },
+        );
+        dispatch.abort();
+        if (ack.kind !== 'accepted')
+          throw Error('Native inbox denied the prompt');
+        await expect(
+          Promise.race([
+            waitForPromptFact(ack.settled, signal),
+            firstError.promise,
+          ]),
+        ).resolves.toBe('ended');
+        expect(turn.frames).toBe(expected ? 2 : 1);
+
+        const { candidates } =
+          await listDEntryNativeRunCandidates(journalOwner);
+        const candidate = candidates.findLast(
+          ({ runId }) => runId === armed.id,
+        );
+        if (!candidate) throw Error('Missing production Run journal candidate');
+        const terminal = await fixture.owner.readPersistedRunTerminalFor(
+          dEntryNativeRunJournalSelection(candidate),
+          async (active) => {
+            if (
+              !(await isDEntryNativeRunJournalCurrent(
+                candidate,
+                journalOwner,
+                active,
+              ))
+            )
+              throw Error('Run journal owner changed');
+          },
+          signal,
+        );
+        if (!terminal) throw Error('Missing native turn terminal');
+        expect(
+          await publishDEntryNativeRunTerminal(candidate, terminal, signal, {
+            owner: journalOwner,
+          }),
+        ).toBe(true);
+        expect(
+          await queue.terminal(host, armed, 'succeeded', randomUUID()),
+        ).toBe(true);
+      }
+
+      await prompt(false);
+      await change('install');
+      await prompt(false);
+      await change('enable');
+      await prompt(true);
+      await expect(
+        db.begin((tx) =>
+          readActiveOfficialSkills(
+            { ...context, sessionId: randomUUID() },
+            employee.id,
+            signal,
+            tx,
+            vocationalManagedTools,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        readAccountGuestSession({
+          session: { ...session, workspaceId: randomUUID() },
+          requestId: randomUUID(),
+          request: { id: sessionId, vocational: true },
+          adapter,
+          signal,
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await change('disable');
+      await prompt(false);
+      expect(grantReads.every(({ failure }) => !failure)).toBe(true);
+      expect(
+        grantReads.some(({ refs }) =>
+          market.requiredToolRefs.every((ref) => refs?.includes(ref)),
+        ),
+      ).toBe(true);
+      expect(grantReads.at(-1)?.refs).toEqual(grantReads[0]?.refs);
+      expect(grantReads.at(-1)?.refs?.some((ref) => marketRefs.has(ref))).toBe(
+        false,
+      );
+      expect(
+        await db`select payload from allrice_run_events
+        where organization_id=${org} and workspace_id=${workspace}
+          and event_type='harness.native' and payload->>'kind'='research-result'`,
+      ).toEqual([
+        {
+          payload: expect.objectContaining({
+            tool: 'market.quote',
+            outcome: 'succeeded',
+            itemCount: 1,
+          }),
+        },
+      ]);
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(resultSeen).toHaveBeenCalledOnce();
+      expect(fixture.child.pid).toBe(originalPid);
+      expect(fixture.child.exitCode).toBeNull();
+      await fixture.owner.close();
+    } catch (error) {
+      failures.push(error);
+    } finally {
+      for (const release of cleanup.reverse())
+        await release().catch((error: unknown) => failures.push(error));
+      for (const root of roots)
+        await rm(root, { recursive: true, force: true }).catch(
+          (error: unknown) => failures.push(error),
+        );
+      getDb.mockRestore();
+      vi.unstubAllGlobals();
+      await closeDEntryAuthorityFeeds().catch((error: unknown) =>
+        failures.push(error),
+      );
+      await isolated.close().catch((error: unknown) => failures.push(error));
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length)
+      throw new AggregateError(failures, 'Market Skill test failed');
+  },
+);

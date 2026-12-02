@@ -3,6 +3,7 @@ import {
   type PersonalSceneSkill,
   type RequestContext,
 } from '@allrice/contracts';
+import type { ContentIdentity } from '../content-maintenance.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import {
   EmployeeContentError,
@@ -41,7 +42,7 @@ export function dEntryWorkflowSkill(scene: PersonalSceneSkill) {
 }
 
 export async function readDEntryWorkflowSkills(
-  context: RequestContext,
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
   instanceId: string,
   signal: AbortSignal,
   name?: string,

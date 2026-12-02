@@ -5,7 +5,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { z } from 'zod';
-import { readContentPrincipal } from '../content-maintenance.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import {
@@ -83,7 +86,7 @@ function project(
  * and when serving the model's exact package. */
 async function invocableSkillNames(
   tx: ContentSql,
-  context: RequestContext,
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
   instanceId: string,
   signal: AbortSignal,
 ) {
@@ -138,7 +141,7 @@ export async function getOfficialVocationalSkills(
 }
 
 export async function readActiveOfficialSkills(
-  context: RequestContext,
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
   instanceId: string,
   signal: AbortSignal,
   tx?: ContentTx,
