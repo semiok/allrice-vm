@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntrySelectionInputSchema,
   UuidSchema,
@@ -28,6 +29,7 @@ import {
 } from './account-workbench-wire';
 import {
   DEntryWorkerProblem,
+  DEntryWorkerTransportUnavailable,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -305,7 +307,7 @@ function assertInitialScope(
 }
 
 export async function renderAccountWorkbenchDocument(request: Request) {
-  const budget = AbortSignal.timeout(4250);
+  let stage: 'prepare' | 'bootstrap' | 'sealed-assets' | undefined;
   try {
     const destination = request.headers.get('sec-fetch-dest');
     if (destination && destination !== 'document')
@@ -332,6 +334,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
 
     const checking = AbortSignal.timeout(1100);
     const preparationSignal = AbortSignal.any([input.signal, checking]);
+    stage = 'prepare';
     try {
       const prepared = await readDEntryWorkerJson(
         await requestAccountWorkbench(
@@ -343,24 +346,52 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       );
       if (prepared.state !== 'ready') return waiting();
     } catch (error) {
-      if (checking.aborted && !input.signal.aborted) return waiting();
+      if (
+        !input.signal.aborted &&
+        (checking.aborted || accountDocumentCanWait(error))
+      )
+        return waiting();
       throw error;
     }
-    const signal = AbortSignal.any([input.signal, budget]);
-    const upstream = await requestAccountWorkbench(
-      { ...input, signal },
-      'bootstrap',
-      { selection },
-    );
-    if (upstream.status === 202) {
-      await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
-      return waiting();
+    // A ready Host can still need to enroll the first employee and bind the
+    // native root. The Worker adapter bounds this separately from cold wake.
+    stage = 'bootstrap';
+    const readyBudget = AbortSignal.timeout(25_000);
+    const signal = AbortSignal.any([input.signal, readyBudget]);
+    async function openDocument() {
+      const upstream = await requestAccountWorkbench(
+        { ...input, signal },
+        'bootstrap',
+        { selection },
+      );
+      if (upstream.status === 202) {
+        await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
+        return;
+      }
+      return readDEntryWorkerJson(upstream, accountBootstrapSchema.parse);
     }
-    const bootstrap = await readDEntryWorkerJson(
-      upstream,
-      accountBootstrapSchema.parse,
-    );
+    // Each attempt rechecks authority and uses the existing business thread.
+    // Bound retries through the brief gap before a ready Host can open it.
+    let bootstrap: Awaited<ReturnType<typeof openDocument>>;
+    for (let retryDelay = 1_000; ; retryDelay = 3_000) {
+      try {
+        bootstrap = await openDocument();
+        signal.throwIfAborted();
+        break;
+      } catch (error) {
+        input.signal.throwIfAborted();
+        if (readyBudget.aborted || !accountDocumentCanWait(error)) throw error;
+        try {
+          await delay(retryDelay, undefined, { signal });
+        } catch {
+          input.signal.throwIfAborted();
+          throw error;
+        }
+      }
+    }
+    if (!bootstrap) return waiting();
     assertInitialScope(input, selection, bootstrap);
+    stage = 'sealed-assets';
     const assets = await readReleasedProfileAssets(
       bootstrap.profile.manifestSha256,
       undefined,
@@ -399,6 +430,14 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     );
   } catch (error) {
     const response = dEntryErrorResponse(error);
+    if (stage && response.status >= 500 && !request.signal.aborted) {
+      console.warn('[d-entry] account document unavailable', {
+        stage,
+        status: response.status,
+        transportTimeout:
+          stage !== 'sealed-assets' && accountDocumentTransportTimeout(error),
+      });
+    }
     const query = new URL(request.url).searchParams;
     if (response.status === 401) {
       const next = '/chatflow/4.0?' + query.toString();
@@ -420,4 +459,21 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }),
     );
   }
+}
+
+function accountDocumentCanWait(error: unknown) {
+  return (
+    (error instanceof DEntryWorkerProblem && error.status === 503) ||
+    error instanceof DEntryWorkerTransportUnavailable ||
+    accountDocumentTransportTimeout(error)
+  );
+}
+
+function accountDocumentTransportTimeout(error: unknown) {
+  return (
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    (error instanceof DEntryDependencyUnavailable &&
+      error.cause instanceof Error &&
+      ['TimeoutError', 'AbortError'].includes(error.cause.name))
+  );
 }

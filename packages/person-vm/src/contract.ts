@@ -220,6 +220,13 @@ export class PersonVmError extends Error {
   }
 }
 
+/** Physical VM admission found a full host before reserving startup. */
+export class PersonVmHostCapacityUnavailable extends PersonVmError {
+  constructor() {
+    super('RUNTIME_NOT_READY');
+  }
+}
+
 export type PersonVmPrewarmTarget = Readonly<{
   vmId: string | null;
   instanceId: string | null;
