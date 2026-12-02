@@ -156,9 +156,8 @@ export function bindEmployeePluginQuickDock(
         useLayoutEffect(() => {
           editors.set(sessionId, inputActions);
           onEditorMount.forEach((ready) => ready(sessionId, inputActions));
-          function rememberInsertion() {
+          function rememberInsertion(focused: EventTarget | null) {
             const owns = selection.getSnapshot();
-            const focused = document.activeElement;
             if (
               !owns ||
               owns.signal.aborted ||
@@ -177,20 +176,31 @@ export function bindEmployeePluginQuickDock(
               span: inputActions.captureInsertion(),
             });
           }
-          // Capture before pointer or keyboard navigation takes focus away.
-          // Selection changes also cover movement without a shortcut click.
-          const onSelectionChange = () => queueMicrotask(rememberInsertion);
+          const rememberFocusedInput = () =>
+            rememberInsertion(document.activeElement);
+          const rememberBlurredInput = (event: FocusEvent) =>
+            rememberInsertion(event.target);
+          // Read after the native editor has committed its selection event.
+          // Capture separately when navigation takes focus before the frame.
+          let selectionFrame = 0;
+          const onSelectionChange = () => {
+            cancelAnimationFrame(selectionFrame);
+            selectionFrame = requestAnimationFrame(rememberFocusedInput);
+          };
           document.addEventListener('selectionchange', onSelectionChange);
-          document.addEventListener('pointerdown', rememberInsertion, true);
-          document.addEventListener('keydown', rememberInsertion, true);
+          document.addEventListener('pointerdown', rememberFocusedInput, true);
+          document.addEventListener('keydown', rememberFocusedInput, true);
+          document.addEventListener('blur', rememberBlurredInput, true);
           return () => {
+            cancelAnimationFrame(selectionFrame);
             document.removeEventListener('selectionchange', onSelectionChange);
             document.removeEventListener(
               'pointerdown',
-              rememberInsertion,
+              rememberFocusedInput,
               true,
             );
-            document.removeEventListener('keydown', rememberInsertion, true);
+            document.removeEventListener('keydown', rememberFocusedInput, true);
+            document.removeEventListener('blur', rememberBlurredInput, true);
             if (editors.get(sessionId) === inputActions)
               editors.delete(sessionId);
           };
