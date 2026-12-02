@@ -24,10 +24,10 @@ const providers = new WeakSet<Context>();
 const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
 
 export const name = 'allrice-account-subprocess';
-// Retained Guests must support the current Principal follow and Team storage
-// contracts before the Worker reuses their providers.
+// The current sealed graph also removes the upstream Goal UI and dispatch
+// entries. Retire older jobs before publishing a carrier for this profile.
 export const accountGuestProviderProof =
-  'account-attachment-a2-terminal-team-follow-v5';
+  'account-attachment-a2-terminal-team-follow-goal-profile-v6';
 
 export function hasAccountTerminalProvider(ctx: Context) {
   return providers.has(ctx.root);
