@@ -82,9 +82,9 @@ import { createEmployeeSessionAuthority } from './employee-session-authority.js'
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 const signal = new AbortController().signal;
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
     resolve = done;
   });
   return { promise, resolve };
@@ -886,7 +886,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           await expect(
             publish({ ...exact, messageId: randomUUID() }),
           ).rejects.toThrow('d_entry_vocational_input_unavailable');
-          const ready = Promise.withResolvers<number>();
+          const ready = deferred<number>();
           const release = deferred();
           const writer = db.begin(async (tx) => {
             await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + organizationId}, 0))`;
