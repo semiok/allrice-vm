@@ -9,6 +9,7 @@ import {
   readArtifactBytes,
   publishDEntryNativeData,
   runtimePolicyDigest,
+  staticBrowserReportText,
   type createDEntryBrowserRun,
   type getDatabase,
 } from '@allrice/database';
@@ -31,7 +32,13 @@ export async function verifyDEntryStaticBrowser(
     throw Error('STATIC_BROWSER_TARGET_REQUIRED');
   const { target, plan } = args.input;
   let containerId: string | undefined;
-  let artifacts: { reportId: string; screenshotId: string } | undefined;
+  let artifacts:
+    | {
+        reportId: string;
+        screenshotId: string;
+        verification: ReturnType<typeof BrowserVerificationOutcomeSchema.parse>;
+      }
+    | undefined;
 
   const result = await runDEntryBrowserPhysicalOperation(op, signal, db, {
     async run({ capacity, signal, leaseToken, onClosed, assertCurrent }) {
@@ -155,16 +162,26 @@ export async function verifyDEntryStaticBrowser(
         'browser.workspace',
         storage,
         async () => ({
-          bytes: Buffer.from(JSON.stringify(result, null, 2)),
-          fileName: 'browser-verification.json',
-          format: 'json',
-          mediaType: 'application/json',
+          bytes: Buffer.from(
+            staticBrowserReportText(
+              result,
+              image.object.id,
+              image.version.fileName,
+            ),
+          ),
+          fileName: 'browser-verification.md',
+          format: 'text',
+          mediaType: 'text/markdown',
         }),
         undefined,
         'report',
       );
-      artifacts = { reportId: report.id, screenshotId: image.id };
-      return { outcome: result, ...artifacts };
+      artifacts = {
+        reportId: report.id,
+        screenshotId: image.id,
+        verification: result,
+      };
+      return { outcome: result, reportId: report.id, screenshotId: image.id };
     },
   });
   if (
@@ -174,5 +191,5 @@ export async function verifyDEntryStaticBrowser(
     !artifacts
   )
     throw Error('STATIC_BROWSER_VERIFICATION_UNCONFIRMED');
-  return { verification: result.result.outcome, ...artifacts };
+  return artifacts;
 }

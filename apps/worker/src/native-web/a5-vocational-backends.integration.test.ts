@@ -1002,7 +1002,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
             };
             const executeAuthority = await witness(executeArgs);
+            if (outcome === 'preview')
+              executeAuthority.claim.expiresAt = new Date(
+                Date.now() + 6_000,
+              ).toISOString();
             const serviceExit = deferred();
+            let maintainPreview: (() => Promise<boolean>) | undefined;
             const operation = await db.begin((transaction) =>
               createDEntryCloudOperation(
                 {
@@ -1053,6 +1058,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     containerId,
                     hardDeadlineAt: service.hardDeadlineAt,
                   });
+                  maintainPreview = controls.maintainLease;
                   await service.onEvent({
                     type: 'ready',
                     sequence: 1,
@@ -1123,6 +1129,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   stopped: false,
                 });
                 await db`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${runId}`;
+                await db`select pg_sleep(greatest(0,extract(epoch from
+                  ${executeAuthority.claim.expiresAt}::timestamptz-clock_timestamp())+0.01))`;
+                expect(await maintainPreview?.()).toBe(true);
                 expect(
                   await projectServicePreviewTarget(principal, id, db),
                 ).toMatchObject({
@@ -1133,7 +1142,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await revokeSession(f.login.token);
                 await expect(
                   projectServicePreviewTarget(principal, id, db),
-                ).rejects.toThrow('project_service_unavailable');
+                ).rejects.toMatchObject({
+                  code: expect.stringMatching(
+                    /^(d_entry_tool_authority_unavailable|project_service_unavailable)$/,
+                  ),
+                });
               } finally {
                 serviceExit.resolve();
                 await stopCloudProjectServices();
