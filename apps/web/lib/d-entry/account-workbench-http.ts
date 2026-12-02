@@ -355,10 +355,14 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     // A ready Host can still need to enroll the first employee and bind the
     // native root. The Worker adapter bounds this separately from cold wake.
     stage = 'bootstrap';
+    const readyBudget = AbortSignal.timeout(25_000);
+    const signal = AbortSignal.any([input.signal, readyBudget]);
     async function openDocument() {
-      const upstream = await requestAccountWorkbench(input, 'bootstrap', {
-        selection,
-      });
+      const upstream = await requestAccountWorkbench(
+        { ...input, signal },
+        'bootstrap',
+        { selection },
+      );
       if (upstream.status === 202) {
         await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
         return;
@@ -368,17 +372,19 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     // Each attempt rechecks authority and uses the existing business thread.
     // Bound retries through the brief gap before a ready Host can open it.
     let bootstrap: Awaited<ReturnType<typeof openDocument>>;
-    let settleUntil: number | undefined;
     for (let retryDelay = 1_000; ; retryDelay = 3_000) {
       try {
         bootstrap = await openDocument();
         break;
       } catch (error) {
         input.signal.throwIfAborted();
-        if (!accountDocumentCanWait(error)) throw error;
-        settleUntil ??= performance.now() + 15_000;
-        if (performance.now() + retryDelay >= settleUntil) throw error;
-        await delay(retryDelay, undefined, { signal: input.signal });
+        if (readyBudget.aborted || !accountDocumentCanWait(error)) throw error;
+        try {
+          await delay(retryDelay, undefined, { signal });
+        } catch {
+          input.signal.throwIfAborted();
+          throw error;
+        }
       }
     }
     if (!bootstrap) return waiting();
@@ -456,14 +462,17 @@ export async function renderAccountWorkbenchDocument(request: Request) {
 function accountDocumentCanWait(error: unknown) {
   return (
     (error instanceof DEntryWorkerProblem && error.status === 503) ||
+    (error instanceof DEntryDependencyUnavailable &&
+      error.cause instanceof TypeError) ||
     accountDocumentTransportTimeout(error)
   );
 }
 
 function accountDocumentTransportTimeout(error: unknown) {
   return (
-    error instanceof DEntryDependencyUnavailable &&
-    error.cause instanceof Error &&
-    ['TimeoutError', 'AbortError'].includes(error.cause.name)
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    (error instanceof DEntryDependencyUnavailable &&
+      error.cause instanceof Error &&
+      ['TimeoutError', 'AbortError'].includes(error.cause.name))
   );
 }

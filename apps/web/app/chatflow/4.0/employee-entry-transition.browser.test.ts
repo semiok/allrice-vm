@@ -92,6 +92,24 @@ suite('4.1 single-document workbench entry', () => {
         const originalProof = '44444444-4444-4444-8444-444444444444';
         const renewedProof = '55555555-5555-4555-8555-555555555555';
         try {
+          await page.addInitScript(() => {
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+              const response = await originalFetch(...args);
+              if (!response.headers.has('x-fixture-body-disconnected'))
+                return response;
+              return new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.error(
+                      new TypeError('Synthetic body disconnect'),
+                    );
+                  },
+                }),
+                { status: response.status },
+              );
+            };
+          });
           await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
             if (path === '/api/v1/d-entry/account/first-entry') {
@@ -121,6 +139,10 @@ suite('4.1 single-document workbench entry', () => {
                     json: { state: 'ready', proofId: renewedProof },
                   });
                 }
+                if (width === 390 && createCalls === 2) {
+                  expect(body.retry).toBe(true);
+                  return route.fulfill({ json: { state: 'existing' } });
+                }
                 return route.fulfill({
                   json: { state: 'ready', proofId: originalProof },
                 });
@@ -140,6 +162,7 @@ suite('4.1 single-document workbench entry', () => {
                 return route.fulfill({ status: 503 });
               }
               return route.fulfill({
+                headers: { 'x-fixture-body-disconnected': 'yes' },
                 json: { state: 'created', selection: recoveredSelection },
               });
             }
@@ -152,16 +175,15 @@ suite('4.1 single-document workbench entry', () => {
                 body: '<!doctype html><h1>员工工作台</h1>',
               });
             }
-            if (path === '/chatflow/4.0')
+            if (path === '/chatflow/4.0') {
+              const target =
+                '/chatflow/4.0/account?' +
+                new URLSearchParams(recoveredSelection);
               return route.fulfill({
-                status: 307,
-                headers: {
-                  location:
-                    'http://entry.test/chatflow/4.0/account?' +
-                    new URLSearchParams(recoveredSelection),
-                },
-                body: 'Redirecting',
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><script>location.replace(${JSON.stringify(target)})</script>`,
               });
+            }
             if (path === '/entry.js')
               return route.fulfill({
                 contentType: 'text/javascript',
@@ -295,7 +317,14 @@ suite('4.1 single-document workbench entry', () => {
           expect(attempts).toEqual(
             width === 1440
               ? ['prepare', 'prepare', 'prepare', 'create', 'prepare']
-              : ['prepare', 'prepare', 'create', 'prepare', 'create'],
+              : [
+                  'prepare',
+                  'prepare',
+                  'create',
+                  'prepare',
+                  'create',
+                  'prepare',
+                ],
           );
           expect(await page.getByRole('alert').count()).toBe(0);
           expect(requests).toBe(2);

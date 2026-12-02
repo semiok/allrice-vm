@@ -93,6 +93,22 @@ async function waitForAccountPreparation<T extends { state: string }>(
   return next;
 }
 
+async function readAccountReply<T>(
+  response: Response,
+  schema: { parse(value: unknown): T },
+  signal: AbortSignal,
+) {
+  let body: string;
+  try {
+    body = await response.text();
+  } catch {
+    signal.throwIfAborted();
+    return;
+  }
+  signal.throwIfAborted();
+  return schema.parse(JSON.parse(body));
+}
+
 export function EmployeeAccountOpening({
   href,
   selection,
@@ -147,11 +163,7 @@ export function EmployeeAccountOpening({
         controller.abort();
       }
       if (!response.ok) throw Error('Account preparation unavailable');
-      const json: unknown = await response.json().catch((error: unknown) => {
-        signal.throwIfAborted();
-        if (!timeout.aborted) throw error;
-      });
-      if (!timeout.aborted) return accountPreparationResult.parse(json);
+      return readAccountReply(response, accountPreparationResult, signal);
     }
     async function open() {
       warm();
@@ -244,11 +256,7 @@ export function EmployeeAccountInitialSetup({
         controller.abort();
       }
       if (!response.ok) throw Error('Account setup unavailable');
-      const json: unknown = await response.json().catch((error: unknown) => {
-        signal.throwIfAborted();
-        if (!timeout.aborted) throw error;
-      });
-      if (!timeout.aborted) return accountFirstEntryResult.parse(json);
+      return readAccountReply(response, accountFirstEntryResult, signal);
     }
     async function setup() {
       warm();

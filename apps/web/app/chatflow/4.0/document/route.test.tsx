@@ -285,7 +285,11 @@ it('keeps waiting when the document readiness observation is temporarily unavail
   ]);
 });
 
-it.each(['upstream unavailable', 'transport timeout'] as const)(
+it.each([
+  'upstream unavailable',
+  'transport timeout',
+  'connection reset',
+] as const)(
   'opens the selected document after two transient %s results',
   { timeout: 10_000 },
   async (problem) => {
@@ -293,7 +297,10 @@ it.each(['upstream unavailable', 'transport timeout'] as const)(
       problem === 'upstream unavailable'
         ? await workerUnavailable()
         : new DEntryDependencyUnavailable('native-route', {
-            cause: new DOMException('Synthetic timeout', 'TimeoutError'),
+            cause:
+              problem === 'transport timeout'
+                ? new DOMException('Synthetic timeout', 'TimeoutError')
+                : new TypeError('Synthetic connection reset'),
           });
     requestAccount
       .mockResolvedValueOnce(Response.json({ state: 'ready' }))
@@ -317,9 +324,14 @@ it(
       .mockResolvedValueOnce(Response.json({ state: 'ready' }))
       .mockRejectedValue(unavailable);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const originalTimeout = AbortSignal.timeout;
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) => originalTimeout(ms === 25_000 ? 1_500 : ms));
     try {
       const response = await account(request());
       expect(response.headers.get('location')).toContain('openError=failed');
+      expect(requestAccount).toHaveBeenCalledTimes(3);
       expect(releasedAssets).not.toHaveBeenCalled();
       expect(warn.mock.calls).toEqual([
         [
@@ -329,6 +341,7 @@ it(
       ]);
     } finally {
       warn.mockRestore();
+      timeout.mockRestore();
     }
   },
 );

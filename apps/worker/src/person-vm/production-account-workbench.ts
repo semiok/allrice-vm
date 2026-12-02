@@ -12,6 +12,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import {
   createStageAAccountWorkbenchOwner,
   type OpenAccountNativeCarrier,
@@ -42,7 +43,7 @@ export function createProductionAccountWorkbench(input: {
   control: StageAAccountControlPort;
   openCarrier: OpenAccountNativeCarrier;
   lifetime: AbortSignal;
-  waitForStartupMemory?: ((signal: AbortSignal) => Promise<void>) | undefined;
+  waitForStartupMemory?: VmStartupMemoryWait | undefined;
   recover?: RuntimeOptions['recover'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
   idle?: {

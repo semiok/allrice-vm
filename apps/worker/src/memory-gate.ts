@@ -170,10 +170,15 @@ export function createMemoryGate(input: {
   };
 }
 export type MemoryGate = ReturnType<typeof createMemoryGate>;
+export type VmStartupMemoryWait = (
+  signal: AbortSignal,
+  alreadyReady: () => Promise<boolean>,
+) => Promise<void>;
 
 export async function waitForVmStartupMemory(
   gate: MemoryGate,
   signal: AbortSignal,
+  alreadyReady: () => Promise<boolean>,
 ) {
   for (;;) {
     signal.throwIfAborted();
@@ -182,6 +187,7 @@ export async function waitForVmStartupMemory(
     if (admission.claim === 'all') return;
     // A VM is an indivisible claim. Wait before taking its physical lease.
     await delay(darwinSampleMs, undefined, { signal, ref: false });
+    if (await alreadyReady()) return;
   }
 }
 

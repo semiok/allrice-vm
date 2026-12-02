@@ -73,6 +73,7 @@ import {
   type PlatformVmDeletionResult,
 } from '@allrice/person-vm';
 import { totalmem } from 'node:os';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
 import {
   primeWorkerEmployeeWebRelease,
@@ -269,7 +270,7 @@ export function createProductionPersonVmHost(input: {
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
   account?: {
-    waitForStartupMemory?: (signal: AbortSignal) => Promise<void>;
+    waitForStartupMemory?: VmStartupMemoryWait;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
     >[0]['prepareGuestModelAdapter'];

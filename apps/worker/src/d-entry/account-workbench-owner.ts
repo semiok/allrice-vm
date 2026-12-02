@@ -27,6 +27,7 @@ import {
   PersonVmHostCapacityUnavailable,
 } from '@allrice/person-vm';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import {
@@ -92,7 +93,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     signal: AbortSignal,
   ) => Promise<unknown>;
   lifetime: AbortSignal;
-  waitForStartupMemory?: ((signal: AbortSignal) => Promise<void>) | undefined;
+  waitForStartupMemory?: VmStartupMemoryWait | undefined;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -125,12 +126,27 @@ export function createStageAAccountWorkbenchOwner(input: {
   }
 
   async function startWhenAdmitted<T>(
+    current: (signal: AbortSignal) => Promise<T>,
     start: (signal: AbortSignal) => Promise<T>,
   ) {
+    const observation: { confirmed?: { ready: T } } = {};
+    async function alreadyReady() {
+      try {
+        observation.confirmed = { ready: await current(lifetime) };
+        return true;
+      } catch (error) {
+        lifetime.throwIfAborted();
+        if (!accountNeedsPreparation(error)) throw error;
+        return false;
+      }
+    }
+
     let leaseWaitMs = 0;
     for (;;) {
-      await input.waitForStartupMemory?.(lifetime);
+      if (!(await alreadyReady()))
+        await input.waitForStartupMemory?.(lifetime, alreadyReady);
       lifetime.throwIfAborted();
+      if (observation.confirmed) return observation.confirmed.ready;
       const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const startedAt = performance.now();
       try {
@@ -239,19 +255,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       setups.set(key, attempt);
       const task = (async () => {
         try {
-          const existing = await firstHost(context, lifetime).catch(
-            (error: unknown) => {
-              lifetime.throwIfAborted();
-              if (!accountNeedsPreparation(error)) throw error;
-              return null;
-            },
-          );
-          const { host, jobId } =
-            existing ??
-            (await startWhenAdmitted(async (boot) => {
+          const { host, jobId } = await startWhenAdmitted(
+            (active) => firstHost(context, active),
+            async (boot) => {
               await start(context, boot);
               return firstHost(context, boot);
-            }));
+            },
+          );
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
         } catch {
@@ -314,10 +324,14 @@ export function createStageAAccountWorkbenchOwner(input: {
       // connection owns only its observation, including on a cold document GET.
       const task = (async () => {
         try {
-          await startWhenAdmitted((boot) =>
-            start
-              ? start(context, identity, boot)
-              : runtime.service.start(context, boot),
+          await startWhenAdmitted(
+            async (active) => {
+              await readyHost(context, active);
+            },
+            (boot) =>
+              start
+                ? start(context, identity, boot)
+                : runtime.service.start(context, boot),
           );
           preparations.delete(key);
         } catch (error) {

@@ -471,8 +471,8 @@ const personVmHost = startCurrentDEntryPersonVmHost(
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
-          waitForStartupMemory: (signal) =>
-            waitForVmStartupMemory(memoryGate, signal),
+          waitForStartupMemory: (signal, alreadyReady) =>
+            waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },
       }),
     });

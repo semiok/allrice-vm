@@ -15,6 +15,7 @@ import {
   createMemoryGate,
   memoryGateSettings,
   waitForVmStartupMemory,
+  type VmStartupMemoryWait,
 } from '../memory-gate.js';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
@@ -28,9 +29,7 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntryAccountDirectory: vi.fn(),
 }));
 
-async function fixture(
-  waitForStartupMemory?: (signal: AbortSignal) => Promise<void>,
-) {
+async function fixture(waitForStartupMemory?: VmStartupMemoryWait) {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
     employeeInstanceId: randomUUID(),
@@ -320,7 +319,9 @@ it.each(['first account', 'retained employee account'] as const)(
       }),
       log() {},
     });
-    const f = await fixture((signal) => waitForVmStartupMemory(gate, signal));
+    const f = await fixture((signal, ready) =>
+      waitForVmStartupMemory(gate, signal, ready),
+    );
     const selection = {
       workspaceId: f.root.workspaceId,
       employeeInstanceId: f.root.employeeInstanceId,
@@ -396,6 +397,51 @@ it('reuses a ready empty-account Host while memory admission is paused', async (
     await f.owner.close();
   }
 });
+
+it(
+  'observes a recovered Host while the account is still queued for memory',
+  { timeout: 10_000 },
+  async () => {
+    const observedPressure = deferred<void>();
+    const gate = createMemoryGate({
+      settings: memoryGateSettings({}),
+      read: async () => {
+        observedPressure.resolve();
+        return {
+          availableBytes: 1967 * 1024 * 1024,
+          source: 'memorystatus',
+          pressure: 'warn',
+        };
+      },
+      log() {},
+    });
+    const f = await fixture((signal, ready) =>
+      waitForVmStartupMemory(gate, signal, ready),
+    );
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const prepare = () => f.owner.prepare(f.context, { selection }, f.lifetime);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    try {
+      await expect(prepare()).resolves.toEqual({ state: 'preparing' });
+      await observedPressure.promise;
+      f.resolve.mockResolvedValue(f.host);
+      await expect
+        .poll(prepare, { timeout: 5_000 })
+        .toEqual({ state: 'ready' });
+      expect(f.start).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
 
 it.each([
   {
