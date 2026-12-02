@@ -639,7 +639,11 @@ export async function resolveDEntryCloudCommandArguments(input: {
     await readOfficialResource(source, resource, read),
   );
   return normalizeCloudCommandArguments(
-    { script, inputs, outputs },
+    {
+      script,
+      inputs: [...inputs].sort((a, b) => a.path.localeCompare(b.path)),
+      outputs: [...outputs].sort((a, b) => a.path.localeCompare(b.path)),
+    },
     input.defaults,
   );
 }

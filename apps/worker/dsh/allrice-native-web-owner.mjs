@@ -722,76 +722,75 @@ function readMemoryToolVersions(scope, session, toolSchemas, selected) {
 
 // The rc.2 prompt controller exchanges scoped upload receipts for durable
 // FileAttachmentRef values before the inbox is claimed.
-function adoptedFileRefs(message) {
+function adoptedInput(message) {
   const blocks = message.content;
   if (!Array.isArray(blocks) || !blocks.length) return null;
-  const refs = [];
+  const files = [];
+  const parts = [];
+  let textOnly = true;
   for (const block of blocks) {
-    if (block.type === 'text' && typeof block.text === 'string') continue;
-    const ref = block.type === 'file' && block.attachment;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(['text', block.text]);
+      continue;
+    }
+    textOnly = false;
+    const ref = block.attachment;
     if (
       !ref ||
-      typeof ref.name !== 'string' ||
-      !ref.name ||
-      ref.name.length > 255 ||
-      [...ref.name].some(
-        (character) =>
-          character.charCodeAt(0) < 32 ||
-          character === '/' ||
-          character === '\\',
-      ) ||
+      typeof ref.attachmentId !== 'string' ||
       !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
       !Number.isSafeInteger(ref.bytes) ||
       ref.bytes < 1
     )
       return null;
-    refs.push(ref);
-  }
-  if (!refs.length) return null;
-  return refs;
-}
-
-function adoptedInputDigest(message) {
-  const text = adoptedTextDigest(message);
-  if (text) return text;
-  if (!adoptedFileRefs(message)) return null;
-  return (
-    'sha256:' +
-    createHash('sha256')
-      .update(
-        JSON.stringify(
-          message.content.map((part) =>
-            part.type === 'text'
-              ? ['text', part.text]
-              : [
-                  'file',
-                  part.attachment.attachmentId,
-                  part.attachment.name,
-                  part.attachment.bytes,
-                ],
-          ),
-        ),
+    const { attachmentId, name, bytes } = ref;
+    if (block.type === 'image') {
+      const { mediaType, width, height, originalDimensions } = ref;
+      if (
+        !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(
+          mediaType,
+        ) ||
+        !Number.isSafeInteger(width) ||
+        !Number.isSafeInteger(height) ||
+        width < 1 ||
+        height < 1
       )
-      .digest('hex')
-  );
-}
-
-function adoptedTextDigest(message) {
-  const blocks = message.content;
-  if (
-    !Array.isArray(blocks) ||
-    !blocks.length ||
-    blocks.some(
-      (block) => block.type !== 'text' || typeof block.text !== 'string',
+        return null;
+      parts.push([
+        'image',
+        attachmentId,
+        bytes,
+        mediaType,
+        width,
+        height,
+        name ?? null,
+        originalDimensions?.width ?? null,
+        originalDimensions?.height ?? null,
+      ]);
+      continue;
+    }
+    if (
+      block.type !== 'file' ||
+      typeof name !== 'string' ||
+      !name ||
+      name.length > 255 ||
+      [...name].some(
+        (character) =>
+          character.charCodeAt(0) < 32 ||
+          character === '/' ||
+          character === '\\',
+      )
     )
-  )
-    return null;
-  return (
+      return null;
+    files.push(ref);
+    parts.push(['file', attachmentId, name, bytes]);
+  }
+  const digest =
     'sha256:' +
     createHash('sha256')
-      .update(JSON.stringify(blocks.map(({ text }) => text)))
-      .digest('hex')
-  );
+      .update(JSON.stringify(textOnly ? parts.map(([, text]) => text) : parts))
+      .digest('hex');
+  return { digest, textOnly, files };
 }
 
 export function observeOriginalRequest(observed, cursor, turn, origin) {
@@ -842,8 +841,16 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
       continue;
     const occurrence = occurrences.get(event.data.id);
-    const digest = occurrence && adoptedInputDigest(event.data);
-    group.push(digest ? { occurrence, sequence: event.seq, digest } : null);
+    const input = occurrence && adoptedInput(event.data);
+    group.push(
+      input
+        ? {
+            proof: { occurrence, sequence: event.seq, digest: input.digest },
+            textOnly: input.textOnly,
+            files: input.files,
+          }
+        : null,
+    );
     if (occurrence) occurrences.delete(event.data.id);
   }
   if (occurrences.size) return empty;
@@ -851,14 +858,15 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     originalGroup ??= group;
     latestGroup = group;
   }
-  const originalHuman = originalGroup?.length === 1 ? originalGroup[0] : null;
-  const human = latestGroup?.length === 1 ? latestGroup[0] : null;
-  const vocationalFiles = human && adoptedFileRefs(events[human.sequence].data);
+  const first = originalGroup?.length === 1 ? originalGroup[0] : null;
+  const originalHuman = first?.textOnly ? first.proof : null;
+  const latest = latestGroup?.length === 1 ? latestGroup[0] : null;
+  const vocationalFiles = latest?.files.length ? latest.files : null;
   return {
     ...empty,
-    human,
+    human: latest?.proof ?? null,
     vocationalFiles,
-    originalHuman: vocationalFiles ? null : originalHuman,
+    originalHuman: latest?.textOnly ? originalHuman : null,
     firstMemoryAttempt:
       !vocationalFiles &&
       !!originalHuman &&
@@ -976,7 +984,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
         if (observer.itemId !== message.id || observer.turn !== undefined)
           continue;
         observer.turn = turn;
-        if (capture?.()) observer.contentDigest = adoptedInputDigest(message);
+        if (capture?.())
+          observer.contentDigest = adoptedInput(message)?.digest ?? null;
         let active = turns.get(session);
         if (!active) turns.set(session, (active = new Map()));
         let claimed = active.get(turn);

@@ -713,7 +713,7 @@ it.skipIf(!cli)(
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     selected.sessionId = root.value.sessionId;
-    async function invoke(id: string, receipts: string[] = []) {
+    async function invoke(id: string, receipts: string[] = [], image?: string) {
       const sessionId = selected.sessionId;
       const issue = promptIssue(f, sessionId);
       const dispatch = new AbortController();
@@ -746,6 +746,15 @@ it.skipIf(!cli)(
                         type: 'file',
                         receiptId,
                       })),
+                      ...(image
+                        ? [
+                            {
+                              type: 'image',
+                              mediaType: 'image/png',
+                              data: image,
+                            },
+                          ]
+                        : []),
                     ],
                     mode: 'queue',
                   },
@@ -793,7 +802,11 @@ it.skipIf(!cli)(
     )!.requiredToolRefs;
     selected.offered = false;
     expectCsv = true;
-    await invoke(randomUUID(), receipts);
+    await invoke(
+      randomUUID(),
+      receipts,
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    );
     expect(readCsv).toBe(true);
     expectCsv = false;
 

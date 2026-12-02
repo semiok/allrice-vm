@@ -134,6 +134,11 @@ export async function publishDEntryVocationalInputs(
   async function scoped(tx: TransactionSql, callback: () => Promise<void>) {
     signal.throwIfAborted();
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+    // Skill disable/uninstall holds the exclusive employee-content lock.
+    // Refuse contention while this transaction owns the storage quota lock.
+    const [skillState] = await tx<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + organizationId}, 0)) locked`;
+    if (!skillState?.locked) throw unavailable();
     return authorize(tx, signal, async () => {
       const [exact] = await tx`select id from allrice_d_entry_task_queue
         where id=${taskId} and claim_id=${taskClaimId} and native_message_id=${messageId}

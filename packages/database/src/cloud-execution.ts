@@ -475,24 +475,24 @@ export async function createDEntryCloudOperation(
         }),
       });
     })();
-    // Ignore only the audit origin and caller defaults already normalized
-    // into the command. A different raw tool occurrence still bears its own
-    // arguments digest; it cannot launch the same pending physical work.
-    if (!('kind' in payload)) {
-      const [pending] = await tx<{ id: string }[]>`
-        select op.id from allrice_cloud_execution_inputs i
-        join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
-          and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
-        left join allrice_cloud_execution_attempts attempt on attempt.operation_id=op.id
-        where i.run_id=${runId} and i.organization_id=${organizationId}
-          and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.a5_call_id is not null
-          and op.id<>${operationId} and op.snapshot#>>'{binding,task,chatSessionId}'=${threadId}
-          and i.payload - 'origin'=(${tx.json(payload)}::jsonb - 'origin')
-          and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
-            or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
-        order by op.created_at,op.id limit 1`;
-      if (pending) throw new DEntryCloudOperationUnsettled(pending.id);
-    }
+    // The provider command is already normalized. Exclude only per-call audit
+    // provenance so another native occurrence cannot launch pending work again.
+    const [pending] = await tx<{ id: string }[]>`
+      select op.id from allrice_cloud_execution_inputs i
+      join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
+        and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
+      left join allrice_cloud_execution_attempts attempt on attempt.operation_id=op.id
+      where i.run_id=${runId} and i.organization_id=${organizationId}
+        and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.a5_call_id is not null
+        and op.id<>${operationId} and op.snapshot#>>'{binding,task,chatSessionId}'=${threadId}
+        and (i.payload - 'origin' #- '{arguments,projectSource,origin}'
+          #- '{arguments,projectSource,executionOrigin}')=
+          (${tx.json(payload)}::jsonb - 'origin' #- '{arguments,projectSource,origin}'
+          #- '{arguments,projectSource,executionOrigin}')
+        and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+          or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
+      order by op.created_at,op.id limit 1`;
+    if (pending) throw new DEntryCloudOperationUnsettled(pending.id);
     const baseline =
       'kind' in payload
         ? [payload.arguments.projectSource.project.snapshot]

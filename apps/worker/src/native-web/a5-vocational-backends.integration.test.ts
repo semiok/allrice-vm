@@ -883,6 +883,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           await expect(
             publish({ ...exact, messageId: randomUUID() }),
           ).rejects.toThrow('d_entry_vocational_input_unavailable');
+          const held = deferred();
+          const release = deferred();
+          const writer = db.begin(async (tx) => {
+            await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + organizationId}, 0))`;
+            held.resolve();
+            await release.promise;
+          });
+          try {
+            await Promise.race([held.promise, writer]);
+            await expect(publish(exact)).rejects.toThrow(
+              'd_entry_vocational_input_unavailable',
+            );
+          } finally {
+            release.resolve();
+            await writer;
+          }
           const locators = await publish(exact);
           expect(locators).toEqual(
             reconciliationArgs!.inputs.map(({ path, ...pin }) => ({
@@ -1292,6 +1308,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   },
                 },
               },
+            });
+            const retryArgs = { ...executeArgs, location: undefined };
+            delete retryArgs.location;
+            const duplicate = await witness(retryArgs);
+            await expect(
+              db.begin((transaction) =>
+                createDEntryCloudOperation(
+                  { ...duplicate, transaction, workerId, storage },
+                  db,
+                ),
+              ),
+            ).rejects.toMatchObject({
+              operationId: operation.snapshot.binding.attempt.operationId,
             });
             class ProjectBackend extends CloudRunnerBackend {
               override async execute(
@@ -1795,6 +1824,21 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const created = await create(args);
         expect(created.snapshot.status).toBe('ready');
         const { operationId } = created.snapshot.binding.attempt;
+        if (kind === 'reconciliation' && reconciliationArgs) {
+          const duplicate = await witness({
+            ...reconciliationArgs,
+            inputs: [...reconciliationArgs.inputs].reverse(),
+            outputs: [...reconciliationArgs.outputs].reverse(),
+          });
+          await expect(
+            db.begin((transaction) =>
+              createDEntryCloudOperation(
+                { ...duplicate, transaction, workerId },
+                db,
+              ),
+            ),
+          ).rejects.toMatchObject({ operationId });
+        }
         expect(
           await db`select id from allrice_jobs where run_id=${runId}`,
         ).toHaveLength(0);
