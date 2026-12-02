@@ -473,6 +473,10 @@ const wireSelection = z
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     teamGrantEpoch: z.uuid().optional(),
+    brandMediaGrant: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/u)
+      .optional(),
   })
   .strict();
 
@@ -519,6 +523,7 @@ type Installed = Awaited<
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
+  requiresCompleteModelRequest(call: ModelCallBinding): boolean;
   teamModelDispatchGuard: NonNullable<
     ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
   >;
@@ -624,6 +629,9 @@ export function createProductionNativeModelExecution(
     authority: {
       hasAccountAttribution(call) {
         return installed?.hasAccountAttribution(call) ?? false;
+      },
+      requiresCompleteModelRequest(call) {
+        return installed?.requiresCompleteModelRequest(call) ?? false;
       },
       lockAccountExecution(call, signal, transaction) {
         if (!installed) return reject();
@@ -2126,7 +2134,9 @@ export function createProductionNativeModelExecution(
                 attempt: await owned.account.readAttempt(
                   call.context,
                   active,
-                  owned.account.lockTeamModelDispatch ? transaction : undefined,
+                  owned.account.lockPluginModelDispatch
+                    ? transaction
+                    : undefined,
                 ),
               }
             : owned.scope.scheduled
@@ -2299,7 +2309,7 @@ export function createProductionNativeModelExecution(
               current,
             );
             await observe(current);
-            const lockTeam = owned.account?.lockTeamModelDispatch;
+            const lockTeam = owned.account?.lockPluginModelDispatch;
             if (lockTeam) {
               if (!tx) return reject();
               await lockTeam(current, tx);
@@ -2488,8 +2498,10 @@ export function createProductionNativeModelExecution(
           return run(signal, async (active) => {
             const wanted = await readSelection(request, active);
             if (
-              wanted.teamGrantEpoch &&
-              (!authorizeAccount || kind === 'session-title')
+              (wanted.teamGrantEpoch &&
+                (!authorizeAccount || kind === 'session-title')) ||
+              (wanted.brandMediaGrant &&
+                (!authorizeAccount || kind !== 'assistant'))
             )
               return reject();
             if (
@@ -3301,9 +3313,14 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        requiresCompleteModelRequest(call) {
+          return Boolean(
+            calls.get(call.native.callId)?.account?.brandMediaGrant,
+          );
+        },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);
-          const lock = entry?.account?.lockTeamModelDispatch;
+          const lock = entry?.account?.lockPluginModelDispatch;
           if (!lock) return;
           return async (tx) => {
             if (

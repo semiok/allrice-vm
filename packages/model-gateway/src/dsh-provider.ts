@@ -23,6 +23,10 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
+    request: GenerateOptions;
+    grant?: string;
+  }>;
   prepareTeamModelRequest?(request: GenerateOptions): Promise<
     | {
         request: GenerateOptions;
@@ -40,6 +44,7 @@ type ManagedGuestModelCall = {
       model: string;
       sessionId: NonNullable<GenerateOptions['sessionId']>;
       teamGrantEpoch?: string;
+      brandMediaGrant?: string;
     }>,
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
@@ -221,12 +226,16 @@ export class GatewayLlmAdapter extends LlmAdapter {
         const team = await this.managed.prepareTeamModelRequest?.(options);
         if (team) options = team.request;
         if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        const brand =
+          await this.managed.prepareBrandMediaModelRequest?.(options);
+        if (brand) options = brand.request;
         signal.throwIfAborted();
         const selection = {
           provider,
           model,
           sessionId,
           ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(brand?.grant && { brandMediaGrant: brand.grant }),
         };
         const issued = options.purpose
           ? await this.managed.resolveCallReference(

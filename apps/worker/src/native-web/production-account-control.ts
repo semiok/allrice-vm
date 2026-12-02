@@ -15,6 +15,7 @@ import {
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  BrandMediaToolReadSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalMutationSchema,
@@ -40,6 +41,8 @@ import {
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
   pinDEntryEmployeeSession,
+  readAccountBrandMediaGrant,
+  readAccountBrandMediaTool,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
@@ -206,6 +209,22 @@ const reverseRequest = z.discriminatedUnion('command', [
     command: z.literal('read-ant-collab-grant'),
     generation: z.uuid(),
     args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
+    command: z.literal('brand-media'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      id: nativeId,
+      requestId: nativeId,
+      messageId: nativeId,
+      cursor: z.int().nonnegative(),
+      read: z
+        .strictObject({
+          grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+          input: BrandMediaToolReadSchema,
+        })
+        .optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('admit-ant-collab'),
@@ -1869,6 +1888,78 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'brand-media') {
+            if (!origin || origin.binding.parentNativeSessionId !== null)
+              throw denied();
+            const wanted = body.args;
+            const read = wanted.read;
+            if (!read) {
+              const grant = await getDatabase().begin((tx) =>
+                readAccountBrandMediaGrant(tx, origin.binding),
+              );
+              await verify(active);
+              response.writeHead(200, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store',
+              });
+              response.end(JSON.stringify({ grant }));
+              return;
+            }
+            const value = await input.store.withWriter(
+              entry.host,
+              async ({ tx }) => {
+                const task = await readLockedDEntryTaskModelAdmission(
+                  tx,
+                  entry.host,
+                  origin.binding,
+                  'prompt',
+                  wanted.messageId,
+                  wanted.cursor,
+                );
+                if (
+                  !task?.login_session_id ||
+                  task.request_id !== wanted.requestId
+                )
+                  throw denied();
+                const context: RequestContext = {
+                  requestId: randomUUID(),
+                  sessionId: task.login_session_id,
+                  actor: { type: 'user', id: personId },
+                  organizationId,
+                  workspaceId: origin.binding.workspaceId,
+                  memberships: [],
+                  authenticatedAt: new Date().toISOString(),
+                };
+                return withDEntryBusinessAuthority(
+                  {
+                    address: origin.binding,
+                    host: entry.host,
+                    source: { kind: 'human', context },
+                  },
+                  active,
+                  async (scope, locked, checked) => {
+                    const result = await readAccountBrandMediaTool(
+                      locked,
+                      scope,
+                      context.requestId,
+                      read.grant,
+                      read.input,
+                    );
+                    checked.throwIfAborted();
+                    return result;
+                  },
+                  (use) => use(tx),
+                );
+              },
+            );
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify({ result: value }));
+            return;
+          }
           if (body.command === 'read-ant-collab-grant') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();

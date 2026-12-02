@@ -17,6 +17,7 @@ import {
   BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
+  BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
   EmployeeModuleScopeSchema,
   brandMediaModule,
@@ -30,6 +31,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
+import type { DEntryBusinessScope } from '../d-entry-business-authority.ts';
 import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
@@ -1217,31 +1219,105 @@ export async function readBrandMediaTool(
   );
   return transaction(getDatabase(), async (tx) => {
     await authority.beforeCommit(tx);
-    const input = BrandMediaReadInputSchema.parse({
-      ...args,
-      workspaceId: authority.scope.workspaceId,
-      instanceId: authority.scope.instanceId,
-    });
-    const result = await readBrandMediaRecords(tx, authority.scope, input);
-    if (result.view === 'article')
-      await assertArticle(
-        tx,
-        authority.context,
-        authority.scope,
-        result.article,
-      );
-    else
-      for (const item of result.items)
-        await assertResult(
-          tx,
-          authority.context,
-          authority.scope,
-          result.view === 'topics'
-            ? { kind: 'topic', topic: item as BrandMediaTopic }
-            : { kind: 'article', article: item as BrandMediaArticle },
-        );
-    return result;
+    return readBrandMediaToolRecords(
+      tx,
+      authority.context,
+      authority.scope,
+      args,
+    );
   });
+}
+
+type AccountBrandMediaEmployee = Pick<
+  DEntryIdentity,
+  'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
+>;
+
+function accountBrandMediaScope(
+  employee: AccountBrandMediaEmployee,
+): BrandMediaScope {
+  return {
+    organizationId: employee.organizationId,
+    workspaceId: employee.workspaceId,
+    ownerId: employee.personId,
+    instanceId: employee.employeeInstanceId,
+  };
+}
+
+/** The account Host supplies the already authenticated A1 employee. This
+ * receipt also changes on reinstall, even when the release stays identical. */
+export async function readAccountBrandMediaGrant(
+  tx: Tx,
+  employee: AccountBrandMediaEmployee,
+  lock = false,
+) {
+  try {
+    const binding = await requireEmployeeModuleBinding(
+      tx,
+      accountBrandMediaScope(employee),
+      brandMediaRelease,
+      undefined,
+      lock,
+    );
+    return brandContentDigest({
+      employee: accountBrandMediaScope(employee),
+      release: binding.release,
+      enabledAt: binding.enabledAt,
+      revision: binding.revision,
+    });
+  } catch (error) {
+    if (error instanceof EmployeeModuleError) return null;
+    throw error;
+  }
+}
+
+async function readBrandMediaToolRecords(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  args: unknown,
+) {
+  const input = BrandMediaReadInputSchema.parse({
+    ...BrandMediaToolReadSchema.parse(args),
+    workspaceId: scope.workspaceId,
+    instanceId: scope.instanceId,
+  });
+  const result = await readBrandMediaRecords(tx, scope, input);
+  if (result.view === 'article')
+    await assertArticle(tx, context, scope, result.article);
+  else
+    for (const item of result.items)
+      await assertResult(
+        tx,
+        context,
+        scope,
+        result.view === 'topics'
+          ? { kind: 'topic', topic: item as BrandMediaTopic }
+          : { kind: 'article', article: item as BrandMediaArticle },
+      );
+  return result;
+}
+
+/** Read only after A5 has proved the native execution's current principal. */
+export async function readAccountBrandMediaTool(
+  tx: Tx,
+  business: DEntryBusinessScope,
+  requestId: string,
+  grant: string,
+  args: unknown,
+) {
+  const employee = business.origin.session;
+  const scope = accountBrandMediaScope(employee);
+  const context: BrandContentIdentity = {
+    ...business.principal,
+    requestId,
+    actor: { type: 'user', id: scope.ownerId },
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  if ((await readAccountBrandMediaGrant(tx, employee, true)) !== grant)
+    throw new DataAccessError('authorization_denied');
+  return readBrandMediaToolRecords(tx, context, scope, args);
 }
 /** A one-way audit of the existing immutable delivery, committed with it. */
 export async function recordBrandMediaDelivery(

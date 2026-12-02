@@ -11,17 +11,20 @@ type RequestClose = {
   onSocketClose(): void;
   onHeaders(socket: Socket): void;
   onBody(): void;
+  onBodySent(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
   onHeaders(socket: Socket): void;
   onBody(): void;
+  onBodySent(): void;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
 const create = channel('undici:request:create');
 const headers = channel('undici:client:sendHeaders');
 const bodyChunk = channel('undici:request:bodyChunkSent');
+const bodySent = channel('undici:request:bodySent');
 const trailers = channel('undici:request:trailers');
 
 /** Public Undici diagnostics, pinned by Node 22.23.2. Read only request object
@@ -53,6 +56,7 @@ export function installNativeCloseObserver(): () => void {
       },
       onHeaders: observation.requests.size ? () => {} : observation.onHeaders,
       onBody: observation.requests.size ? () => {} : observation.onBody,
+      onBodySent: observation.requests.size ? () => {} : observation.onBodySent,
     };
     observation.requests.set(request, entry);
     requests.set(request, entry);
@@ -69,6 +73,9 @@ export function installNativeCloseObserver(): () => void {
   const onBody = (message: unknown) => {
     requests.get((message as { request: object }).request)?.onBody();
   };
+  const onBodySent = (message: unknown) => {
+    requests.get((message as { request: object }).request)?.onBodySent();
+  };
   const onTrailers = (message: unknown) => {
     const entry = requests.get((message as { request: object }).request);
     if (entry) {
@@ -79,16 +86,21 @@ export function installNativeCloseObserver(): () => void {
   create.subscribe(onCreate);
   headers.subscribe(onHeaders);
   bodyChunk.subscribe(onBody);
+  bodySent.subscribe(onBodySent);
   trailers.subscribe(onTrailers);
   return () => {
     create.unsubscribe(onCreate);
     headers.unsubscribe(onHeaders);
     bodyChunk.unsubscribe(onBody);
+    bodySent.unsubscribe(onBodySent);
     trailers.unsubscribe(onTrailers);
   };
 }
 
-export function observeNativeClose(assertFirstWrite?: () => void) {
+export function observeNativeClose(
+  assertFirstWrite?: () => void,
+  requireCompleteBody = false,
+) {
   let markReady!: () => void;
   let markWritten!: () => void;
   const headersReady = new Promise<void>((resolve) => {
@@ -102,6 +114,18 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
   let writeRejected = false;
   let firstWriteMayHaveFlushed = false;
   let releaseWriteGuard: (() => void) | undefined;
+  let completeBody!: () => void;
+  let failBody!: (error: unknown) => void;
+  const bodyCompleted = new Promise<void>((resolve, reject) => {
+    completeBody = resolve;
+    failBody = reject;
+  });
+  void bodyCompleted.catch(() => {});
+  let lastWrite: Promise<void> | undefined;
+  const restoreSocket = () => {
+    releaseWriteGuard?.();
+    releaseWriteGuard = undefined;
+  };
   const observation: Observation = {
     requests: new Map(),
     onHeaders(socket) {
@@ -122,7 +146,27 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
         const guardedWrite: Socket['write'] = (...args: unknown[]) => {
           check();
           firstWriteMayHaveFlushed ||= socket.writableCorked === 0;
-          return Reflect.apply(write, socket, args);
+          if (!requireCompleteBody) return Reflect.apply(write, socket, args);
+          const previous =
+            typeof args.at(-1) === 'function' ? args.pop() : undefined;
+          let complete!: () => void;
+          let fail!: (error: unknown) => void;
+          lastWrite = new Promise<void>((resolve, reject) => {
+            complete = resolve;
+            fail = reject;
+          });
+          void lastWrite.catch(failBody);
+          const done = (error?: Error | null) => {
+            if (error) fail(error);
+            else complete();
+            if (typeof previous === 'function') previous(error);
+          };
+          try {
+            return Reflect.apply(write, socket, [...args, done]);
+          } catch (error) {
+            fail(error);
+            throw error;
+          }
         };
         const guardedUncork = () => {
           check();
@@ -140,14 +184,37 @@ export function observeNativeClose(assertFirstWrite?: () => void) {
     },
     onBody() {
       wroteBody = true;
-      releaseWriteGuard?.();
-      releaseWriteGuard = undefined;
+      if (!requireCompleteBody) restoreSocket();
       markWritten();
+    },
+    onBodySent() {
+      if (!requireCompleteBody) return;
+      // Undici writes the chunked terminator in the same stack as bodySent.
+      // Join the final socket write callback after that stack has unwound.
+      queueMicrotask(() => {
+        if (!lastWrite) {
+          failBody(Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
+          return;
+        }
+        void lastWrite.then(() => {
+          restoreSocket();
+          completeBody();
+        }, failBody);
+      });
     },
   };
   return {
     headersReady,
     bodyWritten,
+    bodyCompleted,
+    async abortRequestWrites() {
+      for (const entry of observation.requests.values()) {
+        if (!entry.socket) continue;
+        entry.socket.destroy();
+        await entry.closed;
+      }
+      restoreSocket();
+    },
     get wroteBody() {
       return wroteBody;
     },

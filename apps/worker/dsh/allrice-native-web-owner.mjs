@@ -2629,6 +2629,8 @@ export function applyNativeWebOwner(
                     : {}),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareBrandMediaModelRequest:
+                    account?.prepareBrandMediaModelRequest,
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? (request) =>
                         account.prepareTeamModelRequest(

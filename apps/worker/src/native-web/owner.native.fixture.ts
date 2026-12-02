@@ -336,6 +336,7 @@ export async function setupNativeWebFixture(
           for (const name of [
             'package.json',
             'account-guest-control.js',
+            'account-brand-media.js',
             'account-attachment-store.js',
             'account-terminal-provider.js',
             'attachment-diagnostics.js',

@@ -194,6 +194,7 @@ export function createMeteredTransport(options: {
   ownerId: string;
   store: ModelGatewayStore;
   provider: GatewayProvider;
+  requireCompleteBody?: boolean;
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
   withScheduledDispatch?(
@@ -323,6 +324,7 @@ export function createMeteredTransport(options: {
                 assertFirstPayload();
               }
             : undefined,
+          modelWrite && options.requireCompleteBody,
         );
       let nativeClose = observeWire();
       const confirmedClose = async () =>
@@ -586,7 +588,9 @@ export function createMeteredTransport(options: {
                 releaseBody();
                 try {
                   await waitForWire(
-                    wire.bodyWritten,
+                    options.requireCompleteBody
+                      ? wire.bodyCompleted
+                      : wire.bodyWritten,
                     AbortSignal.any([active, AbortSignal.timeout(3000)]),
                     sending,
                   );
@@ -598,6 +602,8 @@ export function createMeteredTransport(options: {
                       ? proofPending
                       : error;
                   stopWire.abort(denial);
+                  if (options.requireCompleteBody)
+                    await wire.abortRequestWrites();
                   throw denial;
                 }
               };

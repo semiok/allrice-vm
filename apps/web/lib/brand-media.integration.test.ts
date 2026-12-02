@@ -109,6 +109,7 @@ import {
   readBrandMediaRuns,
   freezeBrandMediaModule,
   assertFrozenBrandMediaModule,
+  readAccountBrandMediaGrant,
 } from '../../../packages/database/src/brand-media/server-wiring.ts';
 import { employeeChatUuid } from '../../../packages/database/src/employees/employee-chat-authority.ts';
 import {
@@ -2693,6 +2694,18 @@ suite(
         ).toBe(expected);
       };
 
+      const accountGrant = (employee: Actor) =>
+        f.db.begin((tx) =>
+          readAccountBrandMediaGrant(tx, {
+            organizationId: employee.context.organizationId,
+            workspaceId: employee.scope.workspaceId,
+            personId: employee.context.actor.id,
+            employeeInstanceId: employee.scope.instanceId,
+          }),
+        );
+      const aGrant = await accountGrant(a);
+      expect(aGrant).toMatch(/^sha256:[a-f0-9]{64}$/u);
+      expect(await accountGrant(b)).toBeNull();
       const bSession = await session(b);
       const uninstalled = await ordinary(
         b,
@@ -2711,6 +2724,9 @@ suite(
       await execution(b, uninstalled);
       await finish(uninstalled.run.id);
       await install(b);
+      const bGrant = await accountGrant(b);
+      expect(bGrant).toMatch(/^sha256:[a-f0-9]{64}$/u);
+      expect(bGrant).not.toBe(aGrant);
       const laterWithBrandMedia = await ordinary(
         b,
         bSession.id,
@@ -2860,6 +2876,8 @@ suite(
         ),
       ).rejects.toMatchObject({ code: 'EMPLOYEE_CONTENT_UNAVAILABLE' });
       expect(nextSend).not.toHaveBeenCalled();
+      expect(await accountGrant(a)).toBeNull();
+      expect(await accountGrant(b)).toBe(bGrant);
       await expect(guard.check()).rejects.toMatchObject({
         code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
       });
@@ -2953,6 +2971,7 @@ suite(
       );
       const reinstalled = await install(a);
       expect(reinstalled.binding.revision).toBe(2);
+      expect(await accountGrant(a)).not.toBe(aGrant);
       await expect(
         f.db.begin((tx) =>
           requireEmployeeModuleBinding(

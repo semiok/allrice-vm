@@ -2,8 +2,26 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
+import {
+  brandMediaModule,
+  brandMediaNativeParameters,
+  brandMediaTools,
+  brandMediaUsage,
+} from '@allrice/contracts';
+import type { AccountBrandMediaDescriptor } from './account-brand-media.js';
 
 export const stageAArtifactRoot = '/run/allrice-stage-a';
+
+export const accountBrandMediaDescriptor = {
+  readTool: {
+    name: brandMediaTools[0].dshWireName,
+    description: brandMediaTools[0].description,
+    parameters: brandMediaNativeParameters(brandMediaTools[0].input),
+  },
+  toolNames: brandMediaTools.map(({ dshWireName }) => dshWireName),
+  skillName: brandMediaModule.skills[0],
+  skillContent: brandMediaUsage.content,
+} satisfies AccountBrandMediaDescriptor;
 
 /** The VM bootstrap needs only the Linux layout modules. Each account Host
  * launch stages the full closure anew, including on a retained work disk. */
@@ -22,6 +40,7 @@ export async function readStageAAccountGuestFiles(
   ];
   const workerModules = [
     'account-ant-collab.js',
+    'account-brand-media.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
