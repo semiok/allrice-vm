@@ -24,7 +24,7 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v1';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v2';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -37,6 +37,7 @@ const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
+  ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];

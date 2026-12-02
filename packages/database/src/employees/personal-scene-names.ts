@@ -9,6 +9,7 @@ import type { ContentSql } from './employee-content-model.ts';
 import { EmployeeContentError } from './employee-content-model.ts';
 import { PersonalSkillError } from './personal-skill-model.ts';
 import { readCurrentEmployeeBaseSkills } from './employee-current-skills.ts';
+import { activeOfficialSkillNames } from './vocational-skill-selection.ts';
 
 /** Read only immutable package identity. This is a collision check, never a
  * content grant. Callers authorize the instance first and serialize writes on
@@ -56,6 +57,27 @@ export async function readPersonalSceneNames(
   return row ? namesInManifest(sql, context, row.manifest) : [];
 }
 
+export async function readEnabledPersonalSkillNames(
+  sql: ContentSql,
+  context: ContentIdentity,
+  instanceId: string,
+  nativeAccount = false,
+) {
+  return sql<{ name: string }[]>`
+    select i.name from allrice_personal_skill_bindings b
+    join allrice_personal_skill_installations i on i.id=b.installation_id
+      and i.organization_id=b.organization_id and i.owner_id=b.owner_id and i.state='installed'
+    join allrice_personal_skill_versions v on v.id=i.current_version_id
+      and v.installation_id=i.id and v.organization_id=i.organization_id and v.owner_id=i.owner_id
+    where b.instance_id=${instanceId} and b.organization_id=${context.organizationId}
+      and b.workspace_id=${context.workspaceId} and b.owner_id=${context.actor.id} and b.enabled
+      and (${!nativeAccount} or (
+        coalesce(jsonb_array_length(v.resource_manifest->'resources'), 0)=0
+        and (v.definition#>>'{invocation,userInvocable}' = 'true'
+          or v.definition#>>'{invocation,modelInvocable}' = 'true')
+      ))`;
+}
+
 export async function assertOrdinarySkillSceneName(
   sql: ContentSql,
   context: ContentIdentity,
@@ -65,7 +87,13 @@ export async function assertOrdinarySkillSceneName(
   if (
     (await readPersonalSceneNames(sql, context, instanceId)).some(
       (scene) => scene.name === name,
-    )
+    ) ||
+    ((await activeOfficialSkillNames(sql, context, instanceId)).includes(
+      name,
+    ) &&
+      !(await readEnabledPersonalSkillNames(sql, context, instanceId)).some(
+        (skill) => skill.name === name,
+      ))
   )
     throw new PersonalSkillError('name_conflict');
 }
@@ -86,7 +114,9 @@ export async function assertPersonalSceneNames(
     if (prior?.authorName && prior.authorName !== scene.authorName)
       throw new EmployeeContentError('version_conflict');
   }
-  await assertPersonalSceneNamespace(tx, context, instance, names);
+  await assertPersonalSceneNamespace(tx, context, instance, names, {
+    includeOfficial: true,
+  });
 }
 
 /** Current catalogs can change after an author saves. Check the native names
@@ -98,18 +128,30 @@ export async function assertPersonalSceneNamespace(
   context: ContentIdentity,
   instance: EmployeeInstance,
   names: readonly { sceneId: string; name: string }[],
+  { includeOfficial = false } = {},
 ) {
   if (!names.length) return;
   const base = await readCurrentEmployeeBaseSkills(tx, instance);
-  const ordinary = await tx<
-    { name: string }[]
-  >`select i.name from allrice_personal_skill_bindings b
-    join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
-    where b.instance_id=${instance.id} and b.organization_id=${context.organizationId}
-      and b.workspace_id=${context.workspaceId} and b.owner_id=${context.actor.id} and b.enabled`;
+  const ordinary = await readEnabledPersonalSkillNames(
+    tx,
+    context,
+    instance.id,
+  );
   const occupied = new Map<string, string | null>(
     [...base.nativeSkills, ...ordinary].map((skill) => [skill.name, null]),
   );
+  if (includeOfficial) {
+    const official = await activeOfficialSkillNames(tx, context, instance.id);
+    const retained = await readPersonalSceneNames(tx, context, instance.id);
+    for (const name of official) {
+      if (occupied.has(name)) continue;
+      occupied.set(
+        name,
+        retained.find((scene) => scene.name === name)?.sceneId ?? null,
+      );
+    }
+  }
+
   for (const scene of names) {
     if (occupied.has(scene.name) && occupied.get(scene.name) !== scene.sceneId)
       throw new EmployeeContentError('version_conflict');
