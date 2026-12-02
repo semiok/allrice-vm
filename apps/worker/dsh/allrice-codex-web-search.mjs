@@ -24,15 +24,22 @@ async function boundedJson(response) {
     await response.body?.cancel();
     throw new Error('Codex search response exceeded the 2 MB limit');
   }
-  const text = await response.text();
-  if (Buffer.byteLength(text) > maximumSearchResponseBytes) {
-    throw new Error('Codex search response exceeded the 2 MB limit');
-  }
   if (!response.ok) {
+    await response.body?.cancel();
     throw new Error(`Codex search failed with HTTP ${response.status}`);
   }
+  let size = 0;
+  const chunks = [];
+  if (response.body) {
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > maximumSearchResponseBytes)
+        throw new Error('Codex search response exceeded the 2 MB limit');
+      chunks.push(chunk);
+    }
+  }
   try {
-    return JSON.parse(text);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     throw new Error('Codex search returned invalid JSON');
   }
@@ -64,6 +71,7 @@ export async function searchCodexWeb(models, params, signal) {
   ).replace(/\/$/, '');
   const response = await fetch(`${baseUrl}/codex/alpha/search`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       authorization: `Bearer ${accessToken}`,
       'chatgpt-account-id': accountId,

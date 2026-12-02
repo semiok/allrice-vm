@@ -483,6 +483,20 @@ export async function createProductionCodexRuntime(
       selected.revoked.throwIfAborted();
       return selected.revoked;
     },
+    async readSearchSlot(signal: AbortSignal) {
+      const selected = await current(signal);
+      signal.throwIfAborted();
+      selected.revoked.throwIfAborted();
+      return {
+        slot: selected.selection.slot,
+        model,
+        revoked: selected.revoked,
+        async assertCurrent(active: AbortSignal) {
+          if ((await current(active)) !== selected)
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      };
+    },
     transport: {
       ...transport,
       close,

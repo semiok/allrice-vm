@@ -19,6 +19,7 @@ import {
 } from '@deepseek-ai/dsh-web-search-deepseek';
 import type { WebSearchProvider } from '@deepseek-ai/dsh-web';
 import { z } from 'zod';
+import { superviseToolAuthority } from '../native-web/account-employee-tool-guard.js';
 
 export const webSearchRoute = 'web-search';
 export const webSearchPath = '/v1/web/search';
@@ -87,7 +88,14 @@ export type JoinedSearchProvider = {
     request: Parameters<WebSearchProvider['search']>[0],
     signal: AbortSignal,
   ): Promise<
-    | { ok: true; value: Awaited<ReturnType<WebSearchProvider['search']>> }
+    | {
+        ok: true;
+        value: Awaited<ReturnType<WebSearchProvider['search']>>;
+        authority?: {
+          revoked: AbortSignal;
+          assertCurrent(signal: AbortSignal): Promise<void>;
+        };
+      }
     | { ok: false; error: unknown }
   >;
 };
@@ -120,7 +128,35 @@ type SearchAuthority = {
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
   closeProof(): Promise<void>;
+  renewWhileRunning?: boolean;
 };
+
+export async function searchWhileAuthorized<T>(
+  search: (signal: AbortSignal) => Promise<T>,
+  signal: AbortSignal,
+  assertCurrent: SearchAuthority['assertCurrent'],
+  checkedAt: number,
+): Promise<T> {
+  const joined = new AbortController();
+  const retiring = new AbortController();
+  const active = AbortSignal.any([signal, retiring.signal]);
+  const watching = AbortSignal.any([active, joined.signal]);
+  const ready = superviseToolAuthority(
+    () => assertCurrent(watching),
+    checkedAt,
+    watching,
+    retiring,
+  );
+  try {
+    active.throwIfAborted();
+    const result = await search(active);
+    active.throwIfAborted();
+    return result;
+  } finally {
+    joined.abort();
+    await ready;
+  }
+}
 
 export function createHostSearch({
   provider,
@@ -152,7 +188,14 @@ export function createHostSearch({
     quota.set(personId, used + 1);
   }
   return async function dispatch(
-    { context, binding, signal, assertCurrent, closeProof }: SearchAuthority,
+    {
+      context,
+      binding,
+      signal,
+      assertCurrent,
+      closeProof,
+      renewWhileRunning,
+    }: SearchAuthority,
     { query, maxResults }: GuestSearchRequest,
     response: ServerResponse,
     caller: AbortSignal,
@@ -187,38 +230,66 @@ export function createHostSearch({
                 ]);
                 let transportJoined = true;
                 try {
+                  const checkedAt = performance.now();
                   await assertCurrent(current);
                   await vm.assertAdmissionBinding(context, binding, current);
                   current.throwIfAborted();
                   spend(binding.personId);
-                  transportJoined = false;
-                  const upstream = await provider.search(
-                    { query, maxResults },
-                    current,
-                  );
-                  transportJoined = true;
-                  if (!upstream.ok) throw new EgressError('UNAVAILABLE');
-                  const result = upstream.value;
-                  const sources = result.sources.slice(0, maxResults ?? 20);
-                  const body = Buffer.from(
-                    JSON.stringify({
-                      ...result,
-                      sources,
-                      truncated:
-                        result.truncated ||
-                        sources.length < result.sources.length,
-                    }),
-                  );
-                  if (body.byteLength > maxResponseBytes)
-                    throw new EgressError('LIMIT_EXCEEDED');
-                  await assertCurrent(current);
-                  await vm.assertAdmissionBinding(context, binding, current);
-                  current.throwIfAborted();
-                  await sendEgressResponse(
-                    response,
-                    { status: 200, contentType: 'application/json', body },
-                    current,
-                  );
+                  const searchAndDeliver = async (active: AbortSignal) => {
+                    active.throwIfAborted();
+                    transportJoined = false;
+                    const upstream = await provider.search(
+                      { query, maxResults },
+                      active,
+                    );
+                    transportJoined = true;
+                    if (!upstream.ok) throw new EgressError('UNAVAILABLE');
+                    const result = upstream.value;
+                    const sources = result.sources.slice(0, maxResults ?? 20);
+                    const body = Buffer.from(
+                      JSON.stringify({
+                        ...result,
+                        sources,
+                        truncated:
+                          result.truncated ||
+                          sources.length < result.sources.length,
+                      }),
+                    );
+                    if (body.byteLength > maxResponseBytes)
+                      throw new EgressError('LIMIT_EXCEEDED');
+                    const deliver = async (signal: AbortSignal) => {
+                      await assertCurrent(signal);
+                      signal.throwIfAborted();
+                      await sendEgressResponse(
+                        response,
+                        { status: 200, contentType: 'application/json', body },
+                        signal,
+                      );
+                    };
+                    await vm.assertAdmissionBinding(context, binding, active);
+                    if (upstream.authority) {
+                      const pinned = AbortSignal.any([
+                        active,
+                        upstream.authority.revoked,
+                      ]);
+                      const checkedAt = performance.now();
+                      await upstream.authority.assertCurrent(pinned);
+                      await searchWhileAuthorized(
+                        deliver,
+                        pinned,
+                        upstream.authority.assertCurrent,
+                        checkedAt,
+                      );
+                    } else await deliver(active);
+                  };
+                  if (renewWhileRunning)
+                    await searchWhileAuthorized(
+                      searchAndDeliver,
+                      current,
+                      assertCurrent,
+                      checkedAt,
+                    );
+                  else await searchAndDeliver(current);
                   return { ok: true as const };
                 } catch (error) {
                   if (!transportJoined) throw error;
