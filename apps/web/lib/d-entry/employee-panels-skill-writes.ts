@@ -9,7 +9,10 @@ import {
   DataAccessError,
   PersonalSkillError,
   ReferenceLibraryError,
+  getEmployeeSkillCatalog,
+  listPersonalSkills,
   managePersonalSkill,
+  manageVocationalSkill,
   requireEmployeePanelsAccess,
 } from '@allrice/database';
 import { FileArchiveError } from '@allrice/file-archives';
@@ -17,7 +20,11 @@ import { SkillPreviewError } from '@allrice/skill-import';
 import { apiProblem } from '../api-problem';
 import { employeeHubErrorResponse } from '../employeehub/responses';
 import { confirmPersonalSkillSource } from '../skills/personal-skill-confirm';
-import { readSkillConfirmationRequest } from '../skills/preview-request';
+import { previewPersonalSkillSource } from '../skills/personal-skill-preview';
+import {
+  readSkillConfirmationRequest,
+  readSkillPreviewRequest,
+} from '../skills/preview-request';
 import { addSkillSourceErrorReason } from '../skills/source-error-reason';
 import { workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
@@ -53,7 +60,10 @@ async function requireSkillWrite(request: Request, instanceId: string) {
   return { context, requireCurrentAccess };
 }
 
-function skillWriteError(error: unknown, operation: 'confirm' | 'disable') {
+function skillWriteError(
+  error: unknown,
+  operation: 'confirm' | 'disable' | 'preview' | 'manage' | 'read',
+) {
   let response: Response;
   if (error instanceof SkillPreviewError || error instanceof FileArchiveError)
     response = apiProblem({
@@ -88,9 +98,95 @@ function skillWriteError(error: unknown, operation: 'confirm' | 'disable') {
   } else response = employeeHubErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
     response.headers.set(header, value);
-  return operation === 'confirm'
-    ? addSkillSourceErrorReason(response, error, 'confirm')
+  return operation === 'confirm' || operation === 'preview'
+    ? addSkillSourceErrorReason(response, error, operation)
     : response;
+}
+
+export async function readVocationalSkills(
+  request: Request,
+  { params }: PanelRoute,
+) {
+  try {
+    const { panelEmployeeInstanceId } = await params;
+    const scope = await requireEmployeePanelsContext(
+      request,
+      panelEmployeeInstanceId,
+      false,
+    );
+    if (
+      !scope.selection.threadId ||
+      !request.headers.get('x-allrice-expected-viewer-id')
+    )
+      throw new DataAccessError('authorization_denied');
+    const [employee, library] = await Promise.all([
+      getEmployeeSkillCatalog(
+        scope.context,
+        scope.selection.employeeInstanceId,
+      ),
+      listPersonalSkills(scope.context),
+    ]);
+    await scope.current();
+    return Response.json(
+      { employee, library },
+      { headers: workbenchFileHeaders },
+    );
+  } catch (error) {
+    return skillWriteError(error, 'read');
+  }
+}
+
+export async function manageVocationalSkills(
+  request: Request,
+  { params }: PanelRoute,
+) {
+  try {
+    const { panelEmployeeInstanceId } = await params;
+    const scope = await requireSkillWrite(request, panelEmployeeInstanceId);
+    const skill = await manageVocationalSkill(
+      scope.context,
+      await request.json(),
+      (candidate, tx) =>
+        scope.requireCurrentAccess(candidate, panelEmployeeInstanceId, tx),
+    );
+    return Response.json({ skill }, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return skillWriteError(error, 'manage');
+  }
+}
+
+export async function previewEmployeePanelSkill(
+  request: Request,
+  { params }: PanelRoute,
+) {
+  try {
+    const { panelEmployeeInstanceId } = await params;
+    const scope = await requireEmployeePanelsContext(
+      request,
+      panelEmployeeInstanceId,
+      true,
+    );
+    if (
+      !scope.selection.threadId ||
+      !request.headers.get('x-allrice-expected-viewer-id')
+    )
+      throw new DataAccessError('authorization_denied');
+    const { input, archive } = await readSkillPreviewRequest(request);
+    if (input.workspaceId !== scope.selection.workspaceId)
+      throw new DataAccessError('authorization_denied');
+    const { context } = await scope.current();
+    const preview = await previewPersonalSkillSource(
+      context,
+      panelEmployeeInstanceId,
+      input,
+      archive,
+      request.signal,
+    );
+    await scope.current();
+    return Response.json(preview, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return skillWriteError(error, 'preview');
+  }
 }
 
 export async function confirmEmployeePanelSkill(

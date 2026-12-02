@@ -88,6 +88,8 @@ const panelConfirmRoute =
   '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/confirm/route.ts';
 const panelDisableRoute =
   '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/[installationId]/route.ts';
+const vocationalRoute =
+  '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route.ts';
 
 suite('browser Skill source preview and confirmation', () => {
   let f: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
@@ -356,6 +358,111 @@ suite('browser Skill source preview and confirmation', () => {
       )
     ).id;
   }
+
+  it('manages one retained account version through the current 4.0 workbench without granting another person access', async () => {
+    const s = await setup(true);
+    const employee = await createEmployeeInstance(s.owner.context, {
+      workspaceId: s.owner.workspaceId,
+      assignmentId: s.assigned.id,
+      requestId: randomUUID(),
+      profile: { name: 'Vocational skill sibling' },
+    });
+    const threadId = await panelThread(s);
+    const input = await panelPreview(s);
+    const { GET, POST } = await import(vocationalRoute);
+    const params = Promise.resolve({ panelEmployeeInstanceId: s.assigned.id });
+    const url = new URL(
+      `https://allrice.test/api/v1/d-entry/panels/${s.assigned.id}/vocational-skills`,
+    );
+    url.searchParams.set('workspaceId', s.owner.workspaceId);
+    url.searchParams.set('threadId', threadId);
+    function request(context: RequestContext, body?: object) {
+      browser.context = context;
+      return new Request(url, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          origin: url.origin,
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    }
+    await setPanelRelease(s.owner.context);
+    try {
+      const added = await panelWrite(s, threadId, input);
+      expect(added.status).toBe(200);
+      const { skill } = PersonalSkillConfirmResponseSchema.parse(
+        await added.json(),
+      );
+      const enable = {
+        workspaceId: s.owner.workspaceId,
+        installationId: skill.id,
+        expectedRevision: skill.revision,
+        instanceId: employee.id,
+        operation: 'enable',
+        requestId: randomUUID(),
+      };
+      const foreign = await POST(request(s.peer.context, enable), { params });
+      expect([403, 404]).toContain(foreign.status);
+      const enabled = await POST(request(s.owner.context, enable), { params });
+      expect(enabled.status).toBe(200);
+      const result = (await enabled.json()).skill;
+      expect(result.bindings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ instanceId: employee.id, enabled: true }),
+          expect.objectContaining({ instanceId: s.assigned.id, enabled: true }),
+        ]),
+      );
+      expect(
+        await (await POST(request(s.owner.context, enable), { params })).json(),
+      ).toEqual({ skill: result });
+      const uninstall = await POST(
+        request(s.owner.context, {
+          workspaceId: s.owner.workspaceId,
+          installationId: skill.id,
+          expectedRevision: result.revision,
+          operation: 'uninstall',
+          requestId: randomUUID(),
+        }),
+        { params },
+      );
+      expect(uninstall.status).toBe(200);
+      const removed = (await uninstall.json()).skill;
+      expect(removed.state).toBe('uninstalled');
+      const directory = await GET(request(s.owner.context), { params });
+      expect(directory.status).toBe(200);
+      expect((await directory.json()).library).toEqual([removed]);
+      const install = {
+        workspaceId: s.owner.workspaceId,
+        installationId: skill.id,
+        expectedRevision: removed.revision,
+        operation: 'install',
+        requestId: randomUUID(),
+      };
+      const restored = await POST(request(s.owner.context, install), {
+        params,
+      });
+      expect(restored.status).toBe(200);
+      const retained = (await restored.json()).skill;
+      expect(retained).toMatchObject({
+        state: 'installed',
+        versionId: skill.versionId,
+      });
+      expect(retained.bindings).toHaveLength(2);
+      expect(
+        retained.bindings.every(
+          (binding: { enabled: boolean }) => !binding.enabled,
+        ),
+      ).toBe(true);
+      await setPanelRelease();
+      expect(
+        (await POST(request(s.owner.context, install), { params })).status,
+      ).toBe(403);
+    } finally {
+      await setPanelRelease();
+    }
+  });
 
   it('4.0 rejects cross-origin, stale viewer, wrong generation, and read-only confirmation before Skill writes', async () => {
     const s = await setup(true);

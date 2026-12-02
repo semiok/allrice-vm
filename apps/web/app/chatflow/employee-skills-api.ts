@@ -22,6 +22,7 @@ export interface EmployeeSkillScope {
   scopeId: string;
   workspaceId: string;
   instanceId: string;
+  dEntryThreadId?: string;
   headers: Readonly<Record<string, string>>;
 }
 
@@ -53,8 +54,16 @@ export class EmployeeSkillApiError extends Error {
   }
 }
 
-const endpoint = (scope: EmployeeSkillScope) =>
-  `/api/v1/employee-instances/${encodeURIComponent(scope.instanceId)}/skills`;
+function endpoint(scope: EmployeeSkillScope, suffix = '') {
+  const id = encodeURIComponent(scope.instanceId);
+  if (!scope.dEntryThreadId)
+    return `/api/v1/employee-instances/${id}/skills${suffix}`;
+  const query = new URLSearchParams({
+    workspaceId: scope.workspaceId,
+    threadId: scope.dEntryThreadId,
+  });
+  return `/api/v1/d-entry/panels/${id}/skills${suffix}?${query}`;
+}
 
 async function read(
   scope: EmployeeSkillScope,
@@ -121,7 +130,9 @@ export async function readEmployeeSkills(
 ) {
   return readSkillCatalog(
     scope,
-    `${endpoint(scope)}?${new URLSearchParams({ workspaceId: scope.workspaceId })}`,
+    scope.dEntryThreadId
+      ? endpoint(scope)
+      : `${endpoint(scope)}?${new URLSearchParams({ workspaceId: scope.workspaceId })}`,
     { signal },
   );
 }
@@ -206,7 +217,7 @@ export async function previewEmployeeSkill(
     headers = { 'Content-Type': 'application/json' };
   }
   const parsed = PersonalSkillPreviewResponseSchema.safeParse(
-    await read(scope, 'preview', `${endpoint(scope)}/preview`, {
+    await read(scope, 'preview', endpoint(scope, '/preview'), {
       method: 'POST',
       body,
       headers,
@@ -310,7 +321,7 @@ export async function confirmEmployeeSkill(
     digest: preview.digest,
   });
   const parsed = PersonalSkillConfirmResponseSchema.safeParse(
-    await read(scope, 'confirm', `${endpoint(scope)}/confirm`, {
+    await read(scope, 'confirm', endpoint(scope, '/confirm'), {
       method: 'POST',
       body: JSON.stringify(input),
       headers: { 'Content-Type': 'application/json' },
@@ -405,7 +416,7 @@ export async function removeEmployeeSkill(
     await read(
       scope,
       'remove',
-      `${endpoint(scope)}/${encodeURIComponent(current.installationId)}`,
+      endpoint(scope, `/${encodeURIComponent(current.installationId)}`),
       {
         method: 'DELETE',
         body: JSON.stringify(input),

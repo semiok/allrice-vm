@@ -268,6 +268,22 @@ export const PersonalSkillManageRequestSchema =
       path: ['instanceId'],
     });
 
+/** Reinstall the exact retained account version without enabling a binding.
+ * Fresh packages still require preview and explicit confirmation. */
+export const VocationalSkillManageRequestSchema = z.union([
+  PersonalSkillManageRequestSchema,
+  PersonalSkillManageInputSchema.pick({
+    installationId: true,
+    expectedRevision: true,
+  })
+    .extend({
+      workspaceId: UuidSchema,
+      requestId: UuidSchema,
+      operation: z.literal('install'),
+    })
+    .strict(),
+]);
+
 export const PersonalSkillItemSchema = z
   .object({
     id: UuidSchema,
