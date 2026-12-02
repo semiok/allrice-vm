@@ -3217,6 +3217,7 @@ export function createProductionNativeModelExecution(
         openDelivery(call, lifetime) {
           const entry = calls.get(call.native.callId);
           if (!entry?.account) return;
+          const account = entry.account;
           if (
             !entry.delivery ||
             !entry.observationStop ||
@@ -3232,10 +3233,29 @@ export function createProductionNativeModelExecution(
             canDispatch() {
               return entry.canDispatchDelivery?.() ?? false;
             },
-            async deliver(write) {
-              const proof = await entry.deliveryAuthority;
+            async deliver(active, write) {
+              if (!entry.deliveryAuthority) return reject();
+              const proof = await waitForPromptFact(
+                entry.deliveryAuthority,
+                active,
+              );
               if (!proof) return reject();
-              await proof.deliver(write);
+              await proof.deliver(write, active);
+            },
+            async deliverTerminal(active, write) {
+              const proof = await openAccountStreamAuthority(
+                entry.scope.identity,
+                account.loginSessionId,
+                active,
+                (signal) => assertCall(call, signal),
+                undefined,
+                { modelDelivery: true },
+              );
+              try {
+                await proof.deliver(write);
+              } finally {
+                await proof.close();
+              }
             },
             async close() {
               lifetime.removeEventListener('abort', cancel);
@@ -3284,9 +3304,12 @@ export function createProductionNativeModelExecution(
               if (!delivery.aborted) stop.abort(error);
               throw error;
             });
-            const authority = await entry.deliveryAuthority;
+            const authority = await waitForPromptFact(
+              entry.deliveryAuthority,
+              signal,
+            );
             let pending;
-            while ((pending = authority.pending())) await pending;
+            while ((pending = authority.pending(signal))) await pending;
             signal.throwIfAborted();
             authority.assertCurrent();
             return;

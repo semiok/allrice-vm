@@ -1,5 +1,6 @@
 import type { DEntryAuthorityObservation } from '@allrice/database';
 import { setTimeout as delay } from 'node:timers/promises';
+import { waitForPromptFact } from '../native-web/prompt-observation.js';
 
 // Match the existing notification connection's query budget. Even if a
 // writer's hint was missed, an established stream must renew its evidence.
@@ -62,6 +63,7 @@ export async function openFollowAuthority(
   function canDispatch() {
     signal.throwIfAborted();
     return (
+      !pending &&
       !changePending &&
       validUntil !== Infinity &&
       performance.now() < validUntil
@@ -156,26 +158,30 @@ export async function openFollowAuthority(
       scheduleCheck();
     return pending;
   }
-  async function settle() {
+  async function settle(caller = signal) {
     for (;;) {
+      caller.throwIfAborted();
       signal.throwIfAborted();
       const reading = currentRead();
       if (!reading) return assertCurrent();
-      await reading;
+      await waitForPromptFact(reading, caller);
     }
   }
   async function deliver<T>(
     write: (assertObserved: () => void, waited: boolean) => Promise<T>,
+    caller = signal,
   ) {
     let waited = false;
     for (;;) {
+      caller.throwIfAborted();
       if (currentRead()) {
         waited = true;
-        await settle();
+        await settle(caller);
       }
       const observed = revision;
       try {
         return await write(() => {
+          caller.throwIfAborted();
           assertCurrent();
           if (observed !== revision) throw new FollowAuthorityPending();
         }, waited);
@@ -206,7 +212,8 @@ export async function openFollowAuthority(
       canDispatch,
       deliver,
       /** Synchronous steady state. Join a check only when observation is dirty. */
-      pending: () => (currentRead() ? settle() : undefined),
+      pending: (caller?: AbortSignal) =>
+        currentRead() ? settle(caller) : undefined,
       /** Remembers changes even after the corresponding check has settled. */
       revision: () => revision,
       close,

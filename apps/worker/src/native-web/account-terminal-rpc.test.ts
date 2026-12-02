@@ -1,7 +1,8 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   accountTerminalInput,
   accountTerminalRequest,
+  accountTerminalUplink,
   isAccountTerminalEndpoint,
 } from './account-terminal-rpc.js';
 
@@ -44,6 +45,30 @@ it('restricts terminal ingress to the released session-bound operations', () => 
       false,
     ),
   ).toThrow();
+});
+
+it('joins held terminal input after cancel without dispatching buffered input', async () => {
+  const stop = new AbortController();
+  const uplink = accountTerminalUplink(stop);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const dispatched = vi.fn();
+  const write = vi.fn(async () => {
+    await held;
+    stop.signal.throwIfAborted();
+    dispatched();
+  });
+  uplink.enqueue({ type: 'input', value: 'first' }, write);
+  uplink.enqueue({ type: 'input', value: 'queued' }, write);
+  await Promise.resolve();
+  expect(write).toHaveBeenCalledOnce();
+  stop.abort();
+  release();
+  await uplink.join();
+  expect(write).toHaveBeenCalledOnce();
+  expect(dispatched).not.toHaveBeenCalled();
 });
 
 it('enforces ordered typed input and rejects oversized writes, dimensions and unknown fields', () => {

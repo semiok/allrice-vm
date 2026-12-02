@@ -1011,7 +1011,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
           .mockImplementationOnce(async () => {
             refreshEntered.resolve();
             await allowRefresh.promise;
-            if (transition === 'account-transient') throw Error('catalog busy');
+            if (transition === 'account-transient')
+              throw new RemoteError(
+                'gateway/service-unavailable',
+                'catalog busy',
+              );
           });
         // rc.2 keeps cwd-bearing cold records, including their parent and
         // origin; its catalog also retains archived records.

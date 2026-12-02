@@ -55,6 +55,7 @@ import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
 import {
   readReleasedGuestProfile,
@@ -107,6 +108,11 @@ import {
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
+class AccountGuestIdentityMismatch extends PersonVmError {
+  constructor() {
+    super('AUTHORIZATION_DENIED');
+  }
+}
 class AccountGuestProviderRetired extends PersonVmError {
   constructor() {
     super('RUNTIME_NOT_READY');
@@ -315,7 +321,15 @@ export function createProductionStageAAccountControl(input: {
       !vm.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
-    if (vm.leaseOwner) throw new PersonVmError('LEASE_CONFLICT');
+    if (vm.leaseOwner) {
+      if (
+        vm.egressReceipt &&
+        vm.leaseExpiresAt &&
+        Date.parse(vm.leaseExpiresAt) > Date.now()
+      )
+        throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('LEASE_LOST');
+    }
     signal.throwIfAborted();
   }
 
@@ -730,7 +744,7 @@ export function createProductionStageAAccountControl(input: {
       if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
-        throw denied();
+        throw new AccountGuestIdentityMismatch();
       await exact();
       await requireAccountGuestProviders(
         evidence,
@@ -791,8 +805,9 @@ export function createProductionStageAAccountControl(input: {
     void attempt
       .catch((error: unknown) => {
         if (
-          error instanceof PersonVmError &&
-          error.code === 'CLEANUP_INCOMPLETE'
+          error instanceof AccountGuestIdentityMismatch ||
+          (error instanceof PersonVmError &&
+            error.code === 'CLEANUP_INCOMPLETE')
         )
           entry.failure = error;
         entry.nextAttachAt = Date.now() + 1_000;
@@ -1038,7 +1053,8 @@ export function createProductionStageAAccountControl(input: {
           })
           .safeParse(await web.readRetainedControl(active));
         if (!recovered.success) throw unavailable();
-        if (!sameDEntryAccountHost(host, recovered.data.host)) throw denied();
+        if (!sameDEntryAccountHost(host, recovered.data.host))
+          throw new AccountGuestIdentityMismatch();
         const access = await input.readEgress(host, active);
         const digest = createHash('sha256')
           .update(access.capability)

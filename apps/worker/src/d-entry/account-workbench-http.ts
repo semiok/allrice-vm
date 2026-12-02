@@ -937,16 +937,9 @@ export function createDEntryAccountWorkbenchHandlers(
         for await (const [data, binary] of stream) {
           if (binary || !Buffer.isBuffer(data)) throw denied();
           active.throwIfAborted();
-          const frame = parseRemoteStreamClientMessage(data.toString('utf8'));
-          // Keep the real-time login/expiry read on input as well as the
-          // carrier's scoped proof. Input must not write login activity per
-          // byte. Cancel can only stop this peer's own stream.
-          if (frame.type !== 'cancel')
-            await current(
-              active,
-              frame.type === 'open' ? undefined : { observe: true },
-            );
-          yield frame;
+          // Opens and input are checked by the owning stream. Cancel can
+          // always stop this socket's own stream while a proof is pending.
+          yield parseRemoteStreamClientMessage(data.toString('utf8'));
         }
       })();
       service.addEventListener('abort', onStop, { once: true });

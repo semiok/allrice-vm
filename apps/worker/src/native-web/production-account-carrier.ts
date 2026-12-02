@@ -71,6 +71,7 @@ import {
 
 import {
   accountTerminalInput,
+  accountTerminalUplink,
   accountTerminalRequest,
   isAccountTerminalEndpoint,
 } from './account-terminal-rpc.js';
@@ -817,7 +818,9 @@ export function createProductionAccountCarrier(
         signal: AbortSignal,
       ) => Promise<T>,
     ) {
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       const issue: DEntryScopeIssue = {
         scopeId: randomUUID(),
         access: 'page',
@@ -1054,7 +1057,7 @@ export function createProductionAccountCarrier(
                   [],
                 );
               } catch (error) {
-                if (signal.aborted && error === signal.reason) throw error;
+                if (signal.aborted) throw error;
                 return Response.json({
                   type: 'server-response',
                   rpcId,
@@ -1160,7 +1163,7 @@ export function createProductionAccountCarrier(
                 }
                 return await use(context, target.proof, signal, invoke);
               } catch (error) {
-                signal.throwIfAborted();
+                if (signal.aborted) throw error;
                 return Response.json({
                   type: 'server-response',
                   rpcId,
@@ -1395,15 +1398,14 @@ export function createProductionAccountCarrier(
               revoked,
               stop.signal,
             ]);
-            const streams = new Map<
-              string,
-              {
-                stop: AbortController;
-                joined: Promise<void>;
-                input?: (frame: DEntryPageInput) => Promise<void>;
-                terminalUplink?: boolean;
-              }
-            >();
+            type Stream = {
+              stop: AbortController;
+              joined: Promise<void>;
+              input?: (frame: DEntryPageInput) => Promise<void>;
+              uplink?: ReturnType<typeof accountTerminalUplink>;
+              reportLoss?: boolean;
+            };
+            const streams = new Map<string, Stream>();
             const send = (value: unknown, assertObserved?: () => void) =>
               socket.send(JSON.stringify(value), assertObserved);
             try {
@@ -1414,21 +1416,23 @@ export function createProductionAccountCarrier(
                   // The native mux drops frames for streams that already ended.
                   if (!stream) continue;
                   if (frame.type === 'cancel') stream.stop.abort();
-                  else if (frame.type === 'item' && !stream.terminalUplink)
+                  else if (frame.type === 'item' && !stream.uplink)
                     throw denied();
-                  else if (stream.terminalUplink) {
-                    if (!stream.input) {
+                  else if (stream.uplink && !stream.stop.signal.aborted) {
+                    const write = stream.input;
+                    if (!write) {
                       stream.stop.abort();
                       continue;
                     }
                     try {
-                      await stream.input(
+                      stream.uplink.enqueue(
                         frame.type === 'end'
                           ? { type: 'input-end' }
                           : {
                               type: 'input',
                               value: accountTerminalInput(frame.value),
                             },
+                        write,
                       );
                     } catch (error) {
                       stream.stop.abort(error);
@@ -1440,16 +1444,13 @@ export function createProductionAccountCarrier(
                 if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
-                const record: {
-                  stop: AbortController;
-                  joined: Promise<void>;
-                  input?: (frame: DEntryPageInput) => Promise<void>;
-                  terminalUplink: boolean;
-                  reportLoss?: boolean;
-                } = {
+                const record: Stream = {
                   stop: streamStop,
                   joined: Promise.resolve(),
-                  terminalUplink: endpoint === 'terminal/attach',
+                  uplink:
+                    endpoint === 'terminal/attach'
+                      ? accountTerminalUplink(streamStop)
+                      : undefined,
                 };
                 const joined = (async () => {
                   if (isAccountTerminalEndpoint(endpoint)) {
@@ -1496,13 +1497,17 @@ export function createProductionAccountCarrier(
                             { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
-                          if (record.terminalUplink) {
-                            record.input = (frame) =>
-                              authority.deliver(async (assertObserved) => {
-                                active.throwIfAborted();
-                                assertObserved();
-                                stream.send(frame);
-                              });
+                          if (record.uplink) {
+                            record.input = async (frame) => {
+                              await socket.current(active, { observe: true });
+                              await authority.deliver(
+                                async (assertObserved) => {
+                                  active.throwIfAborted();
+                                  assertObserved();
+                                  stream.send(frame);
+                                },
+                              );
+                            };
                           }
                           for await (const item of stream) {
                             if (
@@ -1907,9 +1912,10 @@ export function createProductionAccountCarrier(
                           if (authority) {
                             if (!confirm) throw denied();
                             value = z.json().parse(item.value);
-                            await authority.deliver(async (guard, waited) => {
-                              const confirmed = confirm(waited);
-                              if (confirmed) await confirmed;
+                            await authority.deliver(async (guard) => {
+                              // A frame can wait on the Guest transport even
+                              // when the Worker did not see a buffered item.
+                              await confirm(true);
                               await send(
                                 { type: 'item', streamId, value },
                                 () => {
@@ -1994,16 +2000,22 @@ export function createProductionAccountCarrier(
                       await send({ type: 'end', streamId });
                     },
                   ).finally(() => authority?.close());
-                })().catch(async (error: unknown) => {
-                  if (!child.aborted || (record.reportLoss && !signal.aborted))
-                    await send({
-                      type: 'error',
-                      streamId,
-                      error: pageRemoteFailure(
-                        record.reportLoss ? denied() : error,
-                      ),
-                    });
-                });
+                })()
+                  .catch(async (error: unknown) => {
+                    if (
+                      !child.aborted ||
+                      (record.reportLoss && !signal.aborted)
+                    )
+                      await send({
+                        type: 'error',
+                        streamId,
+                        error: pageRemoteFailure(error),
+                      });
+                  })
+                  .finally(async () => {
+                    streamStop.abort();
+                    await record.uplink?.join();
+                  });
                 record.joined = joined;
                 streams.set(streamId, record);
                 const done = () => {

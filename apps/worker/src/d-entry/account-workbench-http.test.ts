@@ -504,6 +504,8 @@ it('reads terminal uplink in order without a login activity write per key', asyn
   const inputs: unknown[] = [];
   f.setMux(async (bridge) => {
     for await (const frame of bridge.incoming) {
+      if (frame.type !== 'cancel')
+        await bridge.current(bridge.signal, { observe: true });
       inputs.push(frame);
       if (inputs.length === 3) received.resolve();
     }

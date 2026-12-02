@@ -227,6 +227,14 @@ const followCatalogIntervalMs = 5000;
 const accountFollowCatalogIntervalMs = 650;
 const accountFollowCatalogMaxAgeMs = 950;
 
+function transientFollowCatalogError(error: unknown) {
+  const reason =
+    error instanceof Error && error.name === 'AbortError' ? error.cause : error;
+  if (reason instanceof DOMException && reason.name === 'TimeoutError')
+    return true;
+  return remoteErrorOf(error)?.code === 'gateway/service-unavailable';
+}
+
 function followAddress(args: unknown) {
   try {
     return Native.methods['session/follow']
@@ -407,21 +415,30 @@ class Scope implements Projection {
     const waitForFresh = account && continuous;
     for (;;) {
       signal.throwIfAborted();
+      if (waitForFresh)
+        for (const follow of this.follows)
+          if (this.archivedFollow(follow.chain))
+            this.withdrawFollow(follow.stop, follow.followId);
       const observedAt = performance.now();
       try {
         const catalog = await this.ctx.sessionController.list({}, signal);
         signal.throwIfAborted();
-        if (generation !== this.refreshGeneration) return;
         if (
           !waitForFresh ||
           performance.now() - observedAt < accountFollowCatalogMaxAgeMs
         ) {
-          if (account) this.followObservedAt = observedAt;
+          if (account && generation === this.refreshGeneration)
+            this.followObservedAt = observedAt;
           return catalog;
         }
       } catch (error) {
+        if (
+          !waitForFresh ||
+          signal.aborted ||
+          !transientFollowCatalogError(error)
+        )
+          throw error;
         signal.throwIfAborted();
-        if (!waitForFresh) throw error;
       }
       if (generation !== this.refreshGeneration) return;
       // An unavailable or aged catalog is no evidence of withdrawal. Keep
@@ -474,7 +491,7 @@ class Scope implements Projection {
           this.refreshQueue = task;
           this.eventBindings = [];
           this.sessions.clear();
-          this.verifyFollows(this.sessions);
+          this.failFollowCatalog(error);
           this.publish([]);
         }
         throw error;
@@ -616,6 +633,17 @@ class Scope implements Projection {
       }
     }
   }
+  private failFollowCatalog(error: unknown) {
+    if (
+      this.follows.size &&
+      this.ctx.get('allriceAccountWorkspaceScope') &&
+      remoteErrorOf(error)?.code !== 'remote-access/denied'
+    ) {
+      // A permanent native fault invalidates the scope, but supplies no
+      // evidence that the session was deleted or access was revoked.
+      void this.close().catch(() => {});
+    } else this.verifyFollows(new Map());
+  }
   private scheduleFollowRead(since = performance.now()) {
     if (
       this.followTimer ||
@@ -639,14 +667,14 @@ class Scope implements Projection {
     this.followRead = this.track(
       this.readInOrder(signal, async () => {
         const catalog = await this.readFollowCatalog(signal, generation, true);
-        if (catalog)
+        if (catalog && generation === this.refreshGeneration)
           this.verifyFollows(
             new Map(catalog.items.map((row) => [row.sessionId, row])),
           );
       })
-        .catch(() => {
-          if (!signal.aborted && generation === this.refreshGeneration)
-            this.verifyFollows(new Map());
+        .catch((error: unknown) => {
+          if (signal.aborted || generation !== this.refreshGeneration) return;
+          this.failFollowCatalog(error);
         })
         .finally(() => {
           this.followRead = undefined;
@@ -1805,7 +1833,7 @@ class PrincipalService extends TypertRemoteService {
             break;
           throw error;
         }
-        if (next.done && !followDeliveryId) break;
+        if (next.done) break;
         if (followWatch) {
           let checking;
           while (!active.aborted && (checking = scope.pendingFollowRead())) {
@@ -1816,7 +1844,7 @@ class PrincipalService extends TypertRemoteService {
             }
           }
         }
-        if (active.aborted || next.done) break;
+        if (active.aborted) break;
         if (pageMethod) {
           if (pageMethod.endpoint === 'session/follow' && !followWatch)
             throw new RemoteError(

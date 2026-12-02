@@ -42,6 +42,7 @@ import {
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 
 export type StageAAccountGuestControl = Readonly<{
   host: DEntryAccountHostKey;
@@ -201,8 +202,15 @@ export function createStageAAccountRuntime(input: {
       !row.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
-    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner)
-      throw new PersonVmError('LEASE_CONFLICT');
+    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) {
+      if (
+        row.egressReceipt &&
+        row.leaseExpiresAt &&
+        Date.parse(row.leaseExpiresAt) > Date.now()
+      )
+        throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('LEASE_LOST');
+    }
     signal.throwIfAborted();
   }
 

@@ -780,10 +780,13 @@ it.each([
               return canDispatch?.() ?? false;
             },
             ...(!legacy && {
-              async deliver(write: (guard: () => void) => Promise<void>) {
+              async deliver(
+                active: AbortSignal,
+                write: (guard: () => void) => Promise<void>,
+              ) {
                 const lease = await observed;
                 if (!lease) throw Error('missing account delivery proof');
-                await lease.deliver(write);
+                await lease.deliver(write, active);
               },
             }),
             async close() {

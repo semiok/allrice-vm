@@ -104,6 +104,12 @@ export interface ModelGatewayAuthority {
         canDispatch?(): boolean;
         /** Guard the synchronous response write after pending proof settles. */
         deliver?(
+          signal: AbortSignal,
+          write: (assertObserved: () => void) => Promise<void>,
+        ): Promise<void>;
+        /** A separate proof after the observation and request permit joined. */
+        deliverTerminal?(
+          signal: AbortSignal,
           write: (assertObserved: () => void) => Promise<void>,
         ): Promise<void>;
         close(): Promise<void>;

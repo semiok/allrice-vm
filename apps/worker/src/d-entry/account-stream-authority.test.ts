@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { subscribeDEntryScopedChanges } from '@allrice/database';
+import type * as AccountDatabase from '@allrice/database';
 import { openAccountStreamAuthority } from './account-stream-authority.js';
 
-vi.mock('@allrice/database', () => ({
+vi.mock('@allrice/database', async (actual) => ({
+  ...(await actual<typeof AccountDatabase>()),
   subscribeDEntryScopedChanges: vi.fn(),
 }));
 
@@ -353,7 +355,9 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
     () => new Promise<void>((resolve) => (complete = resolve)),
   );
   try {
-    await vi.advanceTimersByTimeAsync(950);
+    await vi.advanceTimersByTimeAsync(650);
+    expect(watch.canDispatch()).toBe(false);
+    await vi.advanceTimersByTimeAsync(300);
     expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
     expect(watch.canDispatch()).toBe(false);
     expect(f.lost).not.toHaveBeenCalled();
@@ -363,6 +367,39 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
     expect(watch.canDispatch()).toBe(true);
   } finally {
     complete?.();
+    await watch.close();
+  }
+});
+
+it('allows a canceled gateway permit to stop waiting while the authority still joins its read', async () => {
+  const f = fixture();
+  const watch = await f.open({ modelDelivery: true });
+  let release!: () => void;
+  f.verify.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  const permit = new AbortController();
+  const canceled = Error('permit closed');
+  try {
+    await vi.advanceTimersByTimeAsync(650);
+    const wait = watch.pending(permit.signal);
+    expect(wait).toBeDefined();
+    permit.abort(canceled);
+    await expect(wait).rejects.toBe(canceled);
+    expect(watch.signal.aborted).toBe(false);
+    let joined = false;
+    const close = watch.close().then(() => {
+      joined = true;
+    });
+    await Promise.resolve();
+    expect(joined).toBe(false);
+    release();
+    await close;
+  } finally {
+    release?.();
     await watch.close();
   }
 });

@@ -449,7 +449,16 @@ export function createStageAAccountWorkbenchOwner(input: {
           next.workspaceId !== scope.workspaceId
         )
           throw denied();
-        await runtime.service.assertCurrentBinding(next, binding, active);
+        try {
+          await runtime.service.assertCurrentBinding(next, binding, active);
+        } catch (error) {
+          if (error instanceof PersonVmError && error.code === 'LEASE_CONFLICT')
+            // The generic Person VM read also returns LEASE_CONFLICT for
+            // stopped instances. Only the exact account reader can reclassify
+            // this as a temporary lease on this still-running binding.
+            await runtime.runningControl(binding, active);
+          throw error;
+        }
         const current = await runtime.runningControl(binding, active);
         if (
           !sameDEntryAccountHost(current.host, control.host) ||

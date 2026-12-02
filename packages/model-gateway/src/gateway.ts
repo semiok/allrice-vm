@@ -1,6 +1,5 @@
 import type { Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
@@ -528,7 +527,7 @@ export function createModelGateway(options: {
       };
       const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
         ownedDelivery?.deliver
-          ? ownedDelivery.deliver((guard) =>
+          ? ownedDelivery.deliver(active, (guard) =>
               send(response, chunk, active, guard),
             )
           : send(response, chunk, active);
@@ -661,6 +660,7 @@ export function createModelGateway(options: {
                   : undefined,
                 canDispatchModel:
                   ownedDelivery?.canDispatch?.bind(ownedDelivery),
+                waitForModelDelivery: Boolean(ownedDelivery?.deliver),
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -931,14 +931,25 @@ export function createModelGateway(options: {
               }
             : undefined,
         );
-        // Observation joined before admission released. Renew terminal proof
-        // until a fresh read settles or the request or authority is withdrawn.
+        // The request observation joined before admission released. Use a new
+        // observation for terminal delivery, without replaying the upstream.
         requestStage = 'terminal-delivery';
+        if (ownedDelivery?.deliverTerminal) {
+          try {
+            await ownedDelivery.deliverTerminal(signal, (guard) =>
+              send(response, terminalReply, signal, guard),
+            );
+          } catch (error) {
+            reportFailure('delivery-authorization', error);
+            throw error;
+          }
+          response.end();
+          return;
+        }
         const terminalProofAgeMs = 950;
-        const terminalSignal =
-          ownedDelivery && !ownedDelivery.deliver
-            ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
-            : signal;
+        const terminalSignal = ownedDelivery
+          ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
+          : signal;
         try {
           for (;;) {
             const startedAt = performance.now();
@@ -948,8 +959,6 @@ export function createModelGateway(options: {
               performance.now() - startedAt < terminalProofAgeMs
             )
               break;
-            if (ownedDelivery.deliver)
-              await delay(100, undefined, { signal: terminalSignal });
           }
         } catch (error) {
           reportFailure('delivery-authorization', error);

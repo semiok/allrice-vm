@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Sql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ModelGatewayError } from './contract.ts';
 import type {
   ModelCallBinding,
@@ -204,6 +205,7 @@ export function createMeteredTransport(options: {
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
+  waitForModelDelivery?: boolean;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -509,7 +511,7 @@ export function createMeteredTransport(options: {
                 throw error;
               }
             };
-            for (;;) {
+            for (let retried = false; ; retried = true) {
               await options.observeModelDelivery?.(requestSignal);
               try {
                 await options.withContextCurrent(
@@ -533,9 +535,16 @@ export function createMeteredTransport(options: {
                 if (
                   error !== proofPending ||
                   authorized ||
-                  nativeClose.wroteBody
+                  nativeClose.wroteBody ||
+                  (retried && !options.waitForModelDelivery)
                 )
                   throw error;
+                if (options.waitForModelDelivery)
+                  await waitForWire(
+                    delay(100, undefined, { signal: requestSignal }),
+                    sending,
+                    requestSignal,
+                  );
               }
             }
             if (!nativeClose.wroteBody)

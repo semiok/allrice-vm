@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DEntryAccountDirectory } from '@allrice/contracts';
+import * as database from '@allrice/database';
+import * as profile from '../d-entry/released-profile.js';
 import {
+  createProductionAccountCarrier,
   projectAccountCatalog,
   projectAccountJobRows,
 } from './production-account-carrier.js';
@@ -152,6 +155,95 @@ describe('account browser directory', () => {
       ),
     ).toThrow();
   });
+});
+
+it('rejects an owned child Job catalog in the account mux before acquiring a Guest scope', async () => {
+  const childId = 'owned-child';
+  const source = { ...root, preset: { agentPreset: 'employee-v1' } };
+  const acquirePrincipal = vi.fn();
+  const stop = new AbortController();
+  const openNative =
+    vi.fn<Parameters<typeof createProductionAccountCarrier>[0]>();
+  openNative.mockResolvedValue({
+    host: root,
+    revoked: stop.signal,
+    assertCurrent: vi.fn(async () => {}),
+    owner: { acquirePrincipal },
+  } as unknown as Awaited<ReturnType<typeof openNative>>);
+  const open = createProductionAccountCarrier(openNative);
+  const input = {
+    initial: root,
+    workspaceId: root.workspaceId,
+    signal: stop.signal,
+  } as Parameters<typeof open>[0];
+  vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+    directory: 'sealed-fixture',
+  } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+  vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+    injections: [],
+  } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+  vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+    allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
+  );
+  const origins = vi.spyOn(database, 'readDEntryEmployeeSessionOrigin');
+  origins.mockImplementation(
+    async ({ nativeSessionId }) =>
+      ({
+        binding: {
+          ...source,
+          nativeSessionId,
+          parentNativeSessionId:
+            nativeSessionId === childId ? root.nativeSessionId : null,
+        },
+      }) as Awaited<
+        ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+      >,
+  );
+  const pin = vi
+    .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+    .mockResolvedValue({
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'root-origin',
+    } as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >);
+  try {
+    const carrier = await open(input);
+    let replied!: () => void;
+    const reply = new Promise<void>((resolve) => {
+      replied = resolve;
+    });
+    const send = vi.fn<(frame: string) => Promise<void>>(async () => replied());
+    await carrier.mux({
+      signal: stop.signal,
+      current: vi.fn(async () => input.context),
+      publish: vi.fn(),
+      send,
+      incoming: (async function* () {
+        yield {
+          type: 'open' as const,
+          streamId: 'child-job-catalog',
+          endpoint: 'job/list',
+          payload: { args: { request: { sessionId: childId } } },
+        };
+        await reply;
+      })(),
+    });
+    expect(
+      origins.mock.calls.map(([address]) => address.nativeSessionId),
+    ).toEqual([childId, root.nativeSessionId]);
+    expect(pin).toHaveBeenCalledOnce();
+    expect(acquirePrincipal).not.toHaveBeenCalled();
+    expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
+      type: 'error',
+      streamId: 'child-job-catalog',
+      error: { code: 'gateway/forbidden' },
+    });
+    await carrier.close();
+  } finally {
+    stop.abort();
+    vi.restoreAllMocks();
+  }
 });
 
 it('projects native Job rows only for the authorized session with no private spill path', () => {

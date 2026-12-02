@@ -1,10 +1,41 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryIdentity } from '@allrice/contracts';
-import { subscribeDEntryScopedChanges } from '@allrice/database';
+import {
+  DEntryAccountHostLeaseBusy,
+  subscribeDEntryScopedChanges,
+} from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { openFollowAuthority } from './follow-authority.js';
 
 const deliveryLeaseMs = 950;
+
+export class AccountAuthorityLeaseBusy extends PersonVmError {
+  constructor() {
+    super('LEASE_CONFLICT');
+  }
+}
+
+function authorityConnectionBusy(error: unknown) {
+  if (!(error instanceof Error) || !('code' in error)) return false;
+  const { code } = error;
+  return (
+    typeof code === 'string' &&
+    (code.startsWith('08') ||
+      [
+        '57P01',
+        '57P02',
+        '57P03',
+        '53300',
+        '55P03',
+        '57014',
+        'CONNECT_TIMEOUT',
+        'CONNECTION_CLOSED',
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'EPIPE',
+      ].includes(code))
+  );
+}
 
 export async function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
@@ -24,7 +55,9 @@ export async function awaitAccountAuthorityRead<T>(
           : error;
       if (
         !(reason instanceof DOMException && reason.name === 'TimeoutError') &&
-        !(error instanceof PersonVmError && error.code === 'LEASE_CONFLICT')
+        !(error instanceof AccountAuthorityLeaseBusy) &&
+        !(error instanceof DEntryAccountHostLeaseBusy) &&
+        !authorityConnectionBusy(reason)
       )
         throw error;
       // These reads have no side effects. Recheck the exact grant after the
@@ -77,9 +110,9 @@ export async function openAccountStreamAuthority(
     previous?.close();
   }
   async function subscribe() {
-    let owned: Subscription | undefined;
+    const opening: { handle?: Subscription } = {};
     let lostWhileOpening: { error: unknown } | undefined;
-    owned = await subscribeDEntryScopedChanges(
+    const owned = await subscribeDEntryScopedChanges(
       identity,
       loginId,
       signal,
@@ -87,8 +120,8 @@ export async function openAccountStreamAuthority(
       (error) => {
         if (!retryAgedProof) return invalidate(error);
         if (signal.aborted) return;
-        if (!owned) lostWhileOpening = { error };
-        else if (subscription === owned) {
+        if (!opening.handle) lostWhileOpening = { error };
+        else if (subscription === opening.handle) {
           closeSubscription();
           changed?.();
         }
@@ -100,12 +133,14 @@ export async function openAccountStreamAuthority(
       signal.throwIfAborted();
       throw lostWhileOpening?.error;
     }
+    opening.handle = owned;
     subscription = owned;
     return owned;
   }
   signal.addEventListener('abort', closeSubscription, { once: true });
   try {
-    await subscribe();
+    if (retryAgedProof) await awaitAccountAuthorityRead(signal, subscribe);
+    else await subscribe();
     if (performance.now() >= startupDeadlineAt) expireStartup();
     signal.throwIfAborted();
     const authority = await openFollowAuthority(
@@ -128,7 +163,7 @@ export async function openAccountStreamAuthority(
             if (subscription === before) return;
           }
           current.throwIfAborted();
-          await subscribe();
+          await awaitAccountAuthorityRead(current, subscribe);
           // A replacement LISTEN cannot attest to commits before it was
           // installed. Start a fresh grant read against the new listener.
           changed?.();
