@@ -203,7 +203,7 @@ export async function responsesFixture(
         Buffer.concat(body),
         request.headers['content-encoding'],
       );
-      requests.push(request.url!);
+      const requestNumber = requests.push(request.url!);
       active++;
       response.once('close', () => {
         active--;
@@ -249,13 +249,13 @@ export async function responsesFixture(
       const output: object[] = [completedMessage];
       if (
         typeof options.tools === 'function'
-          ? options.tools(requests.length)
+          ? options.tools(requestNumber)
           : options.tools
       ) {
         const item = {
           type: 'function_call',
-          id: `fc-fixture-${requests.length}`,
-          call_id: `call-fixture-${requests.length}`,
+          id: `fc-fixture-${requestNumber}`,
+          call_id: `call-fixture-${requestNumber}`,
           name: 'lookup',
           arguments: '',
         };

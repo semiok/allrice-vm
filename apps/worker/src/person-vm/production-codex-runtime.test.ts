@@ -133,6 +133,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   await rm(state.home, { recursive: true, force: true });
 });
@@ -560,7 +561,6 @@ it.each(['ECONNRESET', '57014'])(
       warn.mockRestore();
       state.subscribe.mockReset();
       await Promise.all([gateway.close(), upstream.close(), host.close()]);
-      vi.unstubAllGlobals();
     }
   },
   15_000,
