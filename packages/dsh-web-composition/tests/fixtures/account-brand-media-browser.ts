@@ -20,6 +20,12 @@ import { POST as upload } from '../../../../apps/web/app/api/v1/d-entry/panels/[
 import { GET as fileInfo } from '../../../../apps/web/app/api/v1/workbench/files/[id]/route';
 import { GET as readScenes } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
 import { GET as readSkills } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
+import { POST as previewSkill } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/preview/route';
+import { POST as confirmSkill } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/confirm/route';
+import {
+  GET as readVocationalSkills,
+  POST as manageVocationalSkill,
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
 
@@ -31,7 +37,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
       url.pathname,
     );
   const catalog = /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
@@ -74,6 +80,16 @@ export async function serveAccountBrandMedia(
           return readScenes(request, route);
         case 'skills':
           return readSkills(request, route);
+        case 'skills/preview':
+          return previewSkill(request, route);
+        case 'skills/confirm':
+          return confirmSkill(request, route);
+        case 'vocational-skills':
+          return (
+            incoming.method === 'POST'
+              ? manageVocationalSkill
+              : readVocationalSkills
+          )(request, route);
         case 'brand-media':
           return readBrandMedia(request, route);
         case 'brand-media/workspace/context':
@@ -129,13 +145,17 @@ export async function exerciseAccountBrandMedia({
   instanceId,
   title,
   capture,
+  openFromCatalog,
   revoke,
 }: {
   page: Page;
   editor: Locator;
   instanceId: string;
   title: string;
-  capture: (state: 'empty' | 'installed' | 'workspace') => Promise<void>;
+  capture: (
+    state: 'empty' | 'installed' | 'workspace' | 'vocational',
+  ) => Promise<void>;
+  openFromCatalog: (capture: () => Promise<void>) => Promise<void>;
   revoke: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
@@ -173,7 +193,7 @@ export async function exerciseAccountBrandMedia({
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
   await capture('installed');
-  await launch.click();
+  await openFromCatalog(() => capture('vocational'));
   await workspace.getByRole('tab', { name: '选题库' }).click();
   const topic = workspace.getByRole('button', {
     name: '创建稿件',

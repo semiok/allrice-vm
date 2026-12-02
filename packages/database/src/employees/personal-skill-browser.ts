@@ -58,6 +58,7 @@ type BrowserInput = {
   originalText: string;
   definition: PersonalSkillDefinition;
   resourceManifest: PersonalSkillPackage;
+  accountOnly?: true;
 };
 
 /** Server-owned panel authority, evaluated inside the Skill writer. */
@@ -132,6 +133,12 @@ async function browserOperation(
   if (!context.sessionId || context.actor.type !== 'user')
     throw new DataAccessError('authorization_denied');
   const definition = PersonalSkillDefinitionSchema.parse(input.definition);
+  const accountOnly = input.accountOnly === true;
+  if (
+    accountOnly &&
+    (!requireCurrentAccess || input.target.operation !== 'install')
+  )
+    throw new DataAccessError('authorization_denied');
   const source = PersonalSkillSourceSchema.parse(input.source);
   const manifest = PersonalSkillPackageSchema.parse(input.resourceManifest);
   const definitionChecksum = runtimePolicyDigest(definition);
@@ -153,6 +160,7 @@ async function browserOperation(
     instanceId,
     attestationDigest,
     target: input.target,
+    ...(accountOnly && { accountOnly: true }),
   };
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
@@ -195,8 +203,8 @@ async function browserOperation(
         !current ||
         current.state !== 'installed' ||
         current.versionId !== old.versionId ||
-        !binding?.enabled ||
-        binding.epoch !== previous?.epoch
+        (!accountOnly &&
+          (!binding?.enabled || binding.epoch !== previous?.epoch))
       )
         throw new PersonalSkillError('conflict');
       if (
@@ -254,9 +262,8 @@ async function browserOperation(
       )
         throw new PersonalSkillError('name_conflict');
     }
-    for (const binding of affectedBindings ?? [
-      { instanceId, workspaceId: context.workspaceId },
-    ]) {
+    for (const binding of affectedBindings ??
+      (accountOnly ? [] : [{ instanceId, workspaceId: context.workspaceId }])) {
       const bound =
         binding.instanceId === instanceId
           ? instance
@@ -290,13 +297,12 @@ async function browserOperation(
           counts!.active >= personalSkillLimits.installations)
       )
         throw new PersonalSkillError('limit');
-      const [bindings] =
-        await tx`select count(*)::int n from allrice_personal_skill_bindings where instance_id=${instanceId} and enabled`;
-      if (
-        !binding?.enabled &&
-        bindings!.n >= personalSkillLimits.enabledPerInstance
-      )
-        throw new PersonalSkillError('limit');
+      if (!accountOnly && !binding?.enabled) {
+        const [bindings] =
+          await tx`select count(*)::int n from allrice_personal_skill_bindings where instance_id=${instanceId} and enabled`;
+        if (bindings!.n >= personalSkillLimits.enabledPerInstance)
+          throw new PersonalSkillError('limit');
+      }
     }
     const unchanged =
       row &&
@@ -360,9 +366,13 @@ async function browserOperation(
         await tx`update allrice_personal_skill_installations set current_version_id=${versionId},revision=revision+1,updated_at=clock_timestamp() where id=${id}`;
     }
     if (target.operation === 'install') {
-      if (row && (!binding?.enabled || row.state !== 'installed'))
+      if (
+        row &&
+        ((!accountOnly && !binding?.enabled) || row.state !== 'installed')
+      )
         await tx`update allrice_personal_skill_installations set state='installed',revision=revision+1,updated_at=clock_timestamp() where id=${id}`;
-      await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+      if (!accountOnly)
+        await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
         values(${context.organizationId},${context.workspaceId},${owner(context)},${instanceId},${id},true)
         on conflict(instance_id,installation_id) do update set enabled=true,
           epoch=allrice_personal_skill_bindings.epoch+case when allrice_personal_skill_bindings.enabled then 0 else 1 end,updated_at=clock_timestamp()`;
@@ -383,6 +393,7 @@ async function browserOperation(
         packageChecksum: skill.packageChecksum,
         source: skill.source,
         effectiveFrom: 'next_task',
+        ...(accountOnly && { accountOnly: true as const }),
         ...(affectedBindings
           ? { affectedBindings, unchanged: !!unchanged }
           : {}),

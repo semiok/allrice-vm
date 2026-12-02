@@ -31,6 +31,10 @@ import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
+import {
+  bindEmployeeVocationalSkills,
+  vocationalSkillsPanel,
+} from './employee-vocational-skills';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -431,6 +435,7 @@ export function bindEmployeeAccountWorkbench(
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,
         subscribe,
+        ...(port.loginSessionId && { vocationalSkillsPanel }),
       });
       bindEmployeePluginCarrier(native, {
         signal: active,
@@ -474,6 +479,9 @@ export function bindEmployeeAccountWorkbench(
           },
         );
       if (port.loginSessionId) {
+        native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
+          ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
+        );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
         bindEmployeeAutomations(native, {

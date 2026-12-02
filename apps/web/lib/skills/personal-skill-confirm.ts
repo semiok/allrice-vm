@@ -30,6 +30,7 @@ export async function confirmPersonalSkillSource(
   raw: unknown,
   signal?: AbortSignal,
   requireCurrentAccess?: Parameters<typeof confirmPersonalSkillBrowser>[2],
+  { vocational = false } = {},
 ) {
   const input = PersonalSkillConfirmRequestSchema.parse(raw),
     instanceId = UuidSchema.parse(instanceIdInput);
@@ -52,7 +53,11 @@ export async function confirmPersonalSkillSource(
     bounded,
     ['SKILL.md'],
   );
-  if (!candidate?.parsed || candidate.issues.length)
+  if (
+    !candidate?.parsed ||
+    candidate.issues.length ||
+    (vocational && candidate.resources.length)
+  )
     throw new SkillPreviewError('source_invalid');
   await authorizePersonalSkillBrowser(context, instanceId);
   bounded.throwIfAborted();
@@ -85,6 +90,7 @@ export async function confirmPersonalSkillSource(
     originalText: candidate.parsed.originalText,
     definition: candidate.parsed.definition,
     resourceManifest: { ...payload, checksum: runtimePolicyDigest(payload) },
+    ...(vocational && { accountOnly: true as const }),
   };
   const completed = await preparePersonalSkillBrowserConfirmation(
     context,
