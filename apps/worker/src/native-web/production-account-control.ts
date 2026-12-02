@@ -131,6 +131,85 @@ import {
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
+
+export async function readCurrentAccountGuestSessionOrigin(
+  host: DEntryAccountHostKey,
+  nativeSessionId: string,
+) {
+  const origin = await readDEntryEmployeeSessionOrigin({
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    nativeSessionId,
+  });
+  if (!origin) return null;
+  const row = origin.binding;
+  // The immutable A1 preset may be older than the employee's current
+  // revision. Join current business ownership and the independent pin.
+  const [current] = await getDatabase()<{ id: string }[]>`
+      select id from allrice_chat_sessions s
+      where s.id=${row.threadId} and s.organization_id=${row.organizationId}
+        and s.workspace_id=${row.workspaceId} and s.owner_id=${row.personId}
+        and s.employee_instance_id=${row.employeeInstanceId}
+        and s.archived_at is null and s.visibility='private'
+        and s.execution_generation='4.0'`;
+  if (!current) return null;
+  const employee = await getDatabase().begin((tx) =>
+    readCurrentPersonVmWakeEmployee(tx, host, row.employeeInstanceId),
+  );
+  return employee?.workspaceId === row.workspaceId ? origin : null;
+}
+
+export async function readAccountGuestSession(input: {
+  session: DEntryEmployeeSessionBinding;
+  request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
+  adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
+  requestId: string;
+  signal: AbortSignal;
+}) {
+  const { session, request, signal } = input;
+  if (session.nativeSessionId !== request.id) throw denied();
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    const currentPeers = await Promise.all(
+      [...new Set(request.peers)]
+        .filter((id) => id !== session.employeeInstanceId)
+        .map((id) => readCurrentPersonVmWakeEmployee(tx, session, id)),
+    );
+    const peerEmployeeIds = currentPeers.flatMap((peer) =>
+      peer ? [peer.employeeInstanceId] : [],
+    );
+    const binding = session;
+    if (!request.vocational) return { binding, peerEmployeeIds };
+    if (
+      !input.adapter?.vocationalTools?.length ||
+      session.parentNativeSessionId !== null
+    )
+      return { binding, peerEmployeeIds, vocational: [] };
+    const { skills } = await readActiveOfficialSkills(
+      // The authenticated Host already proved the native session. Project
+      // the owner's enabled tools without fabricating a browser login.
+      {
+        actor: { type: 'user', id: session.personId },
+        organizationId: session.organizationId,
+        workspaceId: session.workspaceId,
+        requestId: input.requestId,
+      },
+      session.employeeInstanceId,
+      signal,
+      tx,
+      vocationalManagedTools,
+    );
+    return {
+      binding,
+      peerEmployeeIds,
+      vocational: [
+        ...new Set(skills.flatMap(({ source }) => source.requiredToolRefs)),
+      ],
+    };
+  });
+}
+
 class AccountGuestIdentityMismatch extends PersonVmError {
   constructor() {
     super('AUTHORIZATION_DENIED');
@@ -178,6 +257,15 @@ const reverseWriteArgs = z.strictObject({
   id: nativeId,
   operationId: z.uuid(),
 });
+export const AccountGuestReadSessionRequestSchema = z.strictObject({
+  command: z.literal('read-session'),
+  generation: z.uuid(),
+  args: z.strictObject({
+    id: nativeId,
+    peers: z.array(z.uuid()).optional(),
+    vocational: z.literal(true).optional(),
+  }),
+});
 const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('authorize-goal'),
@@ -200,15 +288,7 @@ const reverseRequest = z.discriminatedUnion('command', [
       receipt: DEntryGoalMutationReceiptSchema,
     }),
   }),
-  z.strictObject({
-    command: z.literal('read-session'),
-    generation: z.uuid(),
-    args: z.strictObject({
-      id: nativeId,
-      peers: z.array(z.uuid()).optional(),
-      vocational: z.literal(true).optional(),
-    }),
-  }),
+  AccountGuestReadSessionRequestSchema,
   z.strictObject({
     command: z.literal('read-model'),
     generation: z.uuid(),
@@ -475,26 +555,8 @@ export function createProductionStageAAccountControl(input: {
     };
   }
 
-  async function currentOrigin(entry: Entry, nativeSessionId: string) {
-    const origin = await readDEntryEmployeeSessionOrigin(
-      address(entry, nativeSessionId),
-    );
-    if (!origin) return null;
-    const row = origin.binding;
-    // The immutable A1 preset may be older than the employee's current
-    // revision. Join current business ownership and the independent pin.
-    const [current] = await getDatabase()<{ id: string }[]>`
-      select id from allrice_chat_sessions s
-      where s.id=${row.threadId} and s.organization_id=${row.organizationId}
-        and s.workspace_id=${row.workspaceId} and s.owner_id=${row.personId}
-        and s.employee_instance_id=${row.employeeInstanceId}
-        and s.archived_at is null and s.visibility='private'
-        and s.execution_generation='4.0'`;
-    if (!current) return null;
-    const employee = await getDatabase().begin((tx) =>
-      readCurrentPersonVmWakeEmployee(tx, entry.host, row.employeeInstanceId),
-    );
-    return employee?.workspaceId === row.workspaceId ? origin : null;
+  function currentOrigin(entry: Entry, nativeSessionId: string) {
+    return readCurrentAccountGuestSessionOrigin(entry.host, nativeSessionId);
   }
 
   function withAccountSessionAuthority<T>(
@@ -2188,44 +2250,16 @@ export function createProductionStageAAccountControl(input: {
             return;
           }
           if (body.command === 'read-session') {
-            const projection = await getDatabase().begin(async (tx) => {
-              await assertDEntryA2WriteOpen(tx, value);
-              const requested = [...new Set(body.args.peers)];
-              const peers = await Promise.all(
-                requested
-                  .filter((id) => id !== value.employeeInstanceId)
-                  .map((id) =>
-                    readCurrentPersonVmWakeEmployee(tx, entry.host, id),
-                  ),
-              );
-              const peerEmployeeIds = peers.flatMap((peer) =>
-                peer ? [peer.employeeInstanceId] : [],
-              );
-              if (!body.args.vocational) return { peerEmployeeIds };
-              if (
-                !entry.adapter?.vocationalTools?.length ||
-                value.parentNativeSessionId !== null
-              )
-                return { peerEmployeeIds, vocational: [] };
-              const { skills } = await readActiveOfficialSkills(
-                { ...context, workspaceId: value.workspaceId },
-                value.employeeInstanceId,
-                active,
-                tx,
-                vocationalManagedTools,
-              );
-              return {
-                peerEmployeeIds,
-                vocational: [
-                  ...new Set(
-                    skills.flatMap(({ source }) => source.requiredToolRefs),
-                  ),
-                ],
-              };
+            const projection = await readAccountGuestSession({
+              session: value,
+              request: body.args,
+              adapter: entry.adapter,
+              requestId: context.requestId,
+              signal: active,
             });
             await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(JSON.stringify({ binding: value, ...projection }));
+            response.end(JSON.stringify(projection));
             return;
           }
           if (body.command === 'register-child') {

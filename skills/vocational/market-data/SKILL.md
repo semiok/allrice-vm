@@ -10,8 +10,8 @@ Use the approved read-only market tools for structured public quotes and price h
 ## Workflow
 
 1. Resolve the requested instrument and symbol. If ambiguity could change the answer, ask for the exchange or symbol.
-2. Use `market_quote` for latest price, change, previous close, currency, exchange, and 52-week range.
-3. Use `market_history` only when the user asks for a trend, interval, comparison, or historical analysis.
+2. For `market_quote`, call `mcp__allrice__vocational_market_quote` to get the latest price, change, previous close, currency, exchange, and 52-week range.
+3. For `market_history`, call `mcp__allrice__vocational_market_history` only when the user asks for a trend, interval, comparison, or historical analysis.
 4. Lead with the requested result, then state symbol, currency, data timestamp, and source limitation.
 5. For analysis, separate observed price data from interpretation.
 

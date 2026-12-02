@@ -172,6 +172,7 @@ export async function setupNativeWebFixture(
   ) => void,
   isolated?: {
     accountHost?: true;
+    accountVocationalControl?: true;
     accountGoalEnabled?: boolean;
     accountBrandMedia?: 'synthetic';
     startupTimeoutMs?: number;
@@ -471,7 +472,7 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountVocationalTools, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
@@ -512,6 +513,9 @@ export async function setupNativeWebFixture(
            ctx.on('dispose', () => lifetime.abort());
            const vocational = ${Boolean(managedModel?.vocationalTools?.length)} &&
              createAccountVocationalTools(ctx, ${JSON.stringify(cliPath)}, lifetime.signal, async (agent, signal) => {
+               if (${isolated.accountVocationalControl === true}) {
+                 return readAccountGuestVocationalTools(config, lifetime.signal, agent.id, signal);
+               }
                const response = await fetch(new URL('/fixture-vocational-grants', config.reverseOrigin), {
                  method: 'POST', body: JSON.stringify({ id: agent.id }), signal,
                });
@@ -980,6 +984,7 @@ export async function setupNativeWebFixture(
       expectedCloseFailure = error;
     },
     principalProfile,
+    accountHost: configuration.account?.host,
     startup,
     lifetime,
     child,

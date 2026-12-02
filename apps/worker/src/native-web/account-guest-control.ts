@@ -462,11 +462,97 @@ export function createAccountVocationalTools(
   };
 }
 
+type AccountGuestReverse = Pick<
+  Configuration,
+  'host' | 'secret' | 'reverseOrigin' | 'egressCapability'
+>;
+
+function postAccountGuestControl(
+  config: AccountGuestReverse,
+  command: string,
+  args: object,
+  signal: AbortSignal,
+) {
+  const { host, secret, reverseOrigin, egressCapability } = config;
+  signal.throwIfAborted();
+  return fetch(new URL('/v1/account-control', reverseOrigin), {
+    method: 'POST',
+    redirect: 'error',
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + egressCapability,
+      'x-allrice-account-control': secret,
+    },
+    body: JSON.stringify({ generation: host.generation, command, args }),
+  });
+}
+
+async function readAccountGuestSessionBinding(
+  config: AccountGuestReverse,
+  revoked: AbortSignal,
+  id: string,
+  signal: AbortSignal,
+  peers?: readonly string[],
+  vocational?: true,
+) {
+  const response = await postAccountGuestControl(
+    config,
+    'read-session',
+    { id, peers, vocational },
+    AbortSignal.any([signal, revoked]),
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  const {
+    binding,
+    peerEmployeeIds,
+    vocational: tools,
+  } = (await response.json()) as {
+    binding?: DEntryEmployeeSessionBinding;
+    peerEmployeeIds?: unknown;
+    vocational?: unknown;
+  };
+  signal.throwIfAborted();
+  if (
+    binding?.nativeSessionId !== id ||
+    !Array.isArray(peerEmployeeIds) ||
+    !peerEmployeeIds.every(
+      (peer: unknown) =>
+        typeof peer === 'string' &&
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+    )
+  )
+    throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  return { binding, peerEmployeeIds, revoked, tools };
+}
+
+export async function readAccountGuestVocationalTools(
+  config: AccountGuestReverse,
+  revoked: AbortSignal,
+  id: string,
+  signal: AbortSignal,
+  assertBinding?: (binding: DEntryEmployeeSessionBinding) => void,
+) {
+  const session = await readAccountGuestSessionBinding(
+    config,
+    revoked,
+    id,
+    signal,
+    undefined,
+    true,
+  );
+  if (!session || session.binding.parentNativeSessionId !== null)
+    throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  assertBinding?.(session.binding);
+  return session.tools;
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
-  const { host, secret, reverseOrigin, egressCapability } = config;
+  const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
   const attachments = ctx.attachments as AccountAttachmentStore;
@@ -478,7 +564,6 @@ export async function apply(ctx: Context, config: Configuration) {
 
   function reverse(
     command:
-      | 'read-session'
       | 'read-model'
       | 'register-child'
       | 'authorize-goal'
@@ -501,18 +586,7 @@ export async function apply(ctx: Context, config: Configuration) {
       command === 'record-goal-mutation'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
-    active.throwIfAborted();
-    return fetch(new URL('/v1/account-control', reverseOrigin), {
-      method: 'POST',
-      redirect: 'error',
-      signal: active,
-      headers: {
-        'content-type': 'application/json',
-        authorization: 'Bearer ' + egressCapability,
-        'x-allrice-account-control': secret,
-      },
-      body: JSON.stringify({ generation: host.generation, command, args }),
-    });
+    return postAccountGuestControl(config, command, args, active);
   }
 
   async function readModel(id: string, signal?: AbortSignal) {
@@ -529,40 +603,18 @@ export async function apply(ctx: Context, config: Configuration) {
     return selected;
   }
 
-  async function readSession(
+  function readSession(
     id: string,
     signal: AbortSignal,
     peers?: readonly string[],
-    vocational?: true,
   ) {
-    const response = await reverse(
-      'read-session',
-      { id, peers, vocational },
+    return readAccountGuestSessionBinding(
+      config,
+      closing.signal,
+      id,
       signal,
+      peers,
     );
-    if (response.status === 404) return null;
-    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const {
-      binding,
-      peerEmployeeIds,
-      vocational: tools,
-    } = (await response.json()) as {
-      binding?: DEntryEmployeeSessionBinding;
-      peerEmployeeIds?: unknown;
-      vocational?: unknown;
-    };
-    signal.throwIfAborted();
-    if (
-      binding?.nativeSessionId !== id ||
-      !Array.isArray(peerEmployeeIds) ||
-      !peerEmployeeIds.every(
-        (peer: unknown) =>
-          typeof peer === 'string' &&
-          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
-      )
-    )
-      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    return { binding, peerEmployeeIds, revoked: closing.signal, tools };
   }
 
   async function observeWrite(
@@ -937,13 +989,14 @@ export async function apply(ctx: Context, config: Configuration) {
     ctx,
     config.cliPath,
     closing.signal,
-    async (agent, signal) => {
-      const session = await readSession(agent.id, signal, undefined, true);
-      if (!session || session.binding.parentNativeSessionId !== null)
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-      assertNativeEmployeeAgent(ctx, agent, session.binding);
-      return session.tools;
-    },
+    (agent, signal) =>
+      readAccountGuestVocationalTools(
+        config,
+        closing.signal,
+        agent.id,
+        signal,
+        (binding) => assertNativeEmployeeAgent(ctx, agent, binding),
+      ),
   );
   function brandMediaRequest(id: string) {
     const source = readBrandMediaOrigin?.(id, 'dispatch');

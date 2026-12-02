@@ -218,12 +218,12 @@
         ]
       },
       "tier": "market",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "数据分析",
       "tags": ["行情", "股票", "指数"],
       "requiredToolRefs": ["market.quote", "market.history"],
-      "sourceChecksum": "sha256:ab4bdf06491ed2e0eeec012be3e6a2ef16ad7c80dd6150b8f4f0b1fbe200be9a",
-      "contentChecksum": "sha256:c2aa2530b41141c630ac7d131cb85df33aa6f501e61700d27624d9bb713ab6f7",
+      "sourceChecksum": "sha256:08cd49065a42c8e388735111f8ca40a00422a37f9c535611562f93a7a4a30e32",
+      "contentChecksum": "sha256:7bf17169fb6c22683a42d92cca7684b052454576c4f3640e7cc47d72fdad886d",
       "resources": [],
       "directory": "skills/vocational/market-data"
     },
