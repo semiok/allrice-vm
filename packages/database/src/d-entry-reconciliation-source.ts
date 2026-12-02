@@ -375,8 +375,7 @@ export async function publishDEntryReconciliationExport(
   )
     throw denied();
   created.signal.throwIfAborted();
-  const completed = await created.ledger.readOperation(scope, operationId);
-  if (completed.status === 'succeeded') {
+  function readPublished() {
     return db.begin(async (tx) => {
       const [root] = await tx`
         select root_run_id from allrice_runtime_roots
@@ -443,6 +442,8 @@ export async function publishDEntryReconciliationExport(
       };
     });
   }
+  const completed = await created.ledger.readOperation(scope, operationId);
+  if (completed.status === 'succeeded') return readPublished();
   const { leaseToken } = await created.ledger.dispatch({
     operationId,
     scope,
@@ -686,8 +687,7 @@ export async function publishDEntryReconciliationExport(
   } catch (error) {
     if (awaitingCommit) {
       const current = await created.ledger.readOperation(scope, operationId);
-      if (current.status === 'succeeded')
-        return publishDEntryReconciliationExport(created, storage, render, db);
+      if (current.status === 'succeeded') return readPublished();
     }
     await db.begin(async (tx) => {
       const result = await created.ledger.recordReceipt(
