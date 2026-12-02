@@ -3710,6 +3710,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               // The main-slot catalog has unmounted the composer. A shortcut
               // still returns to the retained conversation and safely fills it.
+              if (await expandSidebar.isVisible()) await expandSidebar.click();
               await brandShortcut.click();
               await brandGuide
                 .getByRole('button', { name: '填示例到对话' })
