@@ -215,10 +215,16 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       isError: false,
       content: [{ type: 'text', text: 'Old installation private result' }],
     });
+    const priorReply = createAssistantMessage({
+      content: [
+        { type: 'text', text: 'I found the old installation private result.' },
+      ],
+      source: { provider: 'openai', model: 'placeholder' },
+    });
     grant = newGrant;
     await brand.observe(a, signal);
     const replay = await brand.prepare(
-      { ...options, messages: [human, priorCall, priorResult] },
+      { ...options, messages: [human, priorCall, priorResult, priorReply] },
       joinContextSections,
     );
     expect(replay.grant).toBeUndefined();
@@ -230,7 +236,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       {
         ...options,
         sessionId: resumed.id,
-        messages: [human, priorCall, priorResult],
+        messages: [human, priorCall, priorResult, priorReply],
       },
       joinContextSections,
     );
@@ -246,7 +252,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     });
     await brand.observe(a, signal);
     const fresh = await brand.prepare(
-      { ...options, messages: [priorCall, priorResult, human] },
+      { ...options, messages: [priorCall, priorResult, priorReply, human] },
       joinContextSections,
     );
     expect(fresh.grant).toBe(newGrant);
@@ -269,7 +275,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   }
 });
 
-it('withholds a vocational query and its result derived from a revoked brand read', () => {
+it('withholds later calls and results derived from a revoked brand read', () => {
   const privateTopic = 'Private brand topic passes through the search query';
   const callId = 'reused-call' as ToolCallId;
   const assistant = (name: string, argumentsValue: string) =>
@@ -300,6 +306,8 @@ it('withholds a vocational query and its result derived from a revoked brand rea
       result(privateTopic),
       assistant(vocationalWire, JSON.stringify({ query: privateTopic })),
       result('downstream search: ' + privateTopic),
+      assistant('todo_write', JSON.stringify({ content: privateTopic })),
+      result('downstream task: ' + privateTopic),
       next,
       ordinary,
       ordinaryResult,

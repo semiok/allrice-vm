@@ -57,7 +57,6 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
@@ -3315,6 +3314,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },
     async () => {
+      await openModelGate();
       const f = await setup({
         productionFence: true,
         historicalEmployee: true,
@@ -3361,7 +3361,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const reverse = await openBrandMediaControlFixture(
         host,
         f.hostStore,
-        new PostgresPersonVmStore(() => database.createDedicatedDatabase(db)),
+        db,
         f.jobId,
       );
       let native:
@@ -3381,6 +3381,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           status: 200,
           body: { grant: null },
         });
+        await expect(
+          reverse.request('read-session', { id: randomUUID() }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         native = await openBrandMediaNativeFixture({
           host,
           context,
@@ -3397,10 +3400,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (!held) throw Error('Missing fixture reservation');
           const armed = await queue.arm(host, held, 'dispatch');
           if (!armed?.attempt) throw Error('Missing fixture attempt');
-          const proof = await native!.prompt(
-            requestId,
-            enabled,
-            async (messageId, cursor) => {
+          const pinned = deferred();
+          const release = deferred();
+          let model: Promise<unknown> | undefined;
+          const proof = await native!
+            .prompt(requestId, enabled, async (messageId, cursor) => {
               expect(
                 await queue.accepted(host, armed, {
                   receiptId: messageId,
@@ -3408,8 +3412,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   cursor,
                 }),
               ).toBe(true);
-            },
-          );
+              if (enabled) {
+                model = db.begin((tx) =>
+                  withDEntryAccountFirstModelDispatch(
+                    context,
+                    root,
+                    signal,
+                    async () => {
+                      pinned.resolve();
+                      await release.promise;
+                    },
+                    tx,
+                    () => assertDEntryAccountHostWriter(tx, host, true),
+                  ),
+                );
+                await Promise.race([pinned.promise, model]);
+              }
+            })
+            .finally(async () => {
+              release.resolve();
+              await model;
+            });
           const [active] = await queue.readActiveAttempts(host);
           if (!active) throw Error('Missing accepted native attempt');
           return { requestId, active, proof };
@@ -3423,12 +3446,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           read: { grant, input: { view: 'topics' } },
         };
         const readNative = () => reverse.request('brand-media', request);
-        await expect(
-          reverse.request('brand-media', {
-            ...request,
-            requestId: randomUUID(),
-          }),
-        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        const warnings = vi.spyOn(console, 'warn');
+        try {
+          await expect(
+            reverse.request('brand-media', {
+              ...request,
+              requestId: randomUUID(),
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            reverse.request('brand-media', {
+              ...request,
+              read: { grant, input: { view: 'invalid' } },
+            }),
+          ).rejects.toThrow();
+          expect(
+            warnings.mock.calls.filter(
+              ([label]) =>
+                label === '[person-vm] account BrandMedia read rejected',
+            ),
+          ).toEqual([
+            [
+              '[person-vm] account BrandMedia read rejected',
+              { stage: 'accepted-prompt', code: 'authorization_denied' },
+            ],
+            [
+              '[person-vm] account BrandMedia read rejected',
+              { stage: 'request-schema' },
+            ],
+          ]);
+        } finally {
+          warnings.mockRestore();
+        }
         await expect(readNative()).resolves.toMatchObject({
           status: 200,
           body: {

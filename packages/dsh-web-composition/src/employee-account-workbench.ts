@@ -79,6 +79,8 @@ export interface EmployeeAccountWorkbenchPort {
     ctx: Context,
     selection: EmployeeAccountSelection,
   ): void;
+  /** The navigation signal ends on commit or on abandonment. */
+  onSelectionStarted?(signal: AbortSignal): void;
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
     replace: boolean,
@@ -251,20 +253,19 @@ export function bindEmployeeAccountWorkbench(
         source: 'initial' | 'history' | 'user',
       ) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
+        const workspaces = native.workspaces.list.getSnapshot();
+        if (
+          !workspaces.items.some(
+            (row) =>
+              row.workspaceId === nativeWorkspaceId &&
+              row.sessionIds.some((id) => id === nativeSessionId),
+          )
+        )
+          return workspaces.state === 'error' ? 'unavailable' : 'pending';
         const id = native.sessions.list
           .getSnapshot()
           .ids.find((id) => id === nativeSessionId);
-        if (
-          !id ||
-          !native.workspaces.list
-            .getSnapshot()
-            .items.some(
-              (row) =>
-                row.workspaceId === nativeWorkspaceId &&
-                row.sessionIds.includes(id),
-            )
-        )
-          return false;
+        if (!id) return 'pending';
         if (
           selected?.root.signal === root.signal &&
           selected.root.target.nativeSessionId === nativeSessionId &&
@@ -272,7 +273,7 @@ export function bindEmployeeAccountWorkbench(
           nativeSelection.selected() === id
         ) {
           native.layout.selectPanel(null);
-          return true;
+          return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
         const controller = new AbortController();
@@ -322,7 +323,7 @@ export function bindEmployeeAccountWorkbench(
           committingSelection = false;
         }
         publish();
-        return true;
+        return 'committed';
       }
 
       function select(
@@ -354,6 +355,7 @@ export function bindEmployeeAccountWorkbench(
           signal,
           ...(create && { creating: selection }),
         };
+        if (!initial) port.onSelectionStarted?.(signal);
         if (initial) {
           const openedPanel = () => {
             if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
@@ -390,7 +392,9 @@ export function bindEmployeeAccountWorkbench(
             // The same listener must never retain again during that call.
             committing = true;
             try {
-              if (commit(root, source)) current.abort();
+              const outcome = commit(root, source);
+              if (outcome === 'committed') current.abort();
+              else if (outcome === 'unavailable') failed();
             } catch {
               failed();
             } finally {
@@ -413,12 +417,11 @@ export function bindEmployeeAccountWorkbench(
         }
         try {
           const root = rootFor(selection);
-          if (!create && root && commit(root, source)) {
-            current.abort();
-            return;
-          }
           if (!create && root) {
-            open(selection);
+            const outcome = commit(root, source);
+            if (outcome === 'committed') current.abort();
+            else if (outcome === 'unavailable') failed();
+            else open(selection);
             return;
           }
           void port

@@ -36,7 +36,9 @@ import {
 } from './account-ant-collab.js';
 import type { AntCollabPreference } from './account-ant-collab.js';
 import {
+  accountBrandMediaUnavailable,
   createAccountBrandMedia,
+  logAccountBrandMediaUnavailable,
   type AccountBrandMediaDescriptor,
 } from './account-brand-media.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
@@ -467,6 +469,19 @@ type AccountGuestReverse = Pick<
   'host' | 'secret' | 'reverseOrigin' | 'egressCapability'
 >;
 
+type NativeHumanOrigin = (id: string) => {
+  signal: AbortSignal;
+  rootSessionId: string;
+  requestId: string;
+  messageId: string;
+  cursor: number;
+} | null;
+
+type BrandMediaOrigin = {
+  (id: string, phase: 'assembly'): AbortSignal | null;
+  (id: string, phase: 'dispatch'): ReturnType<NativeHumanOrigin>;
+};
+
 function postAccountGuestControl(
   config: AccountGuestReverse,
   command: string,
@@ -488,7 +503,83 @@ function postAccountGuestControl(
   });
 }
 
-async function readAccountGuestSessionBinding(
+/** Use the same authenticated account-control request as the rest of the
+ * Guest. Native proof identifies the accepted input independently of tool args. */
+export function createAccountGuestBrandMedia(
+  ctx: Context,
+  config: AccountGuestReverse & { brandMedia: AccountBrandMediaDescriptor },
+  lifetime: AbortSignal,
+  getOrigin: () => BrandMediaOrigin | undefined,
+  z: typeof Zod,
+) {
+  function requestOrigin(id: string) {
+    const source = getOrigin()?.(id, 'dispatch');
+    return source?.rootSessionId === id ? source : null;
+  }
+  const grantReceipt = z.strictObject({
+    grant: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/u)
+      .nullable(),
+  });
+  const readReceipt = z.strictObject({ result: z.unknown() });
+  return createAccountBrandMedia(
+    ctx,
+    {
+      input: (agent) => requestOrigin(agent.id)?.messageId,
+      async grant(agent, signal, phase) {
+        const claimed =
+          phase === 'assembly'
+            ? getOrigin()?.(agent.id, 'assembly')
+            : requestOrigin(agent.id)?.signal;
+        if (!claimed) return null;
+        const active = AbortSignal.any([signal, claimed, lifetime]);
+        const response = await postAccountGuestControl(
+          config,
+          'read-brand-media-grant',
+          { id: agent.id },
+          active,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          logAccountBrandMediaUnavailable('grant-http', response.status);
+          return null;
+        }
+        const { grant } = grantReceipt.parse(await response.json());
+        active.throwIfAborted();
+        return grant;
+      },
+      async read(agent, grant, input, signal) {
+        const source = requestOrigin(agent.id);
+        if (!source) throw accountBrandMediaUnavailable('read-origin');
+        const active = AbortSignal.any([signal, source.signal, lifetime]);
+        const response = await postAccountGuestControl(
+          config,
+          'brand-media',
+          {
+            id: agent.id,
+            requestId: source.requestId,
+            messageId: source.messageId,
+            cursor: source.cursor,
+            read: { grant, input },
+          },
+          active,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw accountBrandMediaUnavailable('read-http', response.status);
+        }
+        const value = readReceipt.parse(await response.json());
+        active.throwIfAborted();
+        return value.result;
+      },
+    },
+    lifetime,
+    config.brandMedia,
+  );
+}
+
+export async function readAccountGuestSessionBinding(
   config: AccountGuestReverse,
   revoked: AbortSignal,
   id: string,
@@ -571,8 +662,6 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'record-goal-mutation'
       | 'admit-ant-collab'
       | 'read-ant-collab-grant'
-      | 'read-brand-media-grant'
-      | 'brand-media'
       | WriteCommand,
     args: object,
     signal: AbortSignal,
@@ -788,24 +877,8 @@ export async function apply(ctx: Context, config: Configuration) {
     stores = result.catch(() => {});
     return result;
   }
-  let readAntOrigin:
-    | ((id: string) => {
-        signal: AbortSignal;
-        rootSessionId: string;
-        requestId: string;
-        messageId: string;
-        cursor: number;
-      } | null)
-    | undefined;
-  let readBrandMediaOrigin:
-    | {
-        (id: string, phase: 'assembly'): AbortSignal | null;
-        (
-          id: string,
-          phase: 'dispatch',
-        ): ReturnType<NonNullable<typeof readAntOrigin>>;
-      }
-    | undefined;
+  let readAntOrigin: NativeHumanOrigin | undefined;
+  let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
@@ -998,74 +1071,14 @@ export async function apply(ctx: Context, config: Configuration) {
         (binding) => assertNativeEmployeeAgent(ctx, agent, binding),
       ),
   );
-  function brandMediaRequest(id: string) {
-    const source = readBrandMediaOrigin?.(id, 'dispatch');
-    if (!source || source.rootSessionId !== id) return null;
-    return source;
-  }
   const brandMedia =
     config.brandMedia &&
-    createAccountBrandMedia(
+    createAccountGuestBrandMedia(
       ctx,
-      {
-        input(agent) {
-          return brandMediaRequest(agent.id)?.messageId;
-        },
-        async grant(agent, signal, phase) {
-          const claimed =
-            phase === 'assembly'
-              ? readBrandMediaOrigin?.(agent.id, 'assembly')
-              : brandMediaRequest(agent.id)?.signal;
-          if (!claimed) return null;
-          const active = AbortSignal.any([signal, claimed]);
-          const response = await reverse(
-            'read-brand-media-grant',
-            { id: agent.id },
-            active,
-          );
-          if (!response.ok) {
-            await response.body?.cancel();
-            return null;
-          }
-          const receipt = z
-            .strictObject({
-              grant: z
-                .string()
-                .regex(/^sha256:[a-f0-9]{64}$/u)
-                .nullable(),
-            })
-            .parse(await response.json());
-          active.throwIfAborted();
-          return receipt.grant;
-        },
-        async read(agent, grant, input, signal) {
-          const source = brandMediaRequest(agent.id);
-          if (!source) throw Error('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
-          const active = AbortSignal.any([signal, source.signal]);
-          const response = await reverse(
-            'brand-media',
-            {
-              id: agent.id,
-              requestId: source.requestId,
-              messageId: source.messageId,
-              cursor: source.cursor,
-              read: { grant, input },
-            },
-            active,
-          );
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw Error('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
-          }
-          const value = z
-            .strictObject({ result: z.unknown() })
-            .parse(await response.json());
-          active.throwIfAborted();
-          return value.result;
-        },
-      },
+      { ...config, brandMedia: config.brandMedia },
       closing.signal,
-      config.brandMedia,
+      () => readBrandMediaOrigin,
+      z,
     );
   const { admitMemoryTools, prepareTeamModelRequest, hasManagedWebSearch } =
     await installAccountEmployeeTools(ctx, {

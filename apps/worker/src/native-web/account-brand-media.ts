@@ -10,6 +10,31 @@ import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
+type BrandMediaFailureStage =
+  | 'tool-registration'
+  | 'tool-execution-scope'
+  | 'tool-model-proof'
+  | 'tool-current-grant'
+  | 'search-current-grant'
+  | 'grant-http'
+  | 'read-origin'
+  | 'read-http';
+export function logAccountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
+  status?: number,
+) {
+  console.warn('[person-vm] native BrandMedia unavailable', {
+    stage,
+    ...(status !== undefined && { status }),
+  });
+}
+export function accountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
+  status?: number,
+) {
+  logAccountBrandMediaUnavailable(stage, status);
+  return Error(unavailable);
+}
 const isVocationalTool = (name: string) =>
   name.startsWith('mcp__allrice__vocational_');
 
@@ -61,11 +86,13 @@ export function createAccountBrandMedia(
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
-    if (ctx.tools.get(readTool.name, agent)) throw Error(unavailable);
+    if (ctx.tools.get(readTool.name, agent))
+      throw accountBrandMediaUnavailable('tool-registration');
     const tools = agent.ctx.get('tools');
     const skills = agent.ctx.get('skills');
     const prompt = agent.ctx.get('systemPrompt');
-    if (!tools || !skills || !prompt) throw Error(unavailable);
+    if (!tools || !skills || !prompt)
+      throw accountBrandMediaUnavailable('tool-registration');
     const definition: ToolDefinition = {
       ...readTool,
       output: {
@@ -75,9 +102,11 @@ export function createAccountBrandMedia(
         },
       },
       async execute(args, execution) {
-        if (execution.agent !== agent) throw Error(unavailable);
+        if (execution.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
         const proof = toolScope.getStore();
-        if (proof?.agent !== agent) throw Error(unavailable);
+        if (proof?.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
         const signal = AbortSignal.any([lifetime, execution.signal]);
         const value = await authority.read(agent, proof.grant, args, signal);
         signal.throwIfAborted();
@@ -169,7 +198,8 @@ export function createAccountBrandMedia(
     searchGrant(agent: Agent, input: string | undefined) {
       const turn = turns.get(agent);
       if (turn?.usedBrandMedia && turn.input === input) {
-        if (turn.grant === null) throw Error(unavailable);
+        if (turn.grant === null)
+          throw accountBrandMediaUnavailable('search-current-grant');
         return turn.grant;
       }
     },
@@ -183,11 +213,10 @@ export function createAccountBrandMedia(
       next: () => Promise<T>,
     ) {
       const proof = permitted.get(assembledSignal);
-      if (
-        proof?.agent !== agent ||
-        (await authority.grant(agent, signal, 'dispatch')) !== proof.grant
-      )
-        throw Error(unavailable);
+      if (proof?.agent !== agent)
+        throw accountBrandMediaUnavailable('tool-model-proof');
+      if ((await authority.grant(agent, signal, 'dispatch')) !== proof.grant)
+        throw accountBrandMediaUnavailable('tool-current-grant');
       signal.throwIfAborted();
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
@@ -309,12 +338,14 @@ export function projectAccountBrandMediaRequest(
         const isBrandCall = (call: (typeof calls)[number]) =>
           toolNames.includes(call.name) ||
           isBrandSkillCall(call.name, call.arguments, skillName);
+        const afterBrandCall = brandHistory;
         brandHistory ||= calls.some(isBrandCall);
         if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
-          // Follow-up searches and vocational tools can carry BrandMedia
-          // results. Drop the structured call, reply and replay together.
+          // Any later model step can carry a prior result into a tool.
+          // Preserve independent calls in the first assistant frame.
           if (
+            !afterBrandCall &&
             !isBrandCall(call) &&
             !(
               brandHistory &&
@@ -325,7 +356,10 @@ export function projectAccountBrandMediaRequest(
           revokedCalls.add(call.id);
           return false;
         });
-        if (!revokedCalls.size) return [message];
+        // Text and replay state from a reply after a BrandMedia call can
+        // restate its result. Keep the Session transcript, but project only
+        // unrelated structured calls from this part of the model history.
+        if (!revokedCalls.size && !brandHistory) return [message];
         if (!ordinary.length) return [];
         // The original replay envelope can reproduce removed calls. Preserve
         // only neutral calls which still have results, using normal encoding.

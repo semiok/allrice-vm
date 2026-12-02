@@ -231,9 +231,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const buffers: Buffer[] = [];
         for await (const chunk of request) buffers.push(Buffer.from(chunk));
         const payload = JSON.parse(Buffer.concat(buffers).toString('utf8'));
-        if (request.url === '/fixture/brand-media-grant') {
+        if (request.url === '/v1/account-control') {
+          expect(payload.command).toBe('read-brand-media-grant');
           response.writeHead(200, { 'content-type': 'application/json' });
-          response.end('null');
+          response.end(JSON.stringify({ grant: null }));
           return;
         }
         if (request.url?.startsWith('/v1/reference')) {

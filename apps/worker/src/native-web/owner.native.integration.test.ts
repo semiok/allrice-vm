@@ -898,23 +898,30 @@ it.skipIf(!cli)(
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify(value));
         }
-        if (request.url === '/fixture/brand-media-grant') {
-          grants();
-          json(enabled ? grant : null);
-          return;
-        }
         if (request.url === '/fixture-vocational-grants') {
           json({ tools: [vocational.ref] });
           return;
         }
-        if (request.url === '/fixture/brand-media-read') {
+        if (request.url === '/v1/account-control') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          if (body.command === 'read-brand-media-grant') {
+            grants();
+            json({ grant: enabled ? grant : null });
+            return;
+          }
+          expect(body.command).toBe('brand-media');
           expect(enabled).toBe(true);
-          expect(body).toMatchObject({ grant, input: { view: 'topics' } });
+          expect(body.args.read).toMatchObject({
+            grant,
+            input: { view: 'topics' },
+          });
           reads();
           json({
-            view: 'topics',
-            items: [{ title: marker }],
-            nextCursor: null,
+            result: {
+              view: 'topics',
+              items: [{ title: marker }],
+              nextCursor: null,
+            },
           });
           return;
         }
@@ -1588,6 +1595,12 @@ it.skipIf(!cli)(
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
+        if (request.url === '/fixture/brand-media-grant') {
+          request.resume();
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify('sha256:' + 'a'.repeat(64)));
+          return;
+        }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         const input: Buffer[] = [];
         for await (const chunk of request) input.push(Buffer.from(chunk));
@@ -1689,7 +1702,11 @@ it.skipIf(!cli)(
       roots,
       cleanup,
       undefined,
-      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        accountHost: true,
+        nativeMemoryEnabled: true,
+        accountBrandMedia: 'synthetic',
+      },
       {
         ...route,
         origin,

@@ -1096,7 +1096,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
         }
         return next();
       },
-      { global: true, prepend: true },
+      // Account tool guards run first and can replace the prompt assembly
+      // before continuing the waterfall. Only observe the surviving assembly.
+      { global: true },
     );
     scope.on(
       'agent/assistant-stream',
