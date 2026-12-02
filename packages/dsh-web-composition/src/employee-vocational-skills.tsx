@@ -414,8 +414,13 @@ function VocationalView({
   }, [scope, scopeSignal, workflow, workflowRetry]);
 
   const builtinName = selection?.builtinName;
+  const officialBuiltinAvailable =
+    !selection?.official ||
+    catalog?.official
+      .find(({ id }) => id === selection.official?.id)
+      ?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
   useEffect(() => {
-    if (!builtinName || !useBuiltinSkill) return;
+    if (!builtinName || !useBuiltinSkill || !officialBuiltinAvailable) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, scopeSignal]);
     void useBuiltinSkill(builtinName, signal).then(
@@ -428,7 +433,7 @@ function VocationalView({
       },
     );
     return () => controller.abort();
-  }, [builtinName, scopeSignal, useBuiltinSkill]);
+  }, [builtinName, officialBuiltinAvailable, scopeSignal, useBuiltinSkill]);
 
   const manageable = catalog
     ? [
@@ -993,6 +998,7 @@ function VocationalView({
             </>
           ) : selection.builtinName &&
             catalog?.canManage &&
+            officialBuiltinAvailable &&
             builtinAvailability === 'available' ? (
             <Button
               type="button"
@@ -1037,9 +1043,10 @@ function VocationalView({
             )}
             {selection.builtinName && scope.threadId && (
               <p role="status" className={css.muted}>
-                {builtinAvailability === 'available'
+                {officialBuiltinAvailable && builtinAvailability === 'available'
                   ? '当前对话可用。'
-                  : builtinAvailability === 'unavailable'
+                  : !officialBuiltinAvailable ||
+                      builtinAvailability === 'unavailable'
                     ? '当前对话暂不可直接使用此技能。'
                     : '正在确认当前对话可用性…'}
               </p>

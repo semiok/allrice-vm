@@ -553,6 +553,20 @@ suite('browser Skill source preview and confirmation', () => {
     try {
       const legacy = await GET(request(s.owner.context), { params });
       expect((await legacy.json()).official).toEqual([]);
+      const {
+        result: { skill: existing },
+      } = await installWeb(
+        s,
+        s.assigned.id,
+        await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              '---\nname: skill-creator\ndescription: Existing employee Skill\n---\nKeep this existing private procedure.\n',
+            ),
+          },
+        ]),
+      );
       await setCutover('new-open');
       const response = await GET(request(s.owner.context), { params });
       expect(response.status).toBe(200);
@@ -569,6 +583,22 @@ suite('browser Skill source preview and confirmation', () => {
       );
       const find = (name: string) =>
         items.find((skill) => skill.name === name)!;
+      expect(find('skill-creator')).toMatchObject({
+        state: 'builtin',
+        enabledEmployeeIds: [sibling.id],
+      });
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain('skill-creator');
+      expect(
+        (await active(sibling.id)).skills.map(({ source }) => source.name),
+      ).toContain('skill-creator');
+      const privateBefore = (await listPersonalSkills(s.owner.context)).find(
+        ({ id }) => id === existing.id,
+      );
+      expect(privateBefore?.bindings).toEqual([
+        expect.objectContaining({ instanceId: s.assigned.id, enabled: true }),
+      ]);
       const input = (
         item: ReturnType<typeof OfficialSkillViewSchema.parse>,
         operation: string,
@@ -694,8 +724,8 @@ suite('browser Skill source preview and confirmation', () => {
         (await active(sibling.id)).skills.map(({ source }) => source.name),
       ).not.toContain(alpha.name);
       expect(
-        (await listPersonalSkills(s.owner.context)).map(({ id }) => id),
-      ).toEqual([privateSkill.id]);
+        (await listPersonalSkills(s.owner.context)).map(({ id }) => id).sort(),
+      ).toEqual([existing.id, privateSkill.id].sort());
       await setCutover('frozen');
       const frozen = await GET(request(s.owner.context), { params });
       expect((await frozen.json()).official).toEqual([]);

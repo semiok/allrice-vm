@@ -25,7 +25,11 @@ import {
   getEmployeeInstance,
   listEmployeeInstances,
 } from './employee-instances.ts';
-import type { ContentSql, ContentTx } from './employee-content-model.ts';
+import {
+  EmployeeContentError,
+  type ContentSql,
+  type ContentTx,
+} from './employee-content-model.ts';
 import { PersonalSkillError, owner } from './personal-skill-model.ts';
 import { readPersonalSceneNames } from './personal-scene-names.ts';
 import {
@@ -39,7 +43,7 @@ import {
 function project(
   source: OfficialSkillSource,
   state: Selection,
-  employeeIds: string[],
+  employees: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
   return OfficialSkillViewSchema.parse({
     id: source.id,
@@ -58,14 +62,55 @@ function project(
           ? 'installed'
           : 'uninstalled',
     revision: state.revision,
-    enabledEmployeeIds: employeeIds.filter((id) => active(source, state, id)),
+    enabledEmployeeIds: [...employees].flatMap(([id, names]) =>
+      !names.has(source.name) && active(source, state, id) ? [id] : [],
+    ),
   });
 }
 
-async function employeeIds(context: RequestContext, tx: ContentSql) {
+/** Existing personal bindings retain their native names when a default
+ * official package enters an account. Use the same decision on the shelf
+ * and when serving the model's exact package. */
+async function existingSkillNames(
+  tx: ContentSql,
+  context: RequestContext,
+  instanceId: string,
+) {
+  const [ordinary, scenes] = await Promise.all([
+    tx<{ name: string }[]>`
+      select i.name from allrice_personal_skill_bindings b
+      join allrice_personal_skill_installations i on i.id=b.installation_id
+        and i.organization_id=b.organization_id and i.owner_id=b.owner_id
+        and i.state='installed'
+      where b.instance_id=${instanceId} and b.organization_id=${context.organizationId}
+        and b.workspace_id=${context.workspaceId} and b.owner_id=${owner(context)} and b.enabled`,
+    readPersonalSceneNames(tx, context, instanceId).catch((error: unknown) => {
+      // An unavailable Workflow source has no native command to preserve.
+      if (
+        error instanceof EmployeeContentError &&
+        error.code === 'source_changed'
+      )
+        return [];
+      throw error;
+    }),
+  ]);
+  return new Set([...ordinary, ...scenes].map(({ name }) => name));
+}
+
+async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
   if (!context.workspaceId) throw new DataAccessError('authorization_denied');
-  return (await listEmployeeInstances(context, context.workspaceId, tx)).map(
-    ({ id }) => id,
+  const employees = await listEmployeeInstances(
+    context,
+    context.workspaceId,
+    tx,
+  );
+  return new Map(
+    await Promise.all(
+      employees.map(
+        async ({ id }) =>
+          [id, await existingSkillNames(tx, context, id)] as const,
+      ),
+    ),
   );
 }
 
@@ -78,7 +123,7 @@ export async function getOfficialVocationalSkills(context: RequestContext) {
         throw new DataAccessError('authorization_denied');
       if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
       const states = await readSelections(tx, context);
-      const employees = await employeeIds(context, tx);
+      const employees = await employeeSkillNames(context, tx);
       return skills.map((source) =>
         project(source, current(source, states), employees),
       );
@@ -92,8 +137,19 @@ export async function readActiveOfficialSkills(
   signal: AbortSignal,
 ) {
   const { skills, read } = await readOfficialSkillSources(signal);
-  const states = await readSelections(getDatabase(), context);
+  const db = getDatabase();
+  const selection = await db.begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      if ((await readDEntryCutoverState(tx)) !== 'new-open') return null;
+      const states = await readSelections(tx, context);
+      const occupied = await existingSkillNames(tx, context, instanceId);
+      return { states, occupied };
+    },
+  );
   signal.throwIfAborted();
+  if (!selection) return { read, managedNames: new Set<string>(), skills: [] };
+  const { states, occupied } = selection;
   return {
     read,
     managedNames: new Set(skills.map(({ name }) => name)),
@@ -101,7 +157,8 @@ export async function readActiveOfficialSkills(
     // old body locators independently of writes to a sibling employee.
     skills: skills.flatMap((source) => {
       const state = current(source, states);
-      if (!active(source, state, instanceId)) return [];
+      if (occupied.has(source.name) || !active(source, state, instanceId))
+        return [];
       return [
         {
           source,
@@ -162,21 +219,12 @@ export async function manageOfficialVocationalSkill(
       previous.installed === (args.operation === 'install')
     )
       throw new PersonalSkillError('conflict');
-    if (args.operation === 'enable' && args.instanceId) {
-      const [privateSkill] = await tx`
-        select 1 from allrice_personal_skill_bindings b
-        join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
-        where b.instance_id=${args.instanceId} and b.organization_id=${context.organizationId}
-          and b.owner_id=${personId} and b.workspace_id=${args.workspaceId} and b.enabled
-          and i.name=${source.name}`;
-      if (
-        privateSkill ||
-        (await readPersonalSceneNames(tx, context, args.instanceId)).some(
-          ({ name }) => name === source.name,
-        )
-      )
-        throw new PersonalSkillError('name_conflict');
-    }
+    if (
+      args.operation === 'enable' &&
+      args.instanceId &&
+      (await existingSkillNames(tx, context, args.instanceId)).has(source.name)
+    )
+      throw new PersonalSkillError('name_conflict');
     if (args.operation === 'install' || args.operation === 'enable')
       await verifyOfficialSkillPackage(source, read);
     const revision = previous.revision + 1;
@@ -203,7 +251,7 @@ export async function manageOfficialVocationalSkill(
       values ('user',${personId},${userKey(context)},${tx.json(states)},${personId})
       on conflict(scope_type,scope_id,key) do update
         set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`;
-    const result = project(source, next, await employeeIds(context, tx));
+    const result = project(source, next, await employeeSkillNames(context, tx));
     await tx`
       insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)
       values(${context.organizationId},${personId},${args.requestId},${tx.json(args)},${tx.json(result)})`;
