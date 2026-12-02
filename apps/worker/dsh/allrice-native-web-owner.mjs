@@ -733,8 +733,6 @@ function adoptedVocationalCsv(message) {
       !ref ||
       typeof ref.name !== 'string' ||
       !/^[^\x00-\x1f\\/]{1,120}\.csv$/iu.test(ref.name) ||
-      typeof ref.mediaType !== 'string' ||
-      ref.mediaType.length > 120 ||
       !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
       !Number.isSafeInteger(ref.bytes) ||
       ref.bytes < 1 ||
@@ -768,7 +766,6 @@ function adoptedInputDigest(message) {
                   'file',
                   part.attachment.attachmentId,
                   part.attachment.name,
-                  part.attachment.mediaType,
                   part.attachment.bytes,
                 ],
           ),
