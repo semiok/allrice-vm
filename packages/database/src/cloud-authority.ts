@@ -15,6 +15,9 @@ import {
   cloudToolchainImageV1,
   type CloudExecutionPayload,
   CloudCommandInputSchema,
+  CloudCommandSchema,
+  normalizeCloudCommandArguments,
+  type OfficialSkillSource,
   CloudExecutionProfileSchema,
   cloudRuntimeImage,
   RuntimeActionBindingSchema,
@@ -31,6 +34,11 @@ import {
   type CloudProjectResolutionOrigin,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
+import { z } from 'zod';
+import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
+import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import { createPlatformSkillAssetReader } from './platform-content/catalog.ts';
+import { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
 import {
   RuntimePolicyError,
   runtimePolicyDigest as digest,
@@ -218,11 +226,12 @@ export async function checkCloudBindingAuthority(
       binding: unknown;
       payload: unknown;
       original_arguments: unknown | null;
-      job_id: string;
+      job_id: string | null;
       worker_id: string;
-      job_lease_token: string;
+      job_lease_token: string | null;
+      a5_call_id: string | null;
     }[]
-  >`select binding,payload,original_arguments,job_id,worker_id,job_lease_token::text from allrice_cloud_execution_inputs where operation_id=${binding.attempt.operationId} and organization_id=${context.organizationId} and workspace_id=${context.workspaceId} and owner_id=${context.actor.id} and run_id=${binding.task.runId} and grant_id=${binding.execution.grantId}`;
+  >`select binding,payload,original_arguments,job_id,worker_id,job_lease_token::text,a5_call_id from allrice_cloud_execution_inputs where operation_id=${binding.attempt.operationId} and organization_id=${context.organizationId} and workspace_id=${context.workspaceId} and owner_id=${context.actor.id} and run_id=${binding.task.runId} and grant_id=${binding.execution.grantId}`;
   if (
     !stored ||
     !runtimeContractEqual(
@@ -232,6 +241,19 @@ export async function checkCloudBindingAuthority(
   )
     throw new RuntimePolicyError('cloud_input_changed');
   const payload = CloudExecutionPayloadSchema.parse(stored.payload);
+  if (binding.policy.source === 'd-entry-a5') {
+    if (continuingService || stored.a5_call_id !== binding.policy.snapshotId)
+      throw new RuntimePolicyError('cloud_input_changed');
+    return checkDEntryCloudCommand(
+      tx,
+      context,
+      binding,
+      payload,
+      stored.original_arguments,
+    );
+  }
+  if (stored.a5_call_id || !stored.job_id || !stored.job_lease_token)
+    throw new RuntimePolicyError('cloud_input_changed');
   const project = 'kind' in payload ? payload : null;
   const origin = 'kind' in payload ? undefined : payload.origin;
   if (continuingService && !project?.arguments.background?.projectService)
@@ -346,27 +368,7 @@ export async function checkCloudBindingAuthority(
         throw new RuntimePolicyError('cloud_input_changed');
     }
   }
-  const [row] = await tx<
-    {
-      profile: unknown;
-      version: number;
-      enabled: boolean;
-      revoked_at: Date | null;
-      capabilities: unknown;
-    }[]
-  >`select g.profile,g.version,g.enabled,g.revoked_at,t.capabilities from allrice_cloud_execution_grants g join allrice_execution_targets t on t.id=g.target_id and t.organization_id=g.organization_id and t.workspace_id=g.workspace_id where g.id=${binding.execution.grantId} and g.organization_id=${context.organizationId} and g.workspace_id=${context.workspaceId} and g.owner_id=${context.actor.id} and g.target_id=${binding.execution.targetId} and t.kind='cloud_sandbox' and t.state='online' and (t.metadata->>'healthManaged' is distinct from 'true' or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp()) for share of g,t`;
-  if (
-    !row ||
-    !row.enabled ||
-    row.revoked_at ||
-    row.version !== binding.execution.grantVersion ||
-    !Array.isArray(row.capabilities) ||
-    !row.capabilities.includes('process.execute')
-  )
-    throw new RuntimePolicyError('cloud_grant_unavailable');
-  const profile = CloudExecutionProfileSchema.parse(row.profile);
-  if (digest(profile) !== binding.execution.scopeDigest)
-    throw new RuntimePolicyError('cloud_profile_changed');
+  const profile = await readCloudBindingGrant(tx, context, binding);
   const [worker] =
     await tx`select j.id from allrice_cloud_execution_inputs i join allrice_jobs j on j.id=i.job_id and j.run_id=i.run_id and j.organization_id=i.organization_id and j.workspace_id=i.workspace_id and j.owner_id=i.owner_id and j.worker_id=i.worker_id and j.lease_token=i.job_lease_token where i.operation_id=${binding.attempt.operationId} and j.status='running' and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp() and j.cancel_requested_at is null for share of j`;
   if (!worker && !continuingService)
@@ -541,4 +543,170 @@ export async function checkCloudBindingAuthority(
       throw new RuntimePolicyError('cloud_input_not_authorized');
   }
   return { binding, payload, profile };
+}
+
+async function readCloudBindingGrant(
+  tx: postgres.TransactionSql,
+  context: RuntimePolicyPrincipal,
+  binding: RuntimeActionBinding,
+) {
+  const [row] = await tx<
+    {
+      profile: unknown;
+      version: number;
+      enabled: boolean;
+      revoked_at: Date | null;
+      capabilities: unknown;
+    }[]
+  >`select g.profile,g.version,g.enabled,g.revoked_at,t.capabilities from allrice_cloud_execution_grants g join allrice_execution_targets t on t.id=g.target_id and t.organization_id=g.organization_id and t.workspace_id=g.workspace_id where g.id=${binding.execution.grantId} and g.organization_id=${context.organizationId} and g.workspace_id=${context.workspaceId} and g.owner_id=${context.actor.id} and g.target_id=${binding.execution.targetId} and t.kind='cloud_sandbox' and t.state='online' and (t.metadata->>'healthManaged' is distinct from 'true' or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp()) for share of g,t`;
+  if (
+    !row ||
+    !row.enabled ||
+    row.revoked_at ||
+    row.version !== binding.execution.grantVersion ||
+    !Array.isArray(row.capabilities) ||
+    !row.capabilities.includes('process.execute')
+  )
+    throw new RuntimePolicyError('cloud_grant_unavailable');
+  const profile = CloudExecutionProfileSchema.parse(row.profile);
+  if (digest(profile) !== binding.execution.scopeDigest)
+    throw new RuntimePolicyError('cloud_profile_changed');
+  return profile;
+}
+
+const frozenScriptRequest = z
+  .object({
+    frozenScript: z.strictObject({
+      skill: z.literal('business-reconciliation'),
+      path: z.literal('scripts/reconcile.mjs'),
+    }),
+    inputs: CloudCommandInputSchema.shape.inputs,
+    outputs: CloudCommandInputSchema.shape.outputs,
+  })
+  .strict();
+
+/** The model call is preserved separately from the command we hand to gVisor.
+ * Recheck the active sealed package bytes instead of accepting a script in
+ * place of the reconciliation Skill's frozen resource. */
+export async function resolveDEntryCloudCommandArguments(input: {
+  tool: string;
+  arguments: unknown;
+  defaults: CloudCommandRuntimeLimits;
+  sources: readonly OfficialSkillSource[];
+  signal: AbortSignal;
+}) {
+  if (input.tool === 'python.execute') {
+    const args = PythonExecuteArgsSchema.parse(input.arguments);
+    if (args.location === 'local')
+      throw new RuntimePolicyError('cloud_input_not_authorized');
+    return normalizeCloudPythonArguments(input.arguments, input.defaults);
+  }
+  if (input.tool !== 'cloud.process.execute')
+    throw new RuntimePolicyError('cloud_frozen_tool_not_allowed');
+  const { frozenScript, inputs, outputs } = frozenScriptRequest.parse(
+    input.arguments,
+  );
+  const source = input.sources.find(({ name }) => name === frozenScript.skill);
+  const resource = source?.resources.find(
+    ({ path }) => path === frozenScript.path,
+  );
+  if (!source || !resource)
+    throw new RuntimePolicyError('cloud_frozen_tool_not_allowed');
+  if (
+    inputs.length !== 2 ||
+    !inputs.some(({ path }) => path === 'invoices.csv') ||
+    !inputs.some(({ path }) => path === 'payments.csv') ||
+    outputs.length !== 2 ||
+    !outputs.some(
+      ({ path, format }) => path === 'reconciliation.json' && format === 'json',
+    ) ||
+    !outputs.some(
+      ({ path, format }) => path === 'reconciliation.csv' && format === 'csv',
+    )
+  )
+    throw new RuntimePolicyError('cloud_input_changed');
+  const read = await createPlatformSkillAssetReader(undefined, input.signal);
+  const script = new TextDecoder('utf-8', { fatal: true }).decode(
+    await readOfficialResource(source, resource, read),
+  );
+  return normalizeCloudCommandArguments(
+    { script, inputs, outputs },
+    input.defaults,
+  );
+}
+
+async function checkDEntryCloudCommand(
+  tx: postgres.TransactionSql,
+  context: RuntimePolicyPrincipal,
+  binding: RuntimeActionBinding,
+  payload: CloudExecutionPayload,
+  original: unknown,
+) {
+  if (
+    'kind' in payload ||
+    payload.network !== 'none' ||
+    payload.executionBudget ||
+    payload.arguments.execution ||
+    original === null
+  )
+    throw new RuntimePolicyError('cloud_frozen_tool_not_allowed');
+  const profile = await readCloudBindingGrant(tx, context, binding);
+  return withDEntryToolOperationPolicy(
+    tx,
+    binding,
+    context.requestId,
+    async ({ claim, skills, signal }) => {
+      if (digest(original) !== claim.argumentsDigest)
+        throw new RuntimePolicyError('cloud_input_changed');
+      const argumentsExpected = await resolveDEntryCloudCommandArguments({
+        tool: claim.tool,
+        arguments: original,
+        defaults: payload.arguments.limits,
+        sources: skills.map(({ source }) => source),
+        signal,
+      });
+      const expected = CloudCommandSchema.parse({
+        capability: 'cloud.process.execute',
+        arguments: argumentsExpected,
+        backend: profile.backend,
+        imageDigest: cloudRuntimeImage(
+          profile.imageDigest,
+          argumentsExpected.language,
+        ),
+        runtime: profile.runtime,
+        network: 'none',
+        ...(claim.tool === 'python.execute' && {
+          origin: {
+            toolName: 'python.execute',
+            callId: claim.callId,
+            purpose: 'python_charts',
+            argumentsDigest: claim.argumentsDigest,
+          },
+        }),
+      });
+      const content = argumentsExpected.inputs.map((file) => ({
+        kind: 'storage_object' as const,
+        id: file.objectId,
+        checksum: file.checksum,
+      }));
+      if (
+        !runtimeContractEqual(payload, expected) ||
+        digest(payload) !== binding.inputDigest ||
+        !runtimeContractEqual(binding.command, cloudCommandBinding(expected)) ||
+        !runtimeContractEqual(binding.baseline, content) ||
+        !runtimeContractEqual(
+          binding.dataScope,
+          cloudInputTransferScopes(content, binding.attempt.operationId),
+        )
+      )
+        throw new RuntimePolicyError('cloud_input_changed');
+      const files = await Promise.all(
+        argumentsExpected.inputs.map(async (file) => ({
+          path: file.path,
+          object: await readDEntryOperationInputFile(tx, claim.session, file),
+        })),
+      );
+      return { binding, payload, profile, files };
+    },
+  );
 }

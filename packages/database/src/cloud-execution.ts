@@ -16,6 +16,7 @@ import {
   SandboxExecutionPolicySchema,
   sandboxExecutionBudgetSpec,
   CloudCommandSchema,
+  RuntimeTaskRefSchema,
   CloudExecutionPayloadSchema,
   CloudProjectCommandSchema,
   CloudProjectRunResultSchema,
@@ -62,13 +63,24 @@ import {
   type TenantManagementOptions,
 } from './tenant-management-scope.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
+import {
+  assertDEntryOperationLease,
+  type DEntryOperationLease,
+} from './d-entry-operation-lease.ts';
 import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
+import type { RuntimeLedgerTransaction } from './runtime-ledger/types.ts';
+import {
+  assertDEntryToolClaimWitness,
+  type DEntryToolOperationClaim,
+} from './d-entry-tool-operation-claim.ts';
+import { readOfficialSkillSources } from './platform-content/vocational-skill-sources.ts';
 import {
   cloudExecutionEnabled,
   checkCloudBindingAuthority,
   cloudCommandBinding,
   normalizeCloudPythonArguments,
+  resolveDEntryCloudCommandArguments,
 } from './cloud-authority.ts';
 import {
   createRuntimePolicyAdmission,
@@ -81,6 +93,7 @@ import {
   getToolBrokerFile,
   createToolBrokerExportObject,
   registerToolBrokerExport,
+  registerDEntryToolExport,
 } from './execution/tool-broker.ts';
 
 import {
@@ -325,6 +338,211 @@ export function createCloudOperationLedger(
     },
   });
   return Object.assign(ledger, { policyOptions });
+}
+
+/** The producer already holds the A3/A4 dispatch transaction. Inputs, the
+ * native single-use claim and ledger operation commit together. Cloud/P04
+ * execution is started separately, after that transaction commits. */
+export async function createDEntryCloudOperation(
+  input: {
+    transaction: RuntimeLedgerTransaction;
+    workerId: string;
+    runId: string;
+    requestId: string;
+    claim: Omit<DEntryToolOperationClaim, 'operationId' | 'operationDigest'>;
+    arguments: unknown;
+    signal: AbortSignal;
+  },
+  database: Database = getDatabase(),
+) {
+  if (!cloudExecutionEnabled())
+    throw new RuntimePolicyError('runtime_policy_disabled');
+  const { claim, runId, signal } = input;
+  const { organizationId, workspaceId, personId, threadId } = claim.session;
+  signal.throwIfAborted();
+  if (digest(input.arguments) !== claim.argumentsDigest)
+    throw new RuntimePolicyError('cloud_input_changed');
+
+  return input.transaction.savepoint(async (tx) => {
+    const [run] = await tx<{ execution_spec: unknown }[]>`
+      select execution_spec from allrice_runs where id=${runId}
+        and organization_id=${organizationId} and workspace_id=${workspaceId}
+        and owner_id=${personId} and state='running' and visibility='private'
+        and execution_spec->>'generation'='4.0'`;
+    if (!run)
+      throw new RuntimePolicyError('run_or_frozen_configuration_changed');
+    const task = RuntimeTaskRefSchema.parse({
+      scope: { organizationId, workspaceId, projectId: null },
+      chatSessionId: threadId,
+      runId,
+      rootRunId: runId,
+      parentRunId: null,
+      frozenConfiguration: {
+        employeeVersionId: claim.session.preset.employeeVersionId,
+        digest: digest(run.execution_spec),
+      },
+    });
+    const names = await assertDEntryToolClaimWitness(tx, { task }, claim);
+    const { skills } = await readOfficialSkillSources(signal, names);
+    const key = `d-entry-cloud:${runId}:${claim.callKey}`;
+    const operationId = cloudStableId(key);
+    const [previous] = await tx<
+      { payload: unknown; grant_id: string; worker_id: string }[]
+    >`
+      select payload,grant_id,worker_id from allrice_cloud_execution_inputs
+      where operation_id=${operationId} and run_id=${runId} and owner_id=${personId}
+        and organization_id=${organizationId} and workspace_id=${workspaceId}`;
+    const [grant] = await tx<
+      { id: string; version: number; target_id: string; profile: unknown }[]
+    >`
+      select g.id,g.version,g.target_id,g.profile from allrice_cloud_execution_grants g
+      join allrice_execution_targets t on t.id=g.target_id and t.organization_id=g.organization_id
+        and t.workspace_id=g.workspace_id
+      where g.organization_id=${organizationId} and g.workspace_id=${workspaceId} and g.owner_id=${personId}
+        and g.enabled and g.revoked_at is null and t.kind='cloud_sandbox' and t.state='online'
+        and t.capabilities ? 'process.execute'
+        and (t.metadata->>'healthManaged' is distinct from 'true'
+          or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
+        and (${previous?.grant_id ?? null}::uuid is null or g.id=${previous?.grant_id ?? null}::uuid)
+      order by g.created_at desc,g.id limit 1`;
+    if (!grant) throw new RuntimePolicyError('cloud_grant_unavailable');
+    const profile = CloudExecutionProfileSchema.parse(grant.profile);
+    const args = await resolveDEntryCloudCommandArguments({
+      tool: claim.tool,
+      arguments: input.arguments,
+      defaults: previous
+        ? CloudCommandSchema.parse(previous.payload).arguments.limits
+        : configuredCloudCommandRuntimeLimits(),
+      sources: skills,
+      signal,
+    });
+    const payload = CloudCommandSchema.parse({
+      capability: 'cloud.process.execute',
+      arguments: args,
+      backend: profile.backend,
+      imageDigest: cloudRuntimeImage(profile.imageDigest, args.language),
+      runtime: profile.runtime,
+      network: 'none',
+      ...(claim.tool === 'python.execute' && {
+        origin: {
+          toolName: 'python.execute',
+          callId: claim.callId,
+          purpose: 'python_charts',
+          argumentsDigest: claim.argumentsDigest,
+        },
+      }),
+    });
+    const baseline = args.inputs.map((file) => ({
+      kind: 'storage_object' as const,
+      id: file.objectId,
+      checksum: file.checksum,
+    }));
+    const principal = {
+      actor: { type: 'user' as const, id: personId },
+      organizationId,
+      workspaceId,
+      requestId: input.requestId,
+    };
+    const operation = {
+      task,
+      attempt: {
+        operationId,
+        attemptId: cloudStableId(key + ':attempt'),
+        attemptNumber: 1,
+        generation: claim.leaseEpoch,
+        fence: 1,
+      },
+      requestedBy: principal.actor,
+      execution: {
+        targetId: grant.target_id,
+        targetKind: 'cloud_sandbox',
+        deviceId: null,
+        grantId: grant.id,
+        grantVersion: grant.version,
+        scopeDigest: digest(profile),
+        workCopy: { id: operationId, kind: 'cloud_copy' },
+      },
+      action: payload.capability,
+      inputDigest: digest(payload),
+      command: cloudCommandBinding(payload),
+      baseline,
+      dataScope: cloudInputTransferScopes(baseline, operationId),
+    };
+    const proof: DEntryToolOperationClaim = {
+      ...claim,
+      operationId,
+      operationDigest: digest({ ...operation, policy: null }),
+    };
+    const binding = RuntimeActionBindingSchema.parse({
+      ...operation,
+      policy: {
+        source: 'd-entry-a5',
+        snapshotId: cloudStableId(key + ':claim'),
+        digest: digest(proof),
+      },
+    });
+    const deadlineAt = proof.expiresAt;
+    const workerId = UuidSchema.parse(input.workerId);
+    if (previous && previous.worker_id !== workerId)
+      throw new RuntimePolicyError('cloud_worker_lease_changed');
+    const ledger = createCloudOperationLedger(principal, database);
+    const budgets = await ensureRuntimeOperationRoot(
+      ledger,
+      task,
+      deadlineAt,
+      database,
+      tx,
+    );
+    const snapshot = await ledger.createOperation(
+      {
+        snapshot: RuntimeOperationSnapshotSchema.parse({
+          contractVersion: 1,
+          binding,
+          stepId: null,
+          agentInstanceId: null,
+          processId: null,
+          cancelRequestId: null,
+          idempotencyKey: cloudStableId(key + ':delivery'),
+          status: 'planned',
+          result: null,
+        }),
+        reservations: budgets.map(({ metric }) => ({
+          metric,
+          accountingId: cloudStableId(key + ':meter:' + metric),
+          amount:
+            metric === 'tool_calls'
+              ? 1
+              : metric === 'wall_time'
+                ? args.limits.timeoutMs
+                : metric === 'output_bytes'
+                  ? args.limits.artifactBytes + args.limits.outputBytes
+                  : 0,
+        })),
+        dEntrySource: {
+          claim: proof,
+          async registerBackendInputs(transaction) {
+            await transaction`insert into allrice_cloud_execution_inputs
+            (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload,original_arguments)
+            values(${operationId},${organizationId},${workspaceId},${personId},${runId},${grant.id},${workerId},
+              ${binding.policy.snapshotId},${transaction.json(binding)},${transaction.json(payload)},
+              ${transaction.json(input.arguments as Parameters<RuntimeLedgerTransaction['json']>[0])})`;
+          },
+        },
+      },
+      tx,
+    );
+    signal.throwIfAborted();
+    return {
+      source: 'd-entry-a5' as const,
+      workerId,
+      principal,
+      ledger,
+      snapshot,
+      payload,
+      deadlineAt,
+      callId: claim.callId,
+    };
+  });
 }
 
 /** Trusted Worker ingress. Browser/model input cannot choose target/image/grant/budget. */
@@ -1024,11 +1242,61 @@ export async function loadCloudCommandInputs(
   return files;
 }
 
+export async function loadDEntryCloudCommandInputs(
+  input: DEntryOperationLease & {
+    principal: RuntimePolicyPrincipal;
+    payload: CloudCommand;
+  },
+  storage: StoragePort,
+  database: Database = getDatabase(),
+) {
+  if (digest(input.payload) !== input.binding.inputDigest)
+    throw new RuntimePolicyError('cloud_input_changed');
+  const files = await database.begin(async (tx) => {
+    await assertDEntryOperationLease(tx, input);
+    const facts = await checkCloudBindingAuthority(
+      tx,
+      input.principal,
+      input.binding,
+    );
+    if (!('files' in facts) || !facts.files)
+      throw new RuntimePolicyError('cloud_input_changed');
+    return facts.files;
+  });
+  return files.map(({ path, object }): RuntimeInputSource => ({
+    path,
+    sizeBytes: object.sizeBytes,
+    checksum: object.checksum,
+    async open(signal) {
+      signal.throwIfAborted();
+      await database.begin(async (tx) => {
+        await assertDEntryOperationLease(tx, input);
+        const facts = await checkCloudBindingAuthority(
+          tx,
+          input.principal,
+          input.binding,
+        );
+        if (
+          !('files' in facts) ||
+          !facts.files?.some(
+            (file) =>
+              file.path === path && runtimeContractEqual(file.object, object),
+          )
+        )
+          throw new RuntimePolicyError('cloud_input_changed');
+      });
+      signal.throwIfAborted();
+      return storage.get(object);
+    },
+  }));
+}
+
 /** Publish only a server-recorded, physically stopped successful attempt. Output
  * is tenant-controlled data; it never becomes executable same-origin content. */
 export async function publishCloudOperationArtifacts(
-  input: {
-    context: ExecutionContext;
+  input: (
+    { context: ExecutionContext } | { operationLease: DEntryOperationLease }
+  ) & {
     binding: RuntimeActionBinding;
     payload: CloudExecutionPayload;
     artifacts: {
@@ -1040,7 +1308,23 @@ export async function publishCloudOperationArtifacts(
   storage: StoragePort,
   database: Database = getDatabase(),
 ) {
-  const { context: ctx, binding, payload } = input;
+  const { binding, payload } = input;
+  const operationLease =
+    'operationLease' in input ? input.operationLease : null;
+  if (
+    (binding.policy.source === 'd-entry-a5') !== Boolean(operationLease) ||
+    (operationLease && !runtimeContractEqual(operationLease.binding, binding))
+  )
+    throw new RuntimePolicyError('cloud_binding_changed');
+  const ctx =
+    'context' in input
+      ? input.context
+      : {
+          organizationId: binding.task.scope.organizationId,
+          workspaceId: binding.task.scope.workspaceId,
+          runId: binding.task.runId,
+          policySnapshot: { subjectId: binding.requestedBy.id },
+        };
   // Authority checks validate the stored command. Bind the actual publication
   // input too, including lineage, even when returning an existing receipt.
   if (digest(payload) !== binding.inputDigest)
@@ -1050,6 +1334,7 @@ export async function publishCloudOperationArtifacts(
     const [root] =
       await tx`select root_run_id from allrice_runtime_roots where root_run_id=${binding.task.rootRunId} and organization_id=${ctx.organizationId} and workspace_id=${ctx.workspaceId} and cancel_request_id is null and deadline_at>clock_timestamp() for update`;
     if (!root) throw new RuntimePolicyError('cloud_publication_revoked');
+    if (operationLease) await assertDEntryOperationLease(tx, operationLease);
     const [attempt] = await tx<
       {
         outcome: {
@@ -1059,7 +1344,8 @@ export async function publishCloudOperationArtifacts(
         } | null;
         artifacts: unknown;
       }[]
-    >`select outcome,artifacts from allrice_cloud_execution_attempts where operation_id=${binding.attempt.operationId} for update`;
+    >`select outcome,artifacts from allrice_cloud_execution_attempts where operation_id=${binding.attempt.operationId}
+        ${operationLease ? tx`and lease_token=${operationLease.leaseToken}` : tx``} for update`;
     if (
       !attempt?.outcome?.stopped ||
       attempt.outcome.reason !== 'completed' ||
@@ -1075,7 +1361,8 @@ export async function publishCloudOperationArtifacts(
     const explicitRevision = payload.arguments.outputs?.some(
       (output) => !!output.parentObjectId,
     );
-    if (existing.length && !explicitRevision) return existing;
+    if (!operationLease && existing.length && !explicitRevision)
+      return existing;
     const principal = {
       actor: { type: 'user' as const, id: ctx.policySnapshot.subjectId },
       organizationId: ctx.organizationId,
@@ -1130,7 +1417,7 @@ export async function publishCloudOperationArtifacts(
     await assertProjectParents();
     // Exact cached revisions may be historical, but not revoked/deleted/expired.
     if (existing.length) {
-      if (explicitRevision) {
+      if (operationLease || explicitRevision) {
         const outputs = payload.arguments.outputs ?? [];
         if (existing.length !== outputs.length)
           throw new RuntimePolicyError('cloud_result_unconfirmed');
@@ -1279,36 +1566,49 @@ export async function publishCloudOperationArtifacts(
         object.id,
       ) as StorageObject['key'];
       await storage.put(object, new Blob([bytes]).stream());
-      const version = await registerToolBrokerExport(
-        {
-          context: ctx,
-          sessionId: binding.task.chatSessionId!,
-          namePolicy: 'personal-deliverable',
-          fileName: output.fileName,
-          ...('parentObjectId' in output && output.parentObjectId
-            ? { parentObjectId: output.parentObjectId }
-            : {}),
-          format:
-            output.format === 'png'
-              ? 'png'
-              : output.format === 'json'
-                ? 'json'
-                : output.format === 'html'
-                  ? 'html'
-                  : output.format === 'zip'
-                    ? 'zip'
-                    : isMarkdown
-                      ? 'markdown'
-                      : 'text',
-          object,
-          ...('kind' in payload
-            ? {
-                changeSummary: `项目版本 ${payload.arguments.projectSource.project.snapshot.id}；源码 ${payload.arguments.projectSource.snapshot.sourceDigest}；操作 ${binding.attempt.operationId}`,
-              }
-            : {}),
-        },
-        tx,
-      );
+      const registration = {
+        namePolicy: 'personal-deliverable',
+        fileName: output.fileName,
+        ...('parentObjectId' in output && output.parentObjectId
+          ? { parentObjectId: output.parentObjectId }
+          : {}),
+        format:
+          output.format === 'png'
+            ? 'png'
+            : output.format === 'json'
+              ? 'json'
+              : output.format === 'html'
+                ? 'html'
+                : output.format === 'zip'
+                  ? 'zip'
+                  : isMarkdown
+                    ? 'markdown'
+                    : 'text',
+        object,
+        ...('kind' in payload
+          ? {
+              changeSummary: `项目版本 ${payload.arguments.projectSource.project.snapshot.id}；源码 ${payload.arguments.projectSource.snapshot.sourceDigest}；操作 ${binding.attempt.operationId}`,
+            }
+          : {}),
+      } satisfies Omit<
+        Parameters<typeof registerToolBrokerExport>[0],
+        'context'
+      >;
+      const version =
+        'operationLease' in input
+          ? await registerDEntryToolExport(
+              registration,
+              input.operationLease,
+              tx,
+            )
+          : await registerToolBrokerExport(
+              {
+                ...registration,
+                context: input.context,
+                sessionId: binding.task.chatSessionId!,
+              },
+              tx,
+            );
       await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,execution,request_id,request_digest) values(${version.id},${ctx.organizationId},${ctx.workspaceId},${ctx.policySnapshot.subjectId},${ctx.runId},${projectParents.get(output.path) ?? 'file'},${tx.json({ kind: 'tool_result', runId: ctx.runId, operationId: binding.attempt.operationId, stepId: null })},${tx.json(binding.execution)},${`cloud:${binding.attempt.operationId}:${output.path}`},${digest({ objectId: object.id, checksum: object.checksum })})`;
       published.push({
         object,
@@ -1325,6 +1625,7 @@ export async function publishCloudOperationArtifacts(
       now: new Date(),
     });
     await assertProjectParents();
+    if (operationLease) await assertDEntryOperationLease(tx, operationLease);
     const [stillCurrent] =
       await tx`select root_run_id from allrice_runtime_roots where root_run_id=${binding.task.rootRunId} and cancel_request_id is null and deadline_at>clock_timestamp()`;
     if (!stillCurrent)

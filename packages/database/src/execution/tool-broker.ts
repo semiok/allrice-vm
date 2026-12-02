@@ -23,6 +23,11 @@ import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
 import {
+  assertDEntryOperationLease,
+  type DEntryOperationLease,
+} from '../d-entry-operation-lease.ts';
+import { requireDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
+import {
   getCompanyMaterialForExecution,
   recordCompanyDerivation,
 } from '../company-run-assets.ts';
@@ -334,7 +339,9 @@ export async function assertToolBrokerSourceFile(
 }
 
 export function createToolBrokerExportObject(input: {
-  context: ExecutionContext;
+  context: Pick<ExecutionContext, 'organizationId' | 'workspaceId'> & {
+    policySnapshot: Pick<ExecutionContext['policySnapshot'], 'subjectId'>;
+  };
   mediaType: string;
   sizeBytes: number;
   checksum: StorageObject['checksum'];
@@ -369,7 +376,9 @@ export function createToolBrokerExportObject(input: {
  * check before execution, but publication must repeat it under its transaction. */
 export async function assertToolBrokerExportParent(
   input: {
-    context: ExecutionContext;
+    context: Pick<ExecutionContext, 'organizationId' | 'workspaceId'> & {
+      policySnapshot: Pick<ExecutionContext['policySnapshot'], 'subjectId'>;
+    };
     sessionId?: string;
     platformTestRunId?: string;
     parentObjectId: string;
@@ -413,32 +422,84 @@ export async function assertLegacyToolBrokerExportAvailable(
   if (native) throw new DataAccessError('authorization_denied');
 }
 
+type RegisterToolBrokerExportInput = {
+  context: ExecutionContext;
+  sessionId?: string;
+  platformTestRunId?: string;
+  parentObjectId?: string;
+  sourceFile?: ArtifactSourceFile;
+  officeReceipt?: OfficeDeliveryReceipt;
+  fileName: string;
+  format: DeliveryFormat;
+  changeSummary?: string;
+  object: StorageObject;
+  /** Internal publisher mode; model tool arguments never select it. */
+  storageMode?: 'existing_ready';
+  /** Existing personal-delivery classification, selected only by trusted publishers. */
+  namePolicy?: 'personal-deliverable';
+};
+
 export async function registerToolBrokerExport(
-  input: {
-    context: ExecutionContext;
-    sessionId?: string;
-    platformTestRunId?: string;
-    parentObjectId?: string;
-    sourceFile?: ArtifactSourceFile;
-    officeReceipt?: OfficeDeliveryReceipt;
-    fileName: string;
-    format: DeliveryFormat;
-    changeSummary?: string;
-    object: StorageObject;
-    /** Internal publisher mode; model tool arguments never select it. */
-    storageMode?: 'existing_ready';
-    /** Existing personal-delivery classification, selected only by trusted publishers. */
-    namePolicy?: 'personal-deliverable';
-  },
+  input: RegisterToolBrokerExportInput,
   database: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
 ) {
-  if (!input.context.workspaceId) {
+  return registerScopedToolExport(input, database, { context: input.context });
+}
+
+/** Internal operation publisher. The caller holds the same consumed approval
+ * and exact backend output in this transaction before registering the file. */
+export function registerDEntryToolExport(
+  input: Omit<
+    RegisterToolBrokerExportInput,
+    'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile'
+  >,
+  lease: DEntryOperationLease,
+  tx: TransactionSql,
+) {
+  const { task, requestedBy } = lease.binding;
+  if (!task.chatSessionId || requestedBy.type !== 'user')
     throw new DataAccessError('authorization_denied');
-  }
-  const workspaceId = input.context.workspaceId;
-  const ownerId = input.context.policySnapshot.subjectId;
+  return registerScopedToolExport(
+    { ...input, sessionId: task.chatSessionId },
+    tx,
+    {
+      lease,
+      context: {
+        organizationId: task.scope.organizationId,
+        workspaceId: task.scope.workspaceId,
+        policySnapshot: { subjectId: requestedBy.id },
+        runId: task.runId,
+      },
+    },
+  );
+}
+
+async function registerScopedToolExport(
+  input: Omit<RegisterToolBrokerExportInput, 'context'>,
+  database: ReturnType<typeof getDatabase> | TransactionSql,
+  source:
+    | { context: ExecutionContext }
+    | {
+        lease: DEntryOperationLease;
+        context: {
+          organizationId: string;
+          workspaceId: string | null;
+          policySnapshot: { subjectId: string };
+          runId: string;
+        };
+      },
+) {
+  const { context } = source;
+  const lease = 'lease' in source ? source.lease : null;
+  const legacy = 'lease' in source ? null : source.context;
+  const {
+    organizationId,
+    workspaceId,
+    policySnapshot: { subjectId: ownerId },
+  } = context;
+  if (!workspaceId) throw new DataAccessError('authorization_denied');
   if (
-    input.object.organizationId !== input.context.organizationId ||
+    input.object.organizationId !== organizationId ||
     input.object.workspaceId !== workspaceId ||
     input.object.ownerId !== ownerId
   ) {
@@ -453,16 +514,12 @@ export async function registerToolBrokerExport(
     : undefined;
   const register = async (transaction: TransactionSql) => {
     // Transaction-owning publishers must already hold this before admission.
-    await lockWorkspaceStorageQuota(
-      transaction,
-      input.context.organizationId,
-      workspaceId,
-    );
+    await lockWorkspaceStorageQuota(transaction, organizationId, workspaceId);
     if (input.sessionId) {
       const sessions = await transaction<{ id: string }[]>`
         select id from allrice_chat_sessions
         where id = ${UuidSchema.parse(input.sessionId)}
-          and organization_id = ${input.context.organizationId}
+          and organization_id = ${organizationId}
           and workspace_id = ${workspaceId}
           and owner_id = ${ownerId}
           and archived_at is null
@@ -485,17 +542,27 @@ export async function registerToolBrokerExport(
     } else {
       throw new DataAccessError('authorization_denied');
     }
-    await assertLegacyToolBrokerExportAvailable(input.context, transaction);
-    const source = input.sourceFile
-      ? await assertToolBrokerSourceFile(
-          transaction,
-          input.context,
-          input.sourceFile,
-          input.sessionId,
-          input.parentObjectId,
-          input.format,
-        )
-      : undefined;
+    if (lease) {
+      await assertDEntryOperationLease(transaction, lease);
+      await requireDEntryToolOperationPolicy(
+        transaction,
+        lease.binding,
+        randomUUID(),
+      );
+    } else if (legacy) {
+      await assertLegacyToolBrokerExportAvailable(legacy, transaction);
+    }
+    const source =
+      input.sourceFile && legacy
+        ? await assertToolBrokerSourceFile(
+            transaction,
+            legacy,
+            input.sourceFile,
+            input.sessionId,
+            input.parentObjectId,
+            input.format,
+          )
+        : undefined;
     if (
       source &&
       !source.derivation &&
@@ -516,7 +583,7 @@ export async function registerToolBrokerExport(
         on q.organization_id = w.organization_id and q.workspace_id = w.id
       left join allrice_storage_objects o
         on o.organization_id = w.organization_id and o.workspace_id = w.id
-      where w.organization_id = ${input.context.organizationId}
+      where w.organization_id = ${organizationId}
         and w.id = ${workspaceId}
       group by q.limit_bytes
     `;
@@ -535,7 +602,7 @@ export async function registerToolBrokerExport(
     if (input.storageMode === 'existing_ready') {
       const [existing] = await transaction<{ id: string }[]>`
         select id from allrice_storage_objects where id=${input.object.id}
-          and organization_id=${input.context.organizationId} and workspace_id=${workspaceId} and owner_id=${ownerId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${ownerId}
           and object_key=${input.object.key} and media_type=${input.object.mediaType} and size_bytes=${input.object.sizeBytes}
           and checksum=${input.object.checksum} and immutable=${input.object.immutable} and immutable
           and visibility='private' and state='ready' and deleted_at is null
@@ -563,7 +630,7 @@ export async function registerToolBrokerExport(
     if (requestedParent) {
       const parent = await assertToolBrokerExportParent(
         {
-          context: input.context,
+          context,
           sessionId: input.sessionId,
           platformTestRunId: input.platformTestRunId,
           parentObjectId: requestedParent,
@@ -590,7 +657,7 @@ export async function registerToolBrokerExport(
         ? await allocateWorkbenchFileName(
             transaction,
             {
-              organizationId: input.context.organizationId,
+              organizationId: organizationId,
               workspaceId,
               ownerId,
             },
@@ -611,7 +678,7 @@ export async function registerToolBrokerExport(
         version, parent_version_id, session_id, platform_test_run_id,
         file_name, format, change_summary
       ) values (
-        ${input.context.organizationId}, ${workspaceId}, ${ownerId},
+        ${organizationId}, ${workspaceId}, ${ownerId},
         ${input.object.id}, ${seriesId}, ${versionNumber}, ${parentVersionId},
         ${input.sessionId ?? null}, ${input.platformTestRunId ?? null},
         ${fileName}, ${DeliveryFormatSchema.parse(input.format)},
@@ -624,7 +691,7 @@ export async function registerToolBrokerExport(
         insert into allrice_file_references (
           organization_id, workspace_id, object_id, session_id, owner_id, file_name
         ) values (
-          ${input.context.organizationId}, ${workspaceId}, ${input.object.id},
+          ${organizationId}, ${workspaceId}, ${input.object.id},
           ${input.sessionId}, ${ownerId}, ${fileName}
         )
         on conflict (object_id, session_id) do nothing
@@ -634,20 +701,20 @@ export async function registerToolBrokerExport(
       await transaction`
       insert into allrice_audit_events (organization_id, workspace_id, actor_id, action,
         resource_type, resource_id, decision, reason, metadata)
-      values (${input.context.organizationId}, ${workspaceId}, ${ownerId}, 'artifact.source',
+      values (${organizationId}, ${workspaceId}, ${ownerId}, 'artifact.source',
         'deliverable_version', ${versions[0]!.id}, 'recorded', ${source.derivation ? 'source_file_derivation' : 'source_file_copy'},
-        ${transaction.json({ sourceFile: source.source, objectId: input.object.id, runId: input.context.runId })})
+        ${transaction.json({ sourceFile: source.source, objectId: input.object.id, runId: context.runId })})
     `;
-    if (source)
+    if (source && legacy)
       await recordCompanyDerivation(
         transaction,
-        input.context,
+        legacy,
         source.source.objectId,
         versions[0]!.id,
       );
     if (officeReceipt) {
       await transaction`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
-        values(${input.context.organizationId},${workspaceId},${ownerId},'artifact.office-quality','deliverable_version',${versions[0]!.id},'recorded','actual_exporter_receipt',${transaction.json({ objectId: input.object.id, checksum: input.object.checksum, runId: input.context.runId, receipt: officeReceipt })})`;
+        values(${organizationId},${workspaceId},${ownerId},'artifact.office-quality','deliverable_version',${versions[0]!.id},'recorded','actual_exporter_receipt',${transaction.json({ objectId: input.object.id, checksum: input.object.checksum, runId: context.runId, receipt: officeReceipt })})`;
     }
     return {
       fileName,

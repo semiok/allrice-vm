@@ -56,8 +56,8 @@ const managedToolDeclarations = z.record(
 
 export async function assertDEntryToolClaimWitness(
   tx: TransactionSql,
-  binding: RuntimeActionBinding,
-  proof: DEntryToolOperationClaim,
+  binding: Pick<RuntimeActionBinding, 'task'>,
+  proof: Omit<DEntryToolOperationClaim, 'operationId' | 'operationDigest'>,
 ) {
   const denied = () =>
     new RuntimePolicyError('d_entry_tool_authority_unavailable');

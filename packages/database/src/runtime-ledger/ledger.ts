@@ -732,7 +732,7 @@ export function createRuntimeOperationLedger(options: {
   }
 
   return {
-    async createRoot(input: RegisterRuntimeRootInput) {
+    async createRoot(input: RegisterRuntimeRootInput, transaction?: Tx) {
       const task = RuntimeTaskRefSchema.parse(input.task);
       if (task.runId !== task.rootRunId)
         throw new RuntimeLedgerError('scope_mismatch');
@@ -771,12 +771,19 @@ export function createRuntimeOperationLedger(options: {
         new Set(budgets.map((b) => b.metric)).size !== budgets.length
       )
         throw new RuntimeLedgerError('invalid_usage');
-      return db.begin(async (tx) => {
-        // Serialize first creation, including before a root row exists.
-        await tx`select pg_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703))`;
+      const create = async (tx: Tx) => {
+        // A5 enters under the Host's transaction and cannot wait on a lock
+        // held by admission which might itself be waiting on the Host.
+        if (transaction) {
+          const [lock] = await tx<{ locked: boolean }[]>`
+            select pg_try_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703)) as locked`;
+          if (!lock?.locked) throw new RuntimeLedgerError('unavailable');
+        } else {
+          await tx`select pg_advisory_xact_lock(hashtextextended(${task.rootRunId}, 703))`;
+        }
         const [prior] = await tx<
           RootRow[]
-        >`select * from allrice_runtime_roots where root_run_id = ${task.runId} for update`;
+        >`select * from allrice_runtime_roots where root_run_id = ${task.runId} for update ${transaction ? tx`nowait` : tx``}`;
         // Re-entry races operation admission and task-clock refresh, both of
         // which lock root before run. Reversing that order deadlocks parallel
         // MCP calls even when they only read from the remote service.
@@ -815,7 +822,8 @@ export function createRuntimeOperationLedger(options: {
           insert into allrice_runtime_budgets (root_run_id,metric,unit,currency,capacity,source)
           values (${task.runId},${budget.metric},${budget.unit},${budget.currency},${budget.capacity},${json(tx, budget.source)})
         `;
-      });
+      };
+      return transaction ? transaction.savepoint(create) : db.begin(create);
     },
 
     async createOperation(

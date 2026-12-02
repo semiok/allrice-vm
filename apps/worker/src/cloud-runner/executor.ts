@@ -4,13 +4,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   type createCloudCommandOperation,
   type createCloudProjectOperation,
+  type createDEntryCloudOperation,
   createCloudOperationLedger,
   loadCloudCommandInputs,
+  loadDEntryCloudCommandInputs,
   publishCloudOperationArtifacts,
   ProjectWorkspaceError,
   RuntimeLedgerError,
   cloudStableId,
   executionResourceObserver,
+  dEntryOperationResourceObserver,
+  requestRuntimeActionApproval,
   getDatabase,
   runtimePolicyDigest,
   taskDeadlineOpen,
@@ -45,10 +49,12 @@ import {
   inFlightHeartbeat,
 } from './service-diagnostics.js';
 
-type Created = Awaited<
+type LegacyCreated = Awaited<
   | ReturnType<typeof createCloudCommandOperation>
   | ReturnType<typeof createCloudProjectOperation>
 >;
+type NativeCreated = Awaited<ReturnType<typeof createDEntryCloudOperation>>;
+type Created = LegacyCreated | NativeCreated;
 type Db = ReturnType<typeof getDatabase>;
 // Internal fact in the existing result receipt, not a second journal or protocol.
 type PublicationRejection = {
@@ -299,6 +305,20 @@ async function settleCloudToolCall(
 }
 
 async function currentWorker(created: Created, db: Db) {
+  if ('source' in created) {
+    const { binding } = created.snapshot;
+    const [current] =
+      await db`select i.operation_id from allrice_cloud_execution_inputs i
+      join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
+        and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
+      where i.operation_id=${binding.attempt.operationId} and i.run_id=${binding.task.runId}
+        and i.organization_id=${created.principal.organizationId}
+        and i.workspace_id=${created.principal.workspaceId} and i.owner_id=${created.principal.actor.id}
+        and i.worker_id=${created.workerId} and i.a5_call_id=${binding.policy.snapshotId}
+        and i.binding=${db.json(binding)} and op.snapshot->>'cancelRequestId' is null
+        and op.snapshot->>'status' in ('ready','waiting_user','running','dispatched')`;
+    return Boolean(current);
+  }
   const c = created.context;
   const [row] =
     await db`select id from allrice_jobs where id=${c.jobId} and run_id=${c.runId} and organization_id=${c.organizationId} and workspace_id=${c.workspaceId} and owner_id=${c.policySnapshot.subjectId} and worker_id=${c.worker.id} and lease_token::text=${created.jobLeaseToken} and (${created.jobAttempt ?? null}::integer is null or attempt=${created.jobAttempt ?? null}::integer) and status='running' and lease_expires_at>clock_timestamp() and timeout_at>clock_timestamp() and cancel_requested_at is null`;
@@ -307,19 +327,51 @@ async function currentWorker(created: Created, db: Db) {
 
 /** No agent loop. One exact cloud operation, with persisted authority/recovery.
  * Re-entry may collect existing stopped work but never replay a started script. */
+type CloudCommandOptions = {
+  storage: StoragePort;
+  signal?: AbortSignal;
+  backend?: CloudRunnerBackend;
+  database?: Db;
+  onServiceReady?: () => Promise<void>;
+};
+
 export async function runCloudCommandOperation(
   created: Created,
-  options: {
-    storage: StoragePort;
-    signal?: AbortSignal;
-    backend?: CloudRunnerBackend;
-    database?: Db;
-    onServiceReady?: () => Promise<void>;
-  },
+  options: CloudCommandOptions,
+) {
+  if (!('source' in created))
+    return executeLeasedCloudOperation(created, options);
+  const database = options.database ?? getDatabase();
+  const id = created.snapshot.binding.attempt.operationId;
+  // The same mutex as cold recovery. A second HTTP/Host delivery must not
+  // inspect or stop an operation whose first dispatcher still owns it.
+  const connection = await database.reserve();
+  let locked = false;
+  try {
+    const [lock] = await connection<{ locked: boolean }[]>`
+      select pg_try_advisory_lock(15,hashtext(${id})) as locked`;
+    locked = lock?.locked === true;
+    if (!locked) throw Error('CLOUD_OPERATION_BUSY');
+    return await executeLeasedCloudOperation(created, options);
+  } finally {
+    try {
+      if (locked)
+        await connection`select pg_advisory_unlock(15,hashtext(${id}))`;
+    } finally {
+      connection.release();
+    }
+  }
+}
+
+async function executeLeasedCloudOperation(
+  created: Created,
+  options: CloudCommandOptions,
 ) {
   const db = options.database ?? getDatabase(),
     backend = options.backend ?? new CloudRunnerBackend(),
     { ledger, payload } = created;
+  const legacy = 'context' in created ? created : null;
+  const native = 'source' in created ? created : null;
   const { binding } = created.snapshot,
     scope = binding.task.scope,
     operationId = binding.attempt.operationId,
@@ -353,6 +405,14 @@ export async function runCloudCommandOperation(
         ? ledger.cancelDEntryOperation(scope, operationId, randomUUID())
         : ledger.cancelRoot(scope, binding.task.rootRunId, randomUUID());
   if (!leaseToken) {
+    if (native && created.snapshot.status === 'waiting_user') {
+      await requestRuntimeActionApproval(
+        ledger.policyOptions,
+        binding,
+        undefined,
+        db,
+      );
+    }
     while (
       await taskDeadlineOpen(db, binding.task.rootRunId, created.deadlineAt)
     ) {
@@ -369,7 +429,7 @@ export async function runCloudCommandOperation(
         const lease = await ledger.dispatch({
           scope,
           operationId,
-          leaseOwner: created.context.worker.id,
+          leaseOwner: native?.workerId ?? legacy!.context.worker.id,
           leaseMs: 15_000,
         });
         leaseToken = lease.leaseToken;
@@ -466,9 +526,9 @@ export async function runCloudCommandOperation(
       return false;
     }
     try {
-      if (!('kind' in payload))
+      if (legacy && !('kind' in payload))
         await resolvePlatformRepositoryExecutionProof(
-          created.context,
+          legacy.context,
           payload,
           db,
         );
@@ -508,32 +568,52 @@ export async function runCloudCommandOperation(
     } else {
       try {
         const repositoryExecution =
-          'kind' in payload
+          !legacy || 'kind' in payload
             ? undefined
             : await resolvePlatformRepositoryExecutionProof(
-                created.context,
+                legacy.context,
                 payload,
                 db,
               );
-        const files =
-          'kind' in payload
+        const files = native
+          ? await loadDEntryCloudCommandInputs(
+              {
+                binding,
+                leaseToken,
+                principal: native.principal,
+                payload: native.payload,
+              },
+              options.storage,
+              db,
+            )
+          : 'kind' in payload
             ? []
             : await loadCloudCommandInputs(
-                created.context,
+                legacy!.context,
                 payload,
                 options.storage,
                 db,
               );
-        const observer = executionResourceObserver(
-          {
-            context: created.context,
-            leaseToken: created.jobLeaseToken,
-            attemptId,
-            callId: created.callId,
-            operationId,
-          },
-          db,
-        );
+        const observer = native
+          ? dEntryOperationResourceObserver(
+              {
+                binding,
+                leaseToken,
+                workerId: native.workerId,
+                callId: native.callId,
+              },
+              db,
+            )
+          : executionResourceObserver(
+              {
+                context: legacy!.context,
+                leaseToken: legacy!.jobLeaseToken,
+                attemptId,
+                callId: created.callId,
+                operationId,
+              },
+              db,
+            );
         outcome = await backend.execute(payload, files, {
           attemptId,
           ...(payload.executionBudget
@@ -579,7 +659,7 @@ export async function runCloudCommandOperation(
             : {}),
           ...(repositoryExecution ? { repositoryExecution } : {}),
           deadlineAt:
-            'kind' in payload
+            native || 'kind' in payload
               ? created.deadlineAt
               : new Date(Date.now() + 3_600_000).toISOString(),
           ...('kind' in payload
@@ -621,7 +701,7 @@ export async function runCloudCommandOperation(
           ...(options.signal ? { signal: options.signal } : {}),
           maintainLease,
           onCreated: async (id) => {
-            await db`update allrice_cloud_execution_attempts set container_id=${id} where operation_id=${operationId} and container_id is null`;
+            await db`update allrice_cloud_execution_attempts set container_id=${id} where operation_id=${operationId} and lease_token=${leaseToken} and container_id is null`;
           },
         });
       } catch (error) {
@@ -738,7 +818,9 @@ export async function runCloudCommandOperation(
     try {
       artifacts = await publishCloudOperationArtifacts(
         {
-          context: created.context,
+          ...(native
+            ? { operationLease: { binding, leaseToken } }
+            : { context: legacy!.context }),
           binding,
           payload,
           artifacts: outcome.artifacts,
@@ -953,7 +1035,7 @@ export class CloudProjectServiceStartError extends Error {
   readonly callId: string;
   readonly operationId: string;
   constructor(
-    created: Created,
+    created: LegacyCreated,
     readonly result: Awaited<ReturnType<typeof runCloudCommandOperation>>,
   ) {
     super('CLOUD_SERVICE_NOT_READY');
@@ -963,7 +1045,7 @@ export class CloudProjectServiceStartError extends Error {
   }
 }
 export async function startCloudProjectService(
-  created: Created,
+  created: LegacyCreated,
   options: {
     storage: StoragePort;
     backend?: CloudRunnerBackend;

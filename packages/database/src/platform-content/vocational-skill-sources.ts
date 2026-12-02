@@ -113,7 +113,7 @@ export async function readOfficialSkillDefinition(
 
 type AssetReader = Awaited<ReturnType<typeof createPlatformSkillAssetReader>>;
 
-async function readOfficialResource(
+export async function readOfficialResource(
   source: OfficialSkillSource,
   resource: OfficialSkillSource['resources'][number],
   read: AssetReader,

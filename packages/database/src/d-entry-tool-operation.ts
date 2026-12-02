@@ -6,11 +6,13 @@ import type { TransactionSql } from 'postgres';
 import {
   assertDEntryToolClaimWitness,
   dEntryToolOperationClaim,
+  type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import {
   assertDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
+  type DEntryBusinessScope,
 } from './d-entry-business-authority.ts';
 import { readActiveOfficialSkills } from './employees/vocational-skill-state.ts';
 import {
@@ -21,10 +23,31 @@ import {
 /** A5 approval and renewals read the immutable exact operation call. The
  * originating login, Run, native step, Host and A4 task remain independent
  * current authorities. The caller holds the existing ledger root lock. */
-export async function requireDEntryToolOperationPolicy(
+export function requireDEntryToolOperationPolicy(
   tx: TransactionSql,
   binding: RuntimeActionBinding,
   requestId: string,
+) {
+  return withDEntryToolOperationPolicy(
+    tx,
+    binding,
+    requestId,
+    ({ expiresAt }) => Promise.resolve(expiresAt),
+  );
+}
+
+export async function withDEntryToolOperationPolicy<T>(
+  tx: TransactionSql,
+  binding: RuntimeActionBinding,
+  requestId: string,
+  use: (input: {
+    claim: DEntryToolOperationClaim;
+    scope: DEntryBusinessScope;
+    context: RequestContext;
+    expiresAt: Date;
+    skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
+    signal: AbortSignal;
+  }) => Promise<T>,
 ) {
   const denied = () =>
     new RuntimePolicyError('d_entry_tool_authority_unavailable');
@@ -41,7 +64,7 @@ export async function requireDEntryToolOperationPolicy(
       and event.workspace_id=${scope.workspaceId} and event.event_type='harness.native'
       and run.owner_id=${binding.requestedBy.id} and run.state='running'
       and run.execution_spec->>'generation'='4.0'
-      and event.payload->>'expiresAt' is not null
+      and (event.payload->>'expiresAt')::timestamptz>clock_timestamp()
     for share of event,run`;
   const claim = dEntryToolOperationClaim.safeParse(record?.payload);
   if (!claim.success || !record) throw denied();
@@ -140,17 +163,26 @@ export async function requireDEntryToolOperationPolicy(
         transaction,
         declaredTools,
       );
-      if (
-        !skills.some(
-          ({ source: skill, revision }) =>
-            skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
-            proof.skillPins.some(
-              (pin) => pin.id === skill.id && pin.revision === revision,
-            ),
-        )
-      )
-        throw denied();
-      return expiresAt;
+      const pinned = skills.filter(
+        ({ source: skill, revision }) =>
+          skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
+          proof.skillPins.some(
+            (pin) => pin.id === skill.id && pin.revision === revision,
+          ),
+      );
+      if (!pinned.length) throw denied();
+      const result = await use({
+        claim: proof,
+        scope: current,
+        context,
+        expiresAt,
+        skills: pinned,
+        signal: active,
+      });
+      const [valid] = await transaction`select 1
+        where ${expiresAt}::timestamptz>clock_timestamp()`;
+      if (!valid) throw denied();
+      return result;
     },
     (run) => run(tx),
   );
