@@ -400,6 +400,20 @@ export async function assertToolBrokerExportParent(
   return parent;
 }
 
+/** Native Run publications require the A5 operation publisher. A generic
+ * file registration cannot establish a native turn's execution authority. */
+export async function assertLegacyToolBrokerExportAvailable(
+  context: ExecutionContext,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [native] = await sql`
+    select id from allrice_runs
+    where id=${context.runId} and organization_id=${context.organizationId}
+      and workspace_id=${context.workspaceId} and owner_id=${context.policySnapshot.subjectId}
+      and execution_spec->>'generation'='4.0' for share`;
+  if (native) throw new DataAccessError('authorization_denied');
+}
+
 export async function registerToolBrokerExport(
   input: {
     context: ExecutionContext;
@@ -472,6 +486,7 @@ export async function registerToolBrokerExport(
     } else {
       throw new DataAccessError('authorization_denied');
     }
+    await assertLegacyToolBrokerExportAvailable(input.context, transaction);
     const source = input.sourceFile
       ? await assertToolBrokerSourceFile(
           transaction,

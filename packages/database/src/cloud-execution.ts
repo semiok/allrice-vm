@@ -449,6 +449,7 @@ export async function createCloudProjectOperation(
     selected.choice.status !== 'execute' ||
     selected.callId !== input.callId ||
     selected.runId !== ctx.runId ||
+    'source' in selected.workerOrigin ||
     selected.workerOrigin.attempt !== input.worker.attempt ||
     selected.workerOrigin.leaseTokenDigest !==
       createHash('sha256').update(input.worker.leaseToken).digest('hex')

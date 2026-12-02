@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import {
   createToolBrokerExportObject,
+  assertLegacyToolBrokerExportAvailable,
   registerToolBrokerExport,
   publishWorkbenchArtifact,
   publishWorkbenchChangesetProposal,
@@ -446,6 +447,8 @@ export async function createControlledWorkspaceExport(
     sizeBytes: bytes.byteLength,
     checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
   });
+  input.signal?.throwIfAborted();
+  await assertLegacyToolBrokerExportAvailable(input.context);
   input.signal?.throwIfAborted();
   await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
   try {

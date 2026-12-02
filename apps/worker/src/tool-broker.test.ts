@@ -58,6 +58,7 @@ vi.mock('@allrice/database', async (original) => ({
     .CompanyRunAssetError,
   DataAccessError: (await original<typeof Database>()).DataAccessError,
   markCompanyMaterialRead: vi.fn(async () => undefined),
+  assertLegacyToolBrokerExportAvailable: vi.fn(async () => undefined),
   ManagedBrowserTaskStartError: (await original<typeof Database>())
     .ManagedBrowserTaskStartError,
   ArtifactPublicationRollbackError: (await original<typeof Database>())

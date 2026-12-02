@@ -249,7 +249,7 @@ export async function currentProjectService(
         ? CloudProjectCommandSchema.parse(row.cloud_payload)
         : RuntimeLocalCommandSchema.parse(row.bridge_payload),
     origin = command.arguments.projectSource?.origin;
-  if (!origin) denied();
+  if (!origin || 'source' in origin) denied();
   if (row.run_state === 'running') {
     const [job] = await tx<
       { lease_token: string }[]

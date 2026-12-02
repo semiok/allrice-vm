@@ -133,17 +133,18 @@ export async function assertSavedProjectAuthority(
     Date.parse(ctx.policySnapshot.expiresAt) <= Date.now()
   )
     fail('run_unavailable');
+  const workerOrigin = origin;
   async function job() {
     const [lease] = await tx<
       { lease_token: string }[]
     >`select lease_token from allrice_jobs
-      where id=${origin.jobId} and run_id=${ctx.runId} and organization_id=${ctx.organizationId} and workspace_id=${ctx.workspaceId!}
-        and owner_id=${ctx.policySnapshot.subjectId} and worker_id=${origin.workerId} and attempt=${origin.attempt}
+      where id=${workerOrigin.jobId} and run_id=${ctx.runId} and organization_id=${ctx.organizationId} and workspace_id=${ctx.workspaceId!}
+        and owner_id=${ctx.policySnapshot.subjectId} and worker_id=${workerOrigin.workerId} and attempt=${workerOrigin.attempt}
         and status='running' and cancel_requested_at is null and lease_expires_at>clock_timestamp() and timeout_at>clock_timestamp() ${lock ? tx`for share` : tx``}`;
     if (
       !lease ||
       createHash('sha256').update(lease.lease_token).digest('hex') !==
-        origin.leaseTokenDigest
+        workerOrigin.leaseTokenDigest
     )
       fail('run_unavailable');
   }

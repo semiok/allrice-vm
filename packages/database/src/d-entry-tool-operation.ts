@@ -164,7 +164,7 @@ export async function requireDEntryToolOperationPolicy(
       if (
         !skills.some(
           ({ source: skill, revision }) =>
-            skill.requiredToolRefs.includes(proof.tool) &&
+            skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
             proof.skillPins.some(
               (pin) => pin.id === skill.id && pin.revision === revision,
             ),
