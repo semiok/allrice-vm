@@ -27,6 +27,7 @@ type ManagedGuestModelCall = {
     | {
         request: GenerateOptions;
         grantEpoch?: string;
+        revoked?: AbortSignal;
         assertCurrent?(signal: AbortSignal): Promise<void>;
       }
     | undefined;
@@ -198,7 +199,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let reference: string | undefined;
     let recipient: string | undefined;
-    const signal =
+    let signal =
       options.signal && this.managed?.lifetime
         ? AbortSignal.any([options.signal, this.managed.lifetime])
         : options.signal;
@@ -218,6 +219,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
         signal.throwIfAborted();
         const team = this.managed.prepareTeamModelRequest?.(options);
         if (team) options = team.request;
+        if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        signal.throwIfAborted();
         const selection = {
           provider,
           model,

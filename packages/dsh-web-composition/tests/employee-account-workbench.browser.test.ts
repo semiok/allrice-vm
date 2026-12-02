@@ -80,7 +80,11 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -3355,13 +3359,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await nativeTeam.waitFor();
           expect(await cornerTeam.count()).toBe(0);
           await nativeTeam.click();
-          await page
-            .getByRole('dialog', { name: /智能体团队|Agent Team/ })
-            .getByRole('button', { name: /数据分析/ })
-            .waitFor();
-          await page.keyboard.press('Escape');
-          await antToggle.click();
+          const teamPanel = page.getByRole('dialog', {
+            name: /智能体团队|Agent Team/,
+          });
+          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          // Another client changes the grant without a local DOM event or
+          // BroadcastChannel notification.
+          const employeeB = {
+            organizationId,
+            personId: viewerId,
+            workspaceId,
+            employeeInstanceId: pendingB.employeeInstanceId,
+          };
+          const plugin = await readTeamTaskPlugin(context, employeeB, db);
+          await changeTeamTaskPlugin(
+            context,
+            employeeB,
+            {
+              operation: 'configure',
+              revision: plugin.revision,
+              employeeChanges: [
+                { employeeId: employeeB.employeeInstanceId, enabled: false },
+              ],
+            },
+            active,
+            db,
+          );
+          await antToggle.waitFor({ state: 'hidden' });
           await nativeTeam.waitFor({ state: 'hidden' });
+          await teamPanel.waitFor({ state: 'hidden' });
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);

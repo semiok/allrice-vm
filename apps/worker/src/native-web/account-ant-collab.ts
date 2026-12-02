@@ -240,6 +240,7 @@ function attachAntTools(
     { removed: Promise<unknown>; joined: Promise<void> } | undefined;
   return {
     ready,
+    signal: scopeSignal,
     definitions(agent: Agent): ReadonlyMap<string, ToolDefinition> | undefined {
       // The synchronous caller selected this mount from native membership.
       return !scopeSignal.aborted && isEnabled()
@@ -303,6 +304,7 @@ export function createAccountAntCollab(
   const draining = new Map<string, ReturnType<Mount['scope']['close']>>();
   const pending = new Map<string, Promise<unknown>>();
   const unknown = new Set<string>();
+  const retries = new Set<string>();
   function preference(rootId: string): StoredAntCollabPreference {
     if (unknown.has(rootId)) throw unavailable();
     return store.get(rootId) ?? defaultPreference;
@@ -395,15 +397,24 @@ export function createAccountAntCollab(
         unknown.delete(rootId);
       }
       const stored = preference(rootId);
-      if (!stored.enabled || !stored.grantEpoch) return;
+      if (!stored.enabled || !stored.grantEpoch) {
+        retries.delete(rootId);
+        return;
+      }
       const grant = await presentGrant(rootId, signal);
       signal.throwIfAborted();
       const owner = mounted.get(rootId);
-      if (grant === undefined) return;
+      if (grant === undefined) {
+        if (!owner) retries.add(rootId);
+        return;
+      }
+      retries.delete(rootId);
       if (grant !== stored.grantEpoch) {
         if (owner) await retire(rootId, owner)?.removed;
       } else if (!owner) {
+        retries.add(rootId);
         await mount(rootId, grant, signal);
+        retries.delete(rootId);
       }
     });
   }
@@ -478,7 +489,8 @@ export function createAccountAntCollab(
       if (grant !== owner.epoch) retire(root.id, owner);
       else if (mounted.get(root.id) === owner) {
         const definitions = owner.scope.definitions(agent);
-        if (definitions?.size) return { epoch: grant, definitions };
+        if (definitions?.size)
+          return { epoch: grant, definitions, signal: owner.scope.signal };
       }
     }
     await draining.get(root.id)?.removed;
@@ -489,6 +501,18 @@ export function createAccountAntCollab(
     set,
     restore,
     liveGrant,
+    async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
+      if (!retries.size) return false;
+      const root = ctx.agentTeams.tryMembership(agent)?.root;
+      if (!root || !retries.has(root.id)) return false;
+      try {
+        await restore(root.id, signal);
+        return definitions(agent) !== undefined;
+      } catch {
+        signal.throwIfAborted();
+        return false;
+      }
+    },
     async liveDefinitions(agent: Agent, caller: AbortSignal) {
       return (await liveGrant(agent, caller))?.definitions;
     },

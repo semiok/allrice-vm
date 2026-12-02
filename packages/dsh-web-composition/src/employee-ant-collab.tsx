@@ -26,6 +26,7 @@ import type {
 const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 const teamTaskLabel = '团队任务';
+const teamGrantRefreshMs = 2_000;
 
 type NativeSessionId = TeamActionProps['sessionId'];
 
@@ -51,6 +52,8 @@ export function bindEmployeeAntCollab(
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
   let granted = false;
+  let pluginRevision: number | undefined;
+  let renewing = false;
   let read: AbortController | undefined;
   let stopPluginChanges: (() => void) | undefined;
   let updateTeam: (() => void) | undefined;
@@ -89,6 +92,7 @@ export function bindEmployeeAntCollab(
     try {
       const plugin = await requestTeamTaskPlugin(target, signal);
       if (signal.aborted) return;
+      pluginRevision = plugin.revision;
       granted =
         plugin.installed &&
         plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
@@ -122,10 +126,47 @@ export function bindEmployeeAntCollab(
     read = new AbortController();
     state = undefined;
     granted = false;
+    pluginRevision = undefined;
     busy = false;
     publish();
     void load(false);
   }
+
+  async function renewGrant() {
+    if (!current || !read || !granted || busy || renewing || document.hidden)
+      return;
+    const target = current.root.target;
+    const signal = AbortSignal.any([current.signal, read.signal]);
+    const previous = pluginRevision;
+    renewing = true;
+    try {
+      const next = await requestTeamTaskPlugin(target, signal).catch(
+        () => null,
+      );
+      if (signal.aborted || busy || pluginRevision !== previous) return;
+      if (
+        !next?.installed ||
+        !next.enabledEmployeeIds.includes(target.employeeInstanceId) ||
+        next.revision !== previous
+      )
+        reloadEntitlement();
+    } finally {
+      renewing = false;
+    }
+  }
+  function onForeground() {
+    if (document.hidden) return;
+    if (granted) void renewGrant();
+    else void load(false);
+  }
+  // Local changes already invalidate synchronously. Renew a visible grant
+  // for changes made on another device, without another WebSocket.
+  const renewTimer = window.setInterval(
+    () => void renewGrant(),
+    teamGrantRefreshMs,
+  );
+  window.addEventListener('focus', onForeground);
+  document.addEventListener('visibilitychange', onForeground);
 
   function refresh() {
     const next = selection.getSnapshot();
@@ -328,6 +369,9 @@ export function bindEmployeeAntCollab(
   refresh();
   ctx.effect(() => () => {
     stop();
+    window.clearInterval(renewTimer);
+    window.removeEventListener('focus', onForeground);
+    document.removeEventListener('visibilitychange', onForeground);
     stopPluginChanges?.();
     read?.abort();
     current?.signal.removeEventListener('abort', refresh);

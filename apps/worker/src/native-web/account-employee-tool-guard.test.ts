@@ -662,6 +662,7 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
     liveGrant: vi.fn(async () => undefined),
     definition: vi.fn(() => undefined),
     definitions: vi.fn(() => undefined),
+    restoreAfterReadFailure: vi.fn(async () => false),
     executeTool: vi.fn(),
   };
   const h = await managedFixture('read-only', antCollab);

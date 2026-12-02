@@ -616,7 +616,10 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       return agent.whenIdle();
     }
     try {
-      await team.set(memberId, { enabled: true, revision: 0 }, epoch);
+      records.set(memberId, { enabled: true, revision: 1, grantEpoch: epoch });
+      failRead = true;
+      await team.restore(memberId);
+      expect(team.read(memberId).enabled).toBe(false);
       await send('请团队帮我整理调研材料。');
       expect(calls).toHaveLength(1);
       expect(
@@ -626,6 +629,27 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       expect(JSON.stringify(calls[0]?.messages)).toContain(
         'You are the Team Lead',
       );
+      const prior = agent.session.requestHeader()!;
+      const oldTools = [...prior.tools!];
+      expect(oldTools).toHaveLength(9);
+      for await (const _ of ctx.llm.stream({
+        ...prior.config,
+        messages: [...agent.session.deriveMessages()],
+        tools: oldTools,
+        toolHistory: agent.session.toolHistory(),
+        sessionId: memberId,
+        signal: lifetime.signal,
+        purpose: 'compaction',
+      })) {
+        // The maintenance route still consumes the original rc.2 header.
+      }
+      const summary = calls.pop()!;
+      expect(summary.purpose).toBe('compaction');
+      expect(summary.tools).toEqual([]);
+      expect(JSON.stringify(summary.messages)).not.toContain(
+        'You are the Team Lead',
+      );
+      expect(epochs.pop()).toBeUndefined();
 
       failRead = true;
       await send('继续说明材料的来源。');
@@ -645,8 +669,8 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       holdReference = true;
       const pending = send('请继续同样的工作。');
       await referenceStarted;
-      grant = randomUUID();
-      await team.set(memberId, { enabled: true, revision: 1 }, grant);
+      await team.set(memberId, { enabled: false, revision: 1 }, epoch);
+      await team.set(memberId, { enabled: true, revision: 2 }, epoch);
       releaseReference();
       await pending;
       expect(calls).toHaveLength(3);

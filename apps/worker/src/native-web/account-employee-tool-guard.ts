@@ -544,6 +544,7 @@ export function installAccountEmployeeToolGuard(
       | 'definitions'
       | 'liveDefinitions'
       | 'liveGrant'
+      | 'restoreAfterReadFailure'
       | 'executeTool'
     >;
     joinContextSections?: typeof joinContextSections;
@@ -579,6 +580,7 @@ export function installAccountEmployeeToolGuard(
       epoch: string;
       agent: Agent;
       tools: ToolSchema[];
+      revoked: AbortSignal;
       definitions: ReadonlyMap<string, ToolDefinition>;
     }
   >();
@@ -586,8 +588,19 @@ export function installAccountEmployeeToolGuard(
   // model-facing tools aligned with the definitions this account can execute.
   ctx.on(
     'system-prompt/assemble',
-    async (_assembly, { agent, signal }, next) => {
+    async (_assembly, context, next) => {
+      const { agent, signal } = context;
       const before = agent && options.antCollab?.definitions(agent);
+      // A failed cold restore may recover while the native prompt already
+      // holds a tool snapshot. Reassemble once after the mount is published.
+      if (
+        agent &&
+        (await options.antCollab?.restoreAfterReadFailure(
+          agent,
+          signal ?? options.lifetime,
+        ))
+      )
+        return ctx.systemPrompt.assemble(context);
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
@@ -642,7 +655,12 @@ export function installAccountEmployeeToolGuard(
           const ordinary = options.admitted().get(schema.name);
           return !ordinary || !matchesSchema(schema, ordinary);
         });
-        if (!candidates?.length) {
+        // Native maintenance deliberately replays the last request header.
+        // The managed adapter removes Team from that immutable input.
+        if (
+          !candidates?.length ||
+          (request.purpose && options.joinContextSections)
+        ) {
           yield* next();
           return;
         }
@@ -673,6 +691,7 @@ export function installAccountEmployeeToolGuard(
           epoch: proof.epoch,
           agent: proof.agent,
           tools: candidates,
+          revoked: grant.signal,
           definitions: proof.definitions,
         });
         try {
@@ -790,6 +809,7 @@ export function installAccountEmployeeToolGuard(
       request: projected,
       ...(proof && {
         grantEpoch: proof.epoch,
+        revoked: proof.revoked,
         async assertCurrent(signal: AbortSignal) {
           const current = await options.antCollab!.liveGrant(
             proof.agent,
@@ -822,6 +842,7 @@ export async function installAccountEmployeeTools(
       | 'definitions'
       | 'liveDefinitions'
       | 'liveGrant'
+      | 'restoreAfterReadFailure'
       | 'executeTool'
     >;
   },
