@@ -15,6 +15,7 @@ import {
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
+  requireEmployeePanelsAccess,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
@@ -2028,9 +2029,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const teamEmployee = await requireEmployeePanelsAccess(
+      login,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      isolated.db,
+    );
     const plugin = await changeTeamTaskPlugin(
       login,
-      f.a,
+      teamEmployee,
       {
         operation: 'install',
         revision: 0,
@@ -2080,7 +2089,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(writeTeamFrame).toHaveBeenCalledOnce();
     await changeTeamTaskPlugin(
       login,
-      f.a,
+      teamEmployee,
       {
         operation: 'configure',
         revision: plugin.revision,

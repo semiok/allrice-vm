@@ -1253,6 +1253,7 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     prepareTeamModelRequest,
     isAntRelay: ant.isRelay,
+    teamMountSignal: ant.mountSignal,
     setAntProof(
       read: NonNullable<typeof readAntOrigin>,
       busy: NonNullable<typeof readAntBusy>,

@@ -525,6 +525,9 @@ export function createAccountAntCollab(
         !proof.signal.aborted
       );
     },
+    mountSignal(agent: Agent) {
+      return mountedFor(agent)?.scope.signal;
+    },
     definitions,
     definition(agent: Agent, name: string) {
       return isAccountAntCollabTool(name)

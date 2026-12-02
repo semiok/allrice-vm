@@ -1443,6 +1443,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const record = state?.turn === turn && state.claimed.get(message.id);
     const { source } = message;
     return record &&
+      !record.teamLifetime?.aborted &&
       record.source.kind === source.kind &&
       record.source.form === source.form &&
       record.source.senderSessionId === source.senderSessionId &&
@@ -1501,6 +1502,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         child,
         inputs: [],
         team: teamMember,
+        ...(teamMember && {
+          teamLifetime: scope
+            .get?.('allriceAccountGuestReady')
+            ?.teamMountSignal?.(child),
+        }),
       });
     },
     global,
@@ -1525,6 +1531,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (notice && liveAgent(parent.id) === parent) {
         notice.origin = collect(parent.session, activation.inputs);
         notice.teamRelay = activation.team;
+        notice.teamLifetime = activation.teamLifetime;
       }
       activations.delete(id);
       if (activation.team) {
@@ -1580,11 +1587,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         const sender = liveAgent(source.senderSessionId);
         const senderActivation = activations.get(source.senderSessionId);
         if (sender) {
+          const account = scope.get?.('allriceAccountGuestReady');
           record.teamRelay =
             sameNativeTeam(sender, agent, senderActivation, recipient) &&
-            scope
-              .get?.('allriceAccountGuestReady')
-              ?.isAntRelay?.(sender.id, agent.id) === true;
+            account?.isAntRelay?.(sender.id, agent.id) === true;
+          if (record.teamRelay)
+            record.teamLifetime = account.teamMountSignal?.(sender);
           if (
             record.teamRelay ||
             (recipient?.child === agent && recipient.parent === sender) ||

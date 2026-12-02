@@ -158,6 +158,7 @@ function fixture(claimed = () => true) {
   const sessions = new Map();
   const teams = new Map();
   const teamRelays = new Set();
+  const teamMounts = new Map();
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
@@ -167,6 +168,7 @@ function fixture(claimed = () => true) {
           return { tryMembership: (agent) => teams.get(agent) };
         if (name === 'allriceAccountGuestReady')
           return {
+            teamMountSignal: (agent) => teamMounts.get(agent),
             isAntRelay: (sender, recipient) =>
               teamRelays.has(sender + ':' + recipient),
           };
@@ -261,6 +263,7 @@ function fixture(claimed = () => true) {
   return {
     teams,
     teamRelays,
+    teamMounts,
     antBusy: delegations.antBusy,
     drainAntChildren: delegations.drainAntChildren,
     agent,
@@ -403,6 +406,27 @@ it.each(['team', 'ordinary'])(
     );
   },
 );
+
+it('will not adopt a Team relay queued by a retired mount', () => {
+  const f = fixture();
+  const lead = f.agent('lead');
+  f.openRoot(lead, 1, 'origin');
+  const child = f.createChild(lead, 'teammate');
+  f.teams.set(lead, { role: 'lead', root: lead });
+  f.teams.set(child, { role: 'teammate', root: lead });
+  f.teamRelays.add(child.id + ':' + lead.id);
+  const original = new AbortController();
+  f.teamMounts.set(child, original.signal);
+  const message = relay('queued-wake', child);
+  f.emit('agent/inbox/inserted', { agent: lead, message });
+  original.abort();
+  f.teamMounts.set(child, new AbortController().signal);
+  f.append(lead, 'turn/end', { turn: 1 });
+  f.append(lead, 'turn/start', { turn: 2 });
+  f.emit('agent/inbox/claimed', { agent: lead, message, turn: 2 });
+  f.append(lead, 'user/message', message);
+  expect(f.proof(lead, 2)).toBeNull();
+});
 
 it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
   'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',

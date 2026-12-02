@@ -80,6 +80,7 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { requireEmployeePanelsAccess } from '@allrice/database';
 import {
   changeTeamTaskPlugin,
   readTeamTaskPlugin,
@@ -3365,12 +3366,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
           // Another client changes the grant without a local DOM event or
           // BroadcastChannel notification.
-          const employeeB = {
-            organizationId,
-            personId: viewerId,
-            workspaceId,
-            employeeInstanceId: pendingB.employeeInstanceId,
-          };
+          const employeeB = await requireEmployeePanelsAccess(
+            context,
+            {
+              workspaceId,
+              employeeInstanceId: pendingB.employeeInstanceId,
+            },
+            db,
+          );
           const plugin = await readTeamTaskPlugin(context, employeeB, db);
           await changeTeamTaskPlugin(
             context,

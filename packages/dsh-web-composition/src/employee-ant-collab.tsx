@@ -140,9 +140,11 @@ export function bindEmployeeAntCollab(
     const previous = pluginRevision;
     renewing = true;
     try {
-      const next = await requestTeamTaskPlugin(target, signal).catch(
-        () => null,
-      );
+      const lease = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(teamGrantRefreshMs),
+      ]);
+      const next = await requestTeamTaskPlugin(target, lease).catch(() => null);
       if (signal.aborted || busy || pluginRevision !== previous) return;
       if (
         !next?.installed ||
