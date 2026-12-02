@@ -470,7 +470,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         }
         let reconciliationArgs;
         if (kind === 'reconciliation') {
-          const inputs = [];
+          const inputs: { path: string; objectId: string; checksum: string }[] =
+            [];
           for (const {
             path,
             bytes,

@@ -310,9 +310,11 @@ export async function actDEntryBrowserWorkspace(
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
     });
     let pendingRenewal: Promise<unknown> | undefined;
+    let committing = false;
     const timer = setInterval(() => {
       pendingRenewal = renewLease().catch(() => {
-        controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+        if (!committing)
+          controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
       });
     }, 2_000);
     timer.unref();
@@ -349,6 +351,7 @@ export async function actDEntryBrowserWorkspace(
       frame = undefined;
       controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
     }
+    committing = true;
     const latest = await finishDEntryBrowserAction(
       op,
       leaseToken,
