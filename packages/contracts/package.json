@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./team-task-plugin": {
+      "types": "./dist/team-task-plugin.d.ts",
+      "default": "./dist/team-task-plugin.js"
+    },
     "./native-runtime": {
       "types": "./dist/native-runtime.d.ts",
       "default": "./dist/native-runtime.js"

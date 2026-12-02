@@ -464,7 +464,7 @@ export async function setupNativeWebFixture(
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
-           const admitMemoryTools = await installAccountEmployeeTools(ctx, {
+           const { admitMemoryTools } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
