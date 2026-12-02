@@ -1785,13 +1785,13 @@ it('joins a backpressured terminal write when its new observation is revoked', a
 });
 
 it.each([
-  ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],
-  ['prepare-call', 'UNSUPPORTED_REASONING_EFFORT'],
-  ['register-attempt', '40001'],
-  ['dispatch-authorization', '55P03'],
+  ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED', 'Error'],
+  ['prepare-call', 'UNSUPPORTED_REASONING_EFFORT', 'LlmError'],
+  ['register-attempt', '40001', 'PostgresError'],
+  ['dispatch-authorization', '55P03', 'PostgresError'],
 ] as const)(
   'logs a redacted %s failure for an already claimed call',
-  async (stage, code) => {
+  async (stage, code, errorName) => {
     const secret = 'must-not-log-fixture-token';
     const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const store = new FixtureStore();
@@ -1889,7 +1889,12 @@ it.each([
       expect(upstream.requests).toHaveLength(0);
       expect(logged).toHaveBeenCalledExactlyOnceWith(
         '[model-gateway] request checkpoint failed',
-        { stage, code, callId: store.calls.keys().next().value },
+        {
+          stage,
+          code,
+          errorName,
+          callId: store.calls.keys().next().value,
+        },
       );
       expect(JSON.stringify(chunks)).not.toContain(secret);
     } finally {
@@ -1947,9 +1952,64 @@ it.each([
       expect(store.rows.size).toBe(0);
       expect(logged).toHaveBeenCalledExactlyOnceWith(
         '[model-gateway] request checkpoint failed',
-        { stage, code: '40001', nativeCallId: binding.native.callId },
+        {
+          stage,
+          code: '40001',
+          errorName: 'PostgresError',
+          nativeCallId: binding.native.callId,
+        },
       );
       expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it.each([
+  [
+    'MEMORY_CONTEXT_UNAVAILABLE',
+    'private name',
+    'MEMORY_CONTEXT_UNAVAILABLE',
+    'Error',
+  ],
+  ['private request text', 'ZodError', 'SCHEMA_INVALID', 'ZodError'],
+  ['private request text', 'private name', 'UNKNOWN', 'Error'],
+] as const)(
+  'reports memory seal failure %s (%s) without logging arbitrary names or messages',
+  async (message, name, code, errorName) => {
+    const binding = modelBinding();
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stream = vi.fn(async function* () {
+      yield nativeFailure('Unexpected provider dispatch');
+    });
+    const failure = Object.assign(Error(message, { cause: Error('private') }), {
+      name,
+      code: 'private raw code',
+    });
+    try {
+      const f = await gatewayFixture({
+        nextBinding: () => binding,
+        provider: { classify: () => null, stream },
+        async readTrustedContext() {
+          throw failure;
+        },
+      });
+      cleanup.push(f.close);
+      expect((await f.collect()).at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'PROVIDER_FAILED' } },
+      });
+      expect(stream).not.toHaveBeenCalled();
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        {
+          stage: 'memory-context',
+          code,
+          errorName,
+          nativeCallId: binding.native.callId,
+        },
+      );
     } finally {
       logged.mockRestore();
     }
@@ -1982,6 +2042,7 @@ it('attributes an admission release failure after confirmed upstream completion'
       {
         stage: 'admission-finish',
         code: 'LEDGER_UNAVAILABLE',
+        errorName: 'ModelGatewayError',
         callId: store.calls.keys().next().value,
       },
     );
@@ -2012,6 +2073,7 @@ it('attributes a memory-expanded input limit to composition', async () => {
       {
         stage: 'compose-input',
         code: 'INPUT_TOO_LARGE',
+        errorName: 'ModelGatewayError',
         nativeCallId: binding.native.callId,
       },
     );

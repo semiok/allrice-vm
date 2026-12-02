@@ -46,7 +46,7 @@ export const dEntryToolOperationClaim = z.strictObject({
 
 export type DEntryToolOperationClaim = z.infer<typeof dEntryToolOperationClaim>;
 
-const managedToolDeclarations = z.record(
+export const managedToolDeclarations = z.record(
   z.string().min(1).max(160),
   z.strictObject({
     version: ChecksumSchema,
