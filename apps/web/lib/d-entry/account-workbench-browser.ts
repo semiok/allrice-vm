@@ -266,11 +266,13 @@ export function createAccountWorkbenchBrowser(
       caller.throwIfAborted();
       if (catalogFocus || catalogSelection.threadId !== serverThread) {
         const selected = catalogFocus?.acknowledged ?? syncCatalogSelection();
-        const cancelled = Promise.withResolvers<void>();
-        const stopWaiting = () => cancelled.reject(caller.reason);
-        caller.addEventListener('abort', stopWaiting, { once: true });
+        let stopWaiting!: () => void;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+          stopWaiting = () => reject(caller.reason);
+          caller.addEventListener('abort', stopWaiting, { once: true });
+        });
         try {
-          await Promise.race([selected, cancelled.promise]);
+          await Promise.race([selected, cancelled]);
         } finally {
           caller.removeEventListener('abort', stopWaiting);
         }

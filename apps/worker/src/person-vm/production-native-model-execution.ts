@@ -2059,6 +2059,7 @@ export function createProductionNativeModelExecution(
         call: ModelCallBinding,
         signal: AbortSignal,
         checkpoint?: 'before-wire',
+        transaction?: BusinessTransaction,
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -2092,7 +2093,11 @@ export function createProductionNativeModelExecution(
                   revoked: owned.account.guest.revoked,
                   endpoint: undefined,
                 },
-                attempt: await owned.account.readAttempt(call.context, active),
+                attempt: await owned.account.readAttempt(
+                  call.context,
+                  active,
+                  owned.account.lockTeamModelDispatch ? transaction : undefined,
+                ),
               }
             : owned.scope.scheduled
               ? await readScheduledAttempt(
@@ -2173,11 +2178,16 @@ export function createProductionNativeModelExecution(
         transaction,
       ) =>
         run(signal, async (active) => {
+          const tx =
+            transaction && 'savepoint' in transaction
+              ? (transaction as BusinessTransaction)
+              : undefined;
           const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
             reading,
             'before-wire',
+            tx,
           );
           if (!owned.scheduled || !owned.delivery) return reject();
           const locked = AbortSignal.any([
@@ -2222,11 +2232,11 @@ export function createProductionNativeModelExecution(
             await dispatch(current);
           };
           if (owned.business) {
-            if (transaction && !('savepoint' in transaction)) return reject();
+            if (transaction && !tx) return reject();
             await owned.business.withDispatch(
               locked,
               (tx, current) => verifyAndDispatch(current, tx),
-              transaction as BusinessTransaction | undefined,
+              tx,
             );
             return;
           }

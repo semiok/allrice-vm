@@ -1582,11 +1582,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         // rc.2 also removes the Agent on failed teardown. Its infrastructure
         // failure edge always carries an empty output, so keep that error
         // shape outstanding unless the exact native drain confirmed release.
-        if (
-          !activation.disposed ||
-          liveAgent(id) === child ||
-          (stopReason === 'error' && !lastAssistantMessage?.length)
-        )
+        activation.confirmedTeamEnd =
+          activation.disposed &&
+          liveAgent(id) !== child &&
+          !(stopReason === 'error' && !lastAssistantMessage?.length);
+        if (!activation.confirmedTeamEnd)
           unconfirmedAntRuns.set(runId, parent.id);
       }
     },
@@ -1834,7 +1834,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           unconfirmedAntRuns.delete(activation.runId);
       }
     } catch (error) {
-      for (const { runId } of exact) unconfirmedAntRuns.set(runId, lead);
+      for (const activation of exact) {
+        // A multi-child drain can fail while a different child is confirmed.
+        if (!activation.confirmedTeamEnd)
+          unconfirmedAntRuns.set(activation.runId, lead);
+      }
       throw error;
     } finally {
       antDrainingOwners.delete(lead);

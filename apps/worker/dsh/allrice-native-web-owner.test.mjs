@@ -496,9 +496,9 @@ it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
   },
 );
 
-it.each([true, false])(
-  'uses the exact native drain result (success=%s) to settle an ambiguous child end',
-  async (success) => {
+it.each(['drain confirmed', 'drain ambiguous', 'end confirmed'])(
+  'keeps an exact native release outcome (%s) through a drain',
+  async (outcome) => {
     const f = fixture();
     const lead = f.agent('lead');
     const child = f.createChild(lead, 'teammate');
@@ -514,10 +514,10 @@ it.each([true, false])(
       id: child.id,
       runId: 'team',
       local: true,
-      stopReason: 'error',
+      stopReason: outcome === 'end confirmed' ? 'completed' : 'error',
     });
     expect(f.antBusy(lead.id).busy).toBe(true);
-    if (success) {
+    if (outcome === 'drain confirmed') {
       native.resolve();
       await draining;
     } else {
@@ -527,7 +527,7 @@ it.each([true, false])(
         throw Error('no exact activation');
       });
     }
-    expect(f.antBusy(lead.id).busy).toBe(!success);
+    expect(f.antBusy(lead.id).busy).toBe(outcome === 'drain ambiguous');
     expect(f.antBusy('other').busy).toBe(false);
   },
 );
