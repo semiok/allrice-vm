@@ -3706,9 +3706,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           const modelStage = page.getByRole('menuitem', { name: /^模型/ });
           if (await modelStage.isVisible()) await modelStage.click();
-          await page
-            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
-            .waitFor();
+          await codexChoice.waitFor();
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
             .waitFor({ state: 'hidden' });
