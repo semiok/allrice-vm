@@ -262,6 +262,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['workspace', 'completed'],
     ['workspace', 'revoked'],
     ['static', 'completed'],
+    ['static', 'render_failed'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
@@ -1015,6 +1016,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           'base64',
         );
         if (kind === 'static') {
+          const held = deferred<number>();
+          const release = deferred();
+          let writer: Promise<void> | undefined;
           class VerificationBackend extends CloudRunnerBackend {
             override async executeStaticBrowser(
               ...[document, plan, controls]: Parameters<
@@ -1031,9 +1035,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               const observationId = randomUUID();
               return {
                 stopped: true,
-                reason: 'completed' as const,
+                reason: (outcome === 'render_failed'
+                  ? 'failed'
+                  : 'completed') as 'failed' | 'completed',
                 containerId,
-                exitCode: 0,
+                exitCode: outcome === 'render_failed' ? 1 : 0,
                 imageDigest: staticBrowserImageV1,
                 output: '',
                 artifacts: [],
@@ -1066,7 +1072,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 },
               };
             }
-            override async cleanup() {}
+            override async cleanup() {
+              if (outcome !== 'completed') return;
+              writer = db.begin(async (tx) => {
+                await tx`select id from allrice_runs where id=${runId} for no key update`;
+                const [owner] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                held.resolve(owner!.pid);
+                await release.promise;
+              });
+              await Promise.race([writer, held.promise]);
+            }
           }
           const backend = new VerificationBackend();
           const invalid = await witness({
@@ -1075,10 +1092,55 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           });
           await expect(prepare(invalid, { cloud: backend })).rejects.toThrow();
           const dispatch = await prepare(authority, { cloud: backend });
-          const result = (await dispatch()) as {
-            reportId: string;
-            screenshotId: string;
-          };
+          if (outcome === 'render_failed') {
+            await expect(dispatch()).rejects.toThrow(
+              'STATIC_BROWSER_VERIFICATION_UNCONFIRMED',
+            );
+            expect(
+              await db`select state,execution_failure,outcome,report_version_id,completed_at
+              from allrice_static_browser_verifications where run_id=${runId}`,
+            ).toMatchObject([
+              {
+                state: 'failed',
+                outcome: null,
+                report_version_id: null,
+                completed_at: expect.any(Date),
+                execution_failure: {
+                  source: 'd-entry-a5',
+                  reason: 'failed',
+                  physicalStopConfirmed: true,
+                  containerId: 'a'.repeat(64),
+                },
+              },
+            ]);
+            expect(
+              await db`select snapshot->>'status' status from allrice_runtime_operations where run_id=${runId}`,
+            ).toEqual([{ status: 'failed' }]);
+            return;
+          }
+          const running = dispatch();
+          void running.catch(() => {});
+          let result;
+          try {
+            const pid = await Promise.race([
+              held.promise,
+              running.then(() => {
+                throw Error('Missing Run lock holder');
+              }),
+            ]);
+            await vi.waitFor(async () => {
+              const [waiting] = await db`select pid from pg_stat_activity
+                where ${pid}=any(pg_blocking_pids(pid)) and query like '%select execution_spec from allrice_runs%'`;
+              expect(waiting).toBeDefined();
+            });
+          } finally {
+            release.resolve();
+            await writer;
+            result = (await running) as {
+              reportId: string;
+              screenshotId: string;
+            };
+          }
           expect(
             await readArtifactBrowserVerification(
               {

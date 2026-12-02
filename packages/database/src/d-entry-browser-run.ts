@@ -1212,9 +1212,24 @@ export function finishDEntryBrowserRun(
         where id=${op.taskId} and a5_call_id=${binding.policy.snapshotId}
           and status in ('queued','running')`;
     if (op.intent.kind === 'd-entry-a5-static-browser') {
+      const failed = stopped && !verified;
+      const failure = failed
+        ? {
+            version: 1,
+            source: 'd-entry-a5',
+            verificationId: binding.attempt.operationId,
+            attemptId: binding.attempt.attemptId,
+            receiptId: receipt.receiptId,
+            receiptDigest: digest(receipt.evidence),
+            reason: outcome,
+            physicalStopConfirmed: true,
+          }
+        : null;
       const [updated] = await tx`update allrice_static_browser_verifications
         set state=${outcome === 'unknown' ? 'unknown' : verified ? 'completed' : 'failed'},
           completed_at=${stopped ? new Date() : null},
+          execution_failure=case when ${failed} then ${tx.json(failure)}::jsonb
+            || jsonb_build_object('containerId',container_id) else null end,
           outcome=${verified ? tx.json(verified.outcome) : null},
           report_version_id=${verified?.reportId ?? null},screenshot_version_id=${verified?.screenshotId ?? null}
         where id=${binding.attempt.operationId} and a5_call_id=${binding.policy.snapshotId}

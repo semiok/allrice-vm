@@ -117,10 +117,19 @@ export async function stageDEntryNativeData(
   }));
   await db.begin(async (tx) => {
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
-    await withDEntryDataAction(tx, authority, tool, async () => {
-      for (const { object } of outputs)
-        await reserveDEntryToolStorage(tx, object);
-    });
+    // The finite browser renews its lease as files are staged. Its heartbeat
+    // can briefly own this same Run row. Wait before any storage I/O starts.
+    await tx`set local lock_timeout = '2000ms'`;
+    await withDEntryDataAction(
+      tx,
+      authority,
+      tool,
+      async () => {
+        for (const { object } of outputs)
+          await reserveDEntryToolStorage(tx, object);
+      },
+      true,
+    );
   });
   for (const { object, bytes } of outputs)
     await writeDEntryToolStorage(storage, object, bytes, authority.signal);
