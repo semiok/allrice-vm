@@ -94,7 +94,11 @@ async function releaseNativeStartup(
   }
 }
 
-async function isolatedCli(root: string, installedCli: string) {
+async function isolatedCli(
+  root: string,
+  installedCli: string,
+  goalEnabled: boolean,
+) {
   const originalPackage = resolve(dirname(installedCli), '..');
   const sourceModules = resolve(originalPackage, '../..');
   const modules = join(root, 'runtime/node_modules');
@@ -135,6 +139,8 @@ async function isolatedCli(root: string, installedCli: string) {
     ),
   );
   dependencies.add('@deepseek-ai/dsh-llm');
+  // The flattened Guest runtime exposes this public package to its CLI.
+  if (goalEnabled) dependencies.add('@deepseek-ai/dsh-scope');
   for (const dependency of dependencies) {
     expect(dependency).toMatch(/^@deepseek-ai\/[a-z0-9-]+$/);
     const destination = join(modules, dependency);
@@ -147,8 +153,12 @@ async function isolatedCli(root: string, installedCli: string) {
         error.code !== 'ENOENT'
       )
         throw error;
+      const resolveDependency =
+        dependency === '@deepseek-ai/dsh-scope'
+          ? createRequire(import.meta.url)
+          : original;
       await symlink(
-        dirname(original.resolve(dependency + '/package.json')),
+        dirname(resolveDependency.resolve(dependency + '/package.json')),
         destination,
       );
     }
@@ -201,7 +211,11 @@ export async function setupNativeWebFixture(
   // Give the published CLI the same private runtime package root as the
   // sealed Guest. A workspace pnpm symlink can otherwise select the builder's
   // same-name AllRice profile before the fixture's sealed profile.
-  const cliPath = await isolatedCli(root, await realpath(installedCli));
+  const cliPath = await isolatedCli(
+    root,
+    await realpath(installedCli),
+    isolated?.accountGoalEnabled === true,
+  );
   const release = join(root, 'sealed-worker-profile');
   const producer = await import(
     new URL(
@@ -454,10 +468,18 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       export const inject = ['tools', 'shellEnv', 'userQuestions'];
+       export const inject = ['tools', 'shellEnv', 'userQuestions',
+         ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : [])];
        export async function apply(ctx, config) {
+         const goalEnabled = config.goalEnabled === true;
+         if (goalEnabled !== ${isolated.accountGoalEnabled === true})
+           throw Error('Account Goal startup flag does not match the fixture');
+         if (goalEnabled) {
+           const { loadAccountGoalTools } = await import(${JSON.stringify(new URL('../../dist/native-web/account-goal-guest.js', import.meta.url).href)});
+           await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
+         }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
-         if (${isolated.nativeMemoryEnabled === true} || config.webSearchEnabled) {
+         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
@@ -473,6 +495,10 @@ export async function setupNativeWebFixture(
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
              },
            });
+           if (goalEnabled) {
+             if (typeof ctx.systemPrompt.section !== 'function' || ctx.tools.get('create_goal'))
+               throw Error('Goal definition collection changed the account tool or prompt service');
+           }
            ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
            return;
          }
@@ -676,20 +702,22 @@ export async function setupNativeWebFixture(
           stdio: ['ignore', 'ignore', 'pipe'],
         },
       );
-      child.stderr?.setEncoding('utf8');
-      child.stderr?.on('data', (text: string) => {
-        for (const code of text.matchAll(/\bERR_[A-Z_]+\b/g))
-          diagnostics.add(code[0]);
-        for (const missing of text.matchAll(
-          /Cannot find (?:package|module) ['"]([@\w./-]+)['"]/g,
-        ))
-          diagnostics.add('missing ' + missing[1]);
-      });
-      if (isolated?.onPublicationDiagnostic && child.stderr) {
-        const report = isolated.onPublicationDiagnostic;
+      if (child.stderr) {
+        const report = isolated?.onPublicationDiagnostic;
         const lines = createInterface({ input: child.stderr });
         lines.on('line', (line) => {
           const visible = stripVTControlCharacters(line);
+          for (const code of visible.matchAll(/\bERR_[A-Z_]+\b/g))
+            diagnostics.add(code[0]);
+          for (const missing of visible.matchAll(
+            /Cannot find (?:package|module) ['"]([@\w./-]+)['"]/g,
+          ))
+            diagnostics.add('missing ' + missing[1]);
+          const startupFailure = visible.match(
+            /cannot get required service "(?:tools|systemPrompt)" in inactive context|Account Goal startup flag does not match the fixture/,
+          );
+          if (startupFailure) diagnostics.add(startupFailure[0]);
+          if (!report) return;
           const start = visible.indexOf('Native web auth publication failed');
           if (start < 0) return;
           const message = visible.slice(start);
