@@ -2,6 +2,11 @@ import type { DEntryIdentity } from '@allrice/contracts';
 import { subscribeDEntryScopedChanges } from '@allrice/database';
 import { openFollowAuthority } from './follow-authority.js';
 
+const deliveryLeaseMs = 950;
+// Bound I/O across PostgreSQL and Guest during a pause in delivery. The
+// 950ms freshness requirement still applies to the successful proof.
+const deliveryProofWaitMs = 3_000;
+
 // Hints fence immediately. The deadline also covers authorities with no
 // notification (e.g. a cutover, exact task claim or Guest attempt changed).
 export async function openAccountStreamAuthority(
@@ -10,13 +15,35 @@ export async function openAccountStreamAuthority(
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
   lost?: (error: unknown) => void,
+  options?:
+    | { boundStartup: true }
+    | { pauseForRenewal: true }
+    | { workbenchDelivery: true }
+    | { modelDelivery: true },
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
   const invalidate = (error: unknown) => {
+    if (stop.signal.aborted) return;
     stop.abort(error);
     if (!caller.aborted) lost?.(error);
   };
+  const expireStartup = () =>
+    invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'));
+  const proofWaitMs =
+    options && ('modelDelivery' in options || 'workbenchDelivery' in options)
+      ? deliveryProofWaitMs
+      : undefined;
+  const startupWaitMs =
+    proofWaitMs ??
+    (options && 'boundStartup' in options ? deliveryLeaseMs : undefined);
+  const startupDeadlineAt =
+    startupWaitMs === undefined ? Infinity : performance.now() + startupWaitMs;
+  const startupDeadline =
+    startupWaitMs === undefined
+      ? undefined
+      : setTimeout(expireStartup, startupWaitMs);
+  startupDeadline?.unref();
   let changed: (() => void) | undefined;
   const subscription = await subscribeDEntryScopedChanges(
     identity,
@@ -25,9 +52,13 @@ export async function openAccountStreamAuthority(
     () => changed?.(),
     invalidate,
     identity.threadId,
-  );
+  ).catch((error: unknown) => {
+    clearTimeout(startupDeadline);
+    throw error;
+  });
   signal.addEventListener('abort', subscription.close, { once: true });
   try {
+    if (performance.now() >= startupDeadlineAt) expireStartup();
     signal.throwIfAborted();
     const authority = await openFollowAuthority(
       {
@@ -41,8 +72,22 @@ export async function openAccountStreamAuthority(
       },
       signal,
       verify,
-      { refreshMs: 650, expiresMs: 950, lost: invalidate },
+      {
+        refreshMs: 650,
+        expiresMs: deliveryLeaseMs,
+        allowPendingRenewal:
+          options && ('pauseForRenewal' in options || proofWaitMs !== undefined)
+            ? true
+            : undefined,
+        proofWaitMs,
+        lost: invalidate,
+      },
     );
+    if (performance.now() >= startupDeadlineAt) expireStartup();
+    if (signal.aborted) {
+      await authority.close();
+      signal.throwIfAborted();
+    }
     return {
       ...authority,
       async close() {
@@ -54,5 +99,7 @@ export async function openAccountStreamAuthority(
     stop.abort();
     subscription.close();
     throw error;
+  } finally {
+    clearTimeout(startupDeadline);
   }
 }

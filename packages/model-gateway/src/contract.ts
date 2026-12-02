@@ -87,6 +87,8 @@ export interface ModelGatewayAuthority {
     signal: AbortSignal,
     dispatch: (signal: AbortSignal, transaction: Sql) => Promise<void>,
   ): Promise<void>;
+  /** Holds live browser authority and applicable model-pool grants through the
+   * first write, joining the trusted-context transaction if present. */
   withAccountModelDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
@@ -106,6 +108,8 @@ export interface ModelGatewayAuthority {
   ):
     | {
         readonly signal: AbortSignal;
+        /** False holds the first wire body until a fresh delivery proof. */
+        canDispatch?(): boolean;
         close(): Promise<void>;
       }
     | undefined;
@@ -177,6 +181,15 @@ export type DshGatewayRoute = ModelRouteKey &
     /** Host approved for this exact route. Only for a supported provider/model capability. */
     hostedWebSearch?: true;
   }>;
+export type ModelPredispatchFailure = (
+  stage:
+    | 'prepare-call'
+    | 'watch-capacity'
+    | 'attempt-authorization'
+    | 'register-attempt'
+    | 'dispatch-authorization',
+  error: unknown,
+) => void;
 export interface GatewayProvider {
   readonly hostedWebSearch?: ModelRouteKey;
   /** Require a confirmed native transport close on every cancellation. */
@@ -202,6 +215,7 @@ export interface GatewayProvider {
     binding: ModelCallBinding,
     input: GatewayModelInput,
     signal: AbortSignal,
+    onPredispatchFailure?: ModelPredispatchFailure,
   ): AsyncIterable<StreamChunk>;
   /** Fixed host configuration recognizes its model and refresh endpoints;
    * never select credentials, owners or arbitrary destinations from guest data.

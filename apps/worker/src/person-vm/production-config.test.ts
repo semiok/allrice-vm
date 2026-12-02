@@ -526,7 +526,7 @@ describe('private production Host configuration', () => {
     const disabled = await readProductionHostConfiguration(signal());
     expect(disabled.configuration.web.terminalEnabled).toBe(false);
   });
-  it('enables native employee memory and Goal only with sealed web opt-ins', async () => {
+  it('enables native Goal by default and honors sealed overrides', async () => {
     const config = value();
     await seal({
       ...config,
@@ -538,18 +538,18 @@ describe('private production Host configuration', () => {
     });
     const defaults = await readProductionHostConfiguration(signal());
     expect(defaults.configuration.web.nativeMemoryEnabled).toBe(false);
-    expect(defaults.configuration.web.nativeGoalEnabled).toBe(false);
+    expect(defaults.configuration.web.nativeGoalEnabled).toBe(true);
     await seal({
       ...config,
       web: {
         ...config.web,
         nativeMemoryEnabled: true,
-        nativeGoalEnabled: true,
+        nativeGoalEnabled: false,
       },
     });
     const enabled = await readProductionHostConfiguration(signal());
     expect(enabled.configuration.web.nativeMemoryEnabled).toBe(true);
-    expect(enabled.configuration.web.nativeGoalEnabled).toBe(true);
+    expect(enabled.configuration.web.nativeGoalEnabled).toBe(false);
   });
   it.each([
     { label: 'missing', patch: null },

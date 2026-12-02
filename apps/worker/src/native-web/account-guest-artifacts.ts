@@ -5,15 +5,15 @@ import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
 
 export const stageAArtifactRoot = '/run/allrice-stage-a';
 
-/** Read built release modules, never dependencies from an employee volume.
- * The bootstrap copies this closed list under Guest /run before privileged
- * private layout creation. */
-export async function readStageAAccountGuestFiles(): Promise<
-  PersonVmMemoryGuestPlan['files']
-> {
+/** The VM bootstrap needs only the Linux layout modules. Each account Host
+ * launch stages the full closure anew, including on a retained work disk. */
+export async function readStageAAccountGuestFiles(
+  hostDirectory?: string,
+): Promise<PersonVmMemoryGuestPlan['files']> {
   const require = createRequire(import.meta.url);
   const entry = require.resolve('@allrice/person-vm/linux-account-guest');
   const root = new URL('.', pathToFileURL(entry));
+  const directory = hostDirectory ?? stageAArtifactRoot;
   const modules = [
     'linux-account-guest.js',
     'linux-employee-isolation.js',
@@ -21,12 +21,14 @@ export async function readStageAAccountGuestFiles(): Promise<
     'linux-employee-seccomp.js',
   ];
   const workerModules = [
+    'account-ant-collab.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
     'account-goal-guest.js',
     'account-goal-service.js',
     'account-attachment-store.js',
+    'attachment-diagnostics.js',
     'account-guest-runtime.js',
     'account-terminal-provider.js',
     'account-pending-recovery.js',
@@ -35,13 +37,13 @@ export async function readStageAAccountGuestFiles(): Promise<
   ];
   return [
     {
-      path: stageAArtifactRoot + '/package.json',
+      path: directory + '/package.json',
       contents: '{"type":"module"}',
       mode: 0o600,
     },
     ...(await Promise.all(
-      workerModules.map(async (name) => ({
-        path: stageAArtifactRoot + '/' + name,
+      (hostDirectory ? workerModules : []).map(async (name) => ({
+        path: directory + '/' + name,
         contents: await readFile(
           new URL('../../dist/native-web/' + name, import.meta.url),
           'utf8',
@@ -51,7 +53,7 @@ export async function readStageAAccountGuestFiles(): Promise<
     )),
     ...(await Promise.all(
       modules.map(async (name) => ({
-        path: stageAArtifactRoot + '/' + name,
+        path: directory + '/' + name,
         contents: await readFile(new URL(name, root), 'utf8'),
         mode: 0o600,
       })),

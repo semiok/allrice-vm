@@ -1408,6 +1408,8 @@ export function createDEntryTaskQueue(
       return transaction
         ? read(transaction)
         : db.begin(async (tx) => {
+            await tx`select set_config('lock_timeout', '500ms', true),
+              set_config('statement_timeout', '1500ms', true)`;
             await assertDEntryAccountHostWriter(
               tx,
               host,

@@ -321,6 +321,19 @@ export async function createP27CodexWorkerFixture(
         values(${connectionId},${catalog.provider_id},'platform','P27 isolated Codex','deployment:codex-default',null,'ready')`;
         await tx`insert into allrice_provider_release_controls(connection_id,release_stage,allowlisted_organization_ids,production_approved)
         values(${connectionId},'canary',${[organizationId]},false)`;
+        // Seed the historical policy using its 0031/0032 columns. The current
+        // account policy writer also references a column introduced in 0267.
+        await tx`insert into allrice_employee_model_policies (
+          employee_id, organization_id, workspace_id, connection_id,
+          model_catalog_entry_id, reasoning_effort, fallback_policy,
+          fallback_on, timeout_ms, max_input_tokens, max_output_tokens,
+          max_total_tokens, max_cost_cents, updated_by
+        ) values (
+          ${employeeId}, ${organizationId}, ${workspaceId}, ${connectionId},
+          ${catalogId}, ${reasoningEffort}, 'disabled', '[]', ${runLimits.timeoutMs},
+          ${runLimits.maxInputTokens}, ${runLimits.maxOutputTokens},
+          ${runLimits.maxTotalTokens}, ${runLimits.maxCostCents}, ${ownerId}
+        )`;
       }
       if (options.imageGeneration)
         await tx`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true'::jsonb) where singleton`;
@@ -329,22 +342,23 @@ export async function createP27CodexWorkerFixture(
     });
     if (options.imageGeneration)
       platformSettings = await readPlatformModelSettings(db);
-    await withFixturePlatformAdministrator(ownerId, () =>
-      models.upsertEmployeeModelPolicy({
-        context,
-        workspaceId,
-        employeeId,
-        policy: {
-          connectionId,
-          modelCatalogEntryId: catalogId,
-          reasoningEffort,
-          fallbackPolicy: 'disabled',
-          fallbackTargets: [],
-          fallbackOn: [],
-          runLimits,
-        },
-      }),
-    );
+    if (!options.throughMigration)
+      await withFixturePlatformAdministrator(ownerId, () =>
+        models.upsertEmployeeModelPolicy({
+          context,
+          workspaceId,
+          employeeId,
+          policy: {
+            connectionId,
+            modelCatalogEntryId: catalogId,
+            reasoningEffort,
+            fallbackPolicy: 'disabled',
+            fallbackTargets: [],
+            fallbackOn: [],
+            runLimits,
+          },
+        }),
+      );
     let preparing = false;
     let attempted = false;
     const personalInstance = options.personalProfile

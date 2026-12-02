@@ -124,6 +124,7 @@ import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/
 import * as workbenchFileHttp from '../app/api/v1/workbench/files/[id]/route';
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
+import { POST as accountControl } from '../app/api/v1/d-entry/account/[operation]/route';
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
 import * as nativeContext from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
@@ -1968,6 +1969,14 @@ suite(
       const article = await draft(a, references);
       await f.db`update allrice_brand_media_articles set body_file=${f.db.json(pinned)},revision=revision+1
         where id=${article.id} and revision=1`;
+      const lastSeen = new Date('2000-01-01T00:00:00.000Z');
+      await f.db`update allrice_sessions set last_seen_at=${lastSeen}
+        where id=${a.context.sessionId}`;
+      const denialAudits = () =>
+        f.db`select id from allrice_audit_events
+          where actor_id=${a.context.actor.id} and action='tenant_context.select'
+          order by id`;
+      const beforeReads = await denialAudits();
       const reader = createReadPathProbe(f.db);
       const database = vi.mocked(client.getDatabase);
       database.mockReturnValue(reader.db);
@@ -1995,11 +2004,31 @@ suite(
             { index: before, xid: null },
           ]);
         }
+        const denied = request(a, 'modules');
+        denied.headers.set('x-allrice-workspace-id', randomUUID());
+        expect(
+          (await catalog.GET(denied, params(a.scope.instanceId))).status,
+        ).toBe(403);
+        const status = new Request(
+          'https://example.test/api/v1/d-entry/account/status',
+          { method: 'POST', headers: denied.headers },
+        );
+        expect(
+          (
+            await accountControl(status, {
+              params: Promise.resolve({ operation: 'status' }),
+            })
+          ).status,
+        ).toBe(403);
         reader.expectNoRowLocks();
         expect(reader.transactions).toHaveLength(6);
       } finally {
         database.mockReturnValue(f.db);
       }
+      const [session] = await f.db<{ last_seen_at: Date }[]>`
+        select last_seen_at from allrice_sessions where id=${a.context.sessionId}`;
+      expect(session?.last_seen_at).toEqual(lastSeen);
+      expect(await denialAudits()).toEqual(beforeReads);
       const writer = createReadPathProbe(f.db, {
         beforeCommit: async () => {
           await expect(

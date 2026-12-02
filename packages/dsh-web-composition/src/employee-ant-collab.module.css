@@ -1,0 +1,25 @@
+.toggle {
+  --dsw-alias-brand-primary: var(--dsw-alias-button-info-fill);
+
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding-inline: 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.toggle:hover:has(button:enabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.toggle:has(button:disabled) {
+  color: var(--dsw-alias-label-dimmed);
+  cursor: default;
+}

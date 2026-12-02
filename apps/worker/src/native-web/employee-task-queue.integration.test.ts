@@ -30,6 +30,7 @@ import {
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
+  withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryGoalActivation,
@@ -258,14 +259,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       acceptance(task),
     );
     const scheduled = new Map<string, string>();
-    const worker = (lease = host, dispatch = sessionAuthority.dispatch) =>
+    const worker = (
+      lease = host,
+      dispatch = sessionAuthority.dispatch,
+      onUncertainDispatch?: Parameters<
+        typeof createEmployeeTaskDispatcher
+      >[0]['onUncertainDispatch'],
+    ) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db, fence),
+        queue,
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
+        onUncertainDispatch,
         recoveryAuthority: {
           async withCurrent(
             _host,
@@ -1447,6 +1455,60 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(rows.map((row) => row?.id)).toEqual([original.id, other.id]);
   }, 30_000);
 
+  it('reclaims an exact dispatch arm after its PG commit reply is lost before any native call', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker();
+    const arm = f.queue.arm.bind(f.queue);
+    vi.spyOn(f.queue, 'arm').mockImplementationOnce(async (...args) => {
+      expect(await arm(...args)).not.toBeNull();
+      throw Object.assign(Error('lost arm commit reply'), {
+        code: 'CONNECTION_CLOSED',
+      });
+    });
+
+    await expect(worker.dispatchOne(signal)).rejects.toMatchObject({
+      code: 'CONNECTION_CLOSED',
+    });
+    expect(await f.state(ticket.id)).toBe('dispatching');
+    expect(f.send).not.toHaveBeenCalled();
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${ticket.id}`;
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await f.state(ticket.id)).toBe('running');
+  }, 30_000);
+
+  it('keeps watching other eligible work after recording an unconfirmed dispatch', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.b);
+    const failure = Error('lost native prompt reply');
+    f.send.mockRejectedValueOnce(failure);
+    const report = vi.fn();
+    const worker = f.worker(undefined, undefined, report);
+
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: first.id }),
+      failure,
+    );
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    await worker.observeRunning(signal);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(await f.state(second.id)).toBe('running');
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+      first.id,
+      second.id,
+    ]);
+  }, 30_000);
+
   it('requeues a fenced prior reservation without replaying an ambiguous inbox write', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -1468,7 +1530,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const nextHost = await f.takeover(true);
     expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
     const next = f.worker(nextHost);
+    f.observe.mockRejectedValueOnce(Error('Guest read interrupted'));
     await expect(next.recoverOne(signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       current.finish(dispatched, {
@@ -2245,6 +2309,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const freeze = randomUUID();
     const writer = vi.spyOn(store, 'withWriter');
+    writer.mockRejectedValueOnce(
+      Object.assign(Error('temporary PostgreSQL disconnect'), {
+        code: 'CONNECTION_CLOSED',
+      }),
+    );
     await isolated.db`update person_virtual_machines set lease_owner=${freeze},
       lease_expires_at=clock_timestamp()+interval '30 seconds'
       where person_id=${f.initial.personId}`;
@@ -2279,6 +2348,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const attempts = await Promise.allSettled(
           writer.mock.results.map(({ value }) => value),
         );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
+        });
         expect(attempts).toContainEqual({
           status: 'rejected',
           reason: expect.objectContaining({
@@ -2352,6 +2425,77 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
+
+  it('joins a failed account observer before retirement without releasing either native attempt', async () => {
+    const f = await setup();
+    await openModelGate();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const accepted: DEntryTaskClaim[] = [];
+    for (const binding of [f.a, f.b]) {
+      await f.prompt(binding);
+      const reserved = (await f.queue.reserve(f.initial))!;
+      const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+      await f.queue.accepted(f.initial, armed, acceptance(armed));
+      accepted.push(armed);
+    }
+    const entered = deferred();
+    const joined = deferred();
+    const forbidden = async () => {
+      throw Error('unexpected native dispatch');
+    };
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store: f.hostStore,
+      authorizePrompt: forbidden,
+      businessProof: {
+        assertSource: forbidden,
+        assertBuiltinModule: forbidden,
+        assertScheduleAdmission: forbidden,
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: forbidden },
+        nativeInbox: {
+          send: forbidden,
+          resume: forbidden,
+          async observe(task) {
+            if (task.nativeSessionId === f.a.nativeSessionId)
+              return {
+                ...witness(task),
+                attemptId: randomUUID(),
+                kind: 'failed',
+                acceptance: acceptance(task),
+              };
+            entered.resolve();
+            await joined.promise;
+            return { kind: 'unknown' };
+          },
+        },
+      },
+    });
+    try {
+      await entered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(runtime.revoked.aborted).toBe(false);
+      joined.resolve();
+      await expect(runtime.done).rejects.toThrow(
+        'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      );
+      expect(runtime.revoked.reason).toMatchObject({
+        message: 'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      });
+      await expect(runtime.close()).resolves.toBeUndefined();
+      expect(await Promise.all(accepted.map(({ id }) => f.state(id)))).toEqual([
+        'running',
+        'running',
+      ]);
+    } finally {
+      joined.resolve();
+      await Promise.allSettled([runtime.close()]);
+    }
+  });
 
   it('locks the current employee model grant through the first upstream write', async () => {
     const f = await setup();
@@ -2502,21 +2646,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    const wake = {
+      ...native,
+      sourceTurn: 2,
+      delegated: true,
+      inheritedPromptIndexes: [0],
+      prompts: [occurrence],
+    };
+    const adoptedObservation = {
+      request: null,
+      human: {
+        occurrence,
+        kind: 'ordinary-human-message',
+        sequence: 0,
+        digest: 'sha256:' + '1'.repeat(64),
+      },
+      proofState: 'adopted',
+    } as const;
+    guest.readNativeAttemptFor.mockResolvedValue(wake);
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+      observation: adoptedObservation,
+    });
+    const teamWake = await authorize(f.initial, selector, 'assistant', signal);
+    expect(teamWake.execution.runId).not.toBe(task.id);
+    expect(teamWake.context.sessionId).toBe(login.sessionId);
+    expect(teamWake.memoryPrompt).toBeUndefined();
+    expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
+    const writeTeamFrame = vi.fn(async () => {});
+    const dispatchTeamFrame = (tx: TransactionSql) =>
+      withDEntryAccountFirstModelDispatch(
+        teamWake.context,
+        f.a,
+        signal,
+        writeTeamFrame,
+        tx,
+        () => teamWake.lockAdmission(signal, tx),
+      );
+    await isolated.db.begin(dispatchTeamFrame);
+    const rollbackTeamClaim = Error('restore original Team task claim');
+    await expect(
+      isolated.db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue
+          set claim_id=${randomUUID()} where id=${task.id}`;
+        await expect(dispatchTeamFrame(tx)).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        throw rollbackTeamClaim;
+      }),
+    ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+    });
     const admitted = await authorize(f.initial, selector, 'assistant', signal);
     expect(admitted.memoryPrompt).toBeUndefined();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
       prompts: [occurrence],
-      observation: {
-        request: null,
-        human: {
-          occurrence,
-          kind: 'ordinary-human-message',
-          sequence: 0,
-          digest: 'sha256:' + '1'.repeat(64),
-        },
-        proofState: 'adopted',
-      },
+      observation: adoptedObservation,
     });
     const withMemory = await authorize(
       f.initial,
@@ -2525,12 +2719,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     expect(withMemory.memoryPrompt).toBeDefined();
+    expect(withMemory.context).toMatchObject({
+      actor: login.actor,
+      sessionId: login.sessionId,
+      workspaceId: f.a.workspaceId,
+      memberships: expect.arrayContaining([
+        expect.objectContaining({
+          userId: login.actor.id,
+          organizationId: f.a.organizationId,
+          active: true,
+        }),
+      ]),
+    });
     expect(guest.accountMemoryPrompt).toHaveBeenCalledExactlyOnceWith(
       occurrence,
       expect.any(AbortSignal),
     );
     expect(admitted.execution.runId).toBe(task.id);
     expect(admitted.context.sessionId).toBe(login.sessionId);
+    const locked = deferred();
+    const release = deferred();
+    const blocker = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_d_entry_task_queue where id=${task.id} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    try {
+      await locked.promise;
+      await expect(admitted.assertAdmission(signal)).rejects.toMatchObject({
+        code: '55P03',
+      });
+      const arriving = expect(
+        authorize(f.initial, selector, 'assistant', signal),
+      ).resolves.toMatchObject({ execution: { runId: task.id } });
+      // Hold past one lock budget while staying within original admission's
+      // acceptance window. The eventual read must still be for this claim.
+      await new Promise<void>((resolve) => setTimeout(resolve, 650));
+      release.resolve();
+      await arriving;
+    } finally {
+      release.resolve();
+      await blocker;
+    }
+    await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
     const binding = await admitted.bind(
       {
         context: admitted.context,
@@ -2559,6 +2790,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
   it.each(['schedule', 'mixed'] as const)(
@@ -2813,8 +3048,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountModelSelection: { connectionId, reasoningEffort: 'high' },
           }),
         });
-        const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
+        const modelCall = reserveNativeModelCall.mock.calls[0]![0];
+        const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        const redeemed = new AbortController();
+        attached.redeem!(modelCall, redeemed.signal);
+        try {
+          const write = vi.fn(async () => {});
+          const grant = (tx: TransactionSql) =>
+            withDEntryAccountFirstModelDispatch(
+              human ? f.context : undefined,
+              f.a,
+              redeemed.signal,
+              write,
+              tx,
+              (locked) =>
+                execution.authority.lockAccountExecution!(
+                  modelCall,
+                  redeemed.signal,
+                  locked,
+                ),
+            );
+          await isolated.db.begin(grant);
+          expect(write).toHaveBeenCalledOnce();
+          const rollback = Error('restore the exact fixture fence');
+          await expect(
+            isolated.db.begin(async (tx) => {
+              await tx`delete from allrice_d_entry_account_execution_fences
+                where execution_id=${runId}`;
+              await expect(grant(tx)).rejects.toMatchObject({
+                code: 'AUTHORIZATION_DENIED',
+              });
+              throw rollback;
+            }),
+          ).rejects.toBe(rollback);
+          expect(write).toHaveBeenCalledOnce();
+        } finally {
+          redeemed.abort();
+        }
         const found = await queue.readModelAdmission(
           f.initial,
           f.a,

@@ -321,6 +321,7 @@ export function readPromptOrigins(
   readDelegated = () => null,
   ownFrom = 0,
   readDirect = () => null,
+  isTeamRelay = () => false,
 ) {
   const prompts = new Map();
   if (purpose === 'session-title') {
@@ -375,6 +376,7 @@ export function readPromptOrigins(
   let goal;
   let delegated = false;
   let unclassified = false;
+  let onlyTeamRelays = true;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
@@ -427,6 +429,7 @@ export function readPromptOrigins(
     }
     const claims = readDelegated(event, turn);
     if (!claims?.length) return null;
+    onlyTeamRelays &&= isTeamRelay(event, turn);
     if (!prompts.size) delegated = true;
     for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
@@ -441,6 +444,7 @@ export function readPromptOrigins(
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
+    ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(scheduled.length > 0 && { scheduled }),
     ...(goal && { goal }),
   };
@@ -488,6 +492,8 @@ async function observePromptOrigins(
       observed.inheritedEventCount,
       (event, sourceTurn) =>
         nativePromptOccurrence(live, event.data, sourceTurn),
+      (event, sourceTurn) =>
+        delegations.isTeamRelay(live, event.data, sourceTurn),
     );
     return origin &&
       (origin.scheduled || origin.goal
@@ -1412,6 +1418,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const turns = new WeakMap();
   const inboxes = new WeakMap();
   const activations = new Map();
+  let antRevision = 0;
+  const unconfirmedAntRuns = new Map();
+  const antDrainingOwners = new Set();
   const global = { global: true };
 
   function liveAgent(id) {
@@ -1462,7 +1471,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return collect(session, turns.get(original(session))?.inputs);
   }
 
-  function claimed(session, message, turn) {
+  function claimedRecord(session, message, turn) {
     const state = turns.get(original(session));
     const record = state?.turn === turn && state.claimed.get(message.id);
     const { source } = message;
@@ -1472,8 +1481,16 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       record.source.senderSessionId === source.senderSessionId &&
       record.source.rpcId === source.rpcId &&
       record.origin?.root === root(session)
-      ? record.origin
+      ? record
       : null;
+  }
+
+  function claimed(session, message, turn) {
+    return claimedRecord(session, message, turn)?.origin ?? null;
+  }
+
+  function isTeamRelay(session, message, turn) {
+    return claimedRecord(session, message, turn)?.teamRelay === true;
   }
 
   function rootWake(sessionId) {
@@ -1507,7 +1524,17 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const parentId = child?.session.header.parentSession;
       const parent = parentId && liveAgent(parentId);
       if (!parent || !scope.agents.isOwnedBy(id, parent)) return;
-      activations.set(id, { runId, parent, child, inputs: [] });
+      const team = scope.get?.('agentTeams')?.tryMembership(child);
+      const teamMember =
+        team?.role === 'teammate' && original(team.root) === parent;
+      if (teamMember) antRevision++;
+      activations.set(id, {
+        runId,
+        parent,
+        child,
+        inputs: [],
+        team: teamMember,
+      });
     },
     global,
   );
@@ -1523,17 +1550,51 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   );
   scope.on(
     'subagent/end',
-    ({ id, runId, local }) => {
+    ({ id, runId, local, stopReason, lastAssistantMessage }) => {
       const activation = activations.get(id);
       if (!local || activation?.runId !== runId) return;
       const { notice, parent, child } = activation;
       turns.get(original(child.session))?.stop.abort();
-      if (notice && liveAgent(parent.id) === parent)
+      if (notice && liveAgent(parent.id) === parent) {
         notice.origin = collect(parent.session, activation.inputs);
+        notice.teamRelay = activation.team;
+      }
       activations.delete(id);
+      if (activation.team) {
+        antRevision++;
+        // rc.2 also removes the Agent on failed teardown. Its infrastructure
+        // failure edge always carries an empty output, so keep that error
+        // shape outstanding unless the exact native drain confirmed release.
+        if (
+          !activation.disposed ||
+          liveAgent(id) === child ||
+          (stopReason === 'error' && !lastAssistantMessage?.length)
+        )
+          unconfirmedAntRuns.set(runId, parent.id);
+      }
     },
     global,
   );
+  function sameNativeTeam(sender, receiver, from, to) {
+    if (from?.child !== sender) return false;
+    const lead = from.parent;
+    if (
+      (lead !== receiver && (to?.child !== receiver || to.parent !== lead)) ||
+      root(sender.session) !== original(lead.session) ||
+      root(receiver.session) !== original(lead.session)
+    )
+      return false;
+    const teams = scope.get?.('agentTeams');
+    const first = teams?.tryMembership(sender);
+    const second = teams?.tryMembership(receiver);
+    return (
+      first?.role === 'teammate' &&
+      second?.role === (receiver === lead ? 'lead' : 'teammate') &&
+      original(first.root) === lead &&
+      original(second.root) === lead
+    );
+  }
+
   scope.on(
     'agent/inbox/inserted',
     ({ agent: subject, message }) => {
@@ -1542,7 +1603,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (liveAgent(agent.id) !== agent) return;
       const { source } = message;
       const recipient = activations.get(agent.id);
-      const record = { source, origin: null };
+      const record = { source, origin: null, teamRelay: false };
       if (recipient?.child === agent && !recipient.receivedInput) {
         recipient.receivedInput = true;
         if (source?.kind === 'user' && source.rpcId === undefined)
@@ -1551,13 +1612,20 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (source?.kind === 'agent-message' && source.form === 'relay') {
         const sender = liveAgent(source.senderSessionId);
         const senderActivation = activations.get(source.senderSessionId);
-        if (
-          sender &&
-          ((recipient?.child === agent && recipient.parent === sender) ||
+        if (sender) {
+          record.teamRelay =
+            sameNativeTeam(sender, agent, senderActivation, recipient) &&
+            scope
+              .get?.('allriceAccountGuestReady')
+              ?.isAntRelay?.(sender.id, agent.id) === true;
+          if (
+            record.teamRelay ||
+            (recipient?.child === agent && recipient.parent === sender) ||
             (senderActivation?.child === sender &&
-              senderActivation.parent === agent))
-        )
-          record.origin = currentOrigin(sender.session);
+              senderActivation.parent === agent)
+          )
+            record.origin = currentOrigin(sender.session);
+        }
       } else if (
         source?.kind === 'subagent-settled' &&
         source.form === 'notice'
@@ -1695,7 +1763,95 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     };
   }
 
-  return { root, claimed, rootWake, searchOrigin };
+  function antOrigin(id) {
+    const agent = liveAgent(id);
+    if (!agent || agent.status !== 'running') return null;
+    const session = original(agent.session);
+    const state = turns.get(session);
+    const origin = currentOrigin(session);
+    const [prompt] = origin?.prompts ?? [];
+    const cursor = origin ? origin.root.seq - 1 : -1;
+    if (
+      !state ||
+      !origin ||
+      origin.prompts.length !== 1 ||
+      !prompt ||
+      prompt.sessionId !== origin.root.id ||
+      prompt.parentSessionId !== undefined ||
+      !Number.isSafeInteger(cursor) ||
+      cursor < 0
+    )
+      return null;
+    return {
+      signal: state.stop.signal,
+      rootSessionId: origin.root.id,
+      requestId: prompt.requestId,
+      messageId: prompt.messageId,
+      cursor,
+    };
+  }
+  function antChildren(lead) {
+    return [...activations.values()]
+      .filter(({ team, parent }) => team && parent.id === lead)
+      .map(({ child }) => child.id);
+  }
+
+  async function drainAntChildren(lead, drain) {
+    if (antDrainingOwners.has(lead)) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    const exact = [...activations.values()].filter(
+      ({ team, parent }) => team && parent.id === lead,
+    );
+    if (!exact.length) return;
+    antDrainingOwners.add(lead);
+    antRevision++;
+    try {
+      await drain(exact.map(({ child }) => child.id));
+      for (const activation of exact) {
+        if (
+          activation.disposed &&
+          activations.get(activation.child.id) !== activation &&
+          liveAgent(activation.child.id) !== activation.child
+        )
+          unconfirmedAntRuns.delete(activation.runId);
+      }
+    } catch (error) {
+      for (const { runId } of exact) unconfirmedAntRuns.set(runId, lead);
+      throw error;
+    } finally {
+      antDrainingOwners.delete(lead);
+      antRevision++;
+    }
+  }
+
+  function antBusy(lead) {
+    if (
+      lead === undefined
+        ? antDrainingOwners.size > 0 || unconfirmedAntRuns.size > 0
+        : antDrainingOwners.has(lead) ||
+          [...unconfirmedAntRuns.values()].includes(lead)
+    )
+      return { busy: true, revision: antRevision };
+    for (const activation of activations.values()) {
+      if (
+        activation.team &&
+        (lead === undefined || activation.parent.id === lead)
+      )
+        return { busy: true, revision: antRevision };
+    }
+    return { busy: false, revision: antRevision };
+  }
+
+  return {
+    root,
+    claimed,
+    isTeamRelay,
+    rootWake,
+    searchOrigin,
+    antOrigin,
+    antBusy,
+    antChildren,
+    drainAntChildren,
+  };
 }
 
 function managedModelRoute(select, rules, fallback, session) {
@@ -1812,6 +1968,7 @@ export function applyNativeWebOwner(
     nonce,
     baseUrl,
     workdir,
+    deferWorkspace,
     commandMemoryPlugin,
     modelAdapter,
   } = config;
@@ -1845,6 +2002,7 @@ export function applyNativeWebOwner(
     value?.nonce === nonce &&
     value?.baseUrl === baseUrl &&
     value?.workdir === workdir &&
+    value?.deferWorkspace === deferWorkspace &&
     value?.commandMemoryPlugin === commandMemoryPlugin &&
     JSON.stringify(value?.modelAdapter) === JSON.stringify(modelAdapter);
   const entry = fiber.entry;
@@ -2020,8 +2178,9 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          const account = ctx.get('allriceAccountGuestReady');
           const delivery = observeNativeDeliveries(scope, {
-            root: workdir,
+            root: account?.deliveryRoot ?? workdir,
             lifetime: signal,
             current,
             unwrap: original,
@@ -2035,12 +2194,21 @@ export function applyNativeWebOwner(
               scope,
               modelAdapter.memoryTools,
             );
-            ctx.get('allriceAccountGuestReady')?.admitMemoryTools(definitions);
+            account?.admitMemoryTools(definitions);
           }
           const delegations = observeDelegatedInputs(
             scope,
             modelAdapter.webSearchEnabled ? promptFacts.claimed : undefined,
           );
+          const removeAntProof = ctx
+            .get('allriceAccountGuestReady')
+            ?.setAntProof?.(
+              delegations.antOrigin,
+              delegations.antBusy,
+              delegations.antChildren,
+              delegations.drainAntChildren,
+            );
+          if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
             const disposeSearch = await managed.applyManagedSearch(scope, {
@@ -2265,6 +2433,10 @@ export function applyNativeWebOwner(
                     ...(origin.scheduled && { scheduled: origin.scheduled }),
                     ...(origin.goal && { goal: origin.goal }),
                     delegated: origin.delegated,
+                    ...(origin.teamRelay &&
+                      origin.rootSessionId === found.session.id && {
+                        teamRootRelay: true,
+                      }),
                     observation: origin.request && {
                       request: origin.request.request,
                       ...promptFacts.attest(
@@ -2481,18 +2653,19 @@ export function applyNativeWebOwner(
         throw Error('Native managed model was not installed');
     }
     if (!current()) return;
-    publicationStage = 'workspace';
-    workspace = await ctx.workspaceRegistry.create(workdir);
-    // The native registry's first-run import predates sessions created by the
-    // old Worker. Repair membership using this employee Host's own headers.
-    const accounted = new Set(workspace.sessionIds);
-    for (const { header } of await ctx.sessionPersistence.list({ signal })) {
-      if (!current()) return;
-      if (
-        (header.cwd === workdir || header.cwd === workspace.path) &&
-        !accounted.has(header.id)
-      )
-        await workspace.attachSession(header.id);
+    if (!deferWorkspace) {
+      publicationStage = 'workspace';
+      workspace = await ctx.workspaceRegistry.create(workdir);
+      // Repair native workspace membership for retained session headers.
+      const accounted = new Set(workspace.sessionIds);
+      for (const { header } of await ctx.sessionPersistence.list({ signal })) {
+        if (!current()) return;
+        if (
+          (header.cwd === workdir || header.cwd === workspace.path) &&
+          !accounted.has(header.id)
+        )
+          await workspace.attachSession(header.id);
+      }
     }
     if (!current()) return;
     if (modelAdapter !== undefined) {

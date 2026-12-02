@@ -3,9 +3,11 @@ import type { ComponentType } from 'react';
 import type { ExpandButtonProps } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {
   HostObservable,
+  PropsRenderSlots,
   StoredEntry,
   StoreHandle,
 } from '@deepseek-ai/dsh-client-ui-slots';
+import { antHeaderSlot } from './employee-ant-collab.js';
 
 // StoredEntry deliberately erases its store's generic types. Recover only the
 // public component's contract while retaining the identical native handle.
@@ -75,16 +77,29 @@ export function apply(ctx: Context) {
         if (!native.store || native.locale !== 'sidebarRight' || !native.inject)
           throw Error('Native sidebar corner contract changed');
         const Native = native.component as ComponentType<ExpandButtonProps>;
+        const StartCorner = nativeStartCorner(scope, Native);
         remove = scope.slots.register(
           {
             ...native.options,
             name,
             priority: -100,
+            children: { [antHeaderSlot]: { kind: 'single', scope: 'session' } },
             store: native.store as CornerStore,
             locale: native.locale,
             inject: native.inject as () => CornerInjected,
           },
-          nativeStartCorner(scope, Native),
+          (
+            props: ExpandButtonProps & PropsRenderSlots<typeof antHeaderSlot>,
+          ) => {
+            const start = StartCorner(props);
+            if (!props.renderSlot) return start;
+            return (
+              <>
+                {props.renderSlot(antHeaderSlot, {})}
+                {start}
+              </>
+            );
+          },
         );
         replacement = scope.slots.entriesOfSlot(name)[0];
       };

@@ -1,13 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { previewRelease } from '../native-web/account-preview-release.js';
-import { expect, it, vi } from 'vitest';
+import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
@@ -60,7 +63,8 @@ async function fixture(t: {
     NonNullable<DEntryAccountDocument['uploadAttachment']>
   >(async (_context, request, body) => {
     const chunks: Uint8Array[] = [];
-    for await (const bytes of body) chunks.push(bytes);
+    for await (const bytes of body(new AbortController().signal))
+      chunks.push(bytes);
     return {
       ok: true,
       sessionId: request.sessionId,
@@ -69,6 +73,9 @@ async function fixture(t: {
   });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const retire = vi.fn(async () => revoke.abort());
+  const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
+    async () => {},
+  );
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
@@ -77,7 +84,7 @@ async function fixture(t: {
     revoked: revoke.signal,
     setConnected,
     retire,
-    assertCurrent: async () => {},
+    assertCurrent,
     directory: async () => directory,
     select: async () => {
       throw Error('unexpected select');
@@ -133,7 +140,8 @@ async function fixture(t: {
       headers: { authorization, 'content-type': 'application/json' },
       body: JSON.stringify({
         organizationId: scope.organizationId,
-        accountId: scope.accountId,
+        ...(op !== 'bootstrap' &&
+          op !== 'prepare' && { accountId: scope.accountId }),
         ...body,
       }),
     });
@@ -166,11 +174,13 @@ async function fixture(t: {
     return peer;
   }
   return {
+    owner,
     scope,
     directory,
     revoke,
     rpc,
     authenticate,
+    assertCurrent,
     shutdown: () => route.close(),
     setMux: (next: DEntryAccountDocument['mux']) => {
       mux = next;
@@ -189,6 +199,52 @@ async function fixture(t: {
     },
   };
 }
+
+it('answers cold document and status requests without publishing the native document', async (t) => {
+  const f = await fixture(t);
+  const prepare = vi.fn<NonNullable<DEntryAccountWorkbenchOwner['prepare']>>(
+    async () => ({ state: 'preparing' }),
+  );
+  const bootstrap = vi.spyOn(f.owner, 'bootstrap');
+  f.owner.prepare = prepare;
+  const selection = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+
+  const document = await f.post('bootstrap', { selection });
+  expect(document.status).toBe(202);
+  expect(await document.json()).toEqual({ state: 'preparing' });
+  const poll = await f.post('prepare', { selection });
+  expect(poll.status).toBe(200);
+  expect(await poll.json()).toEqual({ state: 'preparing' });
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(bootstrap).not.toHaveBeenCalled();
+
+  f.freeze();
+  const revoked = await f.post('prepare', { selection });
+  expect(revoked.status).toBe(404);
+  expect(prepare).toHaveBeenCalledTimes(2);
+});
+
+it('retries document admission after the ready Host changes generations', async (t) => {
+  const f = await fixture(t);
+  f.owner.prepare = vi.fn(async () => ({ state: 'ready' as const }));
+  vi.spyOn(f.owner, 'bootstrap').mockRejectedValueOnce(
+    new PersonVmError('LEASE_LOST'),
+  );
+  const response = await f.post('bootstrap', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    },
+  });
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ state: 'preparing' });
+  expect(f.owner.prepare).toHaveBeenCalledTimes(2);
+});
 
 it('uses the same account ID and exact original login for directory and native RPC', async (t) => {
   const f = await fixture(t);
@@ -321,6 +377,69 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await closed)[0]).toBe(4403);
 });
 
+it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
+  'closes the fenced document after Host %s without sending a permission revocation',
+  async (code) => {
+    const f = await fixture({ onTestFinished });
+    const peer = f.connect();
+    await once(peer, 'message');
+    const frames = vi.fn();
+    peer.on('message', frames);
+    const closed = once(peer, 'close');
+    f.revoke.abort(new PersonVmError(code));
+    expect((await closed)[0]).toBe(1012);
+    expect(frames).not.toHaveBeenCalled();
+    expect(
+      (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
+    ).toBe(503);
+  },
+);
+
+it('reads terminal uplink in order without a login activity write per key', async (t) => {
+  const f = await fixture(t);
+  const received = deferred();
+  const inputs: unknown[] = [];
+  f.setMux(async (bridge) => {
+    for await (const frame of bridge.incoming) {
+      inputs.push(frame);
+      if (inputs.length === 3) received.resolve();
+    }
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  expect(f.authenticate.mock.calls.map((call) => call[3])).toEqual([
+    { recordActivity: false },
+    { recordActivity: false },
+    { recordActivity: false },
+  ]);
+  const reads = f.authenticate.mock.calls.length;
+  const frames = [
+    {
+      type: 'item',
+      streamId: 'terminal',
+      value: { type: 'write', data: 'a', sequence: 1 },
+    },
+    {
+      type: 'item',
+      streamId: 'terminal',
+      value: { type: 'write', data: 'b', sequence: 2 },
+    },
+    { type: 'cancel', streamId: 'terminal' },
+  ];
+  frames.forEach((frame) => peer.send(JSON.stringify(frame)));
+  await received.promise;
+  expect(inputs).toEqual(frames);
+  expect(f.authenticate.mock.calls.slice(reads).map((call) => call[3])).toEqual(
+    [{ recordActivity: false }, { recordActivity: false }],
+  );
+
+  f.authenticate.mockResolvedValue(null);
+  const closed = once(peer, 'close');
+  peer.send(JSON.stringify(frames[0]));
+  expect((await closed)[0]).toBe(4401);
+  expect(inputs).toEqual(frames);
+});
+
 it('writes observed follow frames on the real socket with no new login reads', async (t) => {
   const f = await fixture(t);
   let socket!: Parameters<DEntryAccountDocument['mux']>[0];
@@ -350,6 +469,32 @@ it('writes observed follow frames on the real socket with no new login reads', a
   peer.close();
   await closed;
   expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('keeps the socket authority read in its admitted context when an old VM operation notifies it', async (t) => {
+  const f = await fixture(t);
+  const operation = new AsyncLocalStorage<'finished-start'>();
+  f.assertCurrent.mockImplementation(async () => {
+    if (operation.getStore()) throw new PersonVmError('AUTHORIZATION_DENIED');
+  });
+  const joined = deferred();
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    joined.resolve();
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await joined.promise;
+  await expect(
+    operation.run('finished-start', () =>
+      socket.current(socket.signal, { observe: true }),
+    ),
+  ).resolves.toMatchObject({ sessionId: expect.any(String) });
+  const next = once(peer, 'message');
+  await socket.send(JSON.stringify({ type: 'end', streamId: 'follow' }));
+  expect(String((await next)[0])).toContain('"streamId":"follow"');
 });
 
 it('closes an idle carrier as signed out after its observed login is withdrawn', async (t) => {
@@ -420,6 +565,72 @@ it('relays exact native upload bytes only for the admitted login and cutover', a
   expect(f.uploadAttachment).toHaveBeenCalledOnce();
 });
 
+it('reuses the server-minted attachment request ID in the response and Worker context', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  const callerId = randomUUID();
+  const response = await fetch(f.attachmentUrl(sessionId), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+      'x-allrice-attachment-request-id': callerId,
+    },
+    body: Uint8Array.from([0, 255, 1, 2]),
+  });
+  const requestId = response.headers.get('x-allrice-attachment-request-id');
+  expect(response.status).toBe(200);
+  expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(requestId).not.toBe(callerId);
+  expect(f.uploadAttachment.mock.calls[0]?.[0].requestId).toBe(requestId);
+  const refused = await f.upload(
+    sessionId,
+    'Bearer fixture-another-web-session',
+  );
+  expect(refused.status).toBe(404);
+  expect(await refused.json()).toMatchObject({
+    error: {
+      requestId: refused.headers.get('x-allrice-attachment-request-id'),
+    },
+  });
+});
+
+it('sends a definitive upload rejection while the browser still has to send bytes', async (t) => {
+  const f = await fixture(t);
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      const cutoff = new AbortController();
+      const source = body(cutoff.signal)[Symbol.asyncIterator]();
+      expect(await source.next()).toMatchObject({
+        value: Buffer.from('first'),
+      });
+      const waiting = source.next();
+      cutoff.abort();
+      await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+      throw new AccountAttachmentFailure('guest-http', 404);
+    },
+  );
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  const response = once(sending, 'response', {
+    signal: AbortSignal.timeout(2000),
+  });
+  sending.write('first');
+  const [reply] = await response;
+  expect(reply.statusCode).toBe(404);
+  expect(reply.headers['connection']).toBe('close');
+  reply.resume();
+  await once(reply, 'end');
+});
+
 it('joins a stalled upload when access to its document is withdrawn', async (t) => {
   const f = await fixture(t);
   const read = deferred<void>();
@@ -427,7 +638,7 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
   f.uploadAttachment.mockImplementationOnce(
     async (_context, _request, body) => {
       try {
-        for await (const chunk of body) {
+        for await (const chunk of body(new AbortController().signal)) {
           expect(chunk).toEqual(Buffer.from('first'));
           read.resolve();
         }

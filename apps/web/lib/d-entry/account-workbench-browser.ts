@@ -1,4 +1,5 @@
 import {
+  accountAntCollabStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
@@ -35,6 +36,7 @@ import {
   scheduleManagerSignal,
 } from './schedule-directory';
 import './account-workbench-status.css';
+import { saveAccountSelection } from './account-selection';
 
 const controls = '/api/v1/d-entry/account/';
 type ReleasedAssets = {
@@ -251,8 +253,43 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
+    async antCollab(root, state, caller) {
+      if (catalogFocus || catalogSelection.threadId !== serverThread)
+        await (catalogFocus?.acknowledged ?? syncCatalogSelection());
+      caller.throwIfAborted();
+      if (root.threadId !== serverThread) throw Error('Session unavailable');
+      const endpoint = state
+        ? 'allrice-ant-collab/set'
+        : 'allrice-ant-collab/read';
+      const rpcId = crypto.randomUUID();
+      const reply = await request(
+        'rpc',
+        {
+          endpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method: endpoint,
+            rpcId,
+            payload: {
+              args: {
+                sessionId: root.nativeSessionId,
+                ...(state && { state }),
+              },
+            },
+          }),
+        },
+        caller,
+      );
+      if (!reply.ok) throw Error('Ant collaboration unavailable');
+      const wire = await reply.json();
+      caller.throwIfAborted();
+      if (wire.rpcId !== rpcId || wire.result?.ok !== true)
+        throw Error('Ant collaboration unavailable');
+      return accountAntCollabStateSchema.parse(wire.result.value);
+    },
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
+      saveAccountSelection(organizationId, viewerId, selection);
       // Hot navigation can commit an already-open root without selectThread.
       // Keep the native Host-wide model catalog aligned to this document.
       catalogSelection = selection;

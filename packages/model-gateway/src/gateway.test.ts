@@ -7,9 +7,14 @@ import { Agent, buildConnector } from 'undici';
 import {
   createAssistantMessage,
   createToolResultMessage,
+  LlmError,
+  ProviderRequestId,
+  ToolCallId,
+  resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ModelGatewayError } from './contract.ts';
+import { createDshGatewayProvider } from './dsh-provider.ts';
 import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
@@ -385,74 +390,149 @@ it('does not send the sealed index if the selected route is revoked while waitin
   ]);
   expect(store.slots.get(f.binding.vm.personId)?.size).toBe(0);
 });
-it('defers memory authorization until a queued real connection can write HTTP', async () => {
-  const upstream = await upstreamFixture();
-  cleanup.push(() => upstream.close());
-  let wireBytes = 0;
-  upstream.server.on('connection', (socket) => {
-    socket.on('data', (chunk) => {
-      wireBytes += chunk.byteLength;
-    });
-  });
-  const native = await nativeProviderFixture(upstream.url);
-  cleanup.push(() => native.close());
-  const connected = deferred();
-  const admitted = deferred();
-  const connect = buildConnector({ allowH2: false });
-  const dispatcher = new Agent({
-    allowH2: false,
-    connect(options, done) {
-      connect(options, (error, socket) => {
-        if (error) {
-          done(error, null);
-          return;
-        }
-        connected.resolve();
-        void admitted.promise.then(() => done(null, socket!));
+it.each(['memory', 'browser login'] as const)(
+  'defers %s authorization until a queued real connection can write HTTP',
+  async (gate) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(() => upstream.close());
+    let wireBytes = 0;
+    upstream.server.on('connection', (socket) => {
+      socket.on('data', (chunk) => {
+        wireBytes += chunk.byteLength;
       });
-    },
-  });
-  cleanup.push(() => dispatcher.destroy());
-  let revoked = false;
+    });
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(() => native.close());
+    const connected = deferred();
+    const admitted = deferred();
+    const connect = buildConnector({ allowH2: false });
+    const dispatcher = new Agent({
+      allowH2: false,
+      connect(options, done) {
+        connect(options, (error, socket) => {
+          if (error) {
+            done(error, null);
+            return;
+          }
+          connected.resolve();
+          void admitted.promise.then(() => done(null, socket!));
+        });
+      },
+    });
+    cleanup.push(() => dispatcher.destroy());
+    let revoked = false;
+    const store = new FixtureStore();
+    const assertRevoked = vi.fn(async () => {
+      expect(revoked).toBe(true);
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    });
+    const observed = vi.fn(async () => {});
+    const f = await gatewayFixture({
+      store,
+      provider: {
+        ...native.provider,
+        fetchOwned(fetch, request, init) {
+          const owned = { ...init, dispatcher };
+          return fetch(request, owned);
+        },
+      },
+      ...(gate === 'memory'
+        ? {
+            readTrustedContext: async () => 'confirmed memory only',
+            withTrustedContext: assertRevoked,
+          }
+        : {
+            authority: {
+              openDelivery: () => ({
+                signal: new AbortController().signal,
+                async close() {},
+              }),
+              assertDeliveryObserved: observed,
+              async assertCall(_binding, signal) {
+                signal.throwIfAborted();
+              },
+              withAccountModelDispatch: assertRevoked,
+              async authorizeUsage() {
+                throw Error('unexpected usage request');
+              },
+              async confirmOwnerStopped() {
+                throw Error('unexpected reconciliation request');
+              },
+            },
+          }),
+    });
+    cleanup.push(() => f.close());
+    const result = f.collect();
+    try {
+      await Promise.race([
+        connected.promise,
+        result.then(() => {
+          throw Error('Attempt finished before wire readiness');
+        }),
+      ]);
+      expect(assertRevoked).not.toHaveBeenCalled();
+      if (gate === 'browser login') expect(observed).toHaveBeenCalledOnce();
+      expect(wireBytes).toBe(0);
+      revoked = true;
+    } finally {
+      admitted.resolve();
+    }
+    await result;
+    expect(assertRevoked).toHaveBeenCalledTimes(1);
+    expect(upstream.requests).toHaveLength(0);
+    expect(wireBytes).toBe(0);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'failed', httpStatus: null },
+    ]);
+  },
+);
+
+it('retires a capacity waiter on account revocation without needing a slot to open', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
   const store = new FixtureStore();
-  const withTrustedContext = vi.fn(async () => {
-    expect(revoked).toBe(true);
-    throw new ModelGatewayError('AUTHORIZATION_DENIED');
-  });
+  const start = vi.spyOn(store, 'tryStartAttempt').mockResolvedValue(false);
+  const observing = deferred();
+  const delivery = new AbortController();
+  const close = vi.fn(async () => {});
   const f = await gatewayFixture({
+    provider: native.provider,
     store,
-    provider: {
-      ...native.provider,
-      fetchOwned(fetch, request, init) {
-        const owned = { ...init, dispatcher };
-        return fetch(request, owned);
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: delivery.signal, close }),
+      async assertDeliveryObserved() {
+        observing.resolve();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
       },
     },
-    readTrustedContext: async () => 'confirmed memory only',
-    withTrustedContext,
   });
-  cleanup.push(() => f.close());
-  const result = f.collect();
+  cleanup.push(f.close);
+  const stream = f.collect();
   try {
     await Promise.race([
-      connected.promise,
-      result.then(() => {
-        throw Error('Attempt finished before wire readiness');
+      observing.promise,
+      stream.then(() => {
+        throw Error('Capacity waiter ended before observing revocation');
       }),
     ]);
-    expect(withTrustedContext).not.toHaveBeenCalled();
-    expect(wireBytes).toBe(0);
-    revoked = true;
+    expect(start).toHaveBeenCalledOnce();
   } finally {
-    admitted.resolve();
+    delivery.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
+    await stream;
   }
-  await result;
-  expect(withTrustedContext).toHaveBeenCalledTimes(1);
   expect(upstream.requests).toHaveLength(0);
-  expect(wireBytes).toBe(0);
-  expect([...store.rows.values()]).toMatchObject([
-    { dispatchObserved: false, outcome: 'failed', httpStatus: null },
-  ]);
+  expect(store.rows.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
 });
 
 it('releases the memory guard after a confirmed body write while upstream response is held', async () => {
@@ -1334,8 +1414,85 @@ it('joins account observation before releasing gateway admission and reporting t
   }
 });
 
-it.each(['logout', 'stalled authority'] as const)(
-  'does not send a buffered success after admission finishes (%s)',
+it.each(['renewed', 'revoked'] as const)(
+  'waits for delivery authority after reading usage receipts (%s)',
+  async (result) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const store = new FixtureStore();
+    const attempts = store.attempts.bind(store);
+    const reading = deferred();
+    const releaseReceipt = deferred();
+    const checking = deferred();
+    const releaseProof = deferred();
+    let checkUsage = false;
+    vi.spyOn(store, 'attempts').mockImplementation(async (id) => {
+      reading.resolve();
+      await releaseReceipt.promise;
+      return attempts(id);
+    });
+    const f = await gatewayFixture({
+      store,
+      provider: native.provider,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          if (checkUsage) {
+            checking.resolve();
+            await releaseProof.promise;
+            if (result === 'revoked')
+              throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          }
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const received: StreamChunk[] = [];
+    const stream = (async () => {
+      for await (const frame of f.adapter.stream(f.input()))
+        received.push(frame);
+    })();
+    try {
+      await reading.promise;
+      checkUsage = true;
+      releaseReceipt.resolve();
+      await Promise.race([
+        checking.promise,
+        stream.then(() => {
+          throw Error('Usage finished without a fresh delivery check');
+        }),
+      ]);
+      expect(received.some(({ type }) => type === 'usage')).toBe(false);
+      releaseProof.resolve();
+      await stream;
+      expect(received.filter(({ type }) => type === 'usage')).toHaveLength(
+        result === 'renewed' ? 1 : 0,
+      );
+    } finally {
+      releaseReceipt.resolve();
+      releaseProof.resolve();
+      await stream;
+    }
+  },
+);
+
+it.each(['logout', 'stalled authority', 'fresh second proof'] as const)(
+  'requires fresh authority for a buffered success after admission finishes (%s)',
   async (failure) => {
     const upstream = await upstreamFixture({ tools: true });
     cleanup.push(upstream.close);
@@ -1352,6 +1509,7 @@ it.each(['logout', 'stalled authority'] as const)(
     });
     const close = vi.fn(async () => {});
     let finishingCall = false;
+    let terminalReads = 0;
     const f = await gatewayFixture({
       provider: native.provider,
       admission,
@@ -1362,7 +1520,9 @@ it.each(['logout', 'stalled authority'] as const)(
           if (failure === 'logout')
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           // An authority read that ignores cancellation cannot authorize a late terminal.
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
+          terminalReads++;
+          if (failure === 'stalled authority' || terminalReads === 1)
+            await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
         },
         openDelivery: () => ({ signal: new AbortController().signal, close }),
         async assertDeliveryObserved(_binding, signal) {
@@ -1387,6 +1547,14 @@ it.each(['logout', 'stalled authority'] as const)(
     }
     const events = await response;
     expect(events.some(({ type }) => type === 'tool-call-delta')).toBe(true);
+    if (failure === 'fresh second proof') {
+      expect(terminalReads).toBe(2);
+      expect(events.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'tool-calls' },
+      });
+      return;
+    }
     expect(events.filter(({ type }) => type === 'finish')).toEqual([
       expect.objectContaining({
         reason: expect.objectContaining({
@@ -1400,3 +1568,543 @@ it.each(['logout', 'stalled authority'] as const)(
     ]);
   },
 );
+
+it.each([
+  ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],
+  ['prepare-call', 'UNSUPPORTED_REASONING_EFFORT'],
+  ['register-attempt', '40001'],
+  ['dispatch-authorization', '55P03'],
+] as const)(
+  'logs a redacted %s failure for an already claimed call',
+  async (stage, code) => {
+    const secret = 'must-not-log-fixture-token';
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const store = new FixtureStore();
+    const provider = 'openai-codex',
+      model = 'gpt-6.2-sol';
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const classify = () => ({
+      kind: 'model' as const,
+      protocol: 'openai-responses' as const,
+    });
+    if (stage === 'register-attempt') {
+      vi.spyOn(store, 'tryStartAttempt').mockRejectedValueOnce(
+        Object.assign(Error(secret), { name: 'PostgresError', code }),
+      );
+    }
+    const native = createDshGatewayProvider(
+      {
+        async prepareCall(config) {
+          if (stage === 'prepare-call')
+            throw new LlmError(secret, code, {
+              requestId: ProviderRequestId(secret),
+            });
+          return {
+            config,
+            adapterDefaults: {},
+            retryPolicy: resolveRetryPolicy(undefined, 'gateway fixture'),
+            stream: async function* ({ signal }) {
+              await fetch(upstream.url + '/v1/stream', {
+                method: 'POST',
+                signal,
+              });
+              yield nativeFailure('fixture');
+            },
+          };
+        },
+      },
+      { provider, model, classify, transport: 'sse' },
+    );
+    try {
+      const f = await gatewayFixture({
+        provider:
+          stage === 'dispatch-authorization'
+            ? {
+                ...native,
+                async assertDispatchCurrent() {
+                  throw Object.assign(Error(secret), {
+                    name: 'PostgresError',
+                    code,
+                  });
+                },
+              }
+            : native,
+        store,
+        binding: { ...modelBinding(), provider, model },
+        authority: {
+          openDelivery: () => ({
+            signal: new AbortController().signal,
+            close: async () => {},
+          }),
+          async assertCall(_binding, signal) {
+            signal.throwIfAborted();
+            if (stage === 'delivery-authorization' && store.calls.size)
+              throw Error(code, { cause: Error(secret) });
+          },
+          async assertDeliveryObserved(_binding, signal) {
+            signal.throwIfAborted();
+          },
+          async authorizeUsage() {
+            throw Error('unexpected usage request');
+          },
+          async confirmOwnerStopped() {
+            throw Error('unexpected reconciliation request');
+          },
+        },
+      });
+      cleanup.push(f.close);
+      const chunks = await f.collect();
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'PROVIDER_FAILED',
+            message: 'Host model gateway request failed',
+          },
+        },
+      });
+      expect(store.calls.size).toBe(1);
+      if (stage === 'dispatch-authorization')
+        expect([...store.rows.values()]).toMatchObject([
+          { dispatchObserved: false, httpStatus: null },
+        ]);
+      else expect(store.rows.size).toBe(0);
+      expect(upstream.requests).toHaveLength(0);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        { stage, code, callId: store.calls.keys().next().value },
+      );
+      expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it.each([
+  'memory-context',
+  'file-references',
+  'provider-selection',
+  'claim-call',
+] as const)(
+  'logs a redacted %s failure before a provider attempt',
+  async (stage) => {
+    const secret = 'private fixture text';
+    const failure = Object.assign(Error(secret), {
+      name: 'PostgresError',
+      code: '40001',
+    });
+    const fail = async () => {
+      throw failure;
+    };
+    const store = new FixtureStore();
+    if (stage === 'claim-call')
+      vi.spyOn(store, 'claimCall').mockRejectedValueOnce(failure);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const binding = modelBinding();
+      const f = await gatewayFixture({
+        nextBinding: () => binding,
+        provider:
+          stage === 'provider-selection'
+            ? () => {
+                throw failure;
+              }
+            : {
+                classify: () => null,
+                async *stream() {
+                  yield nativeFailure('Unexpected provider dispatch');
+                },
+              },
+        store,
+        ...(stage === 'memory-context' && { readTrustedContext: fail }),
+        ...(stage === 'file-references' && { prepareReferences: fail }),
+      });
+      cleanup.push(f.close);
+      const chunks = await f.collect();
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'PROVIDER_FAILED' } },
+      });
+      expect(store.calls.size).toBe(0);
+      expect(store.rows.size).toBe(0);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        { stage, code: '40001', nativeCallId: binding.native.callId },
+      );
+      expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it('attributes an admission release failure after confirmed upstream completion', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const admission = new FixtureAdmission();
+  admission.failFinish = true;
+  const store = new FixtureStore();
+  const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const f = await gatewayFixture({
+      provider: native.provider,
+      admission,
+      store,
+    });
+    cleanup.push(f.close);
+    expect((await f.collect()).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'LEDGER_UNAVAILABLE' } },
+    });
+    expect(upstream.requests).toHaveLength(1);
+    expect(logged).toHaveBeenCalledExactlyOnceWith(
+      '[model-gateway] request checkpoint failed',
+      {
+        stage: 'admission-finish',
+        code: 'LEDGER_UNAVAILABLE',
+        callId: store.calls.keys().next().value,
+      },
+    );
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+it('attributes a memory-expanded input limit to composition', async () => {
+  const binding = modelBinding();
+  const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const providerStream = vi.fn(async function* () {
+      yield nativeFailure('Unexpected provider dispatch');
+    });
+    const f = await gatewayFixture({
+      nextBinding: () => binding,
+      provider: { classify: () => null, stream: providerStream },
+      readTrustedContext: async () => 'x'.repeat(8 * 1024 * 1024),
+    });
+    cleanup.push(f.close);
+    await expect(f.collect()).rejects.toMatchObject({
+      failure: { code: 'INPUT_TOO_LARGE' },
+    });
+    expect(providerStream).not.toHaveBeenCalled();
+    expect(logged).toHaveBeenCalledExactlyOnceWith(
+      '[model-gateway] request checkpoint failed',
+      {
+        stage: 'compose-input',
+        code: 'INPUT_TOO_LARGE',
+        nativeCallId: binding.native.callId,
+      },
+    );
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+it('does not start a delivery proof while the Host is still preparing the first Codex request', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const entered = deferred();
+  const release = deferred();
+  const observationStarted = vi.fn();
+  const assertedBeforeDispatch = vi.fn();
+  const close = vi.fn(async () => {});
+  const store = new FixtureStore();
+  const f = await gatewayFixture({
+    store,
+    binding: {
+      ...modelBinding(),
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+    },
+    provider: {
+      ...native.provider,
+      async *stream(binding, input, signal) {
+        entered.resolve();
+        await release.promise;
+        yield* native.provider.stream(
+          {
+            ...binding,
+            provider: native.route.provider,
+            model: native.route.model,
+          },
+          input,
+          signal,
+        );
+      },
+    },
+    authority: {
+      async assertCall(_binding, active) {
+        active.throwIfAborted();
+        if (store.calls.size && store.rows.size === 0) assertedBeforeDispatch();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, active) {
+        active.throwIfAborted();
+        observationStarted();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const collect = f.collect();
+  try {
+    await entered.promise;
+    expect(store.calls.size).toBe(1);
+    expect(store.rows.size).toBe(0);
+    expect(observationStarted).not.toHaveBeenCalled();
+    release.resolve();
+    expect((await collect).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'stop' },
+    });
+    expect(assertedBeforeDispatch).toHaveBeenCalled();
+    expect(observationStarted).toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await collect;
+  }
+});
+
+it('blocks a first model write when the account changes after the attempt is registered', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const reached = deferred();
+  const release = deferred();
+  const close = vi.fn(async () => {});
+  let revoked = false;
+  const f = await gatewayFixture({
+    provider: {
+      ...native.provider,
+      async assertDispatchCurrent() {
+        reached.resolve();
+        await release.promise;
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+        if (revoked) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const response = f.collect();
+  try {
+    await reached.promise;
+    expect(f.store.rows.size).toBe(1);
+    revoked = true;
+    release.resolve();
+    expect((await response).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'AUTHORIZATION_DENIED' } },
+    });
+    expect(upstream.requests).toHaveLength(0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, httpStatus: null },
+    ]);
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await response;
+  }
+});
+
+it('joins the acquired socket when both first-write grants refuse the body', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const connect = buildConnector({ allowH2: false });
+  let closed = false;
+  const dispatcher = new Agent({
+    connect(options, callback) {
+      connect(options, (error, socket) => {
+        if (error) {
+          callback(error, null);
+          return;
+        }
+        socket!.once('close', () => {
+          closed = true;
+        });
+        callback(null, socket!);
+      });
+    },
+  });
+  cleanup.push(() => dispatcher.destroy());
+  const admission = new FixtureAdmission();
+  const finish = admission.finish.bind(admission);
+  const finished = vi
+    .spyOn(admission, 'finish')
+    .mockImplementation((permit) => {
+      expect(closed).toBe(true);
+      return finish(permit);
+    });
+  const store = new FixtureStore();
+  const finishAttempt = store.finishAttempt.bind(store);
+  vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
+    expect(closed).toBe(true);
+    return finishAttempt(receipt);
+  });
+  let grants = 0;
+  const f = await gatewayFixture({
+    admission,
+    store,
+    provider: {
+      ...native.provider,
+      requireTransportProof: true,
+      fetchOwned: (fetch, input, init) => {
+        const owned = { ...init, dispatcher };
+        return fetch(input, owned);
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({
+        signal: new AbortController().signal,
+        canDispatch: () => false,
+        async close() {},
+      }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      async withAccountModelDispatch(
+        _binding,
+        _signal,
+        _route,
+        _effort,
+        write,
+      ) {
+        grants++;
+        await write();
+      },
+      async authorizeUsage() {
+        throw Error('Unexpected fixture usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('Unexpected fixture reconciliation');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  expect((await f.collect()).at(-1)).toMatchObject({
+    type: 'finish',
+    reason: { kind: 'error' },
+  });
+  expect(upstream.requests).toHaveLength(0);
+  expect(grants).toBe(2);
+  expect(finished).toHaveBeenCalledOnce();
+  expect(f.admission.records.size).toBe(0);
+  expect([...f.store.rows.values()]).toMatchObject([
+    { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
+  ]);
+});
+
+it('rechecks after empty text, reasoning, and tool frames before model content', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const release = deferred();
+  let revoked = false;
+  const f = await gatewayFixture({
+    provider: {
+      ...native.provider,
+      async *stream(...args) {
+        let framed = false;
+        for await (const chunk of native.provider.stream(...args)) {
+          if (!framed && chunk.type === 'text-delta') {
+            framed = true;
+            yield { type: 'text-delta', index: 99, text: '' };
+            yield { type: 'reasoning-delta', index: 100, text: '\n\n' };
+            yield {
+              type: 'block-end',
+              index: 100,
+              block: { type: 'reasoning', text: '' },
+            };
+            yield {
+              type: 'tool-call-delta',
+              index: 101,
+              id: ToolCallId(''),
+              argumentsDelta: '',
+            };
+            yield {
+              type: 'block-end',
+              index: 101,
+              block: {
+                type: 'tool-call',
+                id: ToolCallId(''),
+                name: '',
+                arguments: '',
+              },
+            };
+            await release.promise;
+          }
+          yield chunk;
+        }
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+        if (revoked) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+      openDelivery: () => ({
+        signal: new AbortController().signal,
+        async close() {},
+      }),
+      async assertDeliveryObserved() {},
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  try {
+    for await (const chunk of f.adapter.stream(f.input())) {
+      if (chunk.type === 'block-end' && chunk.index === 101) {
+        revoked = true;
+        release.resolve();
+      }
+      if (chunk.type === 'text-delta') expect(chunk.text).toBe('');
+      if (chunk.type === 'finish')
+        expect(chunk.reason).toMatchObject({
+          kind: 'error',
+          failure: { code: 'AUTHORIZATION_DENIED' },
+        });
+    }
+    expect(revoked).toBe(true);
+    expect(upstream.requests).toHaveLength(1);
+  } finally {
+    release.resolve();
+  }
+});

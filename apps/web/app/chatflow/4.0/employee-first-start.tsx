@@ -8,7 +8,6 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { Workspace } from '../chatflow-types';
 import { OpenEmployeeArchive } from './employee-sidebar-management';
-import archiveStyles from '../session-archive.module.css';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import styles from './employee-native-page.module.css';
 import { EntryStatus } from './employee-entry-status';
@@ -58,14 +57,14 @@ export function EmployeeFirstStart({
   return (
     <>
       <main
-        className={styles.status}
+        className={`${styles.status} ${styles.setupStatus}`}
         inert={open || starting}
         aria-hidden={open || starting || undefined}
       >
         <section>
-          <h1>新建你的第一个员工</h1>
-          <p>给员工起个名字，建好后就能打开工作台。</p>
-          <div className={archiveStyles.newWorkActions}>
+          <h1>还没有 AI 员工</h1>
+          <p>创建员工后，就可以开始对话。</p>
+          <div className={styles.setupActions}>
             <Button
               ref={createButton}
               variant="primary"
@@ -130,7 +129,7 @@ export function EmployeeFirstStart({
       {starting && (
         <EmployeeEntryTransition>
           <EntryStatus
-            status="warming"
+            status="account-preparing"
             settled={false}
             retry={() => location.reload()}
           />

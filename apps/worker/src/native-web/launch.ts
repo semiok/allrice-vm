@@ -37,6 +37,7 @@ import {
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -53,16 +54,24 @@ export type NativeWebConfiguration = Readonly<{
   terminalEnabled?: boolean;
   employeeInstructions?: string;
   nativeMemoryEnabled?: boolean;
-  principalProfile: NativePrincipalProfile;
-  account?: Readonly<{
-    host: DEntryAccountHostKey;
-    profiles: readonly NativePrincipalProfile[];
-    presets: readonly DEntryEmployeePresetSnapshot[];
-    seal: { runtimeDigest: string; bwrapSha256: string };
-    secret: string;
-    goalEnabled?: true;
-  }>;
-}>;
+  deferWorkspace?: true;
+}> &
+  (
+    | Readonly<{
+        principalProfile: NativePrincipalProfile;
+        account?: never;
+      }>
+    | Readonly<{
+        account: Readonly<{
+          host: DEntryAccountHostKey;
+          profiles: readonly NativePrincipalProfile[];
+          presets: readonly DEntryEmployeePresetSnapshot[];
+          seal: { runtimeDigest: string; bwrapSha256: string };
+          secret: string;
+          goalEnabled?: true;
+        }>;
+      }>
+  );
 
 type NativePrincipalProfile = Pick<
   DEntryIdentity,
@@ -204,6 +213,7 @@ export async function prepareNativeWebLaunch(
   )
     throw new PersonVmError('PROVIDER_FAILED');
   const directory = `${config.dshHome}/native-web`;
+  const accountModules = directory + '/account-host';
   const profileDirectory = `${config.dshHome}/profiles/allrice-web`;
   if (
     !profile.some(({ path }) => path === 'package.json') ||
@@ -311,7 +321,7 @@ export async function prepareNativeWebLaunch(
     const { host, profiles, presets, seal, secret } = config.account;
     accountEntry = {
       id: 'allrice-account-guest-control',
-      name: 'file:///run/allrice-stage-a/account-guest-control.js',
+      name: `file://${accountModules}/account-guest-control.js`,
       config: {
         host,
         seal,
@@ -336,6 +346,9 @@ export async function prepareNativeWebLaunch(
     binding: Object.freeze(principalBinding),
     auth,
     files: Object.freeze([
+      ...(config.account
+        ? await readStageAAccountGuestFiles(accountModules)
+        : []),
       { path: plugin, contents: ownerSource, mode: 0o600 },
       ...(config.employeeInstructions !== undefined
         ? [
@@ -446,7 +459,9 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 id: 'allrice-current-principal',
                 name: `file://${principalPlugin}`,
                 config: {
-                  profile: config.account?.profiles ?? config.principalProfile,
+                  profile: config.account
+                    ? config.account.profiles
+                    : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
                 },
@@ -459,6 +474,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                   nonce: auth.nonce,
                   baseUrl: auth.origin,
                   workdir: config.workdir,
+                  ...(config.deferWorkspace && { deferWorkspace: true }),
                   ...(modelAdapter
                     ? {
                         modelAdapter: {
@@ -501,10 +517,27 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
+                // A named rc.2 patch checks the existing package name. It
+                // cannot replace it. Mount the account providers separately.
+                { id: 'subprocess', disabled: true },
+                { id: 'attachment-local', disabled: true },
                 {
-                  id: 'subprocess',
-                  name: 'file:///run/allrice-stage-a/account-terminal-provider.js',
-                  config: { cliPath: config.cliPath },
+                  insert: [
+                    {
+                      id: 'allrice-account-subprocess',
+                      name: `file://${accountModules}/account-terminal-provider.js`,
+                      config: { cliPath: config.cliPath },
+                    },
+                    {
+                      id: 'allrice-account-attachment-store',
+                      name: `file://${accountModules}/account-attachment-store.js`,
+                      config: {
+                        dshHome: config.dshHome,
+                        maxImageBytes: accountPromptImageBytes,
+                        maxMessageImageBytes: accountPromptImageBytes,
+                      },
+                    },
+                  ],
                 },
                 {
                   id: 'terminal-controller',
@@ -515,15 +548,6 @@ export async function apply(ctx, { cliPath, ...selection }) {
                       args: ['--noprofile', '--norc'],
                     },
                     shellCandidates: [],
-                  },
-                },
-                {
-                  id: 'attachment-local',
-                  name: 'file:///run/allrice-stage-a/account-attachment-store.js',
-                  config: {
-                    dshHome: config.dshHome,
-                    maxImageBytes: accountPromptImageBytes,
-                    maxMessageImageBytes: accountPromptImageBytes,
                   },
                 },
               ]

@@ -30,6 +30,7 @@ import {
   PostgresPersonVmStore,
   PERSON_VM_IDLE_MS,
   type PersonVmManagedJob,
+  PersonVmError,
 } from '@allrice/person-vm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -339,6 +340,33 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(
       store.withWriter(unaffected.host, async () => true),
     ).resolves.toBe(true);
+  }, 20_000);
+
+  it('leaves a joined empty Host available for the next foreground attempt', async () => {
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vm = await makeVm();
+    const { port, jobs } = stubProcess();
+    const canRelaunch = vi.fn(async () => false);
+    const supervisor = createAccountHostSupervisor({
+      store,
+      process: { ...port, canRelaunch },
+      lifetime: signal(),
+    });
+    const first = await supervisor.acquire(vm, signal());
+    if (first.kind !== 'ready') throw Error('missing Host');
+    jobs.set(first.host.generation, {
+      kind: 'stopped',
+      proof: exited(first.host),
+    });
+    await expect(supervisor.reconcile(vm, signal())).resolves.toEqual({
+      kind: 'wake-required',
+    });
+    expect(port.launch).toHaveBeenCalledTimes(1);
+    expect(await store.read(vm.personId)).toMatchObject({ phase: 'stopped' });
+    await expect(supervisor.acquire(vm, signal())).resolves.toMatchObject({
+      kind: 'ready',
+    });
+    expect(port.launch).toHaveBeenCalledTimes(2);
   }, 20_000);
 
   it('reports the replacement when a demand wins between retirement and the reconciliation read', async () => {
@@ -1173,7 +1201,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     25_000,
   );
 
-  it('durably owns the physical job before auth, then replaces only a joined predecessor', async () => {
+  async function assertJoinedReplacement(
+    exitPath:
+      'native exit' | 'retained provider retired' | 'exit before attach',
+  ) {
     const vm = await makeVm();
     const store = createDEntryAccountHostStore(fixture.db);
     const runtimeDigest = 'b'.repeat(64);
@@ -1184,6 +1215,8 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     };
     const current = new Set<string>();
     let authenticated = false;
+    let outdatedProvider = false;
+    let exitsBeforeAttach = false;
     const restoreEgress = vi.fn(async () => {});
     const retireAfterJobJoin = vi.fn(async () => {});
     const home = '/var/lib/allrice/host-private/dsh';
@@ -1218,7 +1251,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         await expect(
           fixture.db.begin(
             (tx) => tx`
-          select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update nowait`,
+        select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update nowait`,
           ),
         ).rejects.toMatchObject({ code: '55P03' });
         current.add(jobId);
@@ -1268,6 +1301,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
           expect(mount).toBe('/isolated-mount');
           await scope.assertCurrent();
           expect(current.has(jobId)).toBe(true);
+          if (exitsBeforeAttach) {
+            current.delete(jobId);
+            authenticated = true;
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          }
           const exit = { exitCode: 137, timedOut: false };
           return {
             binding: scope.binding,
@@ -1357,11 +1395,16 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
             expect.any(AbortSignal),
           );
           expect(await store.read(host.personId)).toMatchObject({
-            phase: 'starting',
+            phase:
+              outdatedProvider || exitsBeforeAttach ? 'running' : 'starting',
             jobId,
           });
           expect((await read(_signal)).job.jobId).toBe(jobId);
           authenticated = true;
+          if (outdatedProvider) {
+            current.delete(jobId);
+            return { kind: 'job-joined', host, jobId, receiptId: jobId };
+          }
         },
       },
     });
@@ -1381,7 +1424,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
           });
           return spawnMicrosandboxManagedProbe(
             {
-              scope: { binding: vm, signal: active, async assertCurrent() {} },
+              scope: {
+                binding: vm,
+                signal: active,
+                async assertCurrent() {},
+              },
               name: 'fixture-account',
               cleanupTimeoutMs: 1_000,
               command: async (args) => {
@@ -1462,7 +1509,15 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       jobId: predecessor.jobId,
       phase: 'running',
     });
-    current.delete(predecessor.jobId!);
+    if (exitPath === 'retained provider retired') {
+      authenticated = false;
+      outdatedProvider = true;
+    } else if (exitPath === 'exit before attach') {
+      authenticated = false;
+      exitsBeforeAttach = true;
+    } else {
+      current.delete(predecessor.jobId!);
+    }
     const next = await assembly.supervisor.reconcile(vm, signal());
     expect(next).toMatchObject({ kind: 'ready' });
     expect(retireAfterJobJoin).toHaveBeenCalledWith(
@@ -1479,6 +1534,9 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       { attachedMount: '/isolated-mount', stage: 'host-start' },
       { attachedMount: '/isolated-mount', stage: 'host-start' },
       { attachedMount: '/isolated-mount', stage: 'host-start' },
+      ...(outdatedProvider || exitsBeforeAttach
+        ? [{ attachedMount: '/isolated-mount', stage: 'host-start' }]
+        : []),
     ]);
     expect(resolveLaunchProfile).toHaveBeenCalledWith(vm.organizationId);
     await expect(
@@ -1486,7 +1544,16 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         assertDEntryAccountHostWriter(tx, predecessor.key),
       ),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
-  });
+  }
+
+  it.each([
+    'native exit',
+    'retained provider retired',
+    'exit before attach',
+  ] as const)(
+    'durably owns the physical job before auth, then replaces a predecessor joined through %s',
+    assertJoinedReplacement,
+  );
 
   it('serializes exact gateway recovery without persisting a physical lease on failure', async () => {
     const vm = await makeVm();

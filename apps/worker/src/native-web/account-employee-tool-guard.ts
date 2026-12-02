@@ -1,3 +1,4 @@
+import type { createAccountAntCollab } from './account-ant-collab.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -40,9 +41,24 @@ export function accountEmployeePresetTools(
 ) {
   // The account composition mounts this audited subset once. A preset may
   // still provide context and other capabilities, but cannot shadow this set.
-  return plugins.filter(
+  const approved = plugins.filter(
     ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
   );
+  type Group = PresetDefinition['plugins'][number];
+  function hostControls(rows: readonly Group[]): Group[] {
+    return rows
+      .filter(
+        ({ name }) =>
+          name !== '@deepseek-ai/dsh-tool-subagent-control' &&
+          name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
+      )
+      .map((row) =>
+        row.name === 'cordis:group' && Array.isArray(row.config)
+          ? { ...row, config: hostControls(row.config) }
+          : row,
+      );
+  }
+  return hostControls(approved);
 }
 
 export type AccountEmployeeToolModules = {
@@ -325,7 +341,7 @@ type ReadCurrent = (
 const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
-async function superviseShellAuthority(
+async function superviseToolAuthority(
   assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
@@ -366,6 +382,10 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      'definition' | 'executeTool'
+    >;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -375,8 +395,11 @@ export function installAccountEmployeeToolGuard(
     const { agent, name } = exec;
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
-    if (!definition || options.admitted().get(name) !== definition) return null;
-    return { agent, definition };
+    if (!definition) return null;
+    if (options.admitted().get(name) === definition)
+      return { agent, definition, ant: false };
+    if (options.antCollab?.definition(agent, name) !== definition) return null;
+    return { agent, definition, ant: true };
   }
   ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
   if (!options) return;
@@ -396,7 +419,8 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const read = shell
+      const observed = shell || access.ant;
+      const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
       const checkedAt = performance.now();
@@ -418,11 +442,11 @@ export function installAccountEmployeeToolGuard(
       };
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
-      if (shell) {
+      if (observed) {
         if (performance.now() >= checkedAt + authorityLeaseMs)
           throw Error(unavailable);
         const watching = AbortSignal.any([active, joined.signal]);
-        supervision = superviseShellAuthority(
+        supervision = superviseToolAuthority(
           () => assertCurrent(watching),
           checkedAt,
           watching,
@@ -432,16 +456,26 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result;
       try {
-        result = shell
-          ? await options.current.run({ binding, signal: active }, next)
-          : await next();
+        result = access.ant
+          ? await options.antCollab!.executeTool(
+              access.agent,
+              exec.name,
+              active,
+              async (admitted) => {
+                exec.signal = admitted;
+                return next();
+              },
+            )
+          : shell
+            ? await options.current.run({ binding, signal: active }, next)
+            : await next();
       } finally {
         joined.abort();
         await supervision;
       }
       active.throwIfAborted();
       await assertCurrent(
-        shell
+        observed
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
       );
@@ -463,12 +497,17 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      'definition' | 'executeTool'
+    >;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const admitted = new Map<string, ToolDefinition>();
   installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,
     lifetime: input.lifetime,

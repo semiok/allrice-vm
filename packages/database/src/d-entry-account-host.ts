@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
   readPlatformPersonVmConfiguration,
   type DEntryAccountExecutionFence,
@@ -512,8 +513,11 @@ async function recordJoinedGoalHost(
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
-  options: { requireCutover?: boolean } = {},
+  options: { requireCutover?: boolean; idleMs?: number } = {},
 ) {
+  const idleMs = PlatformPersonVmPolicySchema.shape.idleMs.parse(
+    options.idleMs ?? readPlatformPersonVmConfiguration().idleMs,
+  );
   async function now(tx: TransactionSql) {
     if (clock) return clock();
     const [row] = await tx<{ now: Date }[]>`select clock_timestamp() as now`;
@@ -560,6 +564,10 @@ export function createDEntryAccountHostStore(
       key: DEntryAccountHostKey,
       signal: AbortSignal,
       dispatch: (active: AbortSignal) => Promise<string>,
+      assertAuthority?: (
+        tx: TransactionSql,
+        active: AbortSignal,
+      ) => Promise<void>,
     ) {
       signal.throwIfAborted();
       return sql.begin(async (tx) => {
@@ -571,6 +579,7 @@ export function createDEntryAccountHostStore(
         await lockCurrentVm(tx, key);
         const row = await exact(tx, key, ['starting']);
         if (row.jobId !== null) denied();
+        await assertAuthority?.(tx, active);
         active.throwIfAborted();
         const jobId = await dispatch(active);
         if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
@@ -669,7 +678,6 @@ export function createDEntryAccountHostStore(
           row.lastActivityAt.getTime(),
           evidence.continuousSince.getTime(),
         );
-        const idleMs = readPlatformPersonVmConfiguration().idleMs;
         if (
           !(
             evidence.continuousMs >= idleMs &&

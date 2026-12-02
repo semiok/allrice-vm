@@ -15,8 +15,8 @@ import { z } from 'zod';
  * workspace file operations are separate from conversation attachments. */
 export const accountPreviewMaxBytes = 32 * 1024 * 1024;
 
-export const accountNativeProfileRestrictions = Object.freeze(
-  [
+export const accountNativeProfileRestrictions = Object.freeze([
+  ...[
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
@@ -26,7 +26,20 @@ export const accountNativeProfileRestrictions = Object.freeze(
     'cordis-client-runner',
     'ui-cordis',
   ].map((id) => Object.freeze({ id, disabled: true })),
-);
+  // Keep the two stock controls for ordinary agents as Host defaults. Native
+  // Team tools can shadow them only in an enrolled Agent's own scope.
+  { id: 'tool-subagent-control', disabled: false },
+  { id: 'tool-subagent-list-agents', disabled: false },
+  {
+    insert: [
+      { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },
+      {
+        id: 'ui-agent-team',
+        name: '@deepseek-ai/dsh-experimental-client-ui-agent-team',
+      },
+    ],
+  },
+]);
 
 const employeeVersion = z.object({
   id: UuidSchema,
@@ -106,6 +119,8 @@ export const accountSocketQuerySchema = z.strictObject({
 
 export const accountAttachmentUploadPath = 'api/session/uploadFileBinary';
 export const accountAttachmentBinary = 'application/octet-stream';
+export const accountAttachmentRequestIdHeader =
+  'x-allrice-attachment-request-id';
 export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
@@ -137,10 +152,25 @@ const inlineImagePrompt = z
   })
   .passthrough();
 
+export const accountAntCollabStateSchema = z.strictObject({
+  enabled: z.boolean(),
+  revision: z.int().nonnegative(),
+});
+
+export const accountAntCollabEndpointSchema = z.enum([
+  'allrice-ant-collab/read',
+  'allrice-ant-collab/set',
+]);
+
+export const accountRpcEndpointSchema = z.union([
+  accountAntCollabEndpointSchema,
+  DEntryPageUnarySchema,
+]);
+
 export const accountRpcSchema = z
   .strictObject({
     accountId: UuidSchema,
-    endpoint: DEntryPageUnarySchema,
+    endpoint: accountRpcEndpointSchema,
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(({ endpoint, envelope }) => {
@@ -199,4 +229,34 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
 ]);
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
+export const accountPreparationRequest = z.strictObject({
+  selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+  retry: z.literal(true).optional(),
+});
+export const accountPreparationResult = z.strictObject({
+  state: z.enum(['preparing', 'ready', 'failed']),
+});
+export const accountFirstEntryRequest = z.strictObject({
+  workspaceId: UuidSchema,
+  phase: z.enum(['prepare', 'create']),
+  retry: z.literal(true).optional(),
+  proofId: UuidSchema.optional(),
+});
+export const accountFirstEntryResult = z.discriminatedUnion('state', [
+  z.strictObject({
+    state: z.enum(['preparing', 'existing', 'failed']),
+  }),
+  z.strictObject({
+    state: z.literal('ready'),
+    proofId: UuidSchema,
+  }),
+  z.strictObject({
+    state: z.literal('created'),
+    selection: z.strictObject({
+      workspaceId: UuidSchema,
+      employeeInstanceId: UuidSchema,
+      threadId: UuidSchema,
+    }),
+  }),
+]);
 export type DEntryAccountDirectory = z.infer<typeof accountDirectorySchema>;

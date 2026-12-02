@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as client from './core/client.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
@@ -9,6 +10,7 @@ import {
   getLegacyPortalAccount,
   initializeAccountLogin,
   login,
+  revokeSession,
 } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 
@@ -110,6 +112,58 @@ integration('MET-161 unified account login (isolated PostgreSQL)', () => {
     expect(
       await fixture.db`select id from allrice_organizations where slug=${`${clash}-short`}`,
     ).toHaveLength(0);
+  });
+
+  it('authenticates without waiting behind an execution lock on its login', async () => {
+    const user = await account();
+    const { session } = await login({
+      username: user.username,
+      password: 'admin@321',
+    });
+    const scope = {
+      organizationId: user.organizationId,
+      workspaceId: user.workspaceId,
+    };
+    const original = new Date('2000-01-01T00:00:00Z');
+    await fixture.db`update allrice_sessions set last_seen_at=${original}
+      where id=${session.id}`;
+
+    await fixture.db.begin(async (tx) => {
+      await tx`select id from allrice_sessions where id=${session.id} for share`;
+      const deadline = new AbortController();
+      try {
+        const context = await Promise.race([
+          authenticateSession(session.token, scope, undefined, {
+            recordActivity: true,
+          }),
+          delay(1_000, null, { signal: deadline.signal, ref: false }),
+        ]);
+        expect(context?.sessionId).toBe(session.id);
+      } finally {
+        deadline.abort();
+      }
+    });
+    const [held] = await fixture.db<{ last_seen_at: Date }[]>`
+      select last_seen_at from allrice_sessions where id=${session.id}`;
+    expect(held?.last_seen_at).toEqual(original);
+    await expect(
+      authenticateSession(session.token, scope),
+    ).resolves.toMatchObject({
+      sessionId: session.id,
+    });
+    const [read] = await fixture.db<{ last_seen_at: Date }[]>`
+      select last_seen_at from allrice_sessions where id=${session.id}`;
+    expect(read?.last_seen_at).toEqual(original);
+    await expect(
+      authenticateSession(session.token, scope, undefined, {
+        recordActivity: true,
+      }),
+    ).resolves.toMatchObject({ sessionId: session.id });
+    const [after] = await fixture.db<{ last_seen_at: Date }[]>`
+      select last_seen_at from allrice_sessions where id=${session.id}`;
+    expect(after!.last_seen_at.getTime()).toBeGreaterThan(original.getTime());
+    await revokeSession(session.token);
+    await expect(authenticateSession(session.token, scope)).resolves.toBeNull();
   });
 
   it('logs two employees into their own companies on the same entry; tenant admin is not platform admin', async () => {

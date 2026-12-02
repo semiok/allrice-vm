@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { readPlatformModelSettings } from '@allrice/database';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
@@ -21,11 +22,13 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
+import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
   statementTimeout: vi.fn(async () => []),
   endSlotRead: vi.fn(async () => {}),
+  subscribe: vi.fn(),
   subscription:
     vi.fn<
       (
@@ -49,6 +52,7 @@ vi.mock('@allrice/database', () => ({
             )) as typeof state.subscription),
   }),
   readPlatformModelSettings: state.settings,
+  subscribeDEntryScopedChanges: state.subscribe,
 }));
 vi.mock('../codex-subscription-home.js', () => ({
   codexSubscriptionHome: () => state.home,
@@ -117,7 +121,10 @@ afterEach(async () => {
   await rm(state.home, { recursive: true, force: true });
 });
 
-async function saveSyntheticGrant(expires = 4102444800000) {
+async function saveSyntheticGrant(
+  expires = 4102444800000,
+  access = 'fixture-access',
+) {
   await writeFile(
     join(state.home, '.credentials.yaml'),
     [
@@ -128,7 +135,7 @@ async function saveSyntheticGrant(expires = 4102444800000) {
       '    kind: grant',
       '    payload:',
       '      type: oauth',
-      '      access: fixture-access',
+      `      access: ${access}`,
       '      refresh: fixture-refresh',
       `      expires: ${expires}`,
     ].join('\n'),
@@ -618,3 +625,382 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
     ),
   ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
 });
+
+it.each([
+  'stream',
+  'stream-renewal-before-fix',
+  'stream-renewal',
+  'memory',
+  'memory-slow-first-proof-before-fix',
+  'memory-slow-first-proof',
+  'memory-renewal-under-first-write-lock',
+  'memory-logout',
+  'memory-logout-settled',
+  'memory-logout-notify-delayed',
+] as const)(
+  'keeps account delivery fenced through preparation and authorization renewal for real Codex %s',
+  async (kind) => {
+    const marker = 'synthetic account memory index';
+    const held = deferred();
+    const releaseResponse = deferred();
+    const accountWrite = deferred();
+    const releaseAccountWrite = deferred();
+    const gateJoined = deferred();
+    const renewing = deferred();
+    const releaseRenewal = deferred();
+    const pendingDelivery = deferred();
+    const wireRolledBack = deferred();
+    const releaseRollback = deferred();
+    const retryWire = kind === 'memory-renewal-under-first-write-lock';
+    const oldRenewal = kind === 'stream-renewal-before-fix';
+    const oldFirstProof = kind === 'memory-slow-first-proof-before-fix';
+    const legacy = oldRenewal || oldFirstProof;
+    const slowRenewal = kind === 'stream-renewal' || oldRenewal;
+    const memory = kind !== 'stream' && !slowRenewal;
+    const delayedNotice = kind === 'memory-logout-notify-delayed';
+    const revokes =
+      kind === 'memory-logout' ||
+      kind === 'memory-logout-settled' ||
+      delayedNotice;
+    let change: (() => void) | undefined;
+    let revoked = false;
+    let wireGrants = 0;
+    const access = [
+      'fixture',
+      Buffer.from(
+        JSON.stringify({
+          'https://api.openai.com/auth': {
+            chatgpt_account_id: 'fixture-account',
+          },
+        }),
+      ).toString('base64url'),
+      'fixture-signature',
+    ].join('.');
+    await saveSyntheticGrant(4102444800000, access);
+    const sse = await responsesFixture({
+      codex: true,
+      onRequestBody(body, encoding) {
+        const text = (
+          encoding === 'zstd' ? zstdDecompressSync(body) : body
+        ).toString();
+        expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
+        expect(text.includes(marker)).toBe(memory);
+        // Both direct and context-gated dispatch observe authority before SSE.
+        expect(verify).toHaveBeenCalled();
+      },
+      ...((revokes || slowRenewal) && {
+        async beforeSse() {
+          held.resolve();
+          await releaseResponse.promise;
+        },
+      }),
+    });
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        input instanceof Request &&
+        input.url === 'https://chatgpt.com/backend-api/codex/responses'
+      )
+        return original(sse.url, {
+          ...init,
+          method: input.method,
+          headers: input.headers,
+          signal: input.signal,
+        });
+      return original(input, init);
+    });
+    const host = await createProductionCodexRuntime(
+      controller().signal,
+      'account-proof-fixture',
+    );
+    const preparing = deferred();
+    const completePreparation = deferred();
+    let inPreparation = false;
+    const prepareCall: typeof host.llm.prepareCall = async (config, signal) => {
+      inPreparation = true;
+      preparing.resolve();
+      await completePreparation.promise;
+      inPreparation = false;
+      return host.llm.prepareCall(config, signal);
+    };
+    const stopped = controller();
+    let deliveryLifetime: AbortSignal | undefined;
+    let observed: ReturnType<typeof openAccountStreamAuthority> | undefined;
+    let canDispatch: (() => boolean) | undefined;
+    let checks = 0;
+    const verify = vi.fn(async (signal: AbortSignal) => {
+      // A follow read cannot finish while this retained Host's proof read is
+      // held. The real 950 ms delivery deadline used to abort before intent.
+      if (inPreparation) await completePreparation.promise;
+      checks++;
+      if ((slowRenewal || retryWire) && checks === 2) {
+        renewing.resolve();
+        await releaseRenewal.promise;
+      }
+      if ((kind === 'memory-slow-first-proof' || oldFirstProof) && checks === 1)
+        await delay(1_050, undefined, { signal });
+      signal.throwIfAborted();
+      if (revoked) throw Error('D_ENTRY_AUTHORITY_DISCONNECTED');
+    });
+    const call = modelBinding();
+    state.subscribe.mockImplementationOnce(
+      async (_identity, _login, _signal, notified: () => void) => {
+        change = notified;
+        return {
+          close() {},
+          async throughCommit(active: AbortSignal) {
+            active.throwIfAborted();
+          },
+        };
+      },
+    );
+    const gateway = await gatewayFixture({
+      binding: {
+        ...call,
+        native: { ...call.native, attemptKind: 'assistant' },
+        provider: host.route.provider,
+        model: host.route.model,
+      },
+      provider: createDshGatewayProvider(
+        { prepareCall },
+        host.route,
+        host.transport.fetchOwned,
+        host.transport.beforeDispatch,
+        host.scopeStream,
+      ),
+      authority: {
+        openDelivery(_binding, lifetime) {
+          deliveryLifetime = lifetime;
+          return {
+            signal: stopped.signal,
+            canDispatch() {
+              return canDispatch?.() ?? false;
+            },
+            async close() {
+              const lease = await observed?.catch(() => undefined);
+              await lease?.close();
+            },
+          };
+        },
+        async assertDeliveryObserved(_binding, signal) {
+          observed ??= openAccountStreamAuthority(
+            {
+              organizationId: call.vm.organizationId,
+              workspaceId: call.context.workspaceId!,
+              personId: call.vm.personId,
+              employeeInstanceId: call.employeeInstanceId,
+              employeeVersionId: call.employeeRelease,
+              employeeRevision: 1,
+              threadId: call.allriceThreadRef,
+            },
+            call.context.sessionId,
+            deliveryLifetime!,
+            verify,
+            (error) => stopped.abort(error),
+            legacy ? undefined : { modelDelivery: true },
+          );
+          const lease = await observed;
+          if (slowRenewal && lease.pending()) pendingDelivery.resolve();
+          while (lease.pending()) await lease.pending();
+          signal.throwIfAborted();
+          lease.assertCurrent();
+          canDispatch = lease.canDispatch;
+        },
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+          if (revoked && delayedNotice) throw Error('D_ENTRY_AUTHORITY_CLOSED');
+        },
+        async withAccountModelDispatch(
+          _binding,
+          _signal,
+          _authority,
+          _effort,
+          dispatch,
+        ) {
+          wireGrants++;
+          if (retryWire && wireGrants === 1) {
+            accountWrite.resolve();
+            await releaseAccountWrite.promise;
+          }
+          try {
+            await dispatch();
+          } catch (error) {
+            if (retryWire && wireGrants === 1) {
+              wireRolledBack.resolve();
+              await releaseRollback.promise;
+            }
+            throw error;
+          }
+          if (revokes) {
+            accountWrite.resolve();
+            await releaseAccountWrite.promise;
+          }
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+      ...(memory && {
+        readTrustedContext: async () => marker,
+        async withTrustedContext(_binding, _signal, _authority, dispatch) {
+          await dispatch(marker);
+          gateJoined.resolve();
+        },
+      }),
+    });
+    const countWrites: (() => number)[] = [];
+    gateway.server.prependListener('request', (_request, response) => {
+      const write = vi.spyOn(response, 'write');
+      countWrites.push(() => write.mock.calls.length);
+    });
+    const output = gateway.adapter.stream({
+      ...gateway.input(),
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '请记录我的合成验收偏好。' }],
+        },
+      ],
+    });
+    const received: Awaited<ReturnType<typeof gateway.collect>> = [];
+    const stream = (async () => {
+      for await (const frame of output) received.push(frame);
+      return received;
+    })();
+    try {
+      await preparing.promise;
+      expect(gateway.store.calls.size).toBe(1);
+      expect(gateway.store.rows.size).toBe(0);
+      await delay(1_050);
+      completePreparation.resolve();
+      if (retryWire) {
+        await Promise.race([
+          Promise.all([accountWrite.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before the first grant could renew');
+          }),
+        ]);
+        await delay(425);
+        releaseAccountWrite.resolve();
+        await Promise.race([
+          wireRolledBack.promise,
+          stream.then(() => {
+            throw Error('The stream ended before the first grant rolled back');
+          }),
+        ]);
+        expect(sse.requests).toHaveLength(0);
+        releaseRenewal.resolve();
+        await observed;
+        expect(wireGrants).toBe(1);
+        releaseRollback.resolve();
+      }
+      if (slowRenewal) {
+        await Promise.race([
+          Promise.all([held.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before renewal');
+          }),
+        ]);
+        await delay(425);
+        if (legacy) {
+          expect(stopped.signal.reason).toMatchObject({
+            message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+          });
+          releaseRenewal.resolve();
+          expect(await stream).not.toContainEqual(
+            expect.objectContaining({ type: 'text-delta' }),
+          );
+          expect([...gateway.store.rows.values()]).toMatchObject([
+            { kind: 'model', dispatchObserved: true, outcome: 'canceled' },
+          ]);
+          return;
+        }
+        releaseResponse.resolve();
+        await Promise.race([
+          pendingDelivery.promise,
+          stream.then(() => {
+            throw Error('The stream ended while delivery was fenced');
+          }),
+        ]);
+        expect(countWrites.map((count) => count())).toEqual([0]);
+        expect(stopped.signal.aborted).toBe(false);
+        releaseRenewal.resolve();
+      }
+      if (revokes) {
+        await Promise.race([
+          Promise.all([held.promise, accountWrite.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before the first write');
+          }),
+        ]);
+        if (kind !== 'memory-logout') {
+          releaseAccountWrite.resolve();
+          await gateJoined.promise;
+        }
+        revoked = true;
+        if (delayedNotice) releaseResponse.resolve();
+        else {
+          expect(change).toBeTypeOf('function');
+          change!();
+        }
+        await sse.whenClosed(1);
+        releaseAccountWrite.resolve();
+        expect(await stream).not.toContainEqual(
+          expect.objectContaining({ type: 'text-delta' }),
+        );
+        expect([...gateway.store.rows.values()]).toMatchObject([
+          {
+            kind: 'model',
+            dispatchObserved: true,
+            httpStatus: delayedNotice ? 200 : null,
+          },
+        ]);
+        return;
+      }
+      const chunks = await stream;
+      if (oldFirstProof) {
+        expect(stopped.signal.reason).toMatchObject({
+          message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+        });
+        expect(chunks).not.toContainEqual(
+          expect.objectContaining({ type: 'text-delta' }),
+        );
+        expect(sse.requests).toHaveLength(0);
+        expect([...gateway.store.rows.values()]).toMatchObject([
+          { kind: 'model', dispatchObserved: false, outcome: 'canceled' },
+        ]);
+        return;
+      }
+      expect(chunks).toContainEqual(
+        expect.objectContaining({ type: 'text-delta' }),
+      );
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+      expect(sse.requests).toHaveLength(1);
+      expect(wireGrants).toBe(retryWire ? 2 : 1);
+      expect([...gateway.store.rows.values()]).toMatchObject([
+        {
+          kind: 'model',
+          protocol: 'openai-responses',
+          outcome: 'closed',
+          httpStatus: 200,
+        },
+      ]);
+      expect(verify).toHaveBeenCalled();
+    } finally {
+      completePreparation.resolve();
+      releaseAccountWrite.resolve();
+      releaseRenewal.resolve();
+      releaseRollback.resolve();
+      releaseResponse.resolve();
+      await Promise.allSettled([stream, gateway.close()]);
+      await Promise.all([sse.close(), host.close()]);
+      vi.unstubAllGlobals();
+    }
+  },
+);

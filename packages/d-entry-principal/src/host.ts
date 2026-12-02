@@ -98,7 +98,7 @@ const principalProfile = z.strictObject({
 });
 const configSchema = z
   .object({
-    profile: z.union([principalProfile, z.array(principalProfile).min(1)]),
+    profile: z.union([principalProfile, z.array(principalProfile)]),
     binding: z
       .object({
         organizationId: UuidSchema,
@@ -595,9 +595,12 @@ class Scope implements Projection {
       this.followTimer = undefined;
       const signal = this.abort.signal;
       const generation = this.refreshGeneration;
-      const startedAt = performance.now();
+      let startedAt = performance.now();
       this.followRead = this.track(
         this.readInOrder(signal, async () => {
+          // The pending read already fences delivery while queued. Date the
+          // proof from the actual catalog call, after that queue has drained.
+          startedAt = performance.now();
           const { items } = await this.ctx.sessionController.list({}, signal);
           signal.throwIfAborted();
           if (generation === this.refreshGeneration) {

@@ -3,6 +3,12 @@ import {
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountAttachmentRequestIdHeader,
+  accountFirstEntryRequest,
+  accountFirstEntryResult,
+  accountPreparationRequest,
+  accountPreparationResult,
+  type RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -21,6 +27,7 @@ import {
   type AccountDirectory,
 } from './account-workbench-wire';
 import {
+  DEntryWorkerProblem,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -28,6 +35,7 @@ import {
 import { exactProfileQuery } from './profile';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { readReleasedProfileAssets } from './released-profile-assets';
+import { publicProfileModules } from './public-profile-warmup';
 import { dEntryErrorResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
@@ -91,6 +99,28 @@ export async function probeAccountWorkbench(request: Request) {
   }
 }
 
+/** The admitted page gives the Worker a chance to claim startup before it
+ * hands the short observation loop to the browser. */
+export async function primeAccountEntry(
+  context: RequestContext,
+  fields:
+    | { workspaceId: string; phase: 'prepare' }
+    | z.infer<typeof accountPreparationRequest>,
+) {
+  const token = (await cookies()).get(sessionCookieName)?.value;
+  if (!token || !context.sessionId || context.actor.type !== 'user') return;
+  try {
+    const response = await requestAccountWorkbench(
+      { context, token, signal: AbortSignal.timeout(800) },
+      'phase' in fields ? 'first-entry' : 'prepare',
+      fields,
+    );
+    await response.body?.cancel();
+  } catch {
+    // The browser rechecks authorization and readiness on the same route.
+  }
+}
+
 export async function controlAccountWorkbench(
   request: Request,
   operation: string,
@@ -100,6 +130,47 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'first-entry': {
+        const fields = accountFirstEntryRequest.parse(await request.json());
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const result = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountFirstEntryResult.parse,
+        );
+        if (
+          result.state === 'created' &&
+          result.selection.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        return reply(Response.json(result));
+      }
+      case 'prepare': {
+        const fields = accountPreparationRequest.parse(await request.json());
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.selection.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const result = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountPreparationResult.parse,
+        );
+        return reply(Response.json(result));
+      }
       case 'attachment': {
         if (
           !request.body ||
@@ -114,10 +185,16 @@ export async function controlAccountWorkbench(
           query,
           request.body,
         );
+        const requestId = upload.headers.get(accountAttachmentRequestIdHeader);
         return reply(
           new Response(upload.body, {
             status: upload.status,
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              ...(requestId && {
+                [accountAttachmentRequestIdHeader]: requestId,
+              }),
+            },
           }),
         );
       }
@@ -195,7 +272,13 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
-    return reply(dEntryErrorResponse(error));
+    const response = reply(dEntryErrorResponse(error));
+    if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
+      response.headers.set(
+        accountAttachmentRequestIdHeader,
+        error.problem.error.requestId,
+      );
+    return response;
   }
 }
 
@@ -222,6 +305,7 @@ function assertInitialScope(
 }
 
 export async function renderAccountWorkbenchDocument(request: Request) {
+  const budget = AbortSignal.timeout(4250);
   try {
     const destination = request.headers.get('sec-fetch-dest');
     if (destination && destination !== 'document')
@@ -235,8 +319,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    if (!selection.threadId)
-      return reply(
+    const waiting = () =>
+      reply(
         new Response(null, {
           status: 307,
           headers: {
@@ -244,8 +328,36 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           },
         }),
       );
+    if (!selection.threadId) return waiting();
+
+    const checking = AbortSignal.timeout(1100);
+    const preparationSignal = AbortSignal.any([input.signal, checking]);
+    try {
+      const prepared = await readDEntryWorkerJson(
+        await requestAccountWorkbench(
+          { ...input, signal: preparationSignal },
+          'prepare',
+          { selection },
+        ),
+        accountPreparationResult.parse,
+      );
+      if (prepared.state !== 'ready') return waiting();
+    } catch (error) {
+      if (checking.aborted && !input.signal.aborted) return waiting();
+      throw error;
+    }
+    const signal = AbortSignal.any([input.signal, budget]);
+    const upstream = await requestAccountWorkbench(
+      { ...input, signal },
+      'bootstrap',
+      { selection },
+    );
+    if (upstream.status === 202) {
+      await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
+      return waiting();
+    }
     const bootstrap = await readDEntryWorkerJson(
-      await requestAccountWorkbench(input, 'bootstrap', { selection }),
+      upstream,
       accountBootstrapSchema.parse,
     );
     assertInitialScope(input, selection, bootstrap);
@@ -271,8 +383,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       .slice(0, -1)
       .map((path) => `<link rel="stylesheet" href="${assets.root}${path}">`)
       .join('');
+    const modules = publicProfileModules(assets.startup)
+      .map((url) => `<link rel="modulepreload" href="${url}">`)
+      .join('');
     request.signal.throwIfAborted();
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${modules}${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
     return reply(
       new Response(html, {
         headers: {

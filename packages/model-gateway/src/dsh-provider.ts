@@ -74,7 +74,7 @@ export function createDshGatewayProvider(
     fetchOwned,
     assertDispatchCurrent,
     confirmTransportClosed,
-    async *stream(binding, input, signal) {
+    async *stream(binding, input, signal, onPredispatchFailure) {
       if (
         binding.provider !== route.provider ||
         binding.model !== route.model ||
@@ -89,23 +89,29 @@ export function createDshGatewayProvider(
       // effort. Its owned route still uses the employee's allowed effort.
       const effort =
         binding.accountModelSelection?.reasoningEffort ?? input.reasoningEffort;
-      const prepared = await llm.prepareCall(
-        {
-          provider: route.provider,
-          model: route.model,
-          ...(effort === undefined
-            ? {}
-            : { reasoningEffort: ReasoningEffortId(effort) }),
-          ...(input.temperature === undefined
-            ? {}
-            : { temperature: input.temperature }),
-          ...(input.maxTokens === undefined
-            ? {}
-            : { maxTokens: input.maxTokens }),
-          ...(input.stop === undefined ? {} : { stop: input.stop }),
-        },
-        signal,
-      );
+      let prepared;
+      try {
+        prepared = await llm.prepareCall(
+          {
+            provider: route.provider,
+            model: route.model,
+            ...(effort === undefined
+              ? {}
+              : { reasoningEffort: ReasoningEffortId(effort) }),
+            ...(input.temperature === undefined
+              ? {}
+              : { temperature: input.temperature }),
+            ...(input.maxTokens === undefined
+              ? {}
+              : { maxTokens: input.maxTokens }),
+            ...(input.stop === undefined ? {} : { stop: input.stop }),
+          },
+          signal,
+        );
+      } catch (error) {
+        onPredispatchFailure?.('prepare-call', error);
+        throw error;
+      }
       const stream = () =>
         prepared.stream({
           ...input,

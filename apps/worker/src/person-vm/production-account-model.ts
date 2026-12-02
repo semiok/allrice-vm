@@ -15,6 +15,7 @@ import {
   createDEntryTaskQueue,
   getDatabase,
   getEmployeeInstance,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
@@ -194,12 +195,14 @@ export function createProductionAccountModel(
       );
     }
     const attempt = await readAttempt(selector, active);
+    const teamRelay =
+      attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
-      attempt.delegated !== Boolean(parent) ||
+      (attempt.delegated !== Boolean(parent) && !teamRelay) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -215,13 +218,18 @@ export function createProductionAccountModel(
     // A root holds one A4 slot. The human anchor and every co-adopted
     // schedule must have current native receipts for this turn.
     if (
+      (teamRelay &&
+        (parent ||
+          messages ||
+          kind === 'session-title' ||
+          attempt.inheritedPromptIndexes[0] !== 0)) ||
       (messages && (parent || kind === 'session-title')) ||
       (goalInput && (messages || parent || attempt.prompts.length)) ||
       attempt.prompts.length > 1 ||
       (!goalInput && !messages && attempt.prompts.length !== 1) ||
       (parent
         ? attempt.inheritedPromptIndexes[0] !== 0
-        : attempt.inheritedPromptIndexes.length !== 0)
+        : !teamRelay && attempt.inheritedPromptIndexes.length !== 0)
     )
       return denied();
     const prompted = attempt.prompts[0];
@@ -233,7 +241,7 @@ export function createProductionAccountModel(
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
           prompted.parentSessionId !== undefined ||
-          (!parent && prompted.turn !== attempt.sourceTurn)))
+          (!parent && !teamRelay && prompted.turn !== attempt.sourceTurn)))
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -357,12 +365,32 @@ export function createProductionAccountModel(
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
-    let task = await readAdmission();
+    async function readOriginalAcceptance() {
+      receiving.throwIfAborted();
+      try {
+        return await readAdmission();
+      } catch (error) {
+        // A contended read is inconclusive while the original human receipt
+        // is still allowed to arrive. Never retry a known refusal.
+        if (
+          !scheduledOnly &&
+          !goal &&
+          error instanceof Error &&
+          error.name === 'PostgresError' &&
+          'code' in error &&
+          error.code === '55P03'
+        )
+          return null;
+        throw error;
+      }
+    }
+    let task = await readOriginalAcceptance();
     while (!task && !scheduledOnly && !goal) {
       await wait(30, undefined, { signal: receiving, ref: false });
       await assertHostCurrent(receiving);
-      task = await readAdmission();
+      task = await readOriginalAcceptance();
     }
+    receiving.throwIfAborted();
     if (
       !task ||
       (goal &&
@@ -375,10 +403,17 @@ export function createProductionAccountModel(
       return denied();
 
     const context = task.loginSessionId
-      ? { ...selector, sessionId: task.loginSessionId }
+      ? await readCurrentWorkspaceWriteContext(
+          { ...selector, sessionId: task.loginSessionId },
+          session.workspaceId,
+        )
       : selector;
     source ??= { kind: 'human', context };
-    let runId = goal?.runId ?? task.id;
+    let runId =
+      goal?.runId ??
+      (teamRelay && attempt.delegated
+        ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
+        : task.id);
     if (parent && prompted) {
       // The authenticated child carries the exact inherited native input.
       // Only a persisted A5 parent Run that used that source may authorize it.
@@ -391,6 +426,7 @@ export function createProductionAccountModel(
           and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
           and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
           and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
           and e.payload->'contributingRequestIds' ? ${prompted.requestId}
           and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
           and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
@@ -433,16 +469,29 @@ export function createProductionAccountModel(
       threadId: session.threadId,
     };
     const exactTaskId = task.id;
-    const assertAdmission = async (
-      signal: AbortSignal,
-      tx?: BusinessTransaction,
-    ) => {
-      await assertHostCurrent(signal, tx);
+    const exactClaimId = task.claimId;
+    async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
-      if (current?.id !== exactTaskId || current.claimId !== task.claimId)
+      if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
         return denied();
       signal.throwIfAborted();
-    };
+    }
+    async function assertAdmission(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      await assertHostCurrent(signal, tx);
+      await assertTask(signal, tx);
+    }
+    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+      // The live proof already authenticated this carrier. The installed
+      // Guest loses its signal before replacement. Keep the first-write pin
+      // on the bounded transaction without a second shared-pool lookup.
+      const active = AbortSignal.any([signal, guest.revoked]);
+      active.throwIfAborted();
+      await assertDEntryAccountHostWriter(tx, key, true);
+      await assertTask(active, tx);
+    }
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
@@ -495,14 +544,17 @@ export function createProductionAccountModel(
       scheduleTurn,
       goal,
       scheduledOnly: Boolean(scheduledOnly),
+      ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,
       assertAdmission,
+      lockAdmission,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
         source.kind === 'human' &&
         !messages &&
+        !teamRelay &&
         prompted &&
         attempt.observation?.proofState === 'adopted'
           ? await guest.accountMemoryPrompt?.(prompted, active)

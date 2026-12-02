@@ -1,13 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import JSZip from 'jszip';
 import { describe, it, expect, vi } from 'vitest';
+import { parse } from 'yaml';
 import { repositoryDigest } from '@allrice/database';
 import {
   RepositoryPublicationSourceSchema,
   repositoryRequiredChecks,
   platformRepository,
 } from '@allrice/database/technical-contracts';
-import { inspectRepositoryCi } from './ci.js';
+import {
+  ciShardJobs,
+  inspectRepositoryCi,
+  legacyCiShardJobs,
+  preSplitCiShardJobs,
+  previousCiShardJobs,
+} from './ci.js';
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { FixedRepositoryGithub } from './github.js';
 import type { repositoryPublicationStore } from './publisher.js';
@@ -85,7 +93,10 @@ async function fixture() {
   };
   const jobs = repositoryRequiredChecks.map((name, i) => ({
     id: 200 + i,
-    name,
+    name: String(name),
+    run_id: run.id,
+    run_attempt: run.run_attempt,
+    head_sha: head,
     status: 'completed',
     conclusion: 'success',
     steps: [
@@ -188,7 +199,180 @@ async function fixture() {
       ),
   };
 }
+
+function shardJobs(
+  f: Awaited<ReturnType<typeof fixture>>,
+  topology: 'current' | 'pre-split' | 'previous' | 'legacy' = 'current',
+) {
+  const validate = f.jobs.find((job) => job.name === 'validate')!;
+  const sharedBuild = topology === 'current' || topology === 'pre-split';
+  if (topology !== 'legacy')
+    validate.steps = [
+      ...validate.steps.filter(
+        ({ name }) => name !== 'Build all workspace production packages',
+      ),
+      {
+        name:
+          topology === 'previous'
+            ? 'Require successful validate shards'
+            : 'Verify complete validate partitions',
+        conclusion: 'success',
+      },
+    ];
+  if (sharedBuild) {
+    f.jobs
+      .find(({ name }) => name === 'tenant-workbench-browser')!
+      .steps.push({
+        name:
+          topology === 'current'
+            ? 'Verify complete browser partitions including both standalone shards'
+            : 'Verify complete browser and PostgreSQL partitions',
+        conclusion: 'success',
+      });
+    f.jobs
+      .find(({ name }) => name === 'developer-bootstrap')!
+      .steps.push({
+        name: 'Verify complete bootstrap partitions',
+        conclusion: 'success',
+      });
+  }
+  const names =
+    topology === 'legacy'
+      ? legacyCiShardJobs
+      : topology === 'previous'
+        ? previousCiShardJobs
+        : topology === 'pre-split'
+          ? preSplitCiShardJobs
+          : ciShardJobs;
+  return names.map((name, index) => ({
+    ...validate,
+    id: 400 + index,
+    name,
+    steps: (name === 'ci-build-inputs'
+      ? sharedBuild
+        ? [
+            'Build workspace production dependencies',
+            'Verify workspace build source before archiving',
+          ]
+        : [
+            'Build all workspace production packages',
+            'Inventory actual production build outputs',
+          ]
+      : name === 'tenant-workbench-browser / mixed' && sharedBuild
+        ? [
+            'Build production Web package',
+            'Inventory actual production build outputs',
+          ]
+        : name === 'ci-test-plan'
+          ? ['Check environment-aware integration collection']
+          : []
+    ).map((step) => ({ name: step, conclusion: 'success' })),
+  }));
+}
+
 describe('original CI identity and complete build receipts', () => {
+  it('binds the full shard set to the workflow matrix', () => {
+    const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+    expect(
+      jobs['ci-build-inputs'].steps.some(
+        (step: { name?: string; run?: string }) =>
+          step.name === 'Build workspace production dependencies' &&
+          step.run?.includes(
+            "pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build",
+          ) &&
+          step.run.includes('test ! -e apps/web/.next/BUILD_ID'),
+      ),
+    ).toBe(true);
+    const declared = [
+      'pr-scope',
+      'ci-build-inputs',
+      'ci-test-plan',
+      jobs['validate-static'].name,
+    ];
+    for (const [job, gate] of [
+      ['validate-tests', 'validate'],
+      ['tenant-workbench-priority', 'tenant-workbench-browser'],
+      ['tenant-workbench-shards', 'tenant-workbench-browser'],
+      ['tenant-workbench-mixed', 'tenant-workbench-browser'],
+      ['developer-bootstrap-priority', 'developer-bootstrap'],
+      ['developer-bootstrap-shards', 'developer-bootstrap'],
+    ] as const) {
+      expect(jobs[job].name).toBe(gate + ' / ${{ matrix.shard }}');
+      for (const shard of jobs[job].strategy.matrix.shard)
+        declared.push(gate + ' / ' + shard);
+    }
+    expect(declared).toEqual(ciShardJobs);
+  });
+  it.each([
+    ['success', 'passed'],
+    ['failure', 'failed'],
+    ['skipped', 'failed'],
+    ['missing', 'unknown'],
+  ])(
+    'handles a %s shard with four valid original gate receipts',
+    async (status, expected) => {
+      const f = await fixture();
+      const shards = shardJobs(f);
+      shards.find((job) => job.name === 'validate / unit')!.conclusion = status;
+      f.methods.workflowJobs.mockResolvedValueOnce([
+        ...f.jobs,
+        ...shards.filter(({ conclusion }) => conclusion !== 'missing'),
+      ]);
+      const outcome = await f.inspect();
+      expect(outcome.observation).toMatchObject({ state: expected });
+      expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
+    },
+  );
+  it.each(['legacy', 'previous', 'pre-split'] as const)(
+    'continues to accept the %s complete sharded topology',
+    async (topology) => {
+      const f = await fixture();
+      f.methods.workflowJobs.mockResolvedValueOnce([
+        ...f.jobs,
+        ...shardJobs(f, topology),
+      ]);
+      const outcome = await f.inspect();
+      expect(outcome.observation).toMatchObject({ state: 'passed' });
+      expect(outcome.evidence).toHaveLength(4);
+    },
+  );
+  it.each([
+    ['ci-build-inputs', 'Build workspace production dependencies'],
+    ['ci-build-inputs', 'Verify workspace build source before archiving'],
+    ['tenant-workbench-browser / mixed', 'Build production Web package'],
+    [
+      'tenant-workbench-browser / mixed',
+      'Inventory actual production build outputs',
+    ],
+    ['ci-test-plan', 'Check environment-aware integration collection'],
+    ['validate', 'Verify complete validate partitions'],
+    [
+      'tenant-workbench-browser',
+      'Verify complete browser partitions including both standalone shards',
+    ],
+    ['developer-bootstrap', 'Verify complete bootstrap partitions'],
+  ])(
+    'requires the original %s step %s before accepting receipts',
+    async (jobName, stepName) => {
+      const f = await fixture();
+      const jobs = [...f.jobs, ...shardJobs(f)];
+      const job = jobs.find(({ name }) => name === jobName)!;
+      job.steps = job.steps.filter(({ name }) => name !== stepName);
+      f.methods.workflowJobs.mockResolvedValueOnce(jobs);
+      expect((await f.inspect()).observation).toMatchObject({
+        state: 'unknown',
+      });
+      expect(f.methods.downloadArtifact).not.toHaveBeenCalled();
+    },
+  );
+  it('rejects a four-job-only response for a sharded gate', async () => {
+    const f = await fixture();
+    f.jobs[2]!.steps.push({
+      name: 'Require successful integration shards',
+      conclusion: 'success',
+    });
+    expect((await f.inspect()).observation).toMatchObject({ state: 'unknown' });
+  });
   it('binds all four original gates and the actual merge checkout independently of an empty API PR list', async () => {
     const f = await fixture();
     expect(await readRepositoryCiArtifact(f.archives[0]!)).toMatchObject({

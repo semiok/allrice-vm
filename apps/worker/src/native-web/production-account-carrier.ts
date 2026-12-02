@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
   DEntryGoalMutationSchema,
+  accountAntCollabEndpointSchema,
+  accountAntCollabStateSchema,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
@@ -1107,6 +1109,34 @@ export function createProductionAccountCarrier(
                 });
               }
             }
+            const antEndpoint =
+              accountAntCollabEndpointSchema.safeParse(method);
+            if (antEndpoint.success) {
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              const root = selection;
+
+              const { sessionId, state } = z
+                .strictObject({
+                  sessionId: z.string().min(1).max(256),
+                  state: accountAntCollabStateSchema.optional(),
+                })
+                .parse(args);
+              if (
+                sessionId !== root.nativeSessionId ||
+                (antEndpoint.data === 'allrice-ant-collab/set') !==
+                  Boolean(state)
+              )
+                throw denied();
+              const result = await native.antCollab(
+                context,
+                sessionId,
+                state,
+                signal,
+              );
+              if (selection !== root) throw denied();
+              return encodeResult(rpcId, result, []);
+            }
             if (method === 'session/selectModel') {
               try {
                 const checked = await invocation(
@@ -1591,6 +1621,7 @@ export function createProductionAccountCarrier(
                             record.reportLoss = true;
                             streamStop.abort(error);
                           },
+                          { workbenchDelivery: true },
                         );
                         try {
                           const stream = scope.streamPage(
@@ -1710,6 +1741,8 @@ export function createProductionAccountCarrier(
                         )
                           throw denied();
                       },
+                      undefined,
+                      { workbenchDelivery: true },
                     ));
                   await use(
                     context,

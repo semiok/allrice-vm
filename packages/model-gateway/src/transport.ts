@@ -14,6 +14,7 @@ import type {
   GatewayProvider,
   ModelDispatchAuthority,
   ModelAttemptReceipt,
+  ModelPredispatchFailure,
 } from './contract.ts';
 import { unknownUsage, WireUsageObserver } from './usage.ts';
 import {
@@ -190,7 +191,7 @@ export function createMeteredTransport(options: {
   provider: GatewayProvider;
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
-  withFirstWriteAuthority?(
+  withScheduledDispatch?(
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
@@ -205,6 +206,9 @@ export function createMeteredTransport(options: {
     dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  onPredispatchFailure?: ModelPredispatchFailure;
+  observeModelDelivery?(signal: AbortSignal): Promise<void>;
+  canDispatchModel?(): boolean;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -215,6 +219,7 @@ export function createMeteredTransport(options: {
   let ledgerFailure: unknown;
   let closureKnown = true;
   let stopped = false;
+  let hasStartedAttempt = false;
   const scope: FetchScope = {
     async authTransaction(operation) {
       if (stopped) throw new ModelGatewayError('ADMISSION_CLOSED');
@@ -320,6 +325,8 @@ export function createMeteredTransport(options: {
             resolveDone();
           }
         })());
+      let registrationStage: Parameters<ModelPredispatchFailure>[0] =
+        'watch-capacity';
       try {
         // Listen first, then atomically try admission: a release between those
         // operations is remembered, so a waiter cannot lose its wakeup.
@@ -329,18 +336,27 @@ export function createMeteredTransport(options: {
             : null;
         try {
           for (;;) {
+            registrationStage = 'attempt-authorization';
             requestSignal.throwIfAborted();
             if (!refreshing) await options.assertCurrent(requestSignal);
+            registrationStage = 'register-attempt';
             if (await options.store.tryStartAttempt(attempt)) {
               started = true;
+              hasStartedAttempt = true;
               break;
             }
             if (!watch) throw new ModelGatewayError('LEDGER_UNAVAILABLE');
+            registrationStage = 'watch-capacity';
+            // Real capacity waiting already follows native preparation. Keep
+            // this waiter revocable without timing preparation itself.
+            if (!refreshing)
+              await options.observeModelDelivery?.(requestSignal);
             await watch.wait();
           }
         } finally {
           await watch?.close();
         }
+        registrationStage = 'dispatch-authorization';
         // Current epoch/membership may have changed while the intent committed.
         if (!refreshing) await options.assertCurrent(requestSignal);
         requestSignal.throwIfAborted();
@@ -416,6 +432,8 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
+        // Preparation and intent are complete. Observe revocation while connecting.
+        if (!refreshing) await options.observeModelDelivery?.(requestSignal);
         const modelWrite = classification.kind === 'model';
         const goalWrite =
           modelWrite && options.binding.native.goal !== undefined;
@@ -477,8 +495,10 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
+            const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
             const writeFirst = async (active: AbortSignal) => {
               active.throwIfAborted();
+              if (options.canDispatchModel?.() === false) throw proofPending;
               authority?.assertCurrent();
               if (authorized)
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -496,26 +516,48 @@ export function createMeteredTransport(options: {
                 throw error;
               }
             };
-            const withContext = options.withContextCurrent;
-            if (goalWrite) {
-              if (!options.withGoalFirstWrite)
-                throw new ModelGatewayError('AUTHORIZATION_DENIED');
-              // Goal acquires the A3/A4 fence before route or reference locks.
-              // All checks join that one transaction through the first write.
-              await options.withGoalFirstWrite(requestSignal, (active, tx) =>
-                withContext(active, authority, () => writeFirst(active), tx),
-              );
-            } else {
-              await withContext(requestSignal, authority, (transaction) => {
-                if (!scheduledWrite) return writeFirst(requestSignal);
-                if (!options.withFirstWriteAuthority)
-                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                return options.withFirstWriteAuthority(
-                  requestSignal,
-                  writeFirst,
-                  transaction,
-                );
-              });
+            for (let retry = false; ; retry = true) {
+              await options.observeModelDelivery?.(requestSignal);
+              try {
+                const withContext = options.withContextCurrent;
+                if (goalWrite) {
+                  if (!options.withGoalFirstWrite)
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  // Acquire A3/A4 before route and reference policy locks.
+                  await options.withGoalFirstWrite(
+                    requestSignal,
+                    (active, tx) =>
+                      withContext(
+                        active,
+                        authority,
+                        () => writeFirst(active),
+                        tx,
+                      ),
+                  );
+                } else {
+                  await withContext(requestSignal, authority, (transaction) => {
+                    if (!scheduledWrite) return writeFirst(requestSignal);
+                    if (!options.withScheduledDispatch)
+                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                    return options.withScheduledDispatch(
+                      requestSignal,
+                      writeFirst,
+                      transaction,
+                    );
+                  });
+                }
+                break;
+              } catch (error) {
+                // A pending delivery proof is retried once after the locked
+                // grant rolls back. Once body release begins, never retry.
+                if (
+                  retry ||
+                  error !== proofPending ||
+                  authorized ||
+                  nativeClose.wroteBody
+                )
+                  throw error;
+              }
             }
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -534,6 +576,8 @@ export function createMeteredTransport(options: {
           if (goalWrite || scheduledWrite)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
+          if (!refreshing && options.canDispatchModel?.() === false)
+            throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
           authority?.assertCurrent();
           dispatched = true;
           response = await send(dispatchInit);
@@ -681,18 +725,27 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
-        // A rejected fetch before response headers is not itself proof that
-        // the dispatched request stopped. Use the same real native close facts
-        // as the reader path; keep unknown wire facts and its exact slot.
-        if (dispatched && !transportJoined) {
-          transportJoined = await confirmedClose();
+        if (!dispatched)
+          options.onPredispatchFailure?.(registrationStage, error);
+        // A held first write can already own a socket when refused. A fetch
+        // rejection proves neither that socket nor a dispatched request joined.
+        const refusedSocket =
+          !dispatched && !!contextStop && nativeClose.attachedSocket;
+        const mustJoin = dispatched || refusedSocket;
+        if (mustJoin && !transportJoined) {
+          transportJoined = refusedSocket
+            ? await nativeClose.waitForSettlement(
+                AbortSignal.timeout(3_000),
+                true,
+              )
+            : await confirmedClose();
           if (!transportJoined) {
             closureKnown = false;
             ledgerFailure ??= error;
           }
         }
         await finish(
-          dispatched && !transportJoined
+          mustJoin && !transportJoined
             ? 'unknown'
             : callerSignal.aborted
               ? 'canceled'
@@ -703,6 +756,9 @@ export function createMeteredTransport(options: {
     },
   };
   return {
+    get hasStartedAttempt() {
+      return hasStartedAttempt;
+    },
     /** Actual transport/transaction settlement, independent of a failed
      * receipt write. Read only after drain has joined its owned callbacks. */
     get joinKnown() {

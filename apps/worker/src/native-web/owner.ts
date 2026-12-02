@@ -1176,7 +1176,7 @@ export async function openNativeWebOwner(input: {
           operationId: string;
           name?: string | undefined;
         },
-        bytes: AsyncIterable<Uint8Array>,
+        bytes: Parameters<typeof transport.uploadAccountAttachment>[2],
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {
@@ -2063,6 +2063,7 @@ export async function openNativeWebOwner(input: {
               rootSessionId?: unknown;
               delegated?: unknown;
               inheritedPromptIndexes?: unknown;
+              teamRootRelay?: unknown;
               observation?: unknown;
             };
             const id = UuidSchema.safeParse(value?.id);
@@ -2082,6 +2083,7 @@ export async function openNativeWebOwner(input: {
               Object.keys(value).length !==
                 (Object.hasOwn(value, 'observation') ? 8 : 7) +
                   (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
+                  (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
                   (Object.hasOwn(value, 'goal') ? 1 : 0) ||
               !Number.isSafeInteger(value.sourceTurn) ||
               (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
@@ -2108,6 +2110,12 @@ export async function openNativeWebOwner(input: {
                   value.delegated
                 : !prompts.data.length) ||
               !inherited.success ||
+              (value.teamRootRelay !== undefined &&
+                (value.teamRootRelay !== true ||
+                  address.kind !== 'session' ||
+                  kind === 'session-title' ||
+                  scheduled.data !== undefined ||
+                  inherited.data.length === 0)) ||
               (value.delegated &&
                 address.kind === 'session' &&
                 !inherited.data.length)
@@ -2148,6 +2156,7 @@ export async function openNativeWebOwner(input: {
               rootSessionId: value.rootSessionId,
               delegated: value.delegated,
               inheritedPromptIndexes: inherited.data,
+              ...(value.teamRootRelay === true && { teamRootRelay: true }),
               observation: observation.success ? observation.data : null,
               promptIds: prompts.data.map(({ requestId }) => requestId),
               prompts: prompts.data,

@@ -513,6 +513,9 @@ type Installed = Awaited<
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
+  lockAccountExecution: NonNullable<
+    ProductionNativeModelExecution['authority']['lockAccountExecution']
+  >;
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
@@ -613,6 +616,10 @@ export function createProductionNativeModelExecution(
       hasAccountAttribution(call) {
         return installed?.hasAccountAttribution(call) ?? false;
       },
+      lockAccountExecution(call, signal, transaction) {
+        if (!installed) return reject();
+        return installed.lockAccountExecution(call, signal, transaction);
+      },
       async assertCall(call, signal) {
         if (!installed) return reject();
         await installed.assertCall(call, signal);
@@ -698,6 +705,7 @@ export function createProductionNativeModelExecution(
           deliveryStop?: AbortController;
           observationStop?: AbortController;
           deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
+          canDispatchDelivery?: () => boolean;
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
           account?: AccountAdmission;
@@ -3013,7 +3021,9 @@ export function createProductionNativeModelExecution(
                             accountSchedule: accountAdmission?.scheduleTurn,
                             accountGoal: accountAdmission?.goal,
                             ...((accountChild ||
-                              (accountAdmission && delegated)) && {
+                              (accountAdmission &&
+                                delegated &&
+                                !accountAdmission.teamRootRelay)) && {
                               accountDelegated: true,
                             }),
                           },
@@ -3238,6 +3248,21 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        async lockAccountExecution(call, signal, transaction) {
+          const entry = calls.get(call.native.callId);
+          if (
+            !entry?.account ||
+            !entry.delivery ||
+            !entry.persisted ||
+            JSON.stringify(call) !== JSON.stringify(entry.call)
+          )
+            return reject();
+          const current = AbortSignal.any([signal, entry.delivery]);
+          await entry.account.lockAdmission(
+            current,
+            transaction as BusinessTransaction,
+          );
+        },
         hasAccountAttribution(call) {
           const entry = calls.get(call.native.callId);
           return (
@@ -3274,6 +3299,9 @@ export function createProductionNativeModelExecution(
           if (lifetime.aborted) cancel();
           return {
             signal: entry.delivery,
+            canDispatch() {
+              return entry.canDispatchDelivery?.() ?? false;
+            },
             async close() {
               lifetime.removeEventListener('abort', cancel);
               stop.abort();
@@ -3293,6 +3321,7 @@ export function createProductionNativeModelExecution(
             return reject();
           entry.delivery.throwIfAborted();
           if (entry.account) {
+            if (!entry.persisted || !entry.business) return reject();
             const account = entry.account;
             const stop = entry.deliveryStop!;
             const delivery = AbortSignal.any([
@@ -3304,16 +3333,17 @@ export function createProductionNativeModelExecution(
                 entry.scope.identity,
                 account.loginSessionId,
                 active,
-                async (current) => {
-                  await entry.scope.assertObserved(current);
-                  await readAuthorizedCall(call, current);
-                },
+                // The persisted business check already revalidates the
+                // exact account task, Host and login as part of this proof.
+                (current) => assertCall(call, current),
                 (reason) => stop.abort(reason),
+                { modelDelivery: true },
               );
               if (active.aborted) {
                 await authority.close();
                 active.throwIfAborted();
               }
+              entry.canDispatchDelivery = authority.canDispatch;
               return authority;
             }).catch((error: unknown) => {
               if (!delivery.aborted) stop.abort(error);
