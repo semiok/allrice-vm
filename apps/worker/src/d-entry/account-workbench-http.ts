@@ -326,44 +326,54 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     id: string,
     signal: AbortSignal,
-    options?: { observe?: true; renew?: true },
+    options?: {
+      observe?: true;
+      renew?: { signal: AbortSignal; workspaceId?: string };
+    },
   ) {
     const observation = options?.observe
       ? { observe: true as const }
       : undefined;
     const login = await context(token, org, undefined, signal, observation);
+    function matchesLogin(
+      facts: DocumentAddress | undefined,
+    ): facts is DocumentAddress {
+      return Boolean(
+        facts &&
+        facts.scope.accountId === id &&
+        facts.scope.organizationId === org &&
+        facts.loginSessionId === login.sessionId &&
+        facts.personId === login.actor.id,
+      );
+    }
+    async function renew(facts: DocumentAddress): Promise<never> {
+      const caller = options?.renew;
+      if (
+        !caller ||
+        (caller.workspaceId && caller.workspaceId !== facts.scope.workspaceId)
+      )
+        throw denied();
+      await dependencies.assertOpen();
+      const current = await context(
+        token,
+        org,
+        facts.scope.workspaceId,
+        caller.signal,
+        { observe: true },
+      );
+      if (
+        current.sessionId !== facts.loginSessionId ||
+        current.actor.id !== facts.personId
+      )
+        throw denied();
+      throw new AccountDocumentRenewal();
+    }
     const document = await owner.lookup(id);
     if (!document && options?.renew) {
       const expired = owner.expired?.(id);
-      if (
-        expired?.scope.accountId === id &&
-        expired.scope.organizationId === org &&
-        expired.loginSessionId === login.sessionId &&
-        expired.personId === login.actor.id
-      ) {
-        await dependencies.assertOpen();
-        const current = await context(
-          token,
-          org,
-          expired.scope.workspaceId,
-          signal,
-        );
-        if (
-          current.sessionId !== login.sessionId ||
-          current.actor.id !== login.actor.id
-        )
-          throw denied();
-        throw new AccountDocumentRenewal();
-      }
+      if (matchesLogin(expired)) await renew(expired);
     }
-    if (
-      !document ||
-      document.scope.accountId !== id ||
-      document.scope.organizationId !== org ||
-      document.loginSessionId !== login.sessionId ||
-      document.personId !== login.actor.id
-    )
-      throw denied();
+    if (!matchesLogin(document) || !document) throw denied();
     const active = AbortSignal.any([signal, document.revoked]);
     async function current(
       caller: AbortSignal,
@@ -389,7 +399,7 @@ export function createDEntryAccountWorkbenchHandlers(
       check.throwIfAborted();
       return current;
     }
-    return { document, active, current };
+    return { document, active, current, renew: () => renew(document) };
   }
 
   async function handle(
@@ -408,7 +418,7 @@ export function createDEntryAccountWorkbenchHandlers(
     const attachmentRequestId = upload ? randomUUID() : undefined;
     const renewable =
       operation === 'rpc' || operation === 'status' || operation === 'select';
-    let admittedDocument: DEntryAccountDocument | undefined;
+    let loss: { revoked: AbortSignal; renew: () => Promise<never> } | undefined;
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
@@ -605,15 +615,28 @@ export function createDEntryAccountWorkbenchHandlers(
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
-      const { document, current, active } = await enter(
+      const requestedWorkspace =
+        operation === 'status'
+          ? inputs.status.parse(body).workspaceId
+          : operation === 'select'
+            ? inputs.select.parse(body).selection.workspaceId
+            : undefined;
+      const { document, current, active, renew } = await enter(
         owner,
         token,
         organizationId,
         accountId,
         operationSignal,
-        renewable ? { renew: true } : undefined,
+        renewable
+          ? {
+              renew: {
+                signal,
+                ...(requestedWorkspace && { workspaceId: requestedWorkspace }),
+              },
+            }
+          : undefined,
       );
-      admittedDocument = document;
+      if (renewable) loss = { revoked: document.revoked, renew };
       const login = await current(active);
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
@@ -719,21 +742,27 @@ export function createDEntryAccountWorkbenchHandlers(
           .end(Buffer.from(bytes));
       }
     } catch (error) {
+      let failure: unknown = error;
       if (
-        renewable &&
         !response.destroyed &&
         !response.headersSent &&
-        dEntryHttpProblem(error).status !== 401 &&
-        (error instanceof AccountDocumentRenewal ||
-          (admittedDocument?.revoked.aborted &&
-            accountCarrierLost(admittedDocument.revoked.reason)))
+        loss?.revoked.aborted &&
+        accountCarrierLost(loss.revoked.reason) &&
+        dEntryHttpProblem(error).status === 503
       ) {
-        // A document can be lost between authentication and a native reply.
-        // Ask the original login to bootstrap again; never replay the write.
+        // Recheck cutoff and original login before distinguishing retirement
+        // from an unauthorized document. No admitted write is replayed.
+        failure = await loss.renew().catch((reason: unknown) => reason);
+      }
+      if (
+        failure instanceof AccountDocumentRenewal &&
+        !response.destroyed &&
+        !response.headersSent
+      ) {
         response.setHeader('x-allrice-account-renew', '1');
         json(response, { state: 'renew' }, 409);
       } else if (!attachmentRequestId) {
-        sendDEntryHttpProblem(response, error);
+        sendDEntryHttpProblem(response, failure);
       } else {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
@@ -758,7 +787,11 @@ export function createDEntryAccountWorkbenchHandlers(
   function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
     if (status === 401) peer.close(4401);
-    else if (revoked?.aborted && accountCarrierLost(revoked.reason)) {
+    else if (
+      status !== 404 &&
+      revoked?.aborted &&
+      accountCarrierLost(revoked.reason)
+    ) {
       // The exact document is fenced. Recheck the login and obtain a new
       // document on a live Host without presenting a permission rejection.
       peer.close(1012);
