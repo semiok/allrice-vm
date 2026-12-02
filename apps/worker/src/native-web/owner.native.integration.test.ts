@@ -456,6 +456,7 @@ it.skipIf(!cli)(
         'payments.csv',
         'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
       ],
+      ['notes.pdf', '%PDF-1.4\nFixture attachment.\n'],
     ]);
     let expectCsv = false;
     let readCsv = false;
@@ -574,7 +575,7 @@ it.skipIf(!cli)(
                 occurrence: occurrence!,
               };
               await expect(
-                f.owner.readVocationalCsvFor(
+                f.owner.readVocationalFilesFor(
                   f.context,
                   {
                     ...proof,
@@ -586,7 +587,7 @@ it.skipIf(!cli)(
                   signal,
                 ),
               ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-              const files = await f.owner.readVocationalCsvFor(
+              const files = await f.owner.readVocationalFilesFor(
                 f.context,
                 proof,
                 signal,

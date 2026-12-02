@@ -2318,7 +2318,7 @@ export async function openNativeWebOwner(input: {
           return end;
         });
       },
-      async readVocationalCsvFor(
+      async readVocationalFilesFor(
         context: RequestContext,
         proof: {
           recipient: string;
@@ -2356,7 +2356,7 @@ export async function openNativeWebOwner(input: {
               active,
               false,
               undefined,
-              2_700_000,
+              28_000_000,
             );
             if (!result) throw new PersonVmError('AUTHORIZATION_DENIED');
             return z
@@ -2364,11 +2364,10 @@ export async function openNativeWebOwner(input: {
                 z.strictObject({
                   name: z.string().min(1).max(124),
                   checksum: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-                  data: z.string().min(4).max(1_333_336),
+                  data: z.string().min(4).max(28_000_000),
                 }),
               )
-              .min(1)
-              .max(2)
+              .max(16)
               .parse(JSON.parse(result));
           },
         );

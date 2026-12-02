@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   StorageObjectSchema,
   makeObjectKey,
+  localFileMediaType,
   type StoragePort,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -59,18 +60,34 @@ export async function publishDEntryVocationalInputs(
     nativeSessionId,
     employeeInstanceId,
   } = session;
+  const maximumBytes = 20 * 1024 * 1024;
   if (
     files.length < 1 ||
-    files.length > 2 ||
+    files.length > 16 ||
     new Set(files.map(({ checksum }) => checksum)).size !== files.length
   )
     throw unavailable();
+  let remaining = maximumBytes;
   const inputs = files.map(({ name, checksum, data }) => {
     const bytes = Buffer.from(data, 'base64');
     if (
-      name.length < 5 ||
+      !name ||
       name.length > 124 ||
-      !name.toLowerCase().endsWith('.csv') ||
+      ![
+        'csv',
+        'json',
+        'txt',
+        'md',
+        'pdf',
+        'docx',
+        'xlsx',
+        'pptx',
+        'mjs',
+        'js',
+        'ts',
+        'yaml',
+        'yml',
+      ].includes(name.toLowerCase().split('.').at(-1) ?? '') ||
       [...name].some(
         (character) =>
           character.charCodeAt(0) < 32 ||
@@ -78,11 +95,12 @@ export async function publishDEntryVocationalInputs(
           character === '\\',
       ) ||
       !bytes.length ||
-      bytes.length > 1_000_000 ||
+      bytes.length > remaining ||
       bytes.toString('base64') !== data ||
       'sha256:' + createHash('sha256').update(bytes).digest('hex') !== checksum
     )
       throw unavailable();
+    remaining -= bytes.length;
     const id = cloudStableId(
       JSON.stringify([
         vocationalInputSource,
@@ -106,7 +124,7 @@ export async function publishDEntryVocationalInputs(
         category: 'uploads',
         objectId: id,
       }),
-      mediaType: 'text/csv',
+      mediaType: localFileMediaType(name),
       immutable: true,
       deletedAt: null,
       retentionUntil: null,

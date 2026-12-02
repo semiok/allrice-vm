@@ -722,7 +722,7 @@ function readMemoryToolVersions(scope, session, toolSchemas, selected) {
 
 // The rc.2 prompt controller exchanges scoped upload receipts for durable
 // FileAttachmentRef values before the inbox is claimed.
-function adoptedVocationalCsv(message) {
+function adoptedFileRefs(message) {
   const blocks = message.content;
   if (!Array.isArray(blocks) || !blocks.length) return null;
   const refs = [];
@@ -732,9 +732,8 @@ function adoptedVocationalCsv(message) {
     if (
       !ref ||
       typeof ref.name !== 'string' ||
-      ref.name.length < 5 ||
-      ref.name.length > 124 ||
-      !ref.name.toLowerCase().endsWith('.csv') ||
+      !ref.name ||
+      ref.name.length > 255 ||
       [...ref.name].some(
         (character) =>
           character.charCodeAt(0) < 32 ||
@@ -743,25 +742,19 @@ function adoptedVocationalCsv(message) {
       ) ||
       !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
       !Number.isSafeInteger(ref.bytes) ||
-      ref.bytes < 1 ||
-      ref.bytes > 1_000_000
+      ref.bytes < 1
     )
       return null;
     refs.push(ref);
   }
-  if (
-    refs.length < 1 ||
-    refs.length > 2 ||
-    new Set(refs.map(({ attachmentId }) => attachmentId)).size !== refs.length
-  )
-    return null;
+  if (!refs.length) return null;
   return refs;
 }
 
 function adoptedInputDigest(message) {
   const text = adoptedTextDigest(message);
   if (text) return text;
-  if (!adoptedVocationalCsv(message)) return null;
+  if (!adoptedFileRefs(message)) return null;
   return (
     'sha256:' +
     createHash('sha256')
@@ -860,8 +853,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   }
   const originalHuman = originalGroup?.length === 1 ? originalGroup[0] : null;
   const human = latestGroup?.length === 1 ? latestGroup[0] : null;
-  const vocationalFiles =
-    human && adoptedVocationalCsv(events[human.sequence].data);
+  const vocationalFiles = human && adoptedFileRefs(events[human.sequence].data);
   return {
     ...empty,
     human,
@@ -2784,7 +2776,35 @@ export function applyNativeWebOwner(
                 )
                   return new globalThis.Response(null, { status: 404 });
                 const files = [];
+                const seen = new Set();
+                const maximumBytes = 20 * 1024 * 1024;
+                let remaining = maximumBytes;
                 for (const ref of refs) {
+                  const supported = [
+                    'csv',
+                    'json',
+                    'txt',
+                    'md',
+                    'pdf',
+                    'docx',
+                    'xlsx',
+                    'pptx',
+                    'mjs',
+                    'js',
+                    'ts',
+                    'yaml',
+                    'yml',
+                  ].includes(ref.name.toLowerCase().split('.').at(-1));
+                  if (
+                    !supported ||
+                    ref.name.length > 124 ||
+                    ref.bytes > remaining ||
+                    seen.has(ref.attachmentId) ||
+                    files.length === 16
+                  )
+                    continue;
+                  seen.add(ref.attachmentId);
+                  remaining -= ref.bytes;
                   let bytes = 0;
                   const chunks = [];
                   for await (const chunk of scope.attachments.readFileStream(

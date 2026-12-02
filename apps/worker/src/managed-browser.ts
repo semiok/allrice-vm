@@ -947,6 +947,22 @@ async function openManagedBrowserPage(input: {
       await proxy.close().catch(() => undefined);
       throw error;
     });
+  async function closeStartup(
+    context?: Awaited<ReturnType<typeof browser.newContext>>,
+  ) {
+    const closed = await Promise.allSettled([
+      (async () => {
+        try {
+          await context?.close();
+        } finally {
+          await browser.close();
+        }
+      })(),
+      proxy.close(),
+    ]);
+    if (closed.every(({ status }) => status === 'fulfilled'))
+      input.onClosed?.();
+  }
   const context = await browser
     .newContext({
       acceptDownloads: false,
@@ -954,15 +970,12 @@ async function openManagedBrowserPage(input: {
       serviceWorkers: 'block',
       viewport: managedBrowserViewport,
     })
-    .catch(async (error) => {
-      await browser.close().catch(() => undefined);
-      await proxy.close().catch(() => undefined);
+    .catch(async (error: unknown) => {
+      await closeStartup();
       throw error;
     });
-  const page = await context.newPage().catch(async (error) => {
-    await context.close().catch(() => undefined);
-    await browser.close().catch(() => undefined);
-    await proxy.close().catch(() => undefined);
+  const page = await context.newPage().catch(async (error: unknown) => {
+    await closeStartup(context);
     throw error;
   });
   page.setDefaultNavigationTimeout(input.navigationTimeoutMs);

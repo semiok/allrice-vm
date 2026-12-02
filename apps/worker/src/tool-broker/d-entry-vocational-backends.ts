@@ -2,6 +2,7 @@ import {
   createDEntryBrowserRun,
   createDEntryBrowserAction,
   createDEntryCloudOperation,
+  DEntryCloudOperationUnsettled,
   createDEntryReconciliationExport,
   controlDEntryProjectService,
   executeDEntryProjectWorkspace,
@@ -429,7 +430,18 @@ export async function prepareDEntryVocationalBackend(
       claim.tool,
     )
   ) {
-    const created = await createDEntryCloudOperation({ ...input, storage }, db);
+    const created = await createDEntryCloudOperation(
+      { ...input, storage },
+      db,
+    ).catch((error: unknown) => {
+      if (error instanceof DEntryCloudOperationUnsettled) return error;
+      throw error;
+    });
+    if (created instanceof DEntryCloudOperationUnsettled)
+      return () =>
+        Promise.resolve(
+          vocationalOperationStatus(created.operationId, 'unknown'),
+        );
     if (
       'kind' in created.payload &&
       created.payload.arguments.background?.projectService

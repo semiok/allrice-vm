@@ -53,6 +53,16 @@ function dataRequest(
   return { requestId, requestDigest };
 }
 
+export function dEntryDataObjectId(
+  authority: DEntryDataAction,
+  tool: DEntryDataTool,
+  part?: PublicationPart,
+) {
+  return cloudStableId(
+    `d-entry-data-object:${authority.runId}:${dataRequest(authority, tool, part).requestDigest}`,
+  );
+}
+
 function dataObject(
   authority: DEntryDataAction,
   requestDigest: string,

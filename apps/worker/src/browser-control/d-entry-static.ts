@@ -6,7 +6,10 @@ import {
   type StoragePort,
 } from '@allrice/contracts';
 import {
+  dEntryDataObjectId,
   readArtifactBytes,
+  stageDEntryNativeData,
+  type RenderedDEntryData,
   publishDEntryNativeData,
   runtimePolicyDigest,
   staticBrowserReportText,
@@ -40,6 +43,39 @@ export async function verifyDEntryStaticBrowser(
       }
     | undefined;
 
+  const authority = {
+    runId: binding.task.runId,
+    claim: op.claim,
+    arguments: op.arguments,
+    signal,
+    requestId: op.ctx.requestId,
+  };
+  const files = (
+    outcome: ReturnType<typeof BrowserVerificationOutcomeSchema.parse>,
+    screenshot: Buffer,
+  ) => {
+    const image: RenderedDEntryData = {
+      bytes: screenshot,
+      fileName: 'browser-verification.png',
+      format: 'png',
+      mediaType: 'image/png',
+    };
+    const screenshotObjectId = dEntryDataObjectId(
+      authority,
+      'browser.workspace',
+      'screenshot',
+    );
+    const result = { ...outcome, screenshotObjectId };
+    const report: RenderedDEntryData = {
+      bytes: Buffer.from(
+        staticBrowserReportText(result, screenshotObjectId, image.fileName),
+      ),
+      fileName: 'browser-verification.md',
+      format: 'text',
+      mediaType: 'text/markdown',
+    };
+    return { image, report, result };
+  };
   const result = await runDEntryBrowserPhysicalOperation(op, signal, db, {
     async run({
       capacity,
@@ -142,55 +178,51 @@ export async function verifyDEntryStaticBrowser(
         screenshot,
       };
     },
+    async preparePublication({ outcome, screenshot }, active) {
+      const { image, report } = files(outcome, screenshot);
+      await stageDEntryNativeData(
+        { ...authority, signal: active },
+        'browser.workspace',
+        storage,
+        [
+          { part: 'screenshot', content: image },
+          { part: 'report', content: report },
+        ],
+        db,
+      );
+    },
     async publish({ outcome, screenshot }, tx) {
-      const authority = {
-        runId: binding.task.runId,
-        claim: op.claim,
-        arguments: op.arguments,
-        signal,
-        requestId: op.ctx.requestId,
-      };
-      const image = await publishDEntryNativeData(
+      const { image, report, result } = files(outcome, screenshot);
+      const publishedImage = await publishDEntryNativeData(
         tx,
         authority,
         'browser.workspace',
         storage,
-        async () => ({
-          bytes: screenshot,
-          fileName: 'browser-verification.png',
-          format: 'png',
-          mediaType: 'image/png',
-        }),
+        async () => image,
         undefined,
         'screenshot',
+        true,
       );
-      const result = { ...outcome, screenshotObjectId: image.object.id };
-      const report = await publishDEntryNativeData(
+      const publishedReport = await publishDEntryNativeData(
         tx,
         authority,
         'browser.workspace',
         storage,
-        async () => ({
-          bytes: Buffer.from(
-            staticBrowserReportText(
-              result,
-              image.object.id,
-              image.version.fileName,
-            ),
-          ),
-          fileName: 'browser-verification.md',
-          format: 'text',
-          mediaType: 'text/markdown',
-        }),
+        async () => report,
         undefined,
         'report',
+        true,
       );
       artifacts = {
-        reportId: report.id,
-        screenshotId: image.id,
+        reportId: publishedReport.id,
+        screenshotId: publishedImage.id,
         verification: result,
       };
-      return { outcome: result, reportId: report.id, screenshotId: image.id };
+      return {
+        outcome: result,
+        reportId: publishedReport.id,
+        screenshotId: publishedImage.id,
+      };
     },
   });
   if (

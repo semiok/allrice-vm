@@ -181,6 +181,7 @@ export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 export { publishDEntryVocationalInputs } from './d-entry-vocational-input.ts';
 export { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
 export {
+  dEntryDataObjectId,
   publishDEntryNativeData,
   stageDEntryNativeData,
   type RenderedDEntryData,

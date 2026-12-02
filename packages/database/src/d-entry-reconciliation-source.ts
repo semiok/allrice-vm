@@ -457,6 +457,7 @@ export async function publishDEntryReconciliationExport(
   if (!started.mayExecute) throw denied();
   const lease: DEntryOperationLease = { binding, leaseToken };
   let storageAttempted = false;
+  let awaitingCommit = false;
   let heartbeat: Promise<void> | undefined;
   const renew = setInterval(() => {
     if (!heartbeat) {
@@ -674,6 +675,7 @@ export async function publishDEntryReconciliationExport(
       if (result.disposition !== 'applied') throw denied();
       await settle(1, tx);
       created.signal.throwIfAborted();
+      awaitingCommit = true;
       return {
         object,
         version,
@@ -682,12 +684,17 @@ export async function publishDEntryReconciliationExport(
       };
     });
   } catch (error) {
+    if (awaitingCommit) {
+      const current = await created.ledger.readOperation(scope, operationId);
+      if (current.status === 'succeeded')
+        return publishDEntryReconciliationExport(created, storage, render, db);
+    }
     await db.begin(async (tx) => {
       const result = await created.ledger.recordReceipt(
         {
           ...receipt,
           receiptId: cloudStableId(operationId + ':failed'),
-          signal: storageAttempted
+          signal: awaitingCommit
             ? { type: 'operation.uncertain', reason: 'receipt_missing' }
             : {
                 type: 'operation.outcome',
@@ -695,17 +702,20 @@ export async function publishDEntryReconciliationExport(
                   status: 'failed',
                   effects: 'none',
                   evidence: {
-                    id: cloudStableId(operationId + ':failed-before-write'),
+                    id: cloudStableId(operationId + ':not-published'),
                     recordedAt: new Date().toISOString(),
-                    digest: runtimePolicyDigest({ storageAttempted: false }),
+                    digest: runtimePolicyDigest({
+                      published: false,
+                      storageAttempted,
+                    }),
                   },
                 },
               },
-          evidence: { storageAttempted },
+          evidence: { storageAttempted, awaitingCommit },
         },
         tx,
       );
-      if (!storageAttempted && result.disposition === 'applied')
+      if (!awaitingCommit && result.disposition === 'applied')
         await settle(0, tx);
     });
     throw error;

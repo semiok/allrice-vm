@@ -346,6 +346,12 @@ export function createCloudOperationLedger(
 /** The producer already holds the A3/A4 dispatch transaction. Inputs, the
  * native single-use claim and ledger operation commit together. Cloud/P04
  * execution is started separately, after that transaction commits. */
+export class DEntryCloudOperationUnsettled extends Error {
+  constructor(readonly operationId: string) {
+    super('CLOUD_OPERATION_UNSETTLED');
+  }
+}
+
 export async function createDEntryCloudOperation(
   input: {
     transaction: RuntimeLedgerTransaction;
@@ -372,7 +378,7 @@ export async function createDEntryCloudOperation(
       select execution_spec from allrice_runs where id=${runId}
         and organization_id=${organizationId} and workspace_id=${workspaceId}
         and owner_id=${personId} and state='running' and visibility='private'
-        and execution_spec->>'generation'='4.0'`;
+        and execution_spec->>'generation'='4.0' for no key update`;
     if (!run)
       throw new RuntimePolicyError('run_or_frozen_configuration_changed');
     const task = RuntimeTaskRefSchema.parse({
@@ -469,6 +475,25 @@ export async function createDEntryCloudOperation(
         }),
       });
     })();
+    // Ignore only the audit origin and caller defaults already normalized
+    // into the command. A different raw tool occurrence still bears its own
+    // arguments digest; it cannot launch the same pending physical work.
+    if (!('kind' in payload)) {
+      const { origin: _origin, ...command } = payload;
+      const [pending] = await tx<{ id: string }[]>`
+        select op.id from allrice_cloud_execution_inputs i
+        join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
+          and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
+        left join allrice_cloud_execution_attempts attempt on attempt.operation_id=op.id
+        where i.run_id=${runId} and i.organization_id=${organizationId}
+          and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.a5_call_id is not null
+          and op.id<>${operationId} and op.snapshot#>>'{binding,task,chatSessionId}'=${threadId}
+          and i.payload - 'origin'=${tx.json(command)}
+          and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+            or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
+        order by op.created_at,op.id limit 1`;
+      if (pending) throw new DEntryCloudOperationUnsettled(pending.id);
+    }
     const baseline =
       'kind' in payload
         ? [payload.arguments.projectSource.project.snapshot]
