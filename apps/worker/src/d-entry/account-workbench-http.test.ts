@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
@@ -341,6 +342,34 @@ it.for([
     }
   },
 );
+
+it('renews an exact retired document during a transient RPC receipt read', async (t) => {
+  const f = await fixture(t);
+  const reading = deferred();
+  f.rpc.mockImplementationOnce(async () => {
+    f.assertCurrent.mockImplementationOnce(async () => {
+      reading.resolve();
+      throw new AccountAuthorityLeaseBusy();
+    });
+    return Response.json({ native: true });
+  });
+  const running = f.post('rpc', {
+    endpoint: 'settings/describe',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/describe',
+      rpcId: 'test',
+      payload: { args: {} },
+    }),
+  });
+  await reading.promise;
+  await nextTurn();
+  f.revoke.abort(new PersonVmError('PROVIDER_FAILED'));
+  const response = await running;
+  expect(response.status).toBe(409);
+  expect(response.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(f.rpc).toHaveBeenCalledOnce();
+});
 
 it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {
   const f = await fixture(t);

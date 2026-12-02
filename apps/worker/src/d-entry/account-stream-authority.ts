@@ -71,7 +71,12 @@ export async function awaitAccountAuthorityRead<T>(
       if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
       // These reads have no side effects. Recheck the exact grant after the
       // temporary deadline or physical lease, without forwarding any bytes.
-      await delay(100, undefined, { signal });
+      await delay(100, undefined, { signal }).catch((reason: unknown) => {
+        // timers/promises wraps the abort reason. Downstream document
+        // retirement needs the exact reason to authorize renewal.
+        signal.throwIfAborted();
+        throw reason;
+      });
     }
   }
 }
