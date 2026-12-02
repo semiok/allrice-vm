@@ -444,8 +444,12 @@ it.skipIf(!cli)(
     const grant = 'sha256:' + 'a'.repeat(64);
     const marker = 'synthetic-owned-brand-topic';
     const answer = deferred();
-    const references = new Map<string, string | undefined>();
+    const references = new Map<
+      string,
+      { assistant: boolean; grant?: string }
+    >();
     const reads = vi.fn();
+    const grants = vi.fn();
     let enabled = true;
     let step = 0;
     void answer.promise.catch(() => {});
@@ -459,6 +463,7 @@ it.skipIf(!cli)(
           response.end(JSON.stringify(value));
         }
         if (request.url === '/fixture/brand-media-grant') {
+          grants();
           json(enabled ? grant : null);
           return;
         }
@@ -476,17 +481,44 @@ it.skipIf(!cli)(
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         if (request.url?.startsWith('/v1/reference')) {
           const reference = randomBytes(32).toString('base64url');
-          references.set(reference, body.brandMediaGrant);
+          references.set(reference, {
+            assistant: request.url === '/v1/reference',
+            grant: body.brandMediaGrant,
+          });
           json({ reference });
           return;
         }
         expect(request.url).toBe('/v1/stream');
-        step++;
         const reference = String(
           request.headers['x-allrice-model-call-reference'],
         );
-        expect(references.has(reference)).toBe(true);
-        expect(references.get(reference)).toBe(enabled ? grant : undefined);
+        const issued = references.get(reference);
+        if (!issued) throw Error('Missing synthetic reference receipt');
+        const respond = (chunk: unknown, kind: 'stop' | 'tool-calls') => {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            [chunk, { type: 'finish', reason: { kind } }]
+              .map((value) => JSON.stringify(value) + '\n')
+              .join(''),
+          );
+        };
+        if (!issued.assistant) {
+          expect(issued.grant).toBeUndefined();
+          respond(
+            { type: 'text-delta', index: 0, text: 'Fixture title' },
+            'stop',
+          );
+          return;
+        }
+        step++;
+        expect(
+          issued.grant,
+          'assistant step ' +
+            step +
+            ' after ' +
+            grants.mock.calls.length +
+            ' grant reads',
+        ).toBe(enabled ? grant : undefined);
         expect(body.tools).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ name: 'web_search' }),
@@ -514,18 +546,7 @@ it.skipIf(!cli)(
                 argumentsDelta: '{"view":"topics"}',
               }
             : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
-        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
-        response.end(
-          [
-            chunk,
-            {
-              type: 'finish',
-              reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
-            },
-          ]
-            .map((value) => JSON.stringify(value) + '\n')
-            .join(''),
-        );
+        respond(chunk, step === 1 ? 'tool-calls' : 'stop');
         if (!enabled) answer.resolve();
       })().catch((error: unknown) => {
         answer.reject(error);
