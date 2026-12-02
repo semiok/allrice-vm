@@ -33,6 +33,7 @@ export async function openFollowAuthority(
   let validUntil = Infinity;
   let dirty = false;
   let revision = 0;
+  let changeRevision = 0;
   let changePending = false;
 
   function lose(error: unknown) {
@@ -149,6 +150,7 @@ export async function openFollowAuthority(
   }
 
   const unsubscribe = observation.subscribe(() => {
+    changeRevision++;
     changePending = true;
     scheduleCheck();
   });
@@ -181,6 +183,7 @@ export async function openFollowAuthority(
         await settle(caller);
       }
       const observed = revision;
+      const observedChange = changeRevision;
       try {
         return await write((peerProofCurrent) => {
           caller.throwIfAborted();
@@ -190,7 +193,14 @@ export async function openFollowAuthority(
           if (peerProofCurrent && lease?.retryAgedProof && pending)
             scheduleCheck();
           assertCurrent();
-          if (observed !== revision) throw new FollowAuthorityPending();
+          // The paired Guest proof can use a newer Worker read of the same
+          // grant. Changes and listener replacement require a new pair.
+          if (
+            peerProofCurrent && lease?.retryAgedProof
+              ? observedChange !== changeRevision
+              : observed !== revision
+          )
+            throw new FollowAuthorityPending();
         }, waited);
       } catch (error) {
         if (!(error instanceof FollowAuthorityPending)) throw error;

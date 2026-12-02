@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { subscribeDEntryScopedChanges } from '@allrice/database';
 import type * as AccountDatabase from '@allrice/database';
 import { openAccountStreamAuthority } from './account-stream-authority.js';
+import { FollowAuthorityPending } from './follow-authority.js';
 
 vi.mock('@allrice/database', async (actual) => ({
   ...(await actual<typeof AccountDatabase>()),
@@ -383,6 +384,51 @@ it('realigns slow Worker and Guest observations that otherwise never overlap', a
     await close;
   }
 });
+
+it.each([false, true])(
+  'uses a completed periodic Worker proof only without a concurrent authority change (%s)',
+  async (changed) => {
+    const f = fixture();
+    f.verify.mockImplementation(async (signal) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 300));
+      signal.throwIfAborted();
+    });
+    const opened = f.open({ workbenchDelivery: true });
+    await vi.advanceTimersByTimeAsync(450);
+    const watch = await opened;
+    const send = vi.fn();
+    const delivery = new AbortController();
+    try {
+      const result = watch.deliver(async (guard) => {
+        // Simulate a real Guest confirmation across 75 ms on each wire leg.
+        // Its first reply arrives at t=1270, after Worker renewed at t=1250.
+        const arrival = performance.now() + 75;
+        const start = 495 + 950 * Math.floor((arrival - 495) / 950);
+        const response = Math.max(arrival, start + 700) + 75;
+        await new Promise((resolve) =>
+          setTimeout(resolve, response - performance.now()),
+        );
+        if (performance.now() >= start + 950 - 75)
+          throw new FollowAuthorityPending();
+        guard(true);
+        send();
+      }, delivery.signal);
+      await vi.advanceTimersByTimeAsync(200);
+      if (changed) f.invalidate();
+      await vi.advanceTimersByTimeAsync(620);
+      expect(send).toHaveBeenCalledTimes(changed ? 0 : 1);
+      if (changed) await vi.advanceTimersByTimeAsync(950);
+      await result;
+      expect(send).toHaveBeenCalledOnce();
+      expect(f.lost).not.toHaveBeenCalled();
+    } finally {
+      delivery.abort();
+      const close = watch.close();
+      await vi.advanceTimersByTimeAsync(1_200);
+      await close;
+    }
+  },
+);
 
 it('holds model bytes until a renewed proof settles after the previous proof expires', async () => {
   const f = fixture();
