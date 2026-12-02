@@ -163,24 +163,28 @@ begin
     end if;
     return new;
   end if;
-  if new.a5_call_id is not null and not exists (
-    select 1 from allrice_run_events receipt
-    join allrice_runs run on run.id = receipt.run_id
-    join allrice_d_entry_business_run_origins origin on origin.run_id = receipt.run_id
-    where receipt.id = new.a5_call_id
-      and receipt.organization_id = new.organization_id
-      and receipt.workspace_id = new.workspace_id and receipt.run_id = new.run_id
-      and (owner is null or run.owner_id = owner)
-      and (operation is null or receipt.payload->>'operationId' = operation::text)
-      and run.execution_spec->>'generation' = '4.0'
-      and receipt.event_type = 'harness.native'
-      and receipt.payload->>'source' = 'dsh-native-tool-operation-v1'
-      and receipt.payload->>'kind' = 'claim'
-  ) then
-    raise exception 'A5 native tool operation claim is missing' using errcode = '23503';
+  if new.a5_call_id is null then
+    return new;
   end if;
-  if new.a5_call_id is not null
-    and tg_table_name in ('allrice_cloud_execution_inputs', 'allrice_task_resource_waits')
+  -- Serialize initial physical registration with Run terminal publication.
+  -- Updates to existing resources can still report cleanup after the Run ends.
+  perform run.id from allrice_run_events receipt
+  join allrice_runs run on run.id = receipt.run_id
+  join allrice_d_entry_business_run_origins origin on origin.run_id = receipt.run_id
+  where receipt.id = new.a5_call_id
+    and receipt.organization_id = new.organization_id
+    and receipt.workspace_id = new.workspace_id and receipt.run_id = new.run_id
+    and (owner is null or run.owner_id = owner)
+    and (operation is null or receipt.payload->>'operationId' = operation::text)
+    and run.execution_spec->>'generation' = '4.0' and run.state = 'running'
+    and receipt.event_type = 'harness.native'
+    and receipt.payload->>'source' = 'dsh-native-tool-operation-v1'
+    and receipt.payload->>'kind' = 'claim'
+  for no key update of run;
+  if not found then
+    raise exception 'A5 native tool operation claim is missing or Run has ended' using errcode = '23503';
+  end if;
+  if tg_table_name in ('allrice_cloud_execution_inputs', 'allrice_task_resource_waits')
     and operation is null
   then
     raise exception 'A5 physical input requires an operation ID' using errcode = '23503';

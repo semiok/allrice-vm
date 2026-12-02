@@ -1130,6 +1130,7 @@ export async function recoverCloudCommandOperations(
   for (const row of rows) {
     if (activeCloudProjectServices.has(row.operation_id)) continue;
     const connection = await db.reserve();
+    let unavailableSource: InterruptedCloudAttempt | undefined;
     try {
       const [lock] = await connection<
         { locked: boolean }[]
@@ -1155,16 +1156,19 @@ export async function recoverCloudCommandOperations(
         },
         db,
       );
-      if (
-        binding.policy.source === 'd-entry-a5' &&
-        !(await ledger.fenceDEntryCloudRecovery({
-          scope: binding.task.scope,
-          operationId: row.operation_id,
-          leaseToken: current.lease_token,
-          attempt: binding.attempt,
-        }))
-      )
-        continue;
+      if (binding.policy.source === 'd-entry-a5') {
+        if (
+          !(await ledger.fenceDEntryCloudRecovery({
+            scope: binding.task.scope,
+            operationId: row.operation_id,
+            leaseToken: current.lease_token,
+            attempt: binding.attempt,
+          }))
+        )
+          continue;
+      } else {
+        unavailableSource = current;
+      }
       const container = await backend.inspect(attemptId);
       if (container?.State.Running && !(await backend.stop(attemptId)))
         continue;
@@ -1283,10 +1287,13 @@ export async function recoverCloudCommandOperations(
       recovered++;
     } catch {
       failed++;
-      // Loss of backend access cannot keep a dead Worker's UI looking running,
-      // and is never evidence that the physical process stopped.
+      // A5 recovery already fenced this attempt before backend access.
+      // A legacy attempt can record uncertainty after the locked reread.
+      if (!unavailableSource) continue;
       try {
-        const { binding } = RuntimeOperationSnapshotSchema.parse(row.snapshot);
+        const { binding } = RuntimeOperationSnapshotSchema.parse(
+          unavailableSource.snapshot,
+        );
         const ledger = createCloudOperationLedger(
           {
             actor: binding.requestedBy,
@@ -1306,7 +1313,7 @@ export async function recoverCloudCommandOperations(
           await ledger.recordReceipt({
             scope: binding.task.scope,
             operationId: row.operation_id,
-            leaseToken: row.lease_token,
+            leaseToken: unavailableSource.lease_token,
             attempt: binding.attempt,
             receiptId: cloudStableId(`${row.operation_id}:cold-unavailable`),
             signal: { type: 'operation.uncertain', reason: 'receipt_missing' },

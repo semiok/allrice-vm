@@ -241,7 +241,7 @@ export function unsettledDEntryToolOperations(
   tx: TransactionSql,
   scope: {
     organizationId: string;
-    workspaceId: string;
+    workspaceId: string | Fragment;
     runId: string | Fragment;
   },
 ) {
@@ -267,6 +267,28 @@ export function unsettledDEntryToolOperations(
       or exists (select 1 from allrice_static_browser_verifications verifier
         where verifier.a5_call_id=claim.id and verifier.state in ('admitted','running','unknown')))
   ))`;
+}
+
+/** A Host generation change does not settle an older physical operation
+ * belonging to the same retained VM. */
+export async function hasUnfinishedDEntryHostToolOperations(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sql = getDatabase(),
+) {
+  return sql.begin(async (tx) => {
+    const [pending] = await tx`
+      select r.id from allrice_d_entry_business_run_origins o
+      join allrice_runs r on r.id=o.run_id
+      where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
+        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
+        and ${unsettledDEntryToolOperations(tx, {
+          organizationId: host.organizationId,
+          workspaceId: tx`r.workspace_id`,
+          runId: tx`r.id`,
+        })}
+      limit 1`;
+    return Boolean(pending);
+  });
 }
 
 /** Call under the account writer before advancing an A4 terminal or accepting

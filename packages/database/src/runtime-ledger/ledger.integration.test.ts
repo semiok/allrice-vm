@@ -21,7 +21,10 @@ import type {
   RuntimeLedgerLease,
 } from './types.ts';
 import { ensureRuntimeOperationRoot } from './root-service.ts';
-import { unsettledDEntryToolOperations } from '../d-entry-business-authority.ts';
+import {
+  hasUnfinishedDEntryHostToolOperations,
+  unsettledDEntryToolOperations,
+} from '../d-entry-business-authority.ts';
 import type { DEntryToolOperationClaim } from '../d-entry-tool-operation-claim.ts';
 
 const integration =
@@ -261,8 +264,9 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const deadline = new Date(Date.now() + 60_000).toISOString();
     await db`update allrice_runs set execution_spec='{"generation":"4.0"}'
       where id in (${runId},${legacy.runId})`;
+    const host = { organizationId, personId: userId, vmId: randomUUID() };
     await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
-      values (${runId},'{}'), (${legacy.runId},'{}')`;
+      values (${runId},${db.json({ employee: { session: { vmId: host.vmId } } })}), (${legacy.runId},'{}')`;
     await db`insert into allrice_run_events
       (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
       values (${callId},${organizationId},${workspaceId},${runId},0,'harness.native',${proof}),
@@ -393,6 +397,13 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
           ...exactOperation,
         }),
       ).rejects.toMatchObject({ code: '23514' });
+      await db`update allrice_runs set state='canceled' where id=${runId}`;
+      await expect(
+        insert({ a5_call_id: callId, ...exactOperation }),
+      ).rejects.toThrow(
+        'A5 native tool operation claim is missing or Run has ended',
+      );
+      await db`update allrice_runs set state='running' where id=${runId}`;
       await insert({ a5_call_id: callId, ...exactOperation });
       await expect(
         insert({ a5_call_id: callId, ...exactOperation }),
@@ -402,6 +413,16 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
       expect(await outstanding()).toBe(
         table !== 'allrice_cloud_execution_inputs',
       );
+      expect(await hasUnfinishedDEntryHostToolOperations(host, db)).toBe(
+        table !== 'allrice_cloud_execution_inputs',
+      );
+      expect(
+        await hasUnfinishedDEntryHostToolOperations(
+          { ...host, vmId: randomUUID() },
+          db,
+        ),
+      ).toBe(false);
+      await db`update allrice_runs set state='canceled' where id=${runId}`;
       switch (table) {
         case 'allrice_managed_browser_tasks':
           await db`update allrice_managed_browser_tasks set status='canceled',completed_at=clock_timestamp()
@@ -424,6 +445,8 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
           break;
       }
       expect(await outstanding()).toBe(false);
+      expect(await hasUnfinishedDEntryHostToolOperations(host, db)).toBe(false);
+      await db`update allrice_runs set state='running' where id=${runId}`;
     }
     await expect(
       db`update allrice_run_events set payload='{}' where id=${callId}`,

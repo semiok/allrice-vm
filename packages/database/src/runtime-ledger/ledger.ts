@@ -903,6 +903,7 @@ export function createRuntimeOperationLedger(options: {
             )
           )
             throw new RuntimeLedgerError('idempotency_conflict');
+          if (input.dEntrySource) await assertBrowserInput();
           await options.assertCreateReplayAuthority?.({
             transaction: tx,
             binding: prior.snapshot.binding,
