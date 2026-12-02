@@ -2670,10 +2670,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamDialog
               .getByRole('button', { name: '卸载', exact: true })
               .click();
+            await page.evaluate((topic) => {
+              const previous = window.fetch;
+              const channel = new BroadcastChannel(topic);
+              channel.onmessage = () => {
+                document.body.dataset.teamUninstallNotified = 'true';
+                channel.close();
+              };
+              let lost = false;
+              window.fetch = async (input, init) => {
+                if (!String(input).includes('/team-task-plugin?'))
+                  return previous(input, init);
+                if (init?.method === 'POST') {
+                  const result = await previous(input, init);
+                  if (!result.ok) return result;
+                  lost = true;
+                  throw Error('Fixture lost the uninstall reply');
+                }
+                if (lost) {
+                  window.fetch = previous;
+                  document.body.dataset.teamReconciliationFailed = 'true';
+                  throw Error('Fixture briefly lost the network');
+                }
+                return previous(input, init);
+              };
+            }, teamPluginTopic);
             await teamDialog
               .getByRole('button', { name: '确认卸载', exact: true })
               .click();
+            await page
+              .locator('body[data-team-reconciliation-failed="true"]')
+              .waitFor();
+            await teamDialog
+              .getByRole('alert')
+              .getByText('暂时无法确认操作结果，请重新读取。')
+              .waitFor();
+            expect(
+              await page
+                .locator('body[data-team-uninstall-notified="true"]')
+                .count(),
+            ).toBe(0);
+            await teamDialog
+              .getByRole('button', { name: '重试', exact: true })
+              .click();
             await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await page
+              .locator('body[data-team-uninstall-notified="true"]')
+              .waitFor();
             await teamDialog
               .getByRole('button', { name: '关闭', exact: true })
               .click();

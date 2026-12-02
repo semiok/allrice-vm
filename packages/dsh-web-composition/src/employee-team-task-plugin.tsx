@@ -47,15 +47,36 @@ export function EmployeeTeamTaskPlugin({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
   const latest = useRef<TeamTaskPluginView | undefined>(undefined);
+  const unconfirmed = useRef<TeamTaskPluginChange | undefined>(undefined);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
 
-  const observe = useCallback((next: TeamTaskPluginView) => {
-    if (latest.current && latest.current.revision > next.revision)
-      return latest.current;
-    latest.current = next;
-    setView(next);
-    return next;
-  }, []);
+  const observe = useCallback(
+    (next: TeamTaskPluginView) => {
+      if (latest.current && latest.current.revision > next.revision)
+        return latest.current;
+      latest.current = next;
+      setView(next);
+      const change = unconfirmed.current;
+      if (change && next.revision > change.revision) {
+        unconfirmed.current = undefined;
+        const applied =
+          change.operation === 'configure'
+            ? next.installed &&
+              change.employeeChanges.every(
+                ({ employeeId, enabled }) =>
+                  next.enabledEmployeeIds.includes(employeeId) === enabled,
+              )
+            : next.installed === (change.operation === 'install');
+        if (applied)
+          notifyTeamTaskPluginChange(
+            { organizationId, personId, workspaceId, employeeInstanceId },
+            change,
+          );
+      }
+      return next;
+    },
+    [organizationId, personId, workspaceId, employeeInstanceId],
+  );
 
   useLayoutEffect(() => {
     const stop = watchTeamTaskPluginChanges(
@@ -134,33 +155,9 @@ export function EmployeeTeamTaskPlugin({
       if (
         !(error instanceof VocationalSkillRequestError) ||
         error.status >= 500
-      ) {
-        const refresh = AbortSignal.any([
-          scopeSignal,
-          AbortSignal.timeout(responseTimeoutMs),
-        ]);
-        const next = await requestTeamTaskPlugin(scope, refresh).catch(
-          () => undefined,
-        );
-        if (
-          next &&
-          !scopeSignal.aborted &&
-          observe(next) === next &&
-          next.revision > revision
-        ) {
-          const committed =
-            change.operation === 'configure'
-              ? next.installed &&
-                change.employeeChanges.every(
-                  ({ employeeId, enabled }) =>
-                    next.enabledEmployeeIds.includes(employeeId) === enabled,
-                )
-              : next.installed === (change.operation === 'install');
-          if (committed) notifyTeamTaskPluginChange(scope, change);
-        }
-      } else {
-        setLoadAttempt((attempt) => attempt + 1);
-      }
+      )
+        unconfirmed.current = change;
+      setLoadAttempt((attempt) => attempt + 1);
     } finally {
       if (!scopeSignal.aborted) setSaving(false);
     }

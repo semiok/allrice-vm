@@ -2067,15 +2067,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(teamWake.memoryPrompt).toBeUndefined();
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
-    const writeTeamFrame = vi.fn(async () => {});
-    const dispatchTeamFrame = (tx: TransactionSql, wake = teamWake) =>
+    let lockedForTeam: TransactionSql | undefined;
+    const writeTeamFrame = vi.fn(async (transaction?: unknown) => {
+      expect(transaction).toBe(lockedForTeam);
+    });
+    const dispatchTeamFrame = (
+      tx: TransactionSql | undefined,
+      wake = teamWake,
+    ) =>
       withDEntryAccountFirstModelDispatch(
         wake.context,
         f.a,
         signal,
         writeTeamFrame,
         tx,
-        () => wake.lockAdmission(signal, tx),
+        async (locked) => {
+          if (!('savepoint' in locked))
+            throw Error('Expected a first-write transaction');
+          lockedForTeam = locked as TransactionSql;
+          await wake.lockAdmission(signal, lockedForTeam);
+        },
       );
     guest.readNativeAttemptFor.mockImplementationOnce(
       async (_context, _address, active, _kind, assertCurrent) => {
@@ -2085,7 +2096,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     );
     const ownerReadsBeforeWire = currentModel.mock.calls.length;
-    await isolated.db.begin(dispatchTeamFrame);
+    await dispatchTeamFrame(undefined);
+    expect(lockedForTeam).toBeDefined();
     expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
 
     const toggleLocked = deferred();

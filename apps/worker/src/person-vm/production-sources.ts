@@ -173,6 +173,10 @@ export function createProductionPersonVmSources(
                   employeeInstanceId: call.employeeInstanceId,
                   codex,
                 };
+                const teamDispatch =
+                  transaction || call.native.scheduledMessageIds
+                    ? execution.authority.teamModelDispatchGuard?.(call, signal)
+                    : undefined;
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
@@ -182,13 +186,15 @@ export function createProductionPersonVmSources(
                     call.native.scheduledOnly ? undefined : call.context,
                     target,
                     signal,
-                    () => send(transaction),
+                    (locked) =>
+                      send(
+                        teamDispatch && call.native.scheduledMessageIds
+                          ? locked
+                          : transaction,
+                      ),
                     tx,
                     transaction || call.native.scheduledMessageIds
-                      ? execution.authority.teamModelDispatchGuard?.(
-                          call,
-                          signal,
-                        )
+                      ? teamDispatch
                       : (locked) => {
                           if (!execution.authority.lockAccountExecution)
                             throw new ModelGatewayError('AUTHORIZATION_DENIED');

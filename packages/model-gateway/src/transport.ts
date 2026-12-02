@@ -4,7 +4,7 @@ import {
   prepareDeepSeekChatRequest,
 } from './deepseek-api.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -199,12 +199,12 @@ export function createMeteredTransport(options: {
   withScheduledDispatch?(
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
-    transaction?: Sql,
+    transaction?: Sql | TransactionSql,
   ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: (transaction?: Sql) => Promise<void>,
+    dispatch: (transaction?: Sql | TransactionSql) => Promise<void>,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
