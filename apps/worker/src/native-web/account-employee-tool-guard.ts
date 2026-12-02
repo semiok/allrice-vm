@@ -556,6 +556,11 @@ export function installAccountEmployeeToolGuard(
     lifetime: AbortSignal;
   },
 ) {
+  // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
+  // A generated Goal round has no human Team prompt receipt.
+  function goalRound(agent: Agent) {
+    return options?.goalDefinition?.(agent, 'get_goal') !== undefined;
+  }
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
     const definition = ctx.tools.get(name, agent);
@@ -565,7 +570,11 @@ export function installAccountEmployeeToolGuard(
       options.goalDefinition?.(agent, name) === definition
     )
       return { agent, definition, ant: false };
-    if (options.antCollab?.definition(agent, name) !== definition) return null;
+    if (
+      goalRound(agent) ||
+      options.antCollab?.definition(agent, name) !== definition
+    )
+      return null;
     return { agent, definition, ant: true };
   }
   ctx.tools.guard(({ agent, name }) =>
@@ -601,6 +610,7 @@ export function installAccountEmployeeToolGuard(
       // holds a tool snapshot. Reassemble once after the mount is published.
       if (
         agent &&
+        !goalRound(agent) &&
         (await options.antCollab?.restoreAfterReadFailure(
           agent,
           signal ?? options.lifetime,
@@ -611,10 +621,9 @@ export function installAccountEmployeeToolGuard(
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
       const admitted = options.admitted();
-      const live = await options.antCollab?.liveGrant(
-        agent,
-        signal ?? options.lifetime,
-      );
+      const live = goalRound(agent)
+        ? undefined
+        : await options.antCollab?.liveGrant(agent, signal ?? options.lifetime);
       const grant = before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
       if (signal) {

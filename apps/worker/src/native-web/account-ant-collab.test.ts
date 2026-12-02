@@ -21,7 +21,7 @@ import {
   GatewayLlmAdapter,
   type GatewayModelInput,
 } from '@allrice/model-gateway';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
@@ -580,8 +580,14 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       binding,
       revoked: lifetime.signal,
     }));
+    let goalRound = false;
+    const goalTool = 'get_goal';
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
+      goalDefinition: (agent, name) =>
+        goalRound && name === goalTool
+          ? ctx.tools.get(goalTool, agent)
+          : undefined,
       delegationDepthOf: () => 0,
       antCollab: team,
       joinContextSections,
@@ -599,6 +605,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       releaseReference = resolve;
     });
     let holdReference = false;
+    let onModelDispatch: (() => Promise<void>) | undefined;
     let teamCompaction = false;
     const epochs: (string | undefined)[] = [];
     const calls: GatewayModelInput[] = [];
@@ -606,6 +613,9 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       'fetch',
       vi.fn(async (_url, init) => {
         calls.push(JSON.parse(init.body));
+        const onDispatch = onModelDispatch;
+        onModelDispatch = undefined;
+        await onDispatch?.();
         const blocks = [
           { type: 'block-start', index: 0, blockType: 'text' },
           { type: 'text-delta', index: 0, text: '本轮完成。' },
@@ -795,6 +805,57 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       expect(JSON.stringify(agent.session.deriveMessages())).toContain(
         'You are the Team Lead',
       );
+
+      grant = epoch;
+      await team.restore(memberId);
+      expect(team.read(memberId, epoch).enabled).toBe(true);
+      const removeGoal = ctx.tools.register(
+        defineTool({
+          name: goalTool,
+          description: 'Read the current Goal.',
+          parameters: {},
+          output: {
+            schema: { type: 'string' },
+            render: (_args, text) => [{ type: 'text', text }],
+          },
+          execute: async () => 'active goal',
+        }),
+      );
+      try {
+        goalRound = true;
+        onModelDispatch = async () => {
+          const { revision } = team.read(memberId, epoch);
+          await team.set(memberId, { enabled: false, revision }, epoch);
+        };
+        await send('继续当前目标。');
+        expect(team.read(memberId, epoch).enabled).toBe(false);
+        expect(agent.session.deriveMessages().at(-1)).toMatchObject({
+          role: 'assistant',
+          content: [{ type: 'text', text: '本轮完成。' }],
+        });
+        expect(epochs.at(-1)).toBeUndefined();
+        const goal = calls.at(-1)!;
+        expect(goal.tools?.map(({ name }) => name)).toEqual([goalTool]);
+        expect(JSON.stringify(goal.messages)).not.toContain(
+          'You are the Team Lead',
+        );
+        expect(JSON.stringify(goal.messages)).not.toContain(
+          'Agent Teams is available',
+        );
+        await expect(list(new AbortController().signal)).resolves.toMatchObject(
+          { isError: true },
+        );
+      } finally {
+        goalRound = false;
+        removeGoal();
+      }
+      const { revision } = team.read(memberId, epoch);
+      await team.set(memberId, { enabled: true, revision }, epoch);
+      await send('请团队继续整理已经核对过的资料。');
+      expect(epochs.at(-1)).toBe(epoch);
+      expect(
+        calls.at(-1)?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
+      ).toHaveLength(9);
     } finally {
       releaseReference();
       await team.close();
