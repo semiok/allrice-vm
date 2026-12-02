@@ -492,7 +492,7 @@ it.for([
     const response = await writing;
     expect(response.status).toBe(status);
     expect(response.headers.get('x-allrice-account-renew')).toBe(
-      frozen ? null : '1',
+      status === 409 ? '1' : null,
     );
     expect(f.rpc).toHaveBeenCalledOnce();
   },
