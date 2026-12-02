@@ -479,7 +479,7 @@ export function bindEmployeeAccountWorkbench(
           },
         );
       if (port.loginSessionId) {
-        native.inject(['conversation', 'remote.skills'], (ctx) =>
+        native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
         );
         bindEmployeeAccountPanels(native, port, selection);
