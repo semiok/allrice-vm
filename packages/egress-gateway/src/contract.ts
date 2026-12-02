@@ -116,6 +116,7 @@ export type ManagedHostService = Readonly<{
         ): Promise<{
           context: RequestContext;
           close?(): Promise<void>;
+          onAuthorizationFailure?(error: unknown, signal: AbortSignal): void;
           dispatch(
             response: ServerResponse,
             signal: AbortSignal,

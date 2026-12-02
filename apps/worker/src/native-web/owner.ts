@@ -620,15 +620,21 @@ export async function openNativeWebOwner(input: {
     if (!closing) {
       closing = Promise.resolve().then(async () => {
         await joinHost();
-        // A replacement carrier must not inherit unconfirmed PTY ownership.
-        if (principals.holdsTerminal())
-          throw new PersonVmError('CLEANUP_INCOMPLETE');
         input.lifetime.removeEventListener('abort', aborted);
       });
       ready = false;
       principals.fence();
     }
     return closing;
+  }
+  async function joinLostAccountCarrier(current: PersonVmBinding) {
+    if (!input.account || !sameVmBinding(binding, current))
+      throw new PersonVmError('LEASE_LOST');
+    if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    carrierReleased ??= releaseCarrier();
+    await carrierReleased;
+    if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
   }
   const aborted = () => {
     recordFailure(
@@ -769,11 +775,40 @@ export async function openNativeWebOwner(input: {
       }),
     );
   }
+  async function readNativeTerminalIds(
+    sessionId: string,
+    signal: AbortSignal,
+    reader = transport,
+  ) {
+    const result = await readUnaryReply(
+      'terminal/list',
+      { sessionId },
+      signal,
+      undefined,
+      reader,
+    );
+    // rc.2 lists committed terminals and failed allocations whose cleanup
+    // remains unconfirmed. The Account provider publishes exit only after
+    // the exact A2 namespace join and Worker receipt both settle.
+    const terminals = nativeTerminalInventory.parse(replyValue(result));
+    const ids = new Set(terminals.map(({ id }) => id));
+    if (ids.size !== terminals.length)
+      throw new PersonVmError('PROVIDER_FAILED');
+    return input.account
+      ? new Set(
+          terminals
+            .filter(({ state }) => state !== 'exited')
+            .map(({ id }) => id),
+        )
+      : ids;
+  }
+
   async function readUnaryReply(
     method: NativeOwnedUnary,
     args: object,
     signal: AbortSignal,
     maxBytes?: number,
+    reader = transport,
   ) {
     const rpcId = randomUUID();
     const body = JSON.stringify(
@@ -784,7 +819,7 @@ export async function openNativeWebOwner(input: {
         payload: { args },
       }),
     );
-    const wire = await transport.readUnaryReply(method, body, signal, maxBytes);
+    const wire = await reader.readUnaryReply(method, body, signal, maxBytes);
     const reply = serverResponseSchema.parse(JSON.parse(wire));
     if (reply.rpcId !== rpcId) throw new PersonVmError('PROVIDER_FAILED');
     return reply.result;
@@ -1619,29 +1654,7 @@ export async function openNativeWebOwner(input: {
               holdsTerminal: principals.holdsTerminal,
               reconcileTerminals: (signal, sessions) =>
                 principals.reconcileTerminals(
-                  async (sessionId, active) => {
-                    const result = await readUnaryReply(
-                      'terminal/list',
-                      { sessionId },
-                      active,
-                    );
-                    // rc.2 lists committed terminals and any failed allocation
-                    // whose process cleanup remains unconfirmed.
-                    const terminals = nativeTerminalInventory.parse(
-                      replyValue(result),
-                    );
-                    const ids = new Set(terminals.map(({ id }) => id));
-                    if (ids.size !== terminals.length)
-                      throw new PersonVmError('PROVIDER_FAILED');
-                    if (!input.account) return ids;
-                    // Account provider publishes exit only after the A2
-                    // namespace join and Worker write receipt both settle.
-                    return new Set(
-                      terminals
-                        .filter(({ state }) => state !== 'exited')
-                        .map(({ id }) => id),
-                    );
-                  },
+                  readNativeTerminalIds,
                   signal,
                   sessions,
                 ),
@@ -2440,22 +2453,47 @@ export async function openNativeWebOwner(input: {
           }),
         );
       },
-      /** Replace only the lost local carrier. The original account job,
-       * its execution receipts, and any VM-level write namespace stay owned. */
+      /** An authenticated read on the original sealed Guest can finish a
+       * known page terminal's local reservation after the control WS is lost.
+       * No replacement owner is admitted until this caller returns. */
       async releaseLostAccountCarrier(current: PersonVmBinding) {
-        if (!input.account || !sameVmBinding(binding, current))
-          throw new PersonVmError('LEASE_LOST');
-        if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+        await joinLostAccountCarrier(current);
+        if (!principals.holdsTerminal()) return;
+        const active = AbortSignal.any([
+          input.lifetime,
+          AbortSignal.timeout(input.cleanupTimeoutMs),
+        ]);
+        // Reuse the original sealed connect address. The independent transport
+        // makes only authenticated unary reads and owns no Host or PTY work.
+        const inventory = nativeWebTransport(
+          input.launch.auth.origin,
+          active,
+          () => {},
+        );
+        try {
+          await inventory.authenticate(auth.authenticatedUrl);
+          await principals.reconcileTerminals(
+            (sessionId, reading) =>
+              readNativeTerminalIds(sessionId, reading, inventory),
+            active,
+          );
+          active.throwIfAborted();
+        } catch (cause) {
+          input.lifetime.throwIfAborted();
+          throw new PersonVmError('RUNTIME_NOT_READY', { cause });
+        } finally {
+          await inventory.close();
+        }
+        if (nativeJobExited || principals.holdsTerminal())
           throw new PersonVmError('RUNTIME_NOT_READY');
-        carrierReleased ??= releaseCarrier();
-        await carrierReleased;
-        if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
       },
       releasedAccountCarrier: () => carrierReleased !== undefined,
       async releaseUnpublishedAccountCarrier(current: PersonVmBinding) {
         if (!input.retainedAccountJob || !sameVmBinding(binding, current))
           throw new PersonVmError('LEASE_LOST');
         await releaseCarrier();
+        if (principals.holdsTerminal())
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
       },
       /** Trusted account supervisor has inspected and waited for this job. */
       async retireAfterConfirmedJobExit(

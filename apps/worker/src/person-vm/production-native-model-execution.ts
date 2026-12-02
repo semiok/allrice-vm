@@ -100,6 +100,7 @@ import {
 } from './production-vocational-tools.js';
 import {
   createHostSearch,
+  logSearchFailure,
   readGuestSearch,
   webSearchPath,
   webSearchRoute,
@@ -2437,11 +2438,26 @@ export function createProductionNativeModelExecution(
                 if (!assertNoCapability) throw new EgressError('DENIED');
                 assertNoCapability(wanted.query);
                 if (authorizeAccountSearch) {
+                  const started = performance.now();
+                  const reportInit = (error: unknown, aborted: boolean) => {
+                    if (provider.codex)
+                      logSearchFailure(
+                        {
+                          stage: 'authority_init',
+                          error,
+                          aborted,
+                        },
+                        started,
+                      );
+                  };
                   const authority = await authorizeAccountSearch(
                     binding,
                     wanted,
                     active,
-                  );
+                  ).catch((error: unknown) => {
+                    reportInit(error, active.aborted);
+                    throw error;
+                  });
                   try {
                     bind(
                       authority.context,
@@ -2452,10 +2468,22 @@ export function createProductionNativeModelExecution(
                     return {
                       context: authority.context,
                       close: authority.closeProof,
+                      onAuthorizationFailure: (
+                        error: unknown,
+                        current: AbortSignal,
+                      ) =>
+                        reportInit(
+                          error,
+                          current.aborted || authority.signal.aborted,
+                        ),
                       dispatch: (response, caller) =>
                         dispatchSearch(authority, wanted, response, caller),
                     };
                   } catch (error) {
+                    reportInit(
+                      error,
+                      active.aborted || authority.signal.aborted,
+                    );
                     await authority.closeProof();
                     throw error;
                   }

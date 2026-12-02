@@ -11,6 +11,7 @@ import {
   DEntryNativeDeliveryCaptureSchema,
   publishCapturedDEntryDelivery,
   sweepDEntryNativeDeliveryReservations,
+  type DEntryNativeRunCandidate,
   type DEntryNativeRunJournalOwner,
   listDEntryNativeRunCandidates,
   listDEntryRetiredGoalRunCandidates,
@@ -27,7 +28,8 @@ type JournalOwner = Pick<
   | 'nativeInstanceId'
   | 'readPersistedRunTerminalFor'
   | 'exchangeNativeDeliveryFor'
->;
+> &
+  Partial<Pick<NativeWebOwner, 'nativeActivityRevision'>>;
 export type NativeRunJournalOwners = {
   runJournalOwners(): readonly {
     owner: JournalOwner;
@@ -209,75 +211,139 @@ export async function reconcileNativeDeliveries(
   }
 }
 
-/** Retry the durable ledger while the original native owner can attest the
- * terminal event from its process memory. */
+async function reconcileRunTerminal(
+  owner: JournalOwner,
+  scope: DEntryNativeRunJournalOwner,
+  candidate: DEntryNativeRunCandidate,
+  signal: AbortSignal,
+  sql: ReturnType<typeof getDatabase>,
+) {
+  const { attempt, prompt } = candidate;
+  if (
+    (!candidate.accountAttributed &&
+      prompt.adapterId !== owner.modelAdapterId) ||
+    attempt.profile !== owner.modelAdapterId ||
+    attempt.nativeInstanceId !== owner.nativeInstanceId ||
+    attempt.vmInstanceId !== scope.vmInstanceId ||
+    attempt.leaseEpoch !== scope.leaseEpoch ||
+    attempt.turn === null
+  )
+    return false;
+  const end = await owner.readPersistedRunTerminalFor(
+    dEntryNativeRunJournalSelection(candidate),
+    async (reading) => {
+      if (
+        !(await isDEntryNativeRunJournalCurrent(
+          candidate,
+          scope,
+          reading,
+          undefined,
+          sql,
+        ))
+      )
+        throw new PersonVmError('LEASE_LOST');
+    },
+    signal,
+  );
+  return end
+    ? publishDEntryNativeRunTerminal(
+        candidate,
+        end,
+        signal,
+        { owner: scope },
+        sql,
+      )
+    : false;
+}
+
+/** Poll only the in-memory activity revision between scans. A slow proof
+ * from one profile cannot delay a completed turn on another. Keep retrying
+ * unresolved Runs even when the Guest has no more visible activity. */
 export async function reconcileNativeRunTerminals(
   startup: NativeRunJournalOwners,
   signal: AbortSignal,
 ) {
-  const positions = new WeakMap<
-    JournalOwner,
-    Map<string, Parameters<typeof listDEntryNativeRunCandidates>[1]>
-  >();
-  while (!signal.aborted) {
-    const local = startup.runJournalOwners();
-    for (const location of local) {
-      const { owner } = location;
-      if (!owner.modelAdapterId || signal.aborted || location.revoked.aborted)
-        continue;
-      const active = AbortSignal.any([signal, location.revoked]);
-      const scope = ownerScope(location);
-      const employeePositions = positions.get(owner) ?? new Map();
-      positions.set(owner, employeePositions);
-      const page = await listDEntryNativeRunCandidates(
-        scope,
-        employeePositions.get(scope.employeeInstanceId),
-      ).catch(() => null);
-      if (!page) continue;
-      for (const candidate of page.candidates) {
-        if (active.aborted) break;
-        const { attempt, prompt } = candidate;
+  if (signal.aborted) return;
+  let sql: ReturnType<typeof getDatabase> | undefined;
+  type Scan = {
+    after?: Parameters<typeof listDEntryNativeRunCandidates>[1];
+    revision?: number | undefined;
+    nextAt: number;
+    inFlight: boolean;
+  };
+  const scans = new WeakMap<JournalOwner, Map<string, Scan>>();
+  const pending = new Set<Promise<void>>();
+  try {
+    while (!signal.aborted) {
+      for (const location of startup.runJournalOwners()) {
+        const { owner, revoked } = location;
+        if (!owner.modelAdapterId || signal.aborted || revoked.aborted)
+          continue;
+        const scope = ownerScope(location);
+        const profiles = scans.get(owner) ?? new Map<string, Scan>();
+        scans.set(owner, profiles);
+        const scan: Scan = profiles.get(scope.employeeInstanceId) ?? {
+          nextAt: 0,
+          inFlight: false,
+        };
+        profiles.set(scope.employeeInstanceId, scan);
+        const revision = owner.nativeActivityRevision?.();
         if (
-          (!candidate.accountAttributed &&
-            prompt.adapterId !== owner.modelAdapterId) ||
-          attempt.profile !== owner.modelAdapterId ||
-          attempt.nativeInstanceId !== owner.nativeInstanceId ||
-          attempt.vmInstanceId !== scope.vmInstanceId ||
-          attempt.leaseEpoch !== scope.leaseEpoch ||
-          attempt.turn === null
+          scan.inFlight ||
+          (scan.revision === revision && Date.now() < scan.nextAt)
         )
           continue;
-        try {
-          const end = await owner.readPersistedRunTerminalFor(
-            dEntryNativeRunJournalSelection(candidate),
-            async (reading) => {
-              if (
-                !(await isDEntryNativeRunJournalCurrent(
-                  candidate,
-                  scope,
-                  reading,
-                ))
-              )
-                throw new PersonVmError('LEASE_LOST');
-            },
-            active,
+        scan.revision = revision;
+        scan.inFlight = true;
+        const active = AbortSignal.any([signal, revoked]);
+        const task = (async () => {
+          scan.nextAt = Date.now() + 1_000;
+          const database = (sql ??= createDedicatedDatabase(getDatabase(), {
+            max: 4,
+            lockTimeoutMs: 1_000,
+            statementTimeoutMs: 2_000,
+          }));
+          const page = await listDEntryNativeRunCandidates(
+            scope,
+            scan.after,
+            64,
+            undefined,
+            database,
           );
-          if (end)
-            await publishDEntryNativeRunTerminal(candidate, end, active, {
-              owner: scope,
-            });
-        } catch {
-          // Lost evidence, a busy owner or an uncertain SQL outcome all leave
-          // the existing row discoverable on the next pass through this page.
-        }
+          for (const candidate of page.candidates) {
+            if (active.aborted) break;
+            try {
+              await reconcileRunTerminal(
+                owner,
+                scope,
+                candidate,
+                active,
+                database,
+              );
+            } catch {
+              // Another positive journal read can still settle this Run.
+            }
+          }
+          scan.after = page.next;
+          const retry = page.candidates.length > 0 || page.next !== undefined;
+          scan.nextAt = Date.now() + (retry ? 1_000 : 10_000);
+        })()
+          .catch(() => {
+            // A transient PostgreSQL read gets a new attempt at the same cursor.
+          })
+          .finally(() => {
+            scan.inFlight = false;
+            pending.delete(task);
+          });
+        pending.add(task);
       }
-      employeePositions.set(scope.employeeInstanceId, page.next);
+      await wait(250, undefined, { signal, ref: false });
     }
-    await wait(10_000, undefined, { signal, ref: false }).catch(
-      (error: unknown) => {
-        if (!signal.aborted) throw error;
-      },
-    );
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  } finally {
+    const closed = sql?.end({ timeout: 1 });
+    await Promise.allSettled([...pending, closed]);
   }
 }
 

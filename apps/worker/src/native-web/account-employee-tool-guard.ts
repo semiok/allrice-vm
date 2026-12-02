@@ -394,12 +394,14 @@ export async function superviseToolAuthority(
   checkedAt: number,
   signal: AbortSignal,
   retiring: AbortController,
+  updateExpiry?: (expiresAt: number) => void,
 ) {
   try {
     while (!signal.aborted) {
       // Count from the start of the previous read. A slow response cannot
       // extend the lease, and a hung renewal still stops the execution.
       const expiresAt = checkedAt + authorityLeaseMs;
+      updateExpiry?.(expiresAt);
       if (performance.now() >= expiresAt) throw Error(unavailable);
       const expiry = setTimeout(
         () => retiring.abort(Error(unavailable)),

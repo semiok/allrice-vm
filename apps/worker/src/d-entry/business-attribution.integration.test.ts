@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   makeObjectKey,
   encodeEmployeeFileMention,
@@ -11,12 +14,18 @@ import {
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import { MessageId } from '@deepseek-ai/dsh-llm';
+import {
+  PersonVmError,
+  PostgresPersonVmStore,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionSeq } from '@deepseek-ai/dsh-session/types';
 import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
   createChatSession,
+  createDedicatedDatabase,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
@@ -34,6 +43,8 @@ import {
   listDEntryRetiredGoalRunCandidates,
   isDEntryRetiredGoalJournalCurrent,
   publishDEntryNativeRunTerminal,
+  preparePersonNativeWebRoster,
+  recordDEntryA2Write,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
@@ -45,11 +56,19 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { createStageAAccountRuntime } from '../native-web/account-runtime.js';
+import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
+import { accountGuestProviderProof } from '../native-web/account-terminal-provider.js';
+import { accountEmployeeToolPromptProof } from '../native-web/account-employee-tool-guard.js';
+import * as nativeWeb from '../native-web/owner.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
 } from '../person-vm/production-account-model.js';
+import { reconcileNativeRunTerminals } from '../person-vm/production-native-run-reconciliation.js';
+import { createDEntryAccountWorkbenchHandlers } from './account-workbench-http.js';
+import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
 import {
   createAccountScheduleRetirementOwner,
@@ -703,6 +722,403 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       expect(await queue.settleRetiredGoals(successor.key, signal)).toBe(0);
     } finally {
       await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
+    }
+  }, 30_000);
+
+  it('settles a delivered tool turn with a page PTY before the next prompt and prepares the same Host', async () => {
+    const f = await setup();
+    const { db } = f;
+    const store = createDEntryAccountHostStore(db);
+    const { record } = await store.reserve(f.host);
+    const host = record.key;
+    const jobId = 'authenticated-test-host';
+    const profile = 'account-host';
+    await store.registerJob(host, jobId);
+    await store.publishReady(host);
+    const queue = createDEntryTaskQueue(db, store);
+    await queue.configureAccount(host.personId, 2);
+
+    const runState = async (id: string) => {
+      const [row] = await db`select state from allrice_runs where id=${id}`;
+      return row?.state;
+    };
+    async function acknowledge(member: typeof f.a) {
+      const requestId = randomUUID();
+      const ticket = await queue.enqueuePrompt(
+        f.context,
+        member.address,
+        { requestId, input: {} },
+        signal,
+      );
+      const reserved = await queue.reserve(host);
+      expect(reserved?.id).toBe(ticket.id);
+      const task = await queue.arm(host, reserved!, 'dispatch');
+      if (!task?.attempt) throw Error('No exact dispatch attempt');
+      const receipt = {
+        receiptId: randomUUID(),
+        messageId: randomUUID(),
+        cursor: 7,
+      };
+      expect(await queue.accepted(host, task, receipt)).toBe(true);
+      const model = f.call(member, member.address, f.host, task.id);
+      await f.issue(f.request(member.address, undefined, f.host), model);
+      await db.begin(async (tx) => {
+        await tx`update allrice_runs set execution_spec=execution_spec || ${tx.json(
+          {
+            source: 'dsh-native-prompt',
+            personId: host.personId,
+            employeeRelease: model.employeeRelease,
+            loginSessionId: f.context.sessionId,
+            adapterId: profile,
+            nativeRequestId: requestId,
+          },
+        )} where id=${task.id}`;
+        await tx`insert into allrice_run_events
+          (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values(${model.execution.executionId},${host.organizationId},${task.workspaceId},${task.id},0,'step.started',
+            ${tx.json({
+              source: 'dsh-native-attempt',
+              profile,
+              sessionId: task.nativeSessionId,
+              parentSessionId: null,
+              nativeInstanceId: jobId,
+              vmInstanceId: host.instanceId,
+              leaseEpoch: host.leaseEpoch,
+              attemptId: randomUUID(),
+              kind: 'assistant',
+              cursor: 9,
+              turn: 1,
+              contributingRequestIds: [requestId],
+            })})`;
+      });
+      return { task, receipt };
+    }
+
+    const pageTerminal = randomUUID();
+    await store.withWriter(host, ({ tx }) =>
+      recordDEntryA2Write(
+        tx,
+        host,
+        jobId,
+        f.a.address,
+        pageTerminal,
+        'page-terminal',
+      ),
+    );
+    const first = await acknowledge(f.a);
+    await acknowledge(f.b);
+    await db`insert into allrice_run_events
+      (organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values(${host.organizationId},${f.a.address.workspaceId},${first.task.id},1,'harness.native',
+       ${db.json({ source: 'dsh-native-execution-evidence-v1', kind: 'memory-tool' })})`;
+    const second = await queue.enqueuePrompt(
+      f.context,
+      f.a.address,
+      {
+        requestId: randomUUID(),
+        input: {},
+      },
+      signal,
+    );
+    expect(await queue.reserve(host)).toBeNull();
+    const finish = () =>
+      queue.terminal(
+        host,
+        first.task,
+        'succeeded',
+        first.receipt.receiptId,
+        first.receipt,
+      );
+    expect(await finish()).toBe(false);
+
+    const stop = new AbortController();
+    let showTerminal = false;
+    let revision = 0;
+    let startSlow!: () => void;
+    const slowStarted = new Promise<void>((resolve) => {
+      startSlow = resolve;
+    });
+    const owner = {
+      modelAdapterId: profile,
+      nativeInstanceId: jobId,
+      nativeActivityRevision: () => revision,
+      async readPersistedRunTerminalFor(
+        wanted: { sessionId: string },
+        verify: (signal: AbortSignal) => Promise<void>,
+        active: AbortSignal,
+      ) {
+        await verify(active);
+        if (wanted.sessionId === f.b.address.nativeSessionId) {
+          startSlow();
+          await delay(60_000, undefined, { signal: active });
+          throw Error('Slow proof should be canceled');
+        }
+        if (!showTerminal) return null;
+        // A normal Guest can take over two seconds to read a long journal.
+        await delay(2_100, undefined, { signal: active });
+        return {
+          sessionId: wanted.sessionId,
+          turn: 1,
+          sequence: 12,
+          reason: 'completed' as const,
+          occurredAt: new Date().toISOString(),
+        };
+      },
+      async exchangeNativeDeliveryFor() {
+        throw Error('Unexpected delivery read');
+      },
+    };
+    const observing = reconcileNativeRunTerminals(
+      {
+        runJournalOwners: () =>
+          [f.b, f.a].map(({ employee, address }) => ({
+            owner,
+            revoked: stop.signal,
+            receipt: { binding: host },
+            endpoint: {
+              workspaceId: address.workspaceId,
+              employeeInstanceId: address.employeeInstanceId,
+              employeeVersionId: employee.source.employeeVersionId,
+            },
+          })),
+      },
+      stop.signal,
+    );
+    try {
+      await slowStarted;
+      showTerminal = true;
+      revision++;
+      await expect
+        .poll(() => runState(first.task.id), { timeout: 8_000 })
+        .toBe('succeeded');
+      expect(await finish()).toBe(true);
+      expect(
+        await db`select state from allrice_d_entry_task_queue where id=${first.task.id}`,
+      ).toEqual([{ state: 'succeeded' }]);
+      const next = await queue.reserve(host);
+      expect(next?.id).toBe(second.id);
+      const armed = await queue.arm(host, next!, 'dispatch');
+      expect(
+        await queue.accepted(host, armed!, {
+          receiptId: randomUUID(),
+          messageId: randomUUID(),
+          cursor: 14,
+        }),
+      ).toBe(true);
+
+      // Retained Host adoption requires a materialized roster for every
+      // assignment, including the unused assignment seeded by setup().
+      await preparePersonNativeWebRoster(f.context, db);
+      const vmStore = new PostgresPersonVmStore(() =>
+        createDedicatedDatabase(db),
+      );
+      const nonce = randomUUID();
+      const egress = { origin: 'http://127.0.0.1:2', capability: 'fixture' };
+      const unused = async (): Promise<never> => {
+        throw Error('Reentry must not allocate a replacement VM or job');
+      };
+      const account = createProductionStageAAccountControl({
+        store,
+        vmStore,
+        lifetime: stop.signal,
+        native: {
+          openAccountWebGuest: vi.fn().mockResolvedValue({
+            receipt: { endpoints: [], slots: [{ hostPort: 1 }] },
+            async readRetainedControl() {
+              return {
+                host,
+                nonce,
+                origin: 'http://127.0.0.1:1/',
+                secret: '1'.repeat(64),
+                modelAdapterId: '2'.repeat(64),
+                egressOrigin: egress.origin,
+                egressDigest: createHash('sha256')
+                  .update(egress.capability)
+                  .digest('hex'),
+              };
+            },
+          }),
+        },
+        configuration: {
+          publicOrigin: 'http://127.0.0.1:1',
+          cliPath: '/fixture/dsh/bin.js',
+          startupTimeoutMs: 10_000,
+          cleanupTimeoutMs: 3_000,
+          nativeMemoryEnabled: true,
+          terminalEnabled: true,
+        },
+        async readEgress() {
+          return egress;
+        },
+        prepareGuestModelAdapter: unused,
+      });
+      const job = {
+        binding: f.host,
+        jobId,
+        wait: unused,
+        cancelAndWait: vi.fn(unused),
+      } satisfies PersonVmManagedJob;
+      const transportLost = new AbortController();
+      const replacement = new AbortController();
+      let terminalProved = false;
+      const readAccountControl = async () => ({
+        value: {
+          host,
+          providers: accountGuestProviderProof,
+          toolPrompt: accountEmployeeToolPromptProof,
+        },
+      });
+      const release = vi.fn(async () => {
+        if (!terminalProved) throw new PersonVmError('RUNTIME_NOT_READY');
+      });
+      const open = vi
+        .spyOn(nativeWeb, 'openNativeWebOwner')
+        .mockResolvedValueOnce({
+          revoked: transportLost.signal,
+          jobExited: stop.signal,
+          readAccountControl,
+          nativeActivityRevision: () => 0,
+          releaseLostAccountCarrier: release,
+          releasedAccountCarrier: () => false,
+          retireAfterJobExit: () => undefined,
+          async close() {},
+        } as unknown as nativeWeb.NativeWebOwner)
+        .mockResolvedValueOnce({
+          revoked: replacement.signal,
+          readAccountControl,
+          nativeActivityRevision: () => 0,
+          releasedAccountCarrier: () => false,
+          retireAfterJobExit: () => undefined,
+          async close() {},
+        } as unknown as nativeWeb.NativeWebOwner);
+      const runtime = {
+        ...createStageAAccountRuntime({
+          accountStore: store,
+          vmStore,
+          control: account.control,
+          lifetime: stop.signal,
+          native: {
+            attestAccountGuest: unused,
+            launchPreparedAccountGuest: unused,
+            inspectAccountGuestJob: unused,
+          },
+          disk: { inspect: unused },
+          resolveLaunchProfile() {
+            throw Error('No VM launch during reentry');
+          },
+          memoryGuestPlan: unused,
+        }),
+        service: { resolve: async () => f.host },
+      } as unknown as Parameters<
+        typeof createStageAAccountWorkbenchOwner
+      >[0]['runtime'];
+      const workbench = createStageAAccountWorkbenchOwner({
+        runtime,
+        lifetime: stop.signal,
+        openCarrier: unused,
+        startVm: unused,
+        async waitForStartupMemory(_active, ready) {
+          await expect.poll(ready, { timeout: 5_000 }).toBe(true);
+        },
+      });
+      const handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
+        owner: () => workbench,
+        authenticate: authenticateSession,
+        assertOpen: async () => {},
+      });
+      const server = createServer((req, res) => void handlers.handle(req, res));
+      try {
+        await account.control.recoverRetained!(
+          host,
+          jobId,
+          stop.signal,
+          async (active) => ({
+            scope: {
+              binding: f.host,
+              signal: active,
+              async assertCurrent() {},
+            },
+            mount: '/fixture/mount',
+            job,
+          }),
+        );
+        expect(await runtime.runningControl(f.host, stop.signal)).toMatchObject(
+          {
+            host,
+            jobId,
+            revoked: transportLost.signal,
+          },
+        );
+        const fresh = await createSession(host.personId);
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw Error('Fixture did not listen');
+        const prepare = async () => {
+          const response = await fetch(
+            `http://127.0.0.1:${address.port}/internal/d-entry/account/prepare`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: 'Bearer ' + fresh.token,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                organizationId: host.organizationId,
+                selection: {
+                  workspaceId: f.a.address.workspaceId,
+                  employeeInstanceId: f.a.address.employeeInstanceId,
+                  threadId: f.a.address.threadId,
+                },
+              }),
+              signal: stop.signal,
+            },
+          );
+          return { status: response.status, body: await response.json() };
+        };
+        transportLost.abort();
+        expect(await prepare()).toEqual({
+          status: 200,
+          body: { state: 'preparing' },
+        });
+        await expect.poll(() => release.mock.calls.length).toBe(1);
+        expect(release).toHaveBeenCalledWith(host);
+        expect(open).toHaveBeenCalledOnce();
+        terminalProved = true;
+        await expect.poll(prepare, { timeout: 5_000 }).toEqual({
+          status: 200,
+          body: { state: 'ready' },
+        });
+        expect(await runtime.runningControl(f.host, stop.signal)).toMatchObject(
+          {
+            host,
+            jobId,
+            revoked: replacement.signal,
+          },
+        );
+        expect(open).toHaveBeenCalledTimes(2);
+        expect(job.cancelAndWait).not.toHaveBeenCalled();
+      } finally {
+        try {
+          await handlers.close();
+          await workbench.close();
+          await runtime.close();
+          await account.close();
+        } finally {
+          open.mockRestore();
+          if (server.listening)
+            await new Promise<void>((resolve, reject) =>
+              server.close((error) => (error ? reject(error) : resolve())),
+            );
+        }
+      }
+      expect(
+        await db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${pageTerminal}`,
+      ).toEqual([{ finished_at: null }]);
+    } finally {
+      stop.abort();
+      await observing;
     }
   }, 30_000);
 
