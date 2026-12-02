@@ -59,6 +59,7 @@ function startVm(
   restoreEgress?: Parameters<
     typeof createProductionAccountWorkbench
   >[0]['restoreEgress'],
+  retainedOnly?: true,
 ) {
   const lifetime = new AbortController();
   createProductionAccountWorkbench({
@@ -69,8 +70,11 @@ function startVm(
     authority: { withCurrentSelection: fixture.withCurrentSelection },
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
-  const { startVm: start } = fixture.owner.mock.calls[0]![0];
-  return (signal = lifetime.signal) => start(context, identity, signal);
+  const { startVm: start, resumeRunningVm } = fixture.owner.mock.calls[0]![0];
+  return (signal = lifetime.signal) =>
+    retainedOnly
+      ? resumeRunningVm(context, signal, identity)
+      : start(context, identity, signal);
 }
 
 describe('production account workbench physical startup', () => {
@@ -125,6 +129,54 @@ describe('production account workbench physical startup', () => {
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.start).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    'stopped',
+    'wrong job binding',
+    'ready',
+    'attestation failed',
+  ] as const)(
+    'checks only the exact running account before admission (%s)',
+    async (state) => {
+      const binding = {
+        personId: 'person',
+        organizationId: 'organization',
+        vmId: 'vm',
+        instanceId: 'instance',
+        leaseEpoch: 2,
+      };
+      fixture.read.mockResolvedValue({
+        ...binding,
+        phase: state === 'stopped' ? 'stopped' : 'running',
+        egressReceipt: {},
+        nativeCreated: true,
+        diskRetained: true,
+      });
+      fixture.readHost.mockResolvedValue({
+        key: {
+          ...binding,
+          instanceId:
+            state === 'wrong job binding' ? 'prior' : binding.instanceId,
+          generation: 'host',
+        },
+        phase: 'running',
+        jobId: 'confirmed-job',
+      });
+      vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+      const restore = vi.fn(async () => {});
+      const prepare = startVm(undefined, restore, true);
+      const exact = state === 'ready' || state === 'attestation failed';
+      if (state === 'attestation failed') {
+        const error = new PersonVmAccountAttestationFailed();
+        fixture.activate.mockRejectedValueOnce(error);
+        await expect(prepare()).rejects.toBe(error);
+      } else await expect(prepare()).resolves.toBe(exact);
+      expect(restore).toHaveBeenCalledTimes(exact ? 1 : 0);
+      expect(fixture.activate).toHaveBeenCalledTimes(exact ? 1 : 0);
+      expect(fixture.start).not.toHaveBeenCalled();
+      expect(fixture.create).not.toHaveBeenCalled();
+    },
+  );
 
   it('defers background refill while a foreground account open reclaims the live gateway', async () => {
     const observation = vi.fn();

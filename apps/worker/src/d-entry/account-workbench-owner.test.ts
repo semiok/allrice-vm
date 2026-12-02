@@ -7,6 +7,7 @@ import type {
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
 } from '@allrice/person-vm';
@@ -29,7 +30,12 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntryAccountDirectory: vi.fn(),
 }));
 
-async function fixture(waitForStartupMemory?: VmStartupMemoryWait) {
+async function fixture(
+  waitForStartupMemory?: VmStartupMemoryWait,
+  resumeRunningVm?: Parameters<
+    typeof createStageAAccountWorkbenchOwner
+  >[0]['resumeRunningVm'],
+) {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
     employeeInstanceId: randomUUID(),
@@ -116,6 +122,7 @@ async function fixture(waitForStartupMemory?: VmStartupMemoryWait) {
     lifetime,
     startFirstVm: start,
     waitForStartupMemory,
+    ...(resumeRunningVm && { resumeRunningVm }),
     openCarrier: async () => ({
       host,
       jobId,
@@ -402,6 +409,58 @@ it('reuses a ready empty-account Host while memory admission is paused', async (
     await f.owner.close();
   }
 });
+
+it.each(['ready', 'failed'] as const)(
+  'resolves a retained running Host as %s while new VM admission is paused',
+  async (state) => {
+    const wait = vi.fn(() => Promise.reject(Error('cold path used')));
+    const resume =
+      vi.fn<
+        NonNullable<
+          Parameters<
+            typeof createStageAAccountWorkbenchOwner
+          >[0]['resumeRunningVm']
+        >
+      >();
+    const f = await fixture(wait, resume);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    if (state === 'ready') {
+      resume.mockImplementation(async () => {
+        f.resolve.mockResolvedValue(f.host);
+        return true;
+      });
+    } else resume.mockRejectedValue(new PersonVmAccountAttestationFailed());
+    const prepare = () =>
+      f.owner.prepare!(
+        f.context,
+        {
+          selection: {
+            workspaceId: f.root.workspaceId,
+            employeeInstanceId: f.root.employeeInstanceId,
+            threadId: f.root.threadId,
+          },
+        },
+        f.lifetime,
+      );
+    try {
+      await expect(prepare()).resolves.toEqual({ state: 'preparing' });
+      await expect.poll(prepare).toEqual({ state });
+      expect(resume).toHaveBeenCalledExactlyOnceWith(
+        f.context,
+        expect.any(AbortSignal),
+        f.identity,
+      );
+      expect(wait).not.toHaveBeenCalled();
+      expect(f.start).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
 
 it(
   'observes a recovered Host while the account is still queued for memory',

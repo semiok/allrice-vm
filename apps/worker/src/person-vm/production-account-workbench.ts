@@ -1,4 +1,9 @@
-import { sameDEntryAccountVm, sameDEntryIdentity } from '@allrice/contracts';
+import {
+  sameDEntryAccountVm,
+  sameDEntryIdentity,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   DEntryAccountHostLeaseBusy,
   assertDEntryCutoverAdmission,
@@ -11,6 +16,7 @@ import {
   isUnfinishedPersonVmCreate,
   PersonVmAccountAttestationFailed,
   PersonVmError,
+  PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
@@ -142,9 +148,10 @@ export function createProductionAccountWorkbench(input: {
     },
   );
   async function startRuntime(
-    context: Parameters<typeof runtime.service.start>[0],
+    context: RequestContext,
     signal: AbortSignal,
     assertAuthority: (signal: AbortSignal) => Promise<void>,
+    retainedOnly?: true,
   ) {
     const row = await input.vm.store.read(context.actor.id);
     if (row && row.organizationId !== context.organizationId)
@@ -152,63 +159,64 @@ export function createProductionAccountWorkbench(input: {
     const restoreEgress = input.restoreEgress;
     if (row?.phase === 'running' && row.instanceId && restoreEgress) {
       const binding = { ...row, instanceId: row.instanceId };
-      const restore = () => restoreEgress(binding, signal);
-      if (input.vm.diskPool) await input.vm.diskPool.inForeground(restore);
-      else await restore();
       const activate = runtime.runtime.afterAccountPhysicalStart;
-      if (
+      const host =
         activate &&
         row.egressReceipt &&
         row.nativeCreated &&
         row.diskRetained &&
         !row.leaseOwner
-      ) {
-        const host = await input.store.read(binding.personId);
-        if (
-          host?.jobId &&
-          (host.phase === 'running' || host.phase === 'starting') &&
-          sameDEntryAccountVm(host.key, binding)
-        ) {
-          // A live physical VM with a recorded A3 job is already past the
-          // physical start boundary. Reuse the supervisor, including the
-          // period before retained adoption has registered a local carrier.
-          const check = async (active: AbortSignal) => {
-            await assertAuthority(active);
-            await runtime.service.assertCurrentBinding(
-              context,
-              binding,
-              active,
-            );
-          };
-          try {
-            await check(signal);
-            await activate(binding, check, signal, context);
-            await check(signal);
-          } catch (error) {
-            signal.throwIfAborted();
-            if (error instanceof DEntryAccountHostLeaseBusy)
-              throw new PersonVmError('LEASE_CONFLICT', { cause: error });
-            if (error instanceof PersonVmAccountAttestationFailed) throw error;
-            // Node's timer wait wraps the recovery attempt's deadline.
-            const deadline =
-              error instanceof Error && error.name === 'AbortError'
-                ? error.cause
-                : error;
-            if (
-              (deadline instanceof DOMException &&
-                deadline.name === 'TimeoutError') ||
-              (error instanceof PersonVmError &&
-                (error.code === 'LEASE_LOST' ||
-                  error.code === 'RUNTIME_NOT_READY' ||
-                  error.code === 'PROVIDER_FAILED'))
-            )
-              throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+          ? await input.store.read(binding.personId)
+          : undefined;
+      const retained =
+        host?.jobId &&
+        (host.phase === 'running' || host.phase === 'starting') &&
+        sameDEntryAccountVm(host.key, binding);
+      if (retainedOnly && !retained) return false;
+      const restore = () => restoreEgress(binding, signal);
+      if (input.vm.diskPool) await input.vm.diskPool.inForeground(restore);
+      else await restore();
+      if (activate && retained) {
+        // A live physical VM with a recorded A3 job is already past the
+        // physical start boundary. Reuse the supervisor, including the
+        // period before retained adoption has registered a local carrier.
+        const check = async (active: AbortSignal) => {
+          await assertAuthority(active);
+          await runtime.service.assertCurrentBinding(context, binding, active);
+        };
+        try {
+          await check(signal);
+          await activate(binding, check, signal, context);
+          await check(signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof DEntryAccountHostLeaseBusy)
+            throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+          if (
+            error instanceof PersonVmAccountAttestationFailed ||
+            error instanceof PersonVmHostCapacityUnavailable
+          )
             throw error;
-          }
-          return;
+          // Node's timer wait wraps the recovery attempt's deadline.
+          const deadline =
+            error instanceof Error && error.name === 'AbortError'
+              ? error.cause
+              : error;
+          if (
+            (deadline instanceof DOMException &&
+              deadline.name === 'TimeoutError') ||
+            (error instanceof PersonVmError &&
+              (error.code === 'LEASE_LOST' ||
+                error.code === 'RUNTIME_NOT_READY' ||
+                error.code === 'PROVIDER_FAILED'))
+          )
+            throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+          throw error;
         }
+        return true;
       }
     }
+    if (retainedOnly) return false;
     if (!row || isUnfinishedPersonVmCreate(row)) {
       signal.throwIfAborted();
       await runtime.service.create(context, signal, {
@@ -221,34 +229,74 @@ export function createProductionAccountWorkbench(input: {
     }
     return runtime.service.start(context, signal);
   }
+  function startFirstAccount(
+    context: RequestContext,
+    signal: AbortSignal,
+    retainedOnly?: true,
+  ) {
+    const workspaceId = context.workspaceId;
+    if (!workspaceId) throw new PersonVmError('AUTHORIZATION_DENIED');
+    const assertFirst = async (active: AbortSignal) => {
+      if (!(await isDEntryFirstEmployee(context, workspaceId, active)))
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+    };
+    return input.authority.withFirstAccount(context, signal, () =>
+      startRuntime(context, signal, assertFirst, retainedOnly),
+    );
+  }
+  function assertAccountSelection(
+    context: RequestContext,
+    identity: DEntryIdentity,
+  ) {
+    return async (active: AbortSignal) => {
+      await assertDEntryCutoverOpen('account');
+      const current = await requireDEntryNativeIdentity(context, {
+        workspaceId: identity.workspaceId,
+        employeeInstanceId: identity.employeeInstanceId,
+        threadId: identity.threadId,
+      });
+      if (!sameDEntryIdentity(current, identity))
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      active.throwIfAborted();
+    };
+  }
   const workbench = createStageAAccountWorkbenchOwner({
     runtime,
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
-    async startFirstVm(context, signal) {
-      const workspaceId = context.workspaceId;
-      if (!workspaceId) throw new PersonVmError('AUTHORIZATION_DENIED');
-      const assertFirst = async (active: AbortSignal) => {
-        if (!(await isDEntryFirstEmployee(context, workspaceId, active)))
-          throw new PersonVmError('AUTHORIZATION_DENIED');
-      };
-      return input.authority.withFirstAccount(context, signal, () =>
-        startRuntime(context, signal, assertFirst),
-      );
+    startFirstVm: startFirstAccount,
+    async resumeRunningVm(context, signal, identity) {
+      if (!input.restoreEgress) return false;
+      if (!identity)
+        return (await startFirstAccount(context, signal, true)) === true;
+      try {
+        return (
+          (await input.authority.withCurrentSelection(
+            context,
+            identity,
+            signal,
+            () =>
+              startRuntime(
+                context,
+                signal,
+                assertAccountSelection(context, identity),
+                true,
+              ),
+          )) === true
+        );
+      } catch (error) {
+        // The full replacement path still needs a cold-start admission.
+        if (
+          error instanceof PersonVmError &&
+          error.code === 'UPGRADE_OPEN_REQUIRED'
+        )
+          return false;
+        throw error;
+      }
     },
     async startVm(context, identity, signal) {
-      async function assertCurrentAccount(active: AbortSignal) {
-        await assertDEntryCutoverOpen('account');
-        const current = await requireDEntryNativeIdentity(context, {
-          workspaceId: identity.workspaceId,
-          employeeInstanceId: identity.employeeInstanceId,
-          threadId: identity.threadId,
-        });
-        if (!sameDEntryIdentity(current, identity))
-          throw new PersonVmError('AUTHORIZATION_DENIED');
-        active.throwIfAborted();
-      }
+      const assertCurrentAccount = assertAccountSelection(context, identity);
       try {
         return await input.authority.withCurrentSelection(
           context,

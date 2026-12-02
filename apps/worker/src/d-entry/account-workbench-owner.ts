@@ -96,6 +96,11 @@ export function createStageAAccountWorkbenchOwner(input: {
     context: RequestContext,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  resumeRunningVm?: (
+    context: RequestContext,
+    signal: AbortSignal,
+    identity?: DEntryIdentity,
+  ) => Promise<boolean>;
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
 }) {
@@ -133,6 +138,25 @@ export function createStageAAccountWorkbenchOwner(input: {
     const binding = await runtime.service.resolve(context, signal);
     const control = await runtime.runningControl(binding, signal);
     return { binding, control };
+  }
+
+  async function readyOrResume<T>(
+    context: RequestContext,
+    signal: AbortSignal,
+    current: () => Promise<T>,
+    identity?: DEntryIdentity,
+  ) {
+    try {
+      return await current();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        !accountNeedsPreparation(error) ||
+        !(await input.resumeRunningVm?.(context, signal, identity))
+      )
+        throw error;
+      return current();
+    }
   }
 
   async function startWhenAdmitted<T>(
@@ -266,7 +290,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       const task = (async () => {
         try {
           const { host, jobId } = await startWhenAdmitted(
-            (active) => firstHost(context, active),
+            (active) =>
+              readyOrResume(context, active, () => firstHost(context, active)),
             async (boot) => {
               await start(context, boot);
               return firstHost(context, boot);
@@ -336,7 +361,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         try {
           await startWhenAdmitted(
             async (active) => {
-              await readyHost(context, active);
+              await readyOrResume(
+                context,
+                active,
+                () => readyHost(context, active),
+                identity,
+              );
             },
             (boot) =>
               start
