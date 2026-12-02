@@ -27,6 +27,7 @@ const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 const teamTaskLabel = '团队任务';
 const teamGrantRefreshMs = 2_000;
+const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
 
 type NativeSessionId = TeamActionProps['sessionId'];
@@ -95,7 +96,7 @@ export function bindEmployeeAntCollab(
     try {
       const request = write
         ? signal
-        : AbortSignal.any([signal, AbortSignal.timeout(teamGrantRefreshMs)]);
+        : AbortSignal.any([signal, AbortSignal.timeout(teamGrantResponseMs)]);
       const plugin = await requestTeamTaskPlugin(target, request);
       if (signal.aborted) return;
       retryEntitlement = false;
@@ -160,7 +161,7 @@ export function bindEmployeeAntCollab(
     try {
       const lease = AbortSignal.any([
         signal,
-        AbortSignal.timeout(teamGrantRefreshMs),
+        AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const next = await readOrWrite(target, undefined, lease).catch(
         () => null,

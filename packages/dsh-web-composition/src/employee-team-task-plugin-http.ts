@@ -44,27 +44,54 @@ function changeEvent(scope: TeamTaskAccount) {
 
 // Notifications only invalidate local reads. The API and Worker still resolve
 // authorization from the current account, employee and session.
-export function notifyTeamTaskPluginChange(scope: TeamTaskAccount) {
+export function notifyTeamTaskPluginChange(
+  scope: VocationalSkillScope,
+  change: TeamTaskPluginChange,
+) {
   const topic = changeEvent(scope);
-  window.dispatchEvent(new Event(topic));
+  const affected =
+    change.operation === 'configure'
+      ? {
+          workspaceId: scope.workspaceId,
+          employees: change.employeeChanges.map(({ employeeId }) => employeeId),
+        }
+      : null;
+  window.dispatchEvent(new CustomEvent(topic, { detail: affected }));
   const channel = new BroadcastChannel(topic);
   try {
-    channel.postMessage(null);
+    channel.postMessage(affected);
   } finally {
     channel.close();
   }
 }
 
 export function watchTeamTaskPluginChanges(
-  scope: TeamTaskAccount,
+  scope: VocationalSkillScope,
   invalidate: () => void,
 ) {
   const topic = changeEvent(scope);
   const channel = new BroadcastChannel(topic);
-  channel.addEventListener('message', invalidate);
-  window.addEventListener(topic, invalidate);
+  function notify(affected: unknown) {
+    if (
+      affected &&
+      typeof affected === 'object' &&
+      'workspaceId' in affected &&
+      typeof affected.workspaceId === 'string' &&
+      'employees' in affected &&
+      Array.isArray(affected.employees) &&
+      (affected.workspaceId !== scope.workspaceId ||
+        !affected.employees.includes(scope.employeeInstanceId))
+    )
+      return;
+    invalidate();
+  }
+  const onMessage = (event: MessageEvent) => notify(event.data);
+  const onWindow = (event: Event) =>
+    notify(event instanceof CustomEvent ? event.detail : null);
+  channel.addEventListener('message', onMessage);
+  window.addEventListener(topic, onWindow);
   return () => {
-    window.removeEventListener(topic, invalidate);
+    window.removeEventListener(topic, onWindow);
     channel.close();
   };
 }

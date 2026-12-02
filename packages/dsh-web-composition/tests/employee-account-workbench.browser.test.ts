@@ -2528,6 +2528,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active,
               db,
             );
+            await page.evaluate(
+              ({ topic, workspaceId, employeeId }) => {
+                const channel = new BroadcastChannel(topic);
+                channel.postMessage({ workspaceId, employees: [employeeId] });
+                channel.close();
+              },
+              {
+                topic: `allrice.team-task-plugin:${organizationId}:${viewerId}`,
+                workspaceId,
+                employeeId: other.employeeInstanceId,
+              },
+            );
             await expect
               .poll(reads, { timeout: 7000 })
               .toBeGreaterThan(previousReads);

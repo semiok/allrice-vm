@@ -86,7 +86,7 @@ export function EmployeeTeamTaskPlugin({
       setError('暂时无法确认操作结果，请重新读取。');
     } finally {
       // A missing reply can also mean that the authoritative change committed.
-      notifyTeamTaskPluginChange(scope);
+      notifyTeamTaskPluginChange(scope, change);
       if (!scopeSignal.aborted) setSaving(false);
     }
   }
