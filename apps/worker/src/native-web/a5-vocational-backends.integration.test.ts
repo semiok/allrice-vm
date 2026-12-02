@@ -917,6 +917,20 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             job_id: null,
             a5_call_id: created.snapshot.binding.policy.snapshotId,
           });
+          const expectMeter = async (spent: number) => {
+            const meter = await created.ledger.readBudget(
+              created.snapshot.binding.task.scope,
+              runId,
+            );
+            expect(meter.budgets).toEqual([
+              expect.objectContaining({
+                metric: 'tool_calls',
+                reserved: 0,
+                spent,
+                usageComplete: true,
+              }),
+            ]);
+          };
           if (outcome === 'revoked_before_dispatch') {
             const { binding } = created.snapshot;
             const scope = binding.task.scope;
@@ -951,6 +965,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 leaseMs: 15_000,
               }),
             ).rejects.toThrow();
+            await expectMeter(0);
             return;
           }
           if (outcome === 'late_grant_revoked') {
@@ -1014,6 +1029,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               from allrice_browser_workspaces w join allrice_managed_browser_tasks t on t.id=w.task_id
               where w.id=${created.workspaceId}`,
             ).toEqual([{ state: 'closed', status: 'canceled', stopped: true }]);
+            await expectMeter(1);
             return;
           }
           const entered = deferred();
@@ -1094,6 +1110,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             { status: outcome === 'revoked' ? 'canceled' : 'succeeded' },
           ]);
           expect(capture).toHaveBeenCalledOnce();
+          await expectMeter(1);
           return;
         }
         const create = (argumentsInput: unknown) =>

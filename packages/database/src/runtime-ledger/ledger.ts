@@ -2316,16 +2316,19 @@ export function createRuntimeOperationLedger(options: {
       return transaction ? apply(transaction) : db.begin(apply);
     },
 
-    async settleUsage(input: {
-      scope: RuntimeScope;
-      operationId: string;
-      leaseToken: string;
-      observation: RuntimeUsageObservation;
-    }) {
+    async settleUsage(
+      input: {
+        scope: RuntimeScope;
+        operationId: string;
+        leaseToken: string;
+        observation: RuntimeUsageObservation;
+      },
+      transaction?: Tx,
+    ) {
       const observation = RuntimeUsageObservationSchema.parse(
         input.observation,
       );
-      return db.begin(async (tx) => {
+      const settle = async (tx: Tx) => {
         const { root, row } = await lockOperation(
           tx,
           input.scope,
@@ -2384,7 +2387,8 @@ export function createRuntimeOperationLedger(options: {
         )
           await cancelLocked(tx, root, randomUUID(), 'budget_exhausted');
         return { duplicate: false };
-      });
+      };
+      return transaction ? settle(transaction) : db.begin(settle);
     },
 
     async readBudget(scope: RuntimeScope, rootRunId: string) {

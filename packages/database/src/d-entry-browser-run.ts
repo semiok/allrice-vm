@@ -11,6 +11,7 @@ import {
   type BrowserCommand,
   type BrowserProfile,
   type RuntimeActionBinding,
+  type RuntimeUsageObservation,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
@@ -528,6 +529,61 @@ export function finishDEntryBrowserRun(
         set status=${outcome},completed_at=clock_timestamp()
         where id=${op.taskId} and a5_call_id=${binding.policy.snapshotId}
           and status in ('queued','running')`;
-    return op.ledger.recordReceipt(receipt, tx);
+    const recorded = await op.ledger.recordReceipt(receipt, tx);
+    if (stopped && recorded.disposition === 'applied') {
+      const { operationId } = binding.attempt;
+      const [meter] = await tx<
+        {
+          accounting_id: string;
+          source: RuntimeUsageObservation['source'];
+          created_at: Date;
+          started_at: Date | null;
+          stopped_at: Date;
+        }[]
+      >`
+        select r.accounting_id,b.source,t.created_at,t.started_at,w.stopped_at
+        from allrice_runtime_reservations r
+        join allrice_runtime_budgets b using(root_run_id,metric)
+        join allrice_browser_workspaces w on w.id=${owned.id} and w.a5_call_id=${binding.policy.snapshotId}
+        join allrice_managed_browser_tasks t on t.id=w.task_id and t.a5_call_id=w.a5_call_id
+        where r.operation_id=${operationId} and r.metric='tool_calls' and r.observation_id is null`;
+      if (meter) {
+        const at = meter.stopped_at.toISOString();
+        await op.ledger.settleUsage(
+          {
+            scope,
+            operationId,
+            leaseToken,
+            observation: {
+              contractVersion: 1,
+              observationId: cloudStableId(operationId + ':usage'),
+              accountingId: meter.accounting_id,
+              task: binding.task,
+              source: meter.source,
+              accountingBoundary: {
+                kind: 'operation',
+                attempt: binding.attempt,
+              },
+              aggregation: 'self_only',
+              metric: 'tool_calls',
+              unit: 'calls',
+              currency: null,
+              state: 'settled',
+              mode: 'cumulative',
+              quality: 'measured',
+              amount: meter.started_at ? 1 : 0,
+              window: {
+                id: cloudStableId(operationId + ':usage-window'),
+                startedAt: (meter.started_at ?? meter.created_at).toISOString(),
+                endedAt: at,
+              },
+              observedAt: at,
+            },
+          },
+          tx,
+        );
+      }
+    }
+    return recorded;
   });
 }
