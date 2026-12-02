@@ -29,6 +29,7 @@ import {
 } from './account-workbench-wire';
 import {
   DEntryWorkerProblem,
+  DEntryWorkerTransportUnavailable,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -375,6 +376,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     for (let retryDelay = 1_000; ; retryDelay = 3_000) {
       try {
         bootstrap = await openDocument();
+        signal.throwIfAborted();
         break;
       } catch (error) {
         input.signal.throwIfAborted();
@@ -462,8 +464,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
 function accountDocumentCanWait(error: unknown) {
   return (
     (error instanceof DEntryWorkerProblem && error.status === 503) ||
-    (error instanceof DEntryDependencyUnavailable &&
-      error.cause instanceof TypeError) ||
+    error instanceof DEntryWorkerTransportUnavailable ||
     accountDocumentTransportTimeout(error)
   );
 }

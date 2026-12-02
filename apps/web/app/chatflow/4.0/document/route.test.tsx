@@ -6,7 +6,7 @@ import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
 import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
-import { DEntryDependencyUnavailable } from '../../../../lib/d-entry/release-policy';
+import { DEntryWorkerTransportUnavailable } from '../../../../lib/d-entry/native-worker';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
 
@@ -285,6 +285,51 @@ it('keeps waiting when the document readiness observation is temporarily unavail
   ]);
 });
 
+it('keeps waiting if the Worker loses the readiness response after the headers', async () => {
+  const worker = await vi.importActual<typeof NativeWorker>(
+    '../../../../lib/d-entry/native-worker',
+  );
+  requestAccount.mockImplementation(worker.requestAccountWorkbench);
+  vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://127.0.0.1:3101');
+  const fetch = vi.fn(
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode('{"state":'));
+            stream.error(new TypeError('Synthetic reset after headers'));
+          },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+  );
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const response = await account(request());
+    expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(releasedAssets).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('surfaces a malformed Worker URL as a configuration failure', async () => {
+  const worker = await vi.importActual<typeof NativeWorker>(
+    '../../../../lib/d-entry/native-worker',
+  );
+  requestAccount.mockImplementation(worker.requestAccountWorkbench);
+  vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'invalid URL');
+  try {
+    const response = await account(request());
+    expect(response.headers.get('location')).toContain('openError=failed');
+    expect(releasedAssets).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it.each([
   'upstream unavailable',
   'transport timeout',
@@ -296,12 +341,11 @@ it.each([
     const unavailable =
       problem === 'upstream unavailable'
         ? await workerUnavailable()
-        : new DEntryDependencyUnavailable('native-route', {
-            cause:
-              problem === 'transport timeout'
-                ? new DOMException('Synthetic timeout', 'TimeoutError')
-                : new TypeError('Synthetic connection reset'),
-          });
+        : new DEntryWorkerTransportUnavailable(
+            problem === 'transport timeout'
+              ? new DOMException('Synthetic timeout', 'TimeoutError')
+              : new TypeError('Synthetic connection reset'),
+          );
     requestAccount
       .mockResolvedValueOnce(Response.json({ state: 'ready' }))
       .mockRejectedValueOnce(unavailable)
