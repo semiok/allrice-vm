@@ -132,14 +132,18 @@ export async function initializeProjectServiceLease(
   if (!config) return null;
   const b = snapshot.binding,
     source = command.arguments.projectSource;
-  if (!source || command.arguments.projectPreparation?.manager !== 'pnpm')
+  if (
+    !source ||
+    'source' in source.origin ||
+    command.arguments.projectPreparation?.manager !== 'pnpm'
+  )
     denied();
   const [origin] = await tx<
     { session_id: string }[]
   >`select session_id from allrice_employee_runs
     where run_id=${b.task.runId} and organization_id=${b.task.scope.organizationId}
       and workspace_id=${b.task.scope.workspaceId} and owner_id=${b.requestedBy.id}`;
-  if (!origin || 'source' in origin) denied();
+  if (!origin) denied();
   await tx`insert into allrice_project_services(id,organization_id,workspace_id,owner_id,run_id,session_id,
       backend,device_id,project_ref,source_digest,configuration,expires_at,hard_deadline_at)
     values(${b.attempt.operationId},${b.task.scope.organizationId},${b.task.scope.workspaceId},${b.requestedBy.id},

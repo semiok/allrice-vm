@@ -245,19 +245,28 @@ export function unsettledDEntryToolOperations(
     runId: string | Fragment;
   },
 ) {
-  return tx`exists (
+  return tx`(exists (
     select 1 from allrice_runtime_operations op
     where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
       and op.run_id=${scope.runId}
       and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
       and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
         or exists (select 1 from allrice_cloud_execution_attempts cloud
-          where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null)
-        or exists (select 1 from allrice_browser_workspaces browser
-          where browser.a5_call_id=(op.snapshot#>>'{binding,policy,snapshotId}')::uuid
-            and browser.run_id=op.run_id and browser.organization_id=op.organization_id
-            and browser.workspace_id=op.workspace_id and browser.stopped_at is null))
-  )`;
+          where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null))
+  ) or exists (
+    select 1 from allrice_run_events claim
+    where claim.organization_id=${scope.organizationId} and claim.workspace_id=${scope.workspaceId}
+      and claim.run_id=${scope.runId} and claim.event_type='harness.native'
+      and claim.payload->>'source'='dsh-native-tool-operation-v1' and claim.payload->>'kind'='claim'
+      and (exists (select 1 from allrice_browser_workspaces workspace
+        where workspace.a5_call_id=claim.id and workspace.stopped_at is null)
+      or exists (select 1 from allrice_managed_browser_tasks browser
+        where browser.a5_call_id=claim.id and browser.status in ('queued','running'))
+      or exists (select 1 from allrice_task_resource_waits resource
+        where resource.a5_call_id=claim.id and resource.state in ('waiting','executing','unknown'))
+      or exists (select 1 from allrice_static_browser_verifications verifier
+        where verifier.a5_call_id=claim.id and verifier.state in ('admitted','running','unknown')))
+  ))`;
 }
 
 /** Call under the account writer before advancing an A4 terminal or accepting

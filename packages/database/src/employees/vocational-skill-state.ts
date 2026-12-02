@@ -26,6 +26,7 @@ import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { cancelDEntryToolOperationsForSkill } from '../runtime-ledger/ledger.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import {
+  EmployeeInstanceError,
   getEmployeeInstance,
   listEmployeeInstances,
 } from './employee-instances.ts';
@@ -196,7 +197,7 @@ async function cancelRemovedOfficialOperations(
 ) {
   const active = new Map<
     string,
-    Awaited<ReturnType<typeof readActiveOfficialSkills>>
+    Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills']
   >();
   await cancelDEntryToolOperationsForSkill(
     tx,
@@ -216,16 +217,30 @@ async function cancelRemovedOfficialOperations(
       const proof = skillPins.safeParse(pins);
       if (!proof.success) return false;
       const key = workspaceId + ':' + instanceId;
-      const candidates =
-        active.get(key) ??
-        (await readActiveOfficialSkills(
-          { ...context, workspaceId },
-          instanceId,
-          AbortSignal.timeout(3_000),
-          tx,
-        ));
+      let candidates = active.get(key);
+      if (!candidates) {
+        try {
+          ({ skills: candidates } = await readActiveOfficialSkills(
+            { ...context, workspaceId },
+            instanceId,
+            AbortSignal.timeout(3_000),
+            tx,
+          ));
+        } catch (error) {
+          if (!(
+            (error instanceof DataAccessError &&
+              ['authorization_denied', 'not_found'].includes(error.code)) ||
+            (error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived')
+          ))
+            throw error;
+          // A known retired employee has no alternative permit. It must not
+          // prevent the account from uninstalling or fence the other recipients.
+          candidates = [];
+        }
+      }
       active.set(key, candidates);
-      return candidates.skills.some(
+      return candidates.some(
         ({ source, revision }) =>
           source.requiredToolRefs.some((name) => name === tool) &&
           proof.data.some(

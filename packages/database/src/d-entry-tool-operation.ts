@@ -23,6 +23,7 @@ const operationClaim = z.strictObject({
   source: z.literal('dsh-native-tool-operation-v1'),
   kind: z.literal('claim'),
   callKey: ChecksumSchema,
+  operationId: UuidSchema,
   operationDigest: ChecksumSchema,
   session: DEntryEmployeeSessionBindingSchema,
   instanceId: UuidSchema,
@@ -76,6 +77,7 @@ export async function requireDEntryToolOperationPolicy(
   const expiresAt = new Date(proof.expiresAt);
   if (
     runtimePolicyDigest(proof) !== binding.policy.digest ||
+    proof.operationId !== binding.attempt.operationId ||
     runtimePolicyDigest({ ...binding, policy: null }) !==
       proof.operationDigest ||
     runtimePolicyDigest(record.execution_spec) !==

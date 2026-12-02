@@ -2137,6 +2137,62 @@ export function createRuntimeOperationLedger(options: {
       });
     },
 
+    /** Fence an A5 orphan against concurrent transport heartbeats before
+     * inspecting/stopping its physical backend. An unknown ledger state
+     * prevents further renewal and preserves the need for exact cleanup. */
+    async fenceDEntryCloudRecovery(input: {
+      scope: RuntimeScope;
+      operationId: string;
+      leaseToken: string;
+      attempt: RuntimeAttemptRef;
+    }) {
+      return db.begin(async (tx) => {
+        const { root, row } = await lockOperation(
+          tx,
+          input.scope,
+          input.operationId,
+        );
+        const { binding, status } = row.snapshot;
+        if (
+          binding.policy.source !== 'd-entry-a5' ||
+          binding.execution.targetKind !== 'cloud_sandbox' ||
+          binding.action !== 'cloud.process.execute' ||
+          !runtimeContractEqual(binding.attempt, input.attempt)
+        )
+          throw new RuntimeLedgerError('scope_mismatch');
+        verifyLease(row, input.leaseToken);
+        const [journal] = await tx`select a.operation_id
+          from allrice_cloud_execution_attempts a
+          join allrice_cloud_execution_inputs i on i.operation_id=a.operation_id
+          where a.operation_id=${row.id} and a.lease_token=${input.leaseToken}
+            and a.cleanup_confirmed_at is null and i.a5_call_id=${binding.policy.snapshotId}
+            and i.organization_id=${input.scope.organizationId}
+            and i.workspace_id=${input.scope.workspaceId} and i.run_id=${binding.task.runId}
+          for share of a,i`;
+        if (!journal) return false;
+        const at = await now(tx);
+        if (
+          ['dispatched', 'running'].includes(status) &&
+          !row.snapshot.cancelRequestId &&
+          !root.cancel_request_id &&
+          root.deadline_at > at &&
+          row.lease_expires_at &&
+          row.lease_expires_at > at
+        )
+          return false;
+        if (['dispatched', 'running', 'cancel_requested'].includes(status))
+          await append(tx, row, {
+            type: 'operation.uncertain',
+            reason: 'receipt_missing',
+          });
+        return (
+          status === 'unknown' ||
+          row.snapshot.status === 'unknown' ||
+          isTerminalRuntimeOperationStatus(status)
+        );
+      });
+    },
+
     async cancelRoot(
       scope: RuntimeScope,
       rootRunId: string,

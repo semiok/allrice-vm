@@ -1145,6 +1145,25 @@ export async function recoverCloudCommandOperations(
         ),
         payload = CloudExecutionPayloadSchema.parse(current.payload),
         attemptId = binding.attempt.attemptId;
+      const ledger = createCloudOperationLedger(
+        {
+          actor: binding.requestedBy,
+          organizationId: binding.task.scope.organizationId,
+          workspaceId: binding.task.scope.workspaceId,
+          requestId: randomUUID(),
+        },
+        db,
+      );
+      if (
+        binding.policy.source === 'd-entry-a5' &&
+        !(await ledger.fenceDEntryCloudRecovery({
+          scope: binding.task.scope,
+          operationId: row.operation_id,
+          leaseToken: current.lease_token,
+          attempt: binding.attempt,
+        }))
+      )
+        continue;
       const container = await backend.inspect(attemptId);
       if (container?.State.Running && !(await backend.stop(attemptId)))
         continue;
@@ -1155,15 +1174,6 @@ export async function recoverCloudCommandOperations(
           : null);
       if (outcome)
         await db`update allrice_cloud_execution_attempts set outcome=coalesce(outcome,${db.json(outcome)}) where operation_id=${row.operation_id}`;
-      const ledger = createCloudOperationLedger(
-        {
-          actor: binding.requestedBy,
-          organizationId: binding.task.scope.organizationId,
-          workspaceId: binding.task.scope.workspaceId,
-          requestId: randomUUID(),
-        },
-        db,
-      );
       const snapshot = await ledger.readOperation(
         binding.task.scope,
         row.operation_id,

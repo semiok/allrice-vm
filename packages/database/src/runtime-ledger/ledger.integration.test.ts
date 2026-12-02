@@ -21,6 +21,7 @@ import type {
   RuntimeLedgerLease,
 } from './types.ts';
 import { ensureRuntimeOperationRoot } from './root-service.ts';
+import { unsettledDEntryToolOperations } from '../d-entry-business-authority.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -248,11 +249,13 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const lease = randomUUID();
     const grant = randomUUID();
     const task = randomUUID();
+    const operation = randomUUID();
     const empty = db.json({});
     const proof = db.json({
       source: 'dsh-native-tool-operation-v1',
       kind: 'claim',
       callKey: digest,
+      operationId: operation,
     });
     const deadline = new Date(Date.now() + 60_000).toISOString();
     await db`update allrice_runs set execution_spec='{"generation":"4.0"}'
@@ -285,6 +288,12 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const owner = { owner_id: userId, worker_id: worker };
     const attempt = { job_attempt: 1, job_lease_token: lease };
     const browser = { session_id: randomUUID(), profile: empty };
+    const outstanding = () =>
+      db.begin(async (tx) => {
+        const [fact] = await tx<{ outstanding: boolean }[]>`
+        select ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId })} as outstanding`;
+        return fact!.outstanding;
+      });
     const inputs = [
       [
         'allrice_cloud_execution_inputs',
@@ -373,10 +382,42 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
       await expect(
         insert({ a5_call_id: callId, job_id: jobId, ...jobFields }),
       ).rejects.toMatchObject({ code: '23514' });
-      await insert({ a5_call_id: callId });
-      await expect(insert({ a5_call_id: callId })).rejects.toMatchObject({
+      const exactOperation: Record<string, string> =
+        table === 'allrice_cloud_execution_inputs' ||
+        table === 'allrice_task_resource_waits'
+          ? { operation_id: operation }
+          : {};
+      await insert({ a5_call_id: callId, ...exactOperation });
+      await expect(
+        insert({ a5_call_id: callId, ...exactOperation }),
+      ).rejects.toMatchObject({
         code: '23505',
       });
+      expect(await outstanding()).toBe(
+        table !== 'allrice_cloud_execution_inputs',
+      );
+      switch (table) {
+        case 'allrice_managed_browser_tasks':
+          await db`update allrice_managed_browser_tasks set status='canceled',completed_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_browser_workspaces':
+          await db`update allrice_browser_workspaces set state='closed',desired_control='closed',stopped_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_task_resource_waits':
+          await db`update allrice_task_resource_waits set state='unknown',finished_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          expect(await outstanding()).toBe(true);
+          await db`update allrice_task_resource_waits set state='canceled'
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_static_browser_verifications':
+          await db`update allrice_static_browser_verifications set state='failed',completed_at=clock_timestamp(),execution_failure='{}'
+            where a5_call_id=${callId}`;
+          break;
+      }
+      expect(await outstanding()).toBe(false);
     }
     await expect(
       db`update allrice_run_events set payload='{}' where id=${callId}`,
@@ -384,7 +425,7 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     await expect(
       db`insert into allrice_cloud_execution_inputs
         (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
-        values(${randomUUID()},${organizationId},${workspaceId},${legacy.userId},
+        values(${operation},${organizationId},${workspaceId},${legacy.userId},
           ${runId},${grant},${worker},${callId},'{}','{}')`,
     ).rejects.toMatchObject({ code: '23503' });
   });
@@ -464,6 +505,7 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         source: 'dsh-native-tool-operation-v1',
         kind: 'claim',
         callKey: runtimeLedgerInputDigest(binding.attempt),
+        operationId: binding.attempt.operationId,
         session: {
           employeeInstanceId,
           workspaceId: f.ids.workspaceId,
@@ -480,6 +522,12 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
       return binding.attempt.operationId;
     }
     const active = await createOperation(first, [removed]);
+    await expect(
+      db`delete from allrice_run_events where id=(
+        select (initial_snapshot#>>'{binding,policy,snapshotId}')::uuid
+        from allrice_runtime_operations where id=${active}
+      )`,
+    ).rejects.toMatchObject({ code: '23503' });
     const queued = await createOperation(first, [removed]);
     const shared = await createOperation(first, [removed, retained]);
     const other = await createOperation(sibling, [removed]);

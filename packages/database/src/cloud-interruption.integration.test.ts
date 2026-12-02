@@ -144,6 +144,7 @@ suite('finite cloud interruption reconciliation', () => {
       source: 'dsh-native-tool-operation-v1',
       kind: 'claim',
       callKey: runtimeLedgerInputDigest([runId, callId]),
+      operationId,
     };
     await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,input)
       values(${runId},${f.org},${f.workspace},${base.requestedBy.id},'running',${db.json(spec)},'{}')`;
