@@ -1,7 +1,10 @@
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import type { readPlatformModelSettings } from '@allrice/database';
+import type {
+  DEntryAccountHostLeaseBusy,
+  readPlatformModelSettings,
+} from '@allrice/database';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
 import Llm, {
   createAssistantMessage,
@@ -45,8 +48,12 @@ const state = vi.hoisted(() => ({
     >(),
   home: '',
 }));
-vi.mock(import('@allrice/database'), async (importOriginal) => ({
-  ...(await importOriginal()),
+vi.mock('@allrice/database', async (importOriginal) => ({
+  DEntryAccountHostLeaseBusy: (
+    await importOriginal<{
+      DEntryAccountHostLeaseBusy: typeof DEntryAccountHostLeaseBusy;
+    }>()
+  ).DEntryAccountHostLeaseBusy,
   getDatabase: () => ({}),
   createDedicatedDatabase: () => ({
     end: state.endSlotRead,
