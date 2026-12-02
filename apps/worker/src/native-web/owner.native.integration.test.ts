@@ -1595,16 +1595,20 @@ it.skipIf(!cli)(
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
-        if (request.url === '/fixture/brand-media-grant') {
-          request.resume();
-          response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(JSON.stringify('sha256:' + 'a'.repeat(64)));
-          return;
-        }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         const input: Buffer[] = [];
         for await (const chunk of request) input.push(Buffer.from(chunk));
         const body = JSON.parse(Buffer.concat(input).toString());
+        if (request.url === '/v1/account-control') {
+          expect(body).toMatchObject({
+            generation: expect.any(String),
+            command: 'read-brand-media-grant',
+            args: { id: expect.any(String) },
+          });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ grant: 'sha256:' + 'a'.repeat(64) }));
+          return;
+        }
         if (request.url?.startsWith('/v1/reference')) {
           const reference = randomBytes(32).toString('base64url');
           if (request.url === '/v1/reference') {
