@@ -1,0 +1,247 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAccountWorkbenchBrowser } from './account-workbench-browser';
+import type { AccountBootstrap } from './account-workbench-wire';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function fixture() {
+  const organizationId = crypto.randomUUID();
+  const viewerId = crypto.randomUUID();
+  const workspaceId = crypto.randomUUID();
+  const vmId = crypto.randomUUID();
+  const employeeInstanceId = crypto.randomUUID();
+  const target = (nativeSessionId: string) => ({
+    organizationId,
+    personId: viewerId,
+    workspaceId,
+    vmId,
+    employeeInstanceId,
+    threadId: crypto.randomUUID(),
+    nativeSessionId,
+    nativeWorkspaceId: 'native-workspace',
+  });
+  const first = target('native-first');
+  const next = target('native-next');
+  const selection = ({ threadId }: typeof first) => ({
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  });
+  const entry = { id: 'fixture', url: 'plugins/??fixture', rev: '1' };
+  const bootstrap: AccountBootstrap = {
+    accountId: crypto.randomUUID(),
+    vmId,
+    initial: selection(first),
+    profile: {
+      manifestSha256: 'a'.repeat(64),
+      graph: {
+        rev: entry.rev,
+        release: { version: '0.2.1-rc.2' },
+        entries: [entry],
+        batches: [
+          {
+            url: entry.url,
+            rev: entry.rev,
+            phase: 'bootstrap',
+            entries: [entry.id],
+          },
+        ],
+      },
+      injections: [{ kind: 'global', name: '__DSH_BOOT__', value: true }],
+    },
+    directory: {
+      revision: 1,
+      workspace: {
+        organizationId,
+        viewerId,
+        workspaceId,
+        employees: [],
+        sessions: [],
+      },
+      roots: [first, next],
+    },
+  };
+  const pending: {
+    threadId: string;
+    signal: AbortSignal;
+    acknowledge(threadId?: string): void;
+  }[] = [];
+  const reads: string[] = [];
+  const state = {
+    enabled: false,
+    revision: 0,
+    grantEpoch: crypto.randomUUID(),
+  };
+  vi.stubGlobal(
+    'location',
+    new URL('https://example.test/chatflow/4.0/account'),
+  );
+  vi.stubGlobal('history', { replaceState: vi.fn(), pushState: vi.fn() });
+  vi.stubGlobal('document', { cookie: '' });
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (path.endsWith('/select')) {
+      const threadId = body.selection.threadId as string;
+      return new Promise<Response>((resolve) => {
+        pending.push({
+          threadId,
+          signal: init.signal!,
+          acknowledge(confirmed = threadId) {
+            resolve(
+              Response.json({
+                threadId: confirmed,
+                directory: bootstrap.directory,
+              }),
+            );
+          },
+        });
+      });
+    }
+    expect(path).toBe('/api/v1/d-entry/account/rpc');
+    if (body.endpoint === 'session/modelCatalog')
+      return Response.json({ models: [] });
+    expect(body.endpoint).toBe('allrice-ant-collab/read');
+    const envelope = JSON.parse(body.envelope);
+    reads.push(envelope.payload.args.sessionId);
+    return Response.json({
+      rpcId: envelope.rpcId,
+      result: { ok: true, value: state },
+    });
+  });
+  const { workbench, profileTransport } = createAccountWorkbenchBrowser(
+    bootstrap,
+    crypto.randomUUID(),
+    { root: '', bundles: [] },
+  );
+  return {
+    first,
+    next,
+    pending,
+    reads,
+    state,
+    modelCatalog: () =>
+      profileTransport.transport.fetch('api/session/modelCatalog', {
+        method: 'POST',
+        body: '{}',
+      }),
+    commit: (target: typeof first) =>
+      workbench.onSelectionCommitted!(selection(target), false),
+    read: (target: typeof first, signal = new AbortController().signal) =>
+      workbench.antCollab!(target, undefined, signal),
+  };
+}
+
+describe('account workbench browser focus', () => {
+  it('rejects a different thread or employee before joining pending focus', async () => {
+    const { first, next, pending, reads, commit, read } = fixture();
+    commit(next);
+    await expect(read(first)).rejects.toThrow('Session unavailable');
+    await expect(
+      read({ ...next, employeeInstanceId: crypto.randomUUID() }),
+    ).rejects.toThrow('Session unavailable');
+    expect(pending.map(({ threadId }) => threadId)).toEqual([next.threadId]);
+    expect(pending[0]!.signal.aborted).toBe(false);
+    expect(reads).toEqual([]);
+    pending[0]!.acknowledge();
+  });
+
+  it('keeps a current request on its exact acknowledgement across the same commit', async () => {
+    const { first, next, pending, reads, state, commit, read } = fixture();
+    commit(next);
+    commit(first);
+    const result = read(first);
+    commit(first);
+    expect(pending.map(({ threadId }) => threadId)).toEqual([
+      next.threadId,
+      first.threadId,
+    ]);
+    expect(pending[0]!.signal.aborted).toBe(true);
+    expect(pending[1]!.signal.aborted).toBe(false);
+    expect(reads).toEqual([]);
+    pending[1]!.acknowledge();
+    await expect(result).resolves.toEqual(state);
+    expect(reads).toEqual([first.nativeSessionId]);
+    pending[0]!.acknowledge();
+  });
+
+  it('fences a response that acknowledges the wrong thread', async () => {
+    const { first, next, pending, reads, commit, read } = fixture();
+    commit(next);
+    const result = expect(read(next)).rejects.toThrow('Session unavailable');
+    pending[0]!.acknowledge(first.threadId);
+    await result;
+    expect(reads).toEqual([]);
+  });
+
+  it('lets a second caller finish when a sibling waiting for the same focus times out', async () => {
+    const { next, pending, reads, state, commit, read } = fixture();
+    commit(next);
+    const impatient = new AbortController();
+    const early = expect(read(next, impatient.signal)).rejects.toMatchObject({
+      name: 'TimeoutError',
+    });
+    const remaining = read(next);
+    impatient.abort(new DOMException('Caller deadline', 'TimeoutError'));
+    await early;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.signal.aborted).toBe(false);
+    expect(reads).toEqual([]);
+    pending[0]!.acknowledge();
+    await expect(remaining).resolves.toEqual(state);
+    expect(reads).toEqual([next.nativeSessionId]);
+  });
+
+  it('retires stalled focus after its last waiter times out and allows a fresh confirmation', async () => {
+    const { next, pending, reads, state, commit, read } = fixture();
+    commit(next);
+    const caller = new AbortController();
+    const stalled = expect(read(next, caller.signal)).rejects.toMatchObject({
+      name: 'TimeoutError',
+    });
+    caller.abort(new DOMException('Caller deadline', 'TimeoutError'));
+    await stalled;
+    expect(pending[0]!.signal.aborted).toBe(true);
+    const later = read(next);
+    expect(pending).toHaveLength(2);
+    pending[0]!.acknowledge();
+    pending[1]!.acknowledge();
+    await expect(later).resolves.toEqual(state);
+    expect(reads).toEqual([next.nativeSessionId]);
+  });
+
+  it('allows the model catalog to wait past a team deadline on the same focus', async () => {
+    vi.useFakeTimers();
+    const { next, pending, reads, commit, read, modelCatalog } = fixture();
+    commit(next);
+    const catalog = modelCatalog();
+    await vi.advanceTimersByTimeAsync(9_000);
+    const caller = new AbortController();
+    const team = expect(read(next, caller.signal)).rejects.toMatchObject({
+      name: 'TimeoutError',
+    });
+    caller.abort(new DOMException('Caller deadline', 'TimeoutError'));
+    await team;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.signal.aborted).toBe(false);
+    pending[0]!.acknowledge();
+    await expect(catalog).resolves.toMatchObject({ status: 200 });
+    expect(reads).toEqual([]);
+  });
+
+  it('does not dispatch a request after its focus is superseded', async () => {
+    const { first, next, pending, reads, commit, read } = fixture();
+    commit(next);
+    const result = expect(read(next)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    commit(first);
+    expect(pending[0]!.signal.aborted).toBe(true);
+    pending[0]!.acknowledge();
+    pending[1]!.acknowledge();
+    await result;
+    expect(reads).toEqual([]);
+  });
+});

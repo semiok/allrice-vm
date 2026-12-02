@@ -122,6 +122,7 @@ export function bindEmployeeAccountWorkbench(
       let error: string | undefined;
       let withdrawn = false;
       let clearSelected: (() => void) | undefined;
+      let committingSelection = false;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
           port.principal,
@@ -151,7 +152,10 @@ export function bindEmployeeAccountWorkbench(
         listeners.add(listener);
         return () => listeners.delete(listener);
       };
-      const notify = () => listeners.forEach((listener) => listener());
+      function notify() {
+        if (!committingSelection || active.aborted)
+          listeners.forEach((listener) => listener());
+      }
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
@@ -278,30 +282,42 @@ export function bindEmployeeAccountWorkbench(
           withdrawCurrent();
         };
         signal.addEventListener('abort', cleared, { once: true });
-        clearSelected = () => {
+        const clearNext = () => {
           signal.removeEventListener('abort', cleared);
           controller.abort();
         };
+        clearSelected = clearNext;
         selected = { root, signal };
         withdrawn = false;
+        // Native retain and mount can notify synchronously inside openSession.
+        // Publish only after browser navigation knows the same root.
+        committingSelection = true;
         try {
-          if (source === 'initial') native.layout.beginNavigation();
-          native.uiWorkspace.openSession(id);
-        } catch (reason) {
-          clearSelected();
-          ({ selected, clearSelected, withdrawn } = previous);
-          throw reason;
+          try {
+            if (source === 'initial') native.layout.beginNavigation();
+            native.uiWorkspace.openSession(id);
+          } catch (reason) {
+            clearNext();
+            ({ selected, clearSelected, withdrawn } = previous);
+            throw reason;
+          }
+          try {
+            if (!signal.aborted)
+              port.onSelectionCommitted?.(
+                {
+                  workspaceId: root.target.workspaceId,
+                  employeeInstanceId: root.target.employeeInstanceId,
+                  threadId: root.target.threadId,
+                },
+                source !== 'user',
+              );
+          } finally {
+            previous.clearSelected?.();
+          }
+        } finally {
+          committingSelection = false;
         }
-        previous.clearSelected?.();
         publish();
-        port.onSelectionCommitted?.(
-          {
-            workspaceId: root.target.workspaceId,
-            employeeInstanceId: root.target.employeeInstanceId,
-            threadId: root.target.threadId,
-          },
-          source !== 'user',
-        );
         return true;
       }
 

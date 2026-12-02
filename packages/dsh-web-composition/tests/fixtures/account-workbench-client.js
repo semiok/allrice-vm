@@ -70,6 +70,34 @@ window.__ModuleLoader__.load({
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },
+          nextSelectionRpc() {
+            const selection = ctx.get('allriceEmployeeAccountSelection');
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            if (!selection || !port?.antCollab)
+              throw Error('Account selection fixture is missing');
+            const previous = selection.getSnapshot()?.root.target.threadId;
+            return new Promise((resolve) => {
+              const off = selection.subscribe(() => {
+                const current = selection.getSnapshot();
+                if (!current || current.root.target.threadId === previous)
+                  return;
+                off();
+                const { target } = current.root;
+                const result = {
+                  threadId: target.threadId,
+                  nativeSessionId: target.nativeSessionId,
+                  urlThreadId: new window.URL(
+                    window.location.href,
+                  ).searchParams.get('threadId'),
+                };
+                // Start the production RPC inside the notification itself.
+                port.antCollab(target, undefined, current.signal).then(
+                  () => resolve({ ...result, outcome: 'ok' }),
+                  (error) => resolve({ ...result, outcome: String(error) }),
+                );
+              });
+            });
+          },
         };
         return () => {
           off();
