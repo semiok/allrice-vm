@@ -221,7 +221,10 @@ function attachAntTools(
   return {
     ready,
     definitions(agent: Agent): ReadonlyMap<string, ToolDefinition> | undefined {
-      return member(agent) && isEnabled() ? definitions.get(agent) : undefined;
+      // The synchronous caller selected this mount from native membership.
+      return !scopeSignal.aborted && isEnabled()
+        ? definitions.get(agent)
+        : undefined;
     },
     execute<T>(
       agent: Agent,

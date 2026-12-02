@@ -438,12 +438,11 @@ export function installAccountEmployeeToolGuard(
         tools: prompt.tools.filter((schema) => {
           if (delegated && scheduleTools.some((name) => name === schema.name))
             return false;
+          const managed = admitted.get(schema.name);
+          const ant = team?.get(schema.name);
+          if (!managed && !ant) return false;
           const definition = ctx.tools.get(schema.name, agent);
-          if (
-            !definition ||
-            (admitted.get(schema.name) !== definition &&
-              team?.get(schema.name) !== definition)
-          )
+          if (!definition || (definition !== managed && definition !== ant))
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
           // run. A removed shadow must not be published under a trusted name.
