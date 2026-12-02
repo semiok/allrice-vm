@@ -28,6 +28,7 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
+import type { ModelCallBinding } from '@allrice/model-gateway';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
@@ -38,12 +39,17 @@ import {
 } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
 import {
   closeServer,
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import {
+  createProductionNativeMemorySource,
+  selectNativeMemoryConfiguration,
+} from '../person-vm/production-native-memory.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
@@ -57,7 +63,7 @@ import {
 import { waitForPromptFact } from './prompt-observation.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'mounts a newly installed and enabled market Skill on the same running rc.2 account conversation',
+  'executes a hot-enabled market Skill alongside sealed memory on the same running rc.2 conversation',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -66,6 +72,34 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     });
     const { db } = isolated;
     const getDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const build = {
+      sourceSha: 'a'.repeat(40),
+      sourceTree: 'b'.repeat(40),
+      manifestDigest: 'sha256:' + 'c'.repeat(64),
+      webBuildId: 'market-memory-fixture',
+    };
+    const seal = vi
+      .spyOn(buildIdentity, 'readServiceBuildIdentity')
+      .mockResolvedValue({
+        ...build,
+        schemaVersion: 1,
+        environment: 'dev',
+        repository: 'semiok/allrice-vm',
+        repositoryId: 1469490636,
+        service: 'worker',
+        mode: 'production',
+        artifactDigest: 'sha256:' + 'd'.repeat(64),
+        runtimeGraphDigest: 'sha256:' + 'e'.repeat(64),
+        bootId: randomUUID(),
+        pid: 1,
+        startedAt: new Date().toISOString(),
+        nodeVersion: 'v22.23.2',
+        protocols: {
+          identity: 1,
+          ordinaryConsumer: 1,
+          releaseAdmission: 'disabled',
+        },
+      });
     const roots: string[] = [];
     const cleanup: (() => Promise<void>)[] = [];
     const firstError = deferred<never>();
@@ -189,7 +223,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         armed?: DEntryTaskClaim;
         accepted?: boolean;
       };
-      const issued = new Map<string, boolean>();
+      const issued = new Map<string, ModelCallBinding | null>();
       const server = createServer((request, response) => {
         void (async () => {
           if (request.url === '/v1/reference') {
@@ -261,17 +295,32 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           if (request.url === '/v1/reference/session-title') {
             const reference = randomBytes(32).toString('base64url');
-            issued.set(reference, false);
+            issued.set(reference, null);
             return json({ reference });
           }
           expect(request.url).toBe('/v1/stream');
           const reference = request.headers['x-allrice-model-call-reference'];
           expect(typeof reference).toBe('string');
-          const assistant = issued.get(String(reference));
-          expect(assistant).not.toBeUndefined();
+          const modelCall = issued.get(String(reference));
+          expect(modelCall).not.toBeUndefined();
           issued.delete(String(reference));
           let callQuote = false;
-          if (assistant) {
+          if (modelCall) {
+            const stream = new AbortController();
+            response.once('close', () => stream.abort());
+            const active = AbortSignal.any([signal, stream.signal]);
+            attached.redeem!(modelCall, active);
+            const document = await attached.readMemoryIndex!(
+              modelCall,
+              active,
+              'seal',
+            );
+            expect(document).toEqual(expect.any(String));
+            const [{ sealed }] = await db<{ sealed: number }[]>`
+              select count(*)::int as sealed from allrice_run_events
+              where run_id=${modelCall.execution.runId} and event_type='harness.native'
+                and payload->>'kind'='memory-root'`;
+            expect(sealed).toBe(1);
             turn.frames++;
             const seen = (body.tools ?? [])
               .map(({ name }: { name: string }) => name)
@@ -347,6 +396,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           accountHost: true,
           accountVocationalControl: true,
+          nativeMemoryEnabled: true,
           identity,
           loginSessionId,
           startupTimeoutMs: 20_000,
@@ -436,7 +486,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           account,
           current: createProductionPersonVmAuthority(life),
           lifetime: life,
-          providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
+          providers: { applicationBuild: build },
+          nativeExecutionBuild: build,
+          nativeMemory: selectNativeMemoryConfiguration(
+            createProductionNativeMemorySource(),
+            build,
+          ),
           issueReference: (async (_call, active, issue) =>
             issue(active)) satisfies Parameters<Attach>[0]['issueReference'],
           async reserveNativeModelCall() {},
@@ -463,9 +518,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return life;
           },
           bindReference() {},
-          async issueCall() {
+          async issueCall(call) {
             const reference = randomBytes(32).toString('base64url');
-            issued.set(reference, true);
+            issued.set(reference, call);
             return reference;
           },
         },
@@ -527,7 +582,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           issue,
           context,
           requestId,
-          { memory: false, vocational: true },
+          { memory: true, vocational: true },
           AbortSignal.any([signal, dispatch.signal]),
           async (scope, observer) => {
             await scope.invoke(
@@ -652,6 +707,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (error: unknown) => failures.push(error),
         );
       getDb.mockRestore();
+      seal.mockRestore();
       vi.unstubAllGlobals();
       await closeDEntryAuthorityFeeds().catch((error: unknown) =>
         failures.push(error),
