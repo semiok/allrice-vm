@@ -626,6 +626,7 @@ export function createDEntryAccountHostStore(
     async withWriter<T>(
       key: DEntryAccountHostKey,
       operation: (writer: DEntryAccountHostWriter) => Promise<T>,
+      assertCommit?: () => void,
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
         if (options.requireCutover)
@@ -641,6 +642,7 @@ export function createDEntryAccountHostStore(
         if (active)
           await tx`update allrice_d_entry_account_hosts set last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}`;
+        assertCommit?.();
         return value;
       });
       return result as T;

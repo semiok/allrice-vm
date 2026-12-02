@@ -155,6 +155,7 @@ export interface DEntryTaskHostAuthority {
   withWriter<T>(
     host: DEntryTaskHost,
     operation: (writer: DEntryTaskHostWriter) => Promise<T>,
+    assertCommit?: () => void,
   ): Promise<T>;
 }
 
@@ -766,16 +767,21 @@ export function createDEntryTaskQueue(
   async function hostTransaction<T>(
     host: DEntryTaskHost,
     fn: (writer: DEntryTaskHostWriter, limit: number) => Promise<T>,
+    assertCommit?: () => void,
   ) {
     if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
     try {
-      return await authority.withWriter(host, async (writer) => {
-        const limit = await lockQuota(writer.tx, host.personId);
-        if (limit === null) return null;
-        const result = await fn(writer, limit);
-        if (result) writer.touch();
-        return result;
-      });
+      return await authority.withWriter(
+        host,
+        async (writer) => {
+          const limit = await lockQuota(writer.tx, host.personId);
+          if (limit === null) return null;
+          const result = await fn(writer, limit);
+          if (result) writer.touch();
+          return result;
+        },
+        assertCommit,
+      );
     } catch (error) {
       if (
         error instanceof Error &&
@@ -1244,28 +1250,31 @@ export function createDEntryTaskQueue(
       const intent = pause && goalPauseIntent.parse({ ...pause, scope });
       intentSignal?.throwIfAborted();
       return Boolean(
-        await hostTransaction(host, async (writer) => {
-          const { tx } = writer;
-          const row = await lockGoal(tx, scope);
-          if (!row) return false;
-          const evidence = goalEvidence.safeParse(row.input.goal).data;
-          if (requireMissingMutation && (!evidence || evidence.mutation))
-            return false;
-          if (evidence?.pause) return isDeepStrictEqual(evidence.pause, intent);
-          if (row.state === 'uncertain') return !intent;
-          if (intent) {
-            if (
-              (row.state !== 'dispatching' && row.state !== 'running') ||
-              !evidence ||
-              evidence.close ||
-              evidence.mutation?.goalId !== intent.expected.id ||
-              evidence.mutation.revision !== intent.expected.revision
-            )
+        await hostTransaction(
+          host,
+          async (writer) => {
+            const { tx } = writer;
+            const row = await lockGoal(tx, scope);
+            if (!row) return false;
+            const evidence = goalEvidence.safeParse(row.input.goal).data;
+            if (requireMissingMutation && (!evidence || evidence.mutation))
               return false;
-            await assertGoalRowLogin(tx, host, scope, row);
-          }
-          intentSignal?.throwIfAborted();
-          const [fenced] = await tx<Row[]>`
+            if (evidence?.pause)
+              return isDeepStrictEqual(evidence.pause, intent);
+            if (row.state === 'uncertain') return !intent;
+            if (intent) {
+              if (
+                (row.state !== 'dispatching' && row.state !== 'running') ||
+                !evidence ||
+                evidence.close ||
+                evidence.mutation?.goalId !== intent.expected.id ||
+                evidence.mutation.revision !== intent.expected.revision
+              )
+                return false;
+              await assertGoalRowLogin(tx, host, scope, row);
+            }
+            intentSignal?.throwIfAborted();
+            const [fenced] = await tx<Row[]>`
           update allrice_d_entry_task_queue set state='uncertain', updated_at=clock_timestamp()
             ${
               intent && evidence
@@ -1273,11 +1282,13 @@ export function createDEntryTaskQueue(
                 : tx``
             }
           where id=${row.id} returning *`;
-          if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
-          await advance(writer, row, fenced);
-          intentSignal?.throwIfAborted();
-          return true;
-        }),
+            if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+            await advance(writer, row, fenced);
+            intentSignal?.throwIfAborted();
+            return true;
+          },
+          intentSignal ? () => intentSignal.throwIfAborted() : undefined,
+        ),
       );
     },
 
