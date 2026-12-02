@@ -78,6 +78,8 @@ it.each([false, true])(
     timeout: 30_000,
   },
   async (accountGoalEnabled) => {
+    // Goal=true loads native Goal definitions and then mounts the employee
+    // tool guard in the same Cordis fiber before releasing the startup gate.
     const f = await setupNativeWebFixture(
       releasedCli(),
       roots,
