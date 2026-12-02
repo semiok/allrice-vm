@@ -6,7 +6,10 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PersonVmHostCapacityUnavailable,
+} from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import {
   createMemoryGate,
@@ -272,11 +275,13 @@ it('keeps a first-entry wake through an idle lease without waiting for a second 
   if (!f.owner.firstEntry) throw Error('Missing first entry');
   const request = new AbortController();
   const resumed = deferred<void>();
+  f.resolve.mockRejectedValue(new PersonVmError('NOT_FOUND'));
   f.start
     .mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'))
     .mockImplementationOnce(async (context, signal) => {
       expect(context.sessionId).toBe(f.context.sessionId);
       expect(signal.aborted).toBe(false);
+      f.resolve.mockResolvedValue(f.host);
       resumed.resolve();
     });
   vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
@@ -301,7 +306,8 @@ it('keeps a first-entry wake through an idle lease without waiting for a second 
 });
 
 it.each(['first account', 'retained employee account'] as const)(
-  'keeps a %s queued under host memory pressure and starts it once after recovery',
+  'keeps a %s queued under host memory pressure and a full resident budget',
+  { timeout: 12_000 },
   async (mode) => {
     let pressure: 'warn' | 'normal' = 'warn';
     const gate = createMemoryGate({
@@ -330,39 +336,66 @@ it.each(['first account', 'retained employee account'] as const)(
         : f.owner.prepare(f.context, { selection }, signal);
     const original = new AbortController();
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
-    f.start.mockImplementation(async (_, signal) => {
-      signal.throwIfAborted();
-      f.resolve.mockResolvedValue(f.host);
-    });
+    f.start
+      .mockRejectedValueOnce(new PersonVmHostCapacityUnavailable())
+      .mockImplementation(async (_, signal) => {
+        signal.throwIfAborted();
+        f.resolve.mockResolvedValue(f.host);
+      });
     vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
       f.identity,
     );
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.useFakeTimers();
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
     try {
       await expect(prepare(original.signal)).resolves.toEqual({
         state: 'preparing',
       });
       original.abort();
-      await vi.advanceTimersByTimeAsync(302_000);
       await expect(prepare(f.lifetime)).resolves.toEqual({
         state: 'preparing',
       });
       expect(f.start).not.toHaveBeenCalled();
+      expect(timeout).not.toHaveBeenCalledWith(300_000);
       pressure = 'normal';
-      await vi.advanceTimersByTimeAsync(2_000);
-      await expect(prepare(f.lifetime)).resolves.toMatchObject({
-        state: 'ready',
+      await expect
+        .poll(() => f.start.mock.calls.length, { timeout: 5_000 })
+        .toBe(1);
+      await expect(prepare(f.lifetime)).resolves.toEqual({
+        state: 'preparing',
       });
-      expect(f.start).toHaveBeenCalledTimes(1);
+      await expect
+        .poll(() => prepare(f.lifetime), { timeout: 5_000 })
+        .toMatchObject({ state: 'ready' });
+      expect(f.start).toHaveBeenCalledTimes(2);
     } finally {
       await f.owner.close();
-      vi.useRealTimers();
+      timeout.mockRestore();
       vi.mocked(database.requireDEntryNativeIdentity).mockReset();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
     }
   },
 );
+
+it('reuses a ready empty-account Host while memory admission is paused', async () => {
+  const wait = vi.fn(() => Promise.reject(Error('still queued')));
+  const f = await fixture(wait);
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  try {
+    const prepare = () =>
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      );
+    await expect.poll(prepare).toMatchObject({ state: 'ready' });
+    expect(wait).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
 
 it.each([
   {

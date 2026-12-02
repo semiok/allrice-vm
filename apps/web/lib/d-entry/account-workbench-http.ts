@@ -345,7 +345,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       );
       if (prepared.state !== 'ready') return waiting();
     } catch (error) {
-      if (checking.aborted && !input.signal.aborted) return waiting();
+      if (
+        !input.signal.aborted &&
+        (checking.aborted || accountDocumentCanWait(error))
+      )
+        return waiting();
       throw error;
     }
     // A ready Host can still need to enroll the first employee and bind the
@@ -361,18 +365,22 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }
       return readDEntryWorkerJson(upstream, accountBootstrapSchema.parse);
     }
-    const bootstrap = await openDocument().catch(async (error: unknown) => {
-      input.signal.throwIfAborted();
-      if (!(
-        (error instanceof DEntryWorkerProblem && error.status === 503) ||
-        accountDocumentTransportTimeout(error)
-      ))
-        throw error;
-      // Bootstrap rechecks authority and uses the existing business thread.
-      // Give a recently ready Host one more chance before surfacing failure.
-      await delay(1_000, undefined, { signal: input.signal });
-      return openDocument();
-    });
+    // Each attempt rechecks authority and uses the existing business thread.
+    // Bound retries through the brief gap before a ready Host can open it.
+    let bootstrap: Awaited<ReturnType<typeof openDocument>>;
+    let settleUntil: number | undefined;
+    for (let retryDelay = 1_000; ; retryDelay = 3_000) {
+      try {
+        bootstrap = await openDocument();
+        break;
+      } catch (error) {
+        input.signal.throwIfAborted();
+        if (!accountDocumentCanWait(error)) throw error;
+        settleUntil ??= performance.now() + 15_000;
+        if (performance.now() + retryDelay >= settleUntil) throw error;
+        await delay(retryDelay, undefined, { signal: input.signal });
+      }
+    }
     if (!bootstrap) return waiting();
     assertInitialScope(input, selection, bootstrap);
     stage = 'sealed-assets';
@@ -443,6 +451,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }),
     );
   }
+}
+
+function accountDocumentCanWait(error: unknown) {
+  return (
+    (error instanceof DEntryWorkerProblem && error.status === 503) ||
+    accountDocumentTransportTimeout(error)
+  );
 }
 
 function accountDocumentTransportTimeout(error: unknown) {

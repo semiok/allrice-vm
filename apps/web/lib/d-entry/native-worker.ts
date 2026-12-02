@@ -9,7 +9,7 @@ import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
 const accountBootstrapHttpTimeoutMs = 15_000;
-const accountCreateHttpTimeoutMs = 4_000;
+const accountCreateHttpTimeoutMs = 15_000;
 
 type WorkerRequest = {
   token: string;

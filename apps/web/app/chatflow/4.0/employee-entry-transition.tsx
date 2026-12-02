@@ -211,7 +211,7 @@ export function EmployeeAccountInitialSetup({
       phase: 'prepare' | 'create',
       fields: { retry?: true; proofId?: string } = {},
     ) {
-      const timeout = AbortSignal.timeout(4_500);
+      const timeout = AbortSignal.timeout(phase === 'create' ? 16_000 : 4_500);
       const response = await fetch('/api/v1/d-entry/account/first-entry', {
         method: 'POST',
         credentials: 'same-origin',
@@ -259,20 +259,32 @@ export function EmployeeAccountInitialSetup({
         signal,
         attempt > 0,
       );
-      if (next.state === 'ready') {
+      let settleUntil: number | undefined;
+      for (let retryDelay = 1_000; next.state === 'ready'; retryDelay = 3_000) {
+        if (settleUntil !== undefined && performance.now() >= settleUntil)
+          throw Error('Account setup unavailable');
         setStatus('first-employee-creating');
         const created = await request('create', { proofId: next.proofId });
-        if (created) next = created;
-        else {
-          // A timed-out write may have committed. Ask the owner for fresh
-          // authority and reconcile that result before retrying the write.
-          next = await waitForAccountPreparation(readPreparation, signal, true);
-          if (next.state === 'ready') {
-            const retried = await request('create', { proofId: next.proofId });
-            if (!retried) throw Error('Account setup unavailable');
-            next = retried;
-          }
+        if (created) {
+          next = created;
+          break;
         }
+        // Even the final write may have committed. Reconcile through the
+        // owner before another write or a terminal response.
+        settleUntil ??= performance.now() + 15_000;
+        await waitForPrewarmPoll(retryDelay, signal);
+        next = await waitForAccountPreparation(
+          async (retry) => {
+            const prepared = await readPreparation(retry);
+            if (prepared?.state === 'preparing') {
+              setStatus('account-preparing');
+              settleUntil = undefined;
+            }
+            return prepared;
+          },
+          signal,
+          true,
+        );
       }
       signal.throwIfAborted();
       if (next.state === 'existing')

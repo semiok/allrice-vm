@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import type { chromium as Chromium } from '../../../../worker/node_modules/playwright-core/index.js';
 
@@ -83,10 +84,6 @@ suite('4.1 single-document workbench entry', () => {
         const createReceipt = new Promise<void>((resolve) => {
           releaseCreation = resolve;
         });
-        let acknowledgeTimedOutCreate: () => void;
-        const observedTimedOutCreate = new Promise<void>((resolve) => {
-          acknowledgeTimedOutCreate = resolve;
-        });
         const recoveredSelection = {
           workspaceId: '11111111-1111-4111-8111-111111111111',
           employeeInstanceId: '22222222-2222-4222-8222-222222222222',
@@ -118,7 +115,6 @@ suite('4.1 single-document workbench entry', () => {
                 if (createCalls === 1) {
                   expect(body.retry).toBe(true);
                   if (width === 1440) {
-                    acknowledgeTimedOutCreate!();
                     return route.fulfill({ json: { state: 'existing' } });
                   }
                   return route.fulfill({
@@ -136,11 +132,10 @@ suite('4.1 single-document workbench entry', () => {
               await createReceipt;
               if (createCalls === 1) {
                 if (width === 1440) {
-                  // The browser abandons this response after 4.5 seconds.
-                  // The Worker has already committed the selection.
-                  await observedTimedOutCreate;
-                  await route.abort().catch(() => {});
-                  return;
+                  // Lose the acknowledgement at the old cutoff, after the
+                  // owner committed the selection.
+                  await delay(4_500);
+                  return route.abort('timedout');
                 }
                 return route.fulfill({ status: 503 });
               }
@@ -162,9 +157,10 @@ suite('4.1 single-document workbench entry', () => {
                 status: 307,
                 headers: {
                   location:
-                    '/chatflow/4.0/account?' +
+                    'http://entry.test/chatflow/4.0/account?' +
                     new URLSearchParams(recoveredSelection),
                 },
+                body: 'Redirecting',
               });
             if (path === '/entry.js')
               return route.fulfill({
@@ -290,11 +286,11 @@ suite('4.1 single-document workbench entry', () => {
           await page.getByRole('button', { name: '重试', exact: true }).click();
           await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
           releaseCreation!();
-          await page.waitForURL(
-            (url) =>
-              url.searchParams.get('threadId') ===
-              '33333333-3333-4333-8333-333333333333',
-            { timeout: 12_000 },
+          await page
+            .getByRole('heading', { name: '员工工作台' })
+            .waitFor({ timeout: 12_000 });
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            recoveredSelection.threadId,
           );
           expect(attempts).toEqual(
             width === 1440
@@ -311,7 +307,6 @@ suite('4.1 single-document workbench entry', () => {
             },
           );
         } finally {
-          acknowledgeTimedOutCreate!();
           await page.close();
         }
       }

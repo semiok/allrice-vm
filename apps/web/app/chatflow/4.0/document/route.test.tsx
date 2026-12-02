@@ -192,30 +192,33 @@ it('returns to waiting if the Host changes after the first ready check', async (
   expect(releasedAssets).not.toHaveBeenCalled();
 });
 
-it(
-  'opens the first document when ready Host bootstrap takes longer than four seconds',
+it.each(['first-entry', 'bootstrap'] as const)(
+  'opens the first document when %s takes longer than four seconds',
   { timeout: 15_000 },
-  async () => {
+  async (slowStage) => {
     const worker = await vi.importActual<typeof NativeWorker>(
       '../../../../lib/d-entry/native-worker',
     );
     requestAccount.mockImplementation(worker.requestAccountWorkbench);
     const operations: string[] = [];
-    let bootstrap: ReturnType<typeof setTimeout> | undefined;
+    let deferredResponse: ReturnType<typeof setTimeout> | undefined;
     const server = createServer((req, res) => {
       const operation = req.url?.split('/').at(-1) ?? '';
       operations.push(operation);
       req.resume();
-      if (operation === 'first-entry')
-        res.end(JSON.stringify({ state: 'created', selection }));
-      else if (operation === 'prepare')
-        res.end(JSON.stringify({ state: 'ready' }));
-      else if (operation === 'bootstrap') {
-        bootstrap = setTimeout(
-          () => res.end(JSON.stringify(admission())),
-          4_500,
-        );
-      } else res.writeHead(404).end();
+      const result =
+        operation === 'first-entry'
+          ? { state: 'created', selection }
+          : operation === 'prepare'
+            ? { state: 'ready' }
+            : operation === 'bootstrap'
+              ? admission()
+              : undefined;
+      if (!result) return res.writeHead(404).end();
+      const respond = () => res.end(JSON.stringify(result));
+      if (operation === slowStage)
+        deferredResponse = setTimeout(respond, 4_500);
+      else respond();
     });
     try {
       await new Promise<void>((resolve) =>
@@ -249,7 +252,7 @@ it(
       expect(await response.text()).toContain('allrice-account-bootstrap');
       expect(operations).toEqual(['first-entry', 'prepare', 'bootstrap']);
     } finally {
-      clearTimeout(bootstrap);
+      clearTimeout(deferredResponse);
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       vi.unstubAllEnvs();
@@ -271,48 +274,64 @@ async function workerUnavailable() {
   });
 }
 
+it('keeps waiting when the document readiness observation is temporarily unavailable', async () => {
+  requestAccount.mockRejectedValueOnce(await workerUnavailable());
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+  expect(releasedAssets).not.toHaveBeenCalled();
+  expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
+    'prepare',
+  ]);
+});
+
 it.each(['upstream unavailable', 'transport timeout'] as const)(
-  'opens the selected document after one transient %s',
+  'opens the selected document after two transient %s results',
+  { timeout: 10_000 },
   async (problem) => {
+    const unavailable =
+      problem === 'upstream unavailable'
+        ? await workerUnavailable()
+        : new DEntryDependencyUnavailable('native-route', {
+            cause: new DOMException('Synthetic timeout', 'TimeoutError'),
+          });
     requestAccount
       .mockResolvedValueOnce(Response.json({ state: 'ready' }))
-      .mockRejectedValueOnce(
-        problem === 'upstream unavailable'
-          ? await workerUnavailable()
-          : new DEntryDependencyUnavailable('native-route', {
-              cause: new DOMException('Synthetic timeout', 'TimeoutError'),
-            }),
-      );
+      .mockRejectedValueOnce(unavailable)
+      .mockRejectedValueOnce(unavailable);
     const response = await account(request());
     expect(response.status).toBe(200);
     expect(await response.text()).toContain('allrice-account-bootstrap');
     expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
-      ['prepare', 'bootstrap', 'bootstrap'],
+      ['prepare', 'bootstrap', 'bootstrap', 'bootstrap'],
     );
   },
 );
 
-it('surfaces a persistent Worker failure with only the document stage and status', async () => {
-  const unavailable = await workerUnavailable();
-  requestAccount
-    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
-    .mockRejectedValueOnce(unavailable)
-    .mockRejectedValueOnce(unavailable);
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  try {
-    const response = await account(request());
-    expect(response.headers.get('location')).toContain('openError=failed');
-    expect(releasedAssets).not.toHaveBeenCalled();
-    expect(warn.mock.calls).toEqual([
-      [
-        '[d-entry] account document unavailable',
-        { stage: 'bootstrap', status: 503, transportTimeout: false },
-      ],
-    ]);
-  } finally {
-    warn.mockRestore();
-  }
-});
+it(
+  'surfaces a persistent Worker failure with only the document stage and status',
+  { timeout: 25_000 },
+  async () => {
+    const unavailable = await workerUnavailable();
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockRejectedValue(unavailable);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const response = await account(request());
+      expect(response.headers.get('location')).toContain('openError=failed');
+      expect(releasedAssets).not.toHaveBeenCalled();
+      expect(warn.mock.calls).toEqual([
+        [
+          '[d-entry] account document unavailable',
+          { stage: 'bootstrap', status: 503, transportTimeout: false },
+        ],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  },
+);
 
 it('requires the current login scope and sealed assets before publishing the top-level document', async () => {
   const original = request();

@@ -22,7 +22,10 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PersonVmHostCapacityUnavailable,
+} from '@allrice/person-vm';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
@@ -121,31 +124,36 @@ export function createStageAAccountWorkbenchOwner(input: {
     return { binding, control };
   }
 
-  async function startAfterLease(
-    signal: AbortSignal,
-    start: () => Promise<unknown>,
+  async function startWhenAdmitted<T>(
+    start: (signal: AbortSignal) => Promise<T>,
   ) {
+    let leaseWaitMs = 0;
     for (;;) {
-      signal.throwIfAborted();
+      await input.waitForStartupMemory?.(lifetime);
+      lifetime.throwIfAborted();
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const startedAt = performance.now();
       try {
-        await start();
-        return;
+        return await start(boot);
       } catch (error) {
+        boot.throwIfAborted();
+        if (error instanceof PersonVmHostCapacityUnavailable) {
+          // The store rejected before reservation and released its lease.
+          leaseWaitMs = 0;
+          await delay(2_000, undefined, { signal: lifetime, ref: false });
+          continue;
+        }
         if (
           !(error instanceof PersonVmError) ||
           error.code !== 'LEASE_CONFLICT'
         )
           throw error;
         // A wake can be admitted while an idle stop still owns the VM lease.
-        await delay(1000, undefined, { signal, ref: false });
+        leaseWaitMs += performance.now() - startedAt + 1_000;
+        if (leaseWaitMs >= 300_000) throw error;
+        await delay(1_000, undefined, { signal: lifetime, ref: false });
       }
     }
-  }
-
-  async function waitForBootSignal() {
-    await input.waitForStartupMemory?.(lifetime);
-    lifetime.throwIfAborted();
-    return AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
   }
 
   async function firstHost(context: RequestContext, signal: AbortSignal) {
@@ -231,9 +239,19 @@ export function createStageAAccountWorkbenchOwner(input: {
       setups.set(key, attempt);
       const task = (async () => {
         try {
-          const boot = await waitForBootSignal();
-          await startAfterLease(boot, () => start(context, boot));
-          const { host, jobId } = await firstHost(context, boot);
+          const existing = await firstHost(context, lifetime).catch(
+            (error: unknown) => {
+              lifetime.throwIfAborted();
+              if (!accountNeedsPreparation(error)) throw error;
+              return null;
+            },
+          );
+          const { host, jobId } =
+            existing ??
+            (await startWhenAdmitted(async (boot) => {
+              await start(context, boot);
+              return firstHost(context, boot);
+            }));
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
         } catch {
@@ -296,8 +314,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       // connection owns only its observation, including on a cold document GET.
       const task = (async () => {
         try {
-          const boot = await waitForBootSignal();
-          await startAfterLease(boot, () =>
+          await startWhenAdmitted((boot) =>
             start
               ? start(context, identity, boot)
               : runtime.service.start(context, boot),
