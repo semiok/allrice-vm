@@ -169,6 +169,9 @@ export {
   createDEntryReconciliationExport,
   publishDEntryReconciliationExport,
 } from './d-entry-reconciliation-source.ts';
+export type { DEntryDataAction } from './d-entry-data-action.ts';
+export { publishDEntryNativeData } from './d-entry-data-publication.ts';
+export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';
 export * from './local-browser-operations.ts';

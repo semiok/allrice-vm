@@ -32,6 +32,7 @@ import {
   createDEntryTaskQueue,
   createDEntryCloudOperation,
   createDEntryReconciliationExport,
+  executeDEntryProjectWorkspace,
   createStorageMetadata,
   recordDEntryBusinessRunOrigin,
   readActiveOfficialSkills,
@@ -81,6 +82,7 @@ import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
 import { runCloudCommandOperation } from '../cloud-runner/executor.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
+import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
@@ -2880,6 +2882,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ['browser', 'completed'],
     ['browser', 'revoked'],
     ['reconciliation', 'completed'],
+    ['project', 'completed'],
+    ['export', 'completed'],
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
@@ -3000,10 +3004,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           captureScreenshot: false,
           steps: [{ type: 'scroll', direction: 'down', pixels: 500 }],
         };
-        let reconciliationArgs;
-        if (kind === 'reconciliation') {
+        if (kind === 'reconciliation' || kind === 'project') {
+          const id =
+            kind === 'reconciliation'
+              ? 'b04a0000-0019-4000-8000-000000000001'
+              : 'cd2f1428-dba3-57ea-bb4d-d7296c678d1b';
           const installed = {
-            'b04a0000-0019-4000-8000-000000000001': {
+            [id]: {
               revision: 2,
               installed: true,
               defaultEnabled: false,
@@ -3015,6 +3022,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           };
           await db`insert into allrice_settings(scope_type,scope_id,key,value)
             values('user',${personId},${'vocational-skill-v1:' + organizationId},${db.json(installed)})`;
+        }
+        let reconciliationArgs;
+        if (kind === 'reconciliation') {
           const inputs = [];
           for (const [path, text] of [
             ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
@@ -3063,25 +3073,64 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ],
           };
         }
-        const args =
-          kind === 'browser' ? browserArgs : (reconciliationArgs ?? cloudArgs);
-        const tools = new Set(
-          kind === 'browser'
-            ? ['browser.run', 'browser.workspace']
-            : kind === 'reconciliation'
-              ? [
-                  'cloud.process.execute',
-                  'workspace.reconciliation.export',
-                  'workspace.document.read',
-                  'workspace.skill.read',
-                ]
-              : [
-                  'python.execute',
-                  'workspace.export.create',
-                  'workspace.document.read',
-                  'workspace.skill.read',
-                ],
-        );
+        const variants = {
+          browser: {
+            arguments: browserArgs,
+            tool: 'browser.run',
+            skill: 'browser-research',
+            names: ['browser.run', 'browser.workspace'],
+          },
+          reconciliation: {
+            arguments: reconciliationArgs,
+            tool: 'cloud.process.execute',
+            skill: 'business-reconciliation',
+            names: [
+              'cloud.process.execute',
+              'workspace.reconciliation.export',
+              'workspace.document.read',
+              'workspace.skill.read',
+            ],
+          },
+          project: {
+            arguments: {
+              action: 'open',
+              files: [
+                { path: 'src/main.mjs', text: 'export const ready = true;\n' },
+              ],
+            },
+            tool: 'workspace.project',
+            skill: 'project-development',
+            names: ['workspace.project', 'workspace.skill.read'],
+          },
+          cloud: {
+            arguments: cloudArgs,
+            tool: 'python.execute',
+            skill: 'scientific-analysis',
+            names: [
+              'python.execute',
+              'workspace.export.create',
+              'workspace.document.read',
+              'workspace.skill.read',
+            ],
+          },
+          export: {
+            arguments: {
+              format: 'text',
+              fileName: 'summary.txt',
+              content: '42',
+            },
+            tool: 'workspace.export.create',
+            skill: 'scientific-analysis',
+            names: [
+              'python.execute',
+              'workspace.export.create',
+              'workspace.document.read',
+              'workspace.skill.read',
+            ],
+          },
+        };
+        const { arguments: args, names, skill, tool } = variants[kind];
+        const tools = new Set(names);
         const { skills } = await readActiveOfficialSkills(
           f.context,
           f.a.employeeInstanceId,
@@ -3089,22 +3138,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           undefined,
           tools,
         );
-        const pinned = skills.find(
-          ({ source: skill }) =>
-            skill.name ===
-            (kind === 'browser'
-              ? 'browser-research'
-              : kind === 'reconciliation'
-                ? 'business-reconciliation'
-                : 'scientific-analysis'),
-        );
+        const pinned = skills.find(({ source }) => source.name === skill);
         if (!pinned) throw Error('Missing scoped official fixture Skill');
-        const tool =
-          kind === 'browser'
-            ? 'browser.run'
-            : kind === 'reconciliation'
-              ? 'cloud.process.execute'
-              : 'python.execute';
         const observed = {
           executionId,
           nativeSessionId,
@@ -3196,6 +3231,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           skillPins: [{ id: pinned.source.id, revision: pinned.revision }],
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
         };
+        if (kind === 'project' || kind === 'export') {
+          const authority = {
+            runId,
+            claim,
+            requestId: randomUUID(),
+            arguments: args,
+            signal,
+          };
+          if (kind === 'project') {
+            const stored = await executeDEntryProjectWorkspace(
+              authority,
+              storage,
+              db,
+            );
+            expect(stored).toMatchObject({
+              saved: true,
+              executed: false,
+              fileCount: 1,
+              version: 1,
+            });
+            expect(
+              await executeDEntryProjectWorkspace(authority, storage, db),
+            ).toEqual(stored);
+            expect(
+              await db`select revision from allrice_project_workspace_heads where root_run_id=${runId}`,
+            ).toEqual([{ revision: 0 }]);
+            await expect(
+              executeDEntryProjectWorkspace(
+                {
+                  ...authority,
+                  claim: { ...claim, session: f.b },
+                },
+                storage,
+                db,
+              ),
+            ).rejects.toThrow('d_entry_tool_authority_unavailable');
+          } else {
+            const stored = await exportDEntryWorkspaceData(
+              authority,
+              isolated.storageRoot,
+              db,
+            );
+            expect(stored.version.fileName).toBe('summary.txt');
+            expect(
+              await new Response(await storage.get(stored.object)).text(),
+            ).toBe('42');
+            expect(
+              (
+                await exportDEntryWorkspaceData(
+                  authority,
+                  isolated.storageRoot,
+                  db,
+                )
+              ).id,
+            ).toBe(stored.id);
+            await revokeSession(f.login.token);
+            await expect(
+              exportDEntryWorkspaceData(authority, isolated.storageRoot, db),
+            ).rejects.toThrow('d_entry_tool_authority_unavailable');
+          }
+          expect(
+            await db`select id from allrice_jobs where run_id=${runId}`,
+          ).toHaveLength(0);
+          return;
+        }
         if (kind === 'browser') {
           const create = (argumentsInput: unknown) =>
             db.begin((transaction) =>

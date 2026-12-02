@@ -9,11 +9,15 @@ import {
   workbenchEnabled,
   ArtifactPublicationRollbackError,
   ArtifactPublicationParentError,
+  getDatabase,
+  publishDEntryNativeData,
+  type DEntryDataAction,
 } from '@allrice/database';
 import {
   ChangesetProposalSchema,
   DeliveryFormatSchema,
   NativeOfficeExportSchema,
+  UuidSchema,
   assessOfficeFormulaCaches,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
@@ -30,6 +34,44 @@ import { generateDeliverable } from '../../deliverable-generator.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
 import { stringValue, textValue } from '../input-values.js';
 import type { RiceToolHandler, RiceToolHandlerContext } from '../types.js';
+import { z } from 'zod';
+
+export async function exportDEntryWorkspaceData(
+  authority: DEntryDataAction,
+  storageRoot: string,
+  db = getDatabase(),
+) {
+  const args = z
+    .strictObject({
+      content: z.string().max(200_000),
+      fileName: z.string().trim().min(1).max(120),
+      format: z.enum(['text', 'markdown', 'json']),
+      parentObjectId: UuidSchema.optional(),
+      changeSummary: z.string().max(2_000).optional(),
+    })
+    .parse(authority.arguments);
+  return db.begin((tx) =>
+    publishDEntryNativeData(
+      tx,
+      authority,
+      'workspace.export.create',
+      new LocalStorageAdapter(storageRoot),
+      async () => {
+        const rendered = await generateDeliverable(args);
+        const fileName = Array.from(args.fileName, (c) =>
+          c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
+        ).join('');
+        return {
+          ...rendered,
+          ...args,
+          fileName: fileName.toLowerCase().endsWith(rendered.extension)
+            ? fileName
+            : fileName + rendered.extension,
+        };
+      },
+    ),
+  );
+}
 
 function requiresOfficeQuality(request: string | undefined, format: string) {
   return (request ?? '')

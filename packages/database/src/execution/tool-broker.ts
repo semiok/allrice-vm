@@ -28,6 +28,10 @@ import {
 } from '../d-entry-operation-lease.ts';
 import { withDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
 import {
+  withDEntryDataAction,
+  type DEntryDataAction,
+} from '../d-entry-data-action.ts';
+import {
   getCompanyMaterialForExecution,
   recordCompanyDerivation,
 } from '../company-run-assets.ts';
@@ -474,6 +478,37 @@ export function registerDEntryToolExport(
   );
 }
 
+export function registerDEntryDataExport(
+  input: Omit<
+    RegisterToolBrokerExportInput,
+    'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile' | 'storageMode'
+  >,
+  authority: DEntryDataAction,
+  tool: 'workspace.project' | 'workspace.export.create',
+  tx: TransactionSql,
+) {
+  const { organizationId, workspaceId, personId, threadId } =
+    authority.claim.session;
+  return withDEntryDataAction(tx, authority, tool, async ({ runId }) =>
+    registerScopedToolExport({ ...input, sessionId: threadId }, tx, {
+      dataOnly: true,
+      context: {
+        organizationId,
+        workspaceId,
+        policySnapshot: { subjectId: personId },
+        runId,
+      },
+    }),
+  );
+}
+
+type ExportScope = {
+  organizationId: string;
+  workspaceId: string | null;
+  policySnapshot: { subjectId: string };
+  runId: string;
+};
+
 async function registerScopedToolExport(
   input: Omit<RegisterToolBrokerExportInput, 'context'>,
   database: ReturnType<typeof getDatabase> | TransactionSql,
@@ -481,17 +516,14 @@ async function registerScopedToolExport(
     | { context: ExecutionContext }
     | {
         lease: DEntryOperationLease;
-        context: {
-          organizationId: string;
-          workspaceId: string | null;
-          policySnapshot: { subjectId: string };
-          runId: string;
-        };
-      },
+        context: ExportScope;
+      }
+    | { dataOnly: true; context: ExportScope },
 ) {
   const { context } = source;
   const lease = 'lease' in source ? source.lease : null;
-  const legacy = 'lease' in source ? null : source.context;
+  const legacy =
+    'lease' in source || 'dataOnly' in source ? null : source.context;
   const {
     organizationId,
     workspaceId,

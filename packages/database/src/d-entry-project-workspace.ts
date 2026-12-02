@@ -1,0 +1,309 @@
+import {
+  ProjectWorkspaceCommandSchema,
+  projectSourceLimits,
+  projectWorkflowBudget,
+  type ProjectSnapshot,
+  type ProjectVersionRef,
+  type RuntimeContentRef,
+  type StoragePort,
+} from '@allrice/contracts';
+import { readArtifactBytes } from './artifact-review.ts';
+import { cloudStableId } from './cloud-execution.ts';
+import { getDatabase } from './core/client.ts';
+import {
+  withDEntryDataAction,
+  type DEntryDataAction,
+} from './d-entry-data-action.ts';
+import { publishDEntryNativeData } from './d-entry-data-publication.ts';
+import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
+import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
+import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
+import {
+  applyProjectProposal,
+  makeProjectSnapshot,
+  parseProjectSnapshotBytes,
+  projectFail as fail,
+  projectFileText,
+  projectSourceFile,
+} from './project-source.ts';
+
+/** Pure source work uses the exact native caller and scope. Saved versions
+ * never rely on a fabricated Job, or on a model-supplied filesystem path. */
+export async function executeDEntryProjectWorkspace(
+  authority: DEntryDataAction,
+  storage: StoragePort,
+  db = getDatabase(),
+) {
+  const args = ProjectWorkspaceCommandSchema.parse(authority.arguments);
+  const { organizationId, workspaceId, personId, threadId } =
+    authority.claim.session;
+  const { runId } = authority;
+  const tool = 'workspace.project';
+  return db.begin(async (tx) => {
+    async function readRecordedSource(source: RuntimeContentRef) {
+      const versions = await tx<
+        {
+          project_id: string;
+          object_id: string;
+          version_id: string;
+          series_id: string;
+          version: number;
+        }[]
+      >`
+        select event.metadata->>'projectId' as project_id,v.id as version_id,v.object_id,v.series_id,v.version
+        from allrice_audit_events event
+        join allrice_deliverable_versions v on v.id=event.resource_id
+          and v.organization_id=event.organization_id and v.workspace_id=event.workspace_id and v.owner_id=event.actor_id
+        where event.organization_id=${organizationId} and event.workspace_id=${workspaceId}
+          and event.actor_id=${personId} and event.action='project.a5.saved' and event.metadata->>'checksum'=${source.checksum}
+          and event.resource_type='deliverable_version' and event.reason='exact_native_project_source'
+          and v.session_id=${threadId}
+          and (${source.kind === 'storage_object'} and v.object_id=${source.id}
+            or ${source.kind !== 'storage_object'} and v.id=${source.id})
+        limit 2 for share of event,v`;
+      const [version] = versions;
+      if (!version || versions.length !== 1) fail('source_unavailable');
+      if (
+        source.kind === 'deliverable_version' &&
+        (source.objectId !== version.object_id ||
+          source.seriesId !== version.series_id ||
+          source.version !== version.version)
+      )
+        fail('source_changed');
+      const object = await readDEntryOperationInputFile(
+        tx,
+        authority.claim.session,
+        {
+          objectId: version.object_id,
+          checksum: source.checksum,
+        },
+      );
+      const document = parseProjectSnapshotBytes(
+        await readArtifactBytes(
+          storage,
+          object,
+          projectSourceLimits.snapshotBytes,
+        ),
+      );
+      if (document.projectId !== version.project_id) fail('project_mismatch');
+      return { document, object, versionId: version.version_id };
+    }
+    async function readProject(project: ProjectVersionRef) {
+      const [head] =
+        await tx`select project_id from allrice_project_workspace_heads
+        where project_id=${project.projectId} and root_run_id=${runId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId} for share`;
+      if (!head) fail('project_not_open');
+      const current = await readRecordedSource(project.snapshot);
+      if (current.document.projectId !== project.projectId)
+        fail('project_mismatch');
+      return current;
+    }
+    if (
+      args.action === 'list' ||
+      args.action === 'read' ||
+      args.action === 'search'
+    ) {
+      return withDEntryDataAction(tx, authority, tool, async () => {
+        const { document } = await readProject(args.project);
+        if (args.action === 'list')
+          return {
+            project: args.project,
+            sourceDigest: document.sourceDigest,
+            files: document.files.map(({ path, sha256, sizeBytes }) => ({
+              path,
+              sha256,
+              sizeBytes,
+            })),
+          };
+        if (args.action === 'read') {
+          const file = document.files.find(({ path }) => path === args.path);
+          if (!file) fail('file_not_found');
+          const text = projectFileText(file);
+          return {
+            project: args.project,
+            path: file.path,
+            checksum: file.sha256,
+            text: text.slice(args.offset, args.offset + args.limit),
+            nextOffset:
+              args.offset + args.limit < text.length
+                ? args.offset + args.limit
+                : null,
+          };
+        }
+        const matches: { path: string; line: number; text: string }[] = [];
+        let count = 0;
+        for (const file of document.files) {
+          let text: string;
+          try {
+            text = projectFileText(file);
+          } catch {
+            continue;
+          }
+          for (const [index, line] of text.split('\n').entries()) {
+            if (!line.includes(args.query)) continue;
+            if (count >= args.offset && matches.length < args.limit)
+              matches.push({
+                path: file.path,
+                line: index + 1,
+                text: line.slice(0, 500),
+              });
+            count++;
+          }
+        }
+        return {
+          project: args.project,
+          matches,
+          nextOffset:
+            args.offset + matches.length < count
+              ? args.offset + matches.length
+              : null,
+        };
+      });
+    }
+    if (args.action === 'deliver') fail('source_unavailable');
+    let prepared: ProjectSnapshot | undefined;
+    const artifact = await publishDEntryNativeData(
+      tx,
+      authority,
+      tool,
+      storage,
+      async () => {
+        await withDEntryDataAction(tx, authority, tool, (task) =>
+          ensureRuntimeOperationRoot(
+            createRuntimeOperationLedger({
+              database: db,
+              admission: async () => fail('forbidden'),
+            }),
+            task,
+            authority.claim.expiresAt,
+            db,
+            tx,
+          ),
+        );
+        let parentObjectId: string | undefined;
+        if (args.action === 'apply') {
+          const prior = await readProject(args.expectedHead);
+          const [head] = await tx<
+            { head_artifact_id: string; head_checksum: string }[]
+          >`
+          select head_artifact_id,head_checksum from allrice_project_workspace_heads
+          where root_run_id=${runId} and project_id=${prior.document.projectId}
+            and organization_id=${organizationId} and workspace_id=${workspaceId}
+            and owner_id=${personId} for update`;
+          if (
+            head?.head_artifact_id !== prior.versionId ||
+            head.head_checksum !== args.expectedHead.snapshot.checksum
+          )
+            fail('head_conflict');
+          const [edits] = await tx<{ n: number }[]>`
+          select coalesce(sum(revision),0)::int as n from allrice_project_workspace_heads
+          where root_run_id=${runId} and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}`;
+          if (!edits || edits.n >= projectWorkflowBudget.edits)
+            fail('workflow_budget_exhausted');
+          prepared = applyProjectProposal(
+            prior.document,
+            args.proposal,
+            args.expectedHead.snapshot,
+          );
+          parentObjectId = prior.object.id;
+        } else if (args.source) {
+          const { document } = await readRecordedSource(args.source);
+          prepared = makeProjectSnapshot(document.projectId, document.files, {
+            source: args.source,
+            ...(document.inputs ? { inputs: document.inputs } : {}),
+          });
+        } else {
+          const files: ProjectSnapshot['files'] = [];
+          const inputs: RuntimeContentRef[] = [];
+          for (const file of args.files ?? []) {
+            if ('text' in file) {
+              if (file.text.includes('\0')) fail('binary_file');
+              files.push(
+                projectSourceFile(file.path, Buffer.from(file.text, 'utf8')),
+              );
+            } else {
+              const object = await readDEntryOperationInputFile(
+                tx,
+                authority.claim.session,
+                file,
+              );
+              const bytes = await readArtifactBytes(
+                storage,
+                object,
+                projectSourceLimits.fileBytes,
+              );
+              files.push(projectSourceFile(file.path, bytes));
+              inputs.push({
+                kind: 'storage_object',
+                id: object.id,
+                checksum: file.checksum,
+              });
+            }
+          }
+          prepared = makeProjectSnapshot(
+            cloudStableId(`a5-project:${runId}:${authority.claim.callKey}`),
+            files,
+            inputs.length ? { inputs } : {},
+          );
+        }
+        return {
+          bytes: Buffer.from(JSON.stringify(prepared)),
+          fileName: `project-${prepared.projectId}.json`,
+          format: 'json',
+          mediaType: 'application/json',
+          changeSummary:
+            args.action === 'apply'
+              ? '保存项目源码修改'
+              : '保存项目源码与锁文件',
+          ...(parentObjectId ? { parentObjectId } : {}),
+        };
+      },
+      async (version) => {
+        if (!prepared) fail('publication_unavailable');
+        const { projectId } = prepared;
+        if (args.action === 'apply') {
+          await tx`update allrice_project_workspace_heads set head_artifact_id=${version.id},
+          head_checksum=${version.checksum},revision=revision+1,updated_at=clock_timestamp()
+          where root_run_id=${runId} and project_id=${projectId}
+            and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}`;
+        } else {
+          const [created] = await tx`insert into allrice_project_workspace_heads
+          (organization_id,workspace_id,owner_id,root_run_id,project_id,head_artifact_id,head_checksum)
+          values(${organizationId},${workspaceId},${personId},${runId},${projectId},${version.id},${version.checksum})
+          on conflict(root_run_id,project_id) do nothing returning project_id`;
+          if (!created) fail('already_open');
+        }
+        await tx`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,
+        resource_type,resource_id,decision,reason,request_id,metadata)
+        values(${organizationId},${workspaceId},${personId},'project.a5.saved','deliverable_version',
+          ${version.id},'recorded','exact_native_project_source',${authority.requestId},
+          ${tx.json({ projectId, checksum: version.checksum, runId, witnessId: authority.claim.witnessId })})`;
+      },
+    );
+    const document =
+      prepared ??
+      (
+        await readRecordedSource({
+          kind: 'artifact',
+          id: artifact.id,
+          checksum: artifact.object.checksum!,
+        })
+      ).document;
+    return {
+      project: {
+        projectId: document.projectId,
+        snapshot: {
+          kind: 'artifact',
+          id: artifact.id,
+          checksum: artifact.object.checksum!,
+        },
+      } satisfies ProjectVersionRef,
+      sourceDigest: document.sourceDigest,
+      version: artifact.version.version,
+      fileCount: document.files.length,
+      saved: true,
+      executed: false,
+    };
+  });
+}
