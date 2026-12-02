@@ -751,6 +751,40 @@ suite(
       const savedTopic = await createdTopic.json();
       if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
       const { topic } = savedTopic.result;
+      const readTopics = () => {
+        const request = nativeRequest();
+        const url = new URL(request.url);
+        url.searchParams.set('view', 'topics');
+        return nativeBusiness.GET(
+          new Request(url, { headers: request.headers }),
+          route,
+        );
+      };
+      const grantedRead = await readTopics();
+      expect(grantedRead.status).toBe(200);
+      expect(await grantedRead.json()).toMatchObject({
+        view: 'topics',
+        items: [{ id: topic.id, sourceRunId: a.base.task.runId }],
+      });
+      // Reproduce the public probe's partial fixture with current headers:
+      // it had a core Run but no employee Run or owning source session.
+      const orphanRun = randomUUID();
+      const orphanTopic = randomUUID();
+      await f.db.begin(async (tx) => {
+        await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+          values (${orphanRun},${a.context.organizationId},${a.scope.workspaceId},${a.context.actor.id},'succeeded','{}','{}')`;
+        await tx`insert into allrice_brand_media_topics
+          (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+          values (${orphanTopic},${a.context.organizationId},${a.scope.workspaceId},${a.context.actor.id},${a.scope.instanceId},
+            '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphanRun})`;
+      });
+      const orphanRead = await readTopics();
+      expect(orphanRead.status).toBe(409);
+      const orphanError = await orphanRead.json();
+      expect(orphanError).toMatchObject({ error: { code: 'CONFLICT' } });
+      expect(orphanError).not.toHaveProperty('items');
+      await f.db`delete from allrice_brand_media_topics where id=${orphanTopic}`;
+      expect((await readTopics()).status).toBe(200);
       const [policyRow] =
         await f.db`select revision from allrice_workbench_file_policies
         where reference_source_id=${withdrawn.sourceId}`;
@@ -768,13 +802,7 @@ suite(
         requirements: '检查原选题的固定资料权限',
         references: [],
       };
-      const nativeRead = nativeRequest();
-      const readUrl = new URL(nativeRead.url);
-      readUrl.searchParams.set('view', 'topics');
-      const rejectedRead = await nativeBusiness.GET(
-        new Request(readUrl, { headers: nativeRead.headers }),
-        route,
-      );
+      const rejectedRead = await readTopics();
       expect(rejectedRead.status).toBe(409);
       expect(await rejectedRead.json()).not.toHaveProperty('items');
       const blockedDraft = await nativeBusiness.POST(

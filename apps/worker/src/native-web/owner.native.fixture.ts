@@ -24,6 +24,7 @@ import { expect, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import {
   accountNativeProfileRestrictions,
+  type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -172,6 +173,7 @@ export async function setupNativeWebFixture(
   ) => void,
   isolated?: {
     accountHost?: true;
+    accountHostKey?: DEntryAccountHostKey;
     accountGoalEnabled?: boolean;
     accountBrandMedia?: 'synthetic';
     startupTimeoutMs?: number;
@@ -247,7 +249,7 @@ export async function setupNativeWebFixture(
   await once(server, 'listening');
   const port = (server.address() as { port: number }).port;
   await new Promise<void>((done) => server.close(() => done()));
-  const binding = {
+  const binding = isolated?.accountHostKey ?? {
     vmId: randomUUID(),
     instanceId: randomUUID(),
     personId: isolated?.identity?.personId ?? randomUUID(),
@@ -278,7 +280,10 @@ export async function setupNativeWebFixture(
     employeeInstructions: isolated?.employeeInstructions,
     ...(isolated?.accountHost && {
       account: {
-        host: { ...binding, generation: randomUUID() },
+        host: isolated.accountHostKey ?? {
+          ...binding,
+          generation: randomUUID(),
+        },
         profiles: [principalProfile],
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
@@ -535,7 +540,10 @@ export async function setupNativeWebFixture(
                  return brandOrigin?.(agent.id, phase) ? ask('grant', { id: agent.id }, signal) : null;
                },
                async read(agent, grant, input, signal) {
-                 return ask('read', { id: agent.id, grant, input }, signal);
+                 const source = brandOrigin?.(agent.id, 'dispatch');
+                 if (!source || source.rootSessionId !== agent.id) throw Error('Missing native BrandMedia source');
+                 const { requestId, messageId, cursor } = source;
+                 return ask('read', { id: agent.id, grant, input, requestId, messageId, cursor }, signal);
                },
              }, lifetime.signal, config.brandMedia);
            }

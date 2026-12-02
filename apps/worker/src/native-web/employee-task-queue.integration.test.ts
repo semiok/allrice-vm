@@ -13,11 +13,14 @@ import type {
   DEntryGoalRoundReceipt,
 } from '@allrice/contracts';
 import {
+  brandMediaRelease,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
 } from '@allrice/contracts';
 import {
+  addEmployeeInstanceModule,
   authenticateSession,
+  commandBrandMediaUser,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -37,6 +40,7 @@ import {
   DEntryAccountHostLeaseBusy,
   dEntryGoalRunId,
   dEntryReleasePolicyKey,
+  ensureGeneralEmployeeInstance,
   finishDEntryA2Write,
   recordDEntryA2Write,
   revokeSession,
@@ -50,6 +54,7 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
@@ -83,6 +88,8 @@ import { createProductionPersonVmAuthority } from '../person-vm/production-autho
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
+import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
+import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
@@ -150,7 +157,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 30_000);
 
-  async function setup({ productionFence = false } = {}) {
+  async function setup({
+    productionFence = false,
+    historicalEmployee = false,
+  } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
     selections.push({ organizationId: f.org, personId: f.user });
@@ -211,22 +221,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
     const sessionAuthority = createEmployeeSessionAuthority(sessionNative);
-    async function makeEmployee(name: string) {
-      const employee = await createEmployeeInstance(context!, {
-        expectedOwnerId: f.user,
-        workspaceId: f.workspace,
-        requestId: randomUUID(),
-        profile: { name },
-      });
+    async function makeEmployee(name: string, instanceId?: string) {
+      const employeeId =
+        instanceId ??
+        (
+          await createEmployeeInstance(context!, {
+            expectedOwnerId: f.user,
+            workspaceId: f.workspace,
+            requestId: randomUUID(),
+            profile: { name },
+          })
+        ).id;
       const workspace = randomUUID();
-      const cwd = '/work/employees/' + employee.id;
+      const cwd = '/work/employees/' + employeeId;
       paths.set(workspace, cwd);
       return async () => {
         const thread = await createChatSession(
           context!,
           {
             workspaceId: f.workspace,
-            employeeInstanceId: employee.id,
+            employeeInstanceId: employeeId,
             title: 'queue fixture',
           },
           { executionGeneration: '4.0' },
@@ -239,7 +253,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             personId: host.personId,
             organizationId: host.organizationId,
             workspaceId: f.workspace,
-            employeeInstanceId: employee.id,
+            employeeInstanceId: employeeId,
             nativeWorkspaceId: workspace,
             cwd,
             threadId: thread.id,
@@ -248,7 +262,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       };
     }
-    const employeeA = await makeEmployee('Queue A');
+    if (historicalEmployee)
+      await ensureGeneralEmployeeInstance(db, f.assignment);
+    const employeeA = await makeEmployee(
+      'Queue A',
+      historicalEmployee ? f.assignment : undefined,
+    );
     const employeeB = await makeEmployee('Queue B');
     await db`insert into person_virtual_machines
       (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
@@ -374,6 +393,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       login,
       a,
       b,
+      historicalRunId: f.rootRunId,
       employeeA,
       prompt,
       submitScheduled,
@@ -3091,6 +3111,183 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await db`update allrice_model_catalog_entries set enabled=true where model=${chosen.model}`;
     }
   });
+
+  it(
+    'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
+    { timeout: 90_000 },
+    async () => {
+      const f = await setup({
+        productionFence: true,
+        historicalEmployee: true,
+      });
+      const { db } = isolated;
+      const { a: root, context, initial: host, queue } = f;
+      const scope = {
+        workspaceId: root.workspaceId,
+        instanceId: root.employeeInstanceId,
+      };
+      const identity = await requireEmployeePanelsAccess(
+        context,
+        {
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+          threadId: root.threadId,
+        },
+        db,
+      );
+      const { binding: module } = await addEmployeeInstanceModule(
+        context,
+        { ...scope, release: brandMediaRelease, requestId: randomUUID() },
+        db,
+        { identity, signal },
+      );
+      const { result } = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          direction: 'Isolated BrandMedia proof',
+          candidate: {
+            title: 'Owned acceptance marker',
+            summary: 'Synthetic only',
+          },
+          sourceRunId: f.historicalRunId,
+          references: [],
+        },
+        db,
+        { identity, bindingRevision: module.revision, signal },
+      );
+      if (result.kind !== 'topic') throw Error('Missing fixture topic');
+      const reverse = await openBrandMediaControlFixture(
+        host,
+        f.hostStore,
+        new PostgresPersonVmStore(() => database.createDedicatedDatabase(db)),
+        f.jobId,
+      );
+      let native:
+        Awaited<ReturnType<typeof openBrandMediaNativeFixture>> | undefined;
+      try {
+        const readGrant = (binding: DEntryEmployeeSessionBinding) =>
+          reverse.request('read-brand-media-grant', {
+            id: binding.nativeSessionId,
+          });
+        const offered = await readGrant(root);
+        expect(offered).toMatchObject({
+          status: 200,
+          body: { grant: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) },
+        });
+        const { grant } = offered.body as { grant: string };
+        await expect(readGrant(f.b)).resolves.toEqual({
+          status: 200,
+          body: { grant: null },
+        });
+        native = await openBrandMediaNativeFixture({
+          host,
+          context,
+          identity,
+          relay: reverse,
+          sessionId: root.nativeSessionId,
+          title: result.topic.candidate.title,
+          signal: AbortSignal.timeout(75_000),
+        });
+        async function prompt(enabled: boolean) {
+          const requestId = randomUUID();
+          await f.prompt(root, requestId, '请读取当前员工的品牌选题。');
+          const held = await queue.reserve(host);
+          if (!held) throw Error('Missing fixture reservation');
+          const armed = await queue.arm(host, held, 'dispatch');
+          if (!armed?.attempt) throw Error('Missing fixture attempt');
+          const proof = await native!.prompt(
+            requestId,
+            enabled,
+            async (messageId, cursor) => {
+              expect(
+                await queue.accepted(host, armed, {
+                  receiptId: messageId,
+                  messageId,
+                  cursor,
+                }),
+              ).toBe(true);
+            },
+          );
+          const [active] = await queue.readActiveAttempts(host);
+          if (!active) throw Error('Missing accepted native attempt');
+          return { requestId, active, proof };
+        }
+        const { requestId, active, proof } = await prompt(true);
+        const request = {
+          id: root.nativeSessionId,
+          requestId,
+          messageId: proof.messageId,
+          cursor: proof.cursor,
+          read: { grant, input: { view: 'topics' } },
+        };
+        const readNative = () => reverse.request('brand-media', request);
+        await expect(
+          reverse.request('brand-media', {
+            ...request,
+            requestId: randomUUID(),
+          }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        await expect(readNative()).resolves.toMatchObject({
+          status: 200,
+          body: {
+            result: {
+              view: 'topics',
+              items: [
+                {
+                  id: result.topic.id,
+                  candidate: { title: 'Owned acceptance marker' },
+                },
+              ],
+            },
+          },
+        });
+        const orphan = randomUUID();
+        await db.begin(async (tx) => {
+          await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+          values (${orphan},${root.organizationId},${root.workspaceId},${root.personId},'succeeded','{}','{}')`;
+          await tx`insert into allrice_brand_media_topics
+          (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+          values (${randomUUID()},${root.organizationId},${root.workspaceId},${root.personId},${root.employeeInstanceId},
+            '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphan})`;
+        });
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+        await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
+        where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
+          and owner_id=${root.personId} and instance_id=${root.employeeInstanceId}
+          and module_id=${brandMediaRelease.moduleId}`;
+        expect(await readGrant(root)).toEqual({
+          status: 200,
+          body: { grant: null },
+        });
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(
+          await queue.terminal(host, active, 'succeeded', randomUUID()),
+        ).toBe(true);
+        const withdrawn = await prompt(false);
+        expect(
+          await queue.terminal(
+            host,
+            withdrawn.active,
+            'succeeded',
+            randomUUID(),
+          ),
+        ).toBe(true);
+      } finally {
+        try {
+          await native?.close();
+        } finally {
+          await reverse.close();
+        }
+      }
+    },
+  );
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
     const f = await setup();

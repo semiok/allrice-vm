@@ -1,0 +1,303 @@
+import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import type {
+  DEntryAccountHostKey,
+  DEntryIdentity,
+  RequestContext,
+} from '@allrice/contracts';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { expect } from 'vitest';
+import { z } from 'zod';
+import {
+  closeServer,
+  deferred,
+  listen,
+} from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import { accountBrandMediaDescriptor } from '../src/native-web/account-guest-artifacts.js';
+import type { openBrandMediaControlFixture } from './account-brand-media-control.fixture.js';
+import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.js';
+import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
+import { waitForPromptFact } from '../src/native-web/prompt-observation.js';
+
+/** The macOS Host fixture proxies the same control commands into the Worker.
+ * The model is synthetic, but rc.2 owns the tool, prompt and conversation. */
+export async function openBrandMediaNativeFixture(input: {
+  host: DEntryAccountHostKey;
+  identity: DEntryIdentity;
+  context: RequestContext;
+  sessionId: string;
+  relay: Awaited<ReturnType<typeof openBrandMediaControlFixture>>;
+  title: string;
+  signal: AbortSignal;
+}) {
+  const { identity, context, relay, signal, title } = input;
+  const sessionId = SessionId(input.sessionId);
+  const readTool = accountBrandMediaDescriptor.readTool.name;
+  const roots: string[] = [];
+  const cleanup: (() => Promise<void>)[] = [];
+  type Turn = {
+    enabled: boolean;
+    advance: ReturnType<typeof deferred<void>>;
+    firstModel: ReturnType<typeof deferred<void>>;
+    result: ReturnType<typeof deferred<void>>;
+    rounds: number;
+  };
+  let turn: Turn | undefined;
+  const server = createServer((request, response) => {
+    const current = turn;
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const bytes of request) chunks.push(Buffer.from(bytes));
+      const payload: unknown = JSON.parse(
+        Buffer.concat(chunks).toString('utf8'),
+      );
+      function json(value: unknown, status = 200) {
+        response.writeHead(status, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(value));
+      }
+      if (request.url === '/fixture/brand-media-grant') {
+        const args = z.object({ id: z.literal(sessionId) }).parse(payload);
+        const receipt = await relay.request('read-brand-media-grant', args);
+        expect(receipt.status).toBe(200);
+        json(
+          z.object({ grant: z.string().nullable() }).parse(receipt.body).grant,
+        );
+        return;
+      }
+      if (request.url === '/fixture/brand-media-read') {
+        expect(current?.enabled).toBe(true);
+        const { grant, input, ...source } = z
+          .strictObject({
+            grant: z.string(),
+            input: z.unknown(),
+            id: z.literal(sessionId),
+            requestId: z.string(),
+            messageId: z.string(),
+            cursor: z.number().int(),
+          })
+          .parse(payload);
+        const receipt = await relay.request('brand-media', {
+          ...source,
+          read: { grant, input },
+        });
+        expect(receipt.status).toBe(200);
+        const { result } = z
+          .object({ result: z.unknown() })
+          .parse(receipt.body);
+        expect(JSON.stringify(result)).toContain(title);
+        json(result);
+        return;
+      }
+      if (request.url?.startsWith('/v1/reference')) {
+        if (request.url === '/v1/reference') {
+          if (!current) throw Error('Native model has no current test turn');
+          current.firstModel.resolve();
+          await waitForPromptFact(current.advance.promise, signal);
+        }
+        json({ reference: 'r'.repeat(43) });
+        return;
+      }
+      expect(request.url).toBe('/v1/stream');
+      const body = z
+        .object({
+          purpose: z.string().optional(),
+          messages: z.array(z.unknown()),
+          tools: z.array(z.object({ name: z.string() })).optional(),
+        })
+        .parse(payload);
+      const assistant = body.purpose !== 'session-title';
+      if (assistant && !current)
+        throw Error('Missing native conversation turn');
+      let callTool = false;
+      if (assistant && current) {
+        const projected = JSON.stringify(payload);
+        const offered =
+          body.tools?.some(({ name }) => name === readTool) ?? false;
+        expect(offered).toBe(current.enabled);
+        if (current.enabled && ++current.rounds === 1) {
+          callTool = true;
+        } else if (current.enabled) {
+          expect(JSON.stringify(body.messages)).toContain(title);
+          current.result.resolve();
+        } else {
+          expect(projected).not.toContain(title);
+          expect(projected).not.toContain(readTool);
+          expect(projected).not.toContain('allrice:brand-media');
+          expect(projected).not.toContain(
+            accountBrandMediaDescriptor.skillName,
+          );
+          current.result.resolve();
+        }
+      }
+      const event = callTool
+        ? {
+            type: 'tool-call-delta',
+            index: 0,
+            id: randomUUID(),
+            name: readTool,
+            argumentsDelta: '{"view":"topics"}',
+          }
+        : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+      response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      response.end(
+        JSON.stringify(event) +
+          '\n' +
+          JSON.stringify({
+            type: 'finish',
+            reason: { kind: callTool ? 'tool-calls' : 'stop' },
+          }) +
+          '\n',
+      );
+    })().catch((error: unknown) => {
+      current?.result.reject(error);
+      response.destroy();
+    });
+  });
+  async function close() {
+    turn?.advance.resolve();
+    const failed: unknown[] = [];
+    for (const release of cleanup.splice(0).reverse()) {
+      try {
+        await release();
+      } catch (error) {
+        failed.push(error);
+      }
+    }
+    for (const root of roots.splice(0))
+      await rm(root, { force: true, recursive: true });
+    if (failed.length)
+      throw new AggregateError(failed, 'Native BrandMedia fixture cleanup');
+  }
+
+  try {
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const cli = createRequire(
+      new URL(
+        '../../../packages/dsh-web-composition/package.json',
+        import.meta.url,
+      ),
+    ).resolve('@deepseek-ai/dsh/package.json');
+    const f = await setupNativeWebFixture(
+      join(dirname(cli), 'lib/bin.js'),
+      roots,
+      cleanup,
+      undefined,
+      {
+        accountHost: true,
+        accountHostKey: input.host,
+        accountBrandMedia: 'synthetic',
+        identity,
+        loginSessionId: context.sessionId,
+        startupTimeoutMs: 20_000,
+      },
+      {
+        origin,
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model: 'brand-media-fixture',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'brand-media-fixture',
+          name: 'BrandMedia fixture',
+        },
+      },
+    );
+    expect(
+      await f.owner.createRootFor(context, { sessionId }, signal),
+    ).toMatchObject({ ok: true, value: { sessionId } });
+    return {
+      async prompt(
+        requestId: string,
+        enabled: boolean,
+        accept: (messageId: string, cursor: number) => Promise<void>,
+      ) {
+        const current = {
+          enabled,
+          advance: deferred(),
+          firstModel: deferred(),
+          result: deferred(),
+          rounds: 0,
+        };
+        void current.result.promise.catch(() => {});
+        turn = current;
+        const issue = {
+          scopeId: randomUUID(),
+          access: 'execute' as const,
+          identity,
+          root: {
+            nativeSessionId: sessionId,
+            rootOriginDigest: 'fixture-native-brand-source',
+            rootBindingRef: 'fixture-owner-root',
+          },
+        };
+        const ack = await withAccountPromptScope(
+          f.owner,
+          issue,
+          context,
+          requestId,
+          { memory: false },
+          signal,
+          async (scope, observer) => {
+            await scope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId: issue.scopeId,
+                args: TYPERT_REMOTE.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse({
+                    request: {
+                      sessionId,
+                      requestId,
+                      mode: 'queue',
+                      content: [
+                        { type: 'text', text: '请读取当前员工的品牌选题。' },
+                      ],
+                    },
+                  }),
+              },
+              signal,
+            );
+            const messageId = await observer.readInsertedMessageId(signal);
+            if (!messageId) throw Error('Missing native inbox proof');
+            await waitForPromptFact(current.firstModel.promise, signal);
+            const attempt = await f.owner.readNativeAttemptFor(
+              context,
+              { kind: 'session', sessionId },
+              signal,
+            );
+            expect(attempt?.prompts).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({ messageId, requestId }),
+              ]),
+            );
+            if (!attempt) throw Error('Missing native model proof');
+            await accept(messageId, attempt.cursor);
+            current.advance.resolve();
+            return {
+              kind: 'accepted',
+              settled: observer.settled,
+              messageId,
+              cursor: attempt.cursor,
+            };
+          },
+        );
+        await waitForPromptFact(current.result.promise, signal);
+        await expect(waitForPromptFact(ack.settled, signal)).resolves.toBe(
+          'ended',
+        );
+        turn = undefined;
+        return { messageId: ack.messageId, cursor: ack.cursor };
+      },
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
