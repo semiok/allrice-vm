@@ -166,9 +166,12 @@ export function createStageAAccountWorkbenchOwner(input: {
       // Retained inspection can wait on native I/O before the supervisor
       // begins. Use the same bounded attempt as a physical start.
       const attempt = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
-      const resumed = await input.resumeRunningVm(context, attempt, identity);
-      attempt.throwIfAborted();
-      if (!resumed) throw error;
+      try {
+        if (!(await input.resumeRunningVm(context, attempt, identity)))
+          throw error;
+      } finally {
+        attempt.throwIfAborted();
+      }
       return current();
     }
   }
