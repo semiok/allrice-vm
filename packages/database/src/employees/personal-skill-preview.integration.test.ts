@@ -535,8 +535,25 @@ suite('browser Skill source preview and confirmation', () => {
     const runContext = { ...s.owner.context, workspaceId: s.owner.workspaceId };
     const active = (id: string) =>
       readActiveOfficialSkills(runContext, id, new AbortController().signal);
+    const cutover = {
+      cutoverId: randomUUID(),
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+      generation: '1',
+    };
+    const setCutover = (state: 'new-open' | 'frozen') => f.db`
+      insert into allrice_settings(scope_type,key,value)
+      values ('system','d_entry_account_cutover',${f.db.json({
+        ...cutover,
+        state,
+        ...(state === 'new-open' && { activation: 'b'.repeat(64) }),
+      })})
+      on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
     await setPanelRelease(s.owner.context);
     try {
+      const legacy = await GET(request(s.owner.context), { params });
+      expect((await legacy.json()).official).toEqual([]);
+      await setCutover('new-open');
       const response = await GET(request(s.owner.context), { params });
       expect(response.status).toBe(200);
       const items = (await response.json()).official.map((o: unknown) =>
@@ -629,21 +646,24 @@ suite('browser Skill source preview and confirmation', () => {
       const { skill: privateSkill } = PersonalSkillConfirmResponseSchema.parse(
         await privateResponse.json(),
       );
-      expect(
-        (
-          await POST(
-            request(s.owner.context, {
-              workspaceId: s.owner.workspaceId,
-              requestId: randomUUID(),
-              installationId: privateSkill.id,
-              expectedRevision: privateSkill.revision,
-              instanceId: s.assigned.id,
-              operation: 'enable',
-            }),
-            { params },
-          )
-        ).status,
-      ).toBe(200);
+      const enablePrivate = (instanceId: string, expectedRevision: number) =>
+        POST(
+          request(s.owner.context, {
+            workspaceId: s.owner.workspaceId,
+            requestId: randomUUID(),
+            installationId: privateSkill.id,
+            expectedRevision,
+            instanceId,
+            operation: 'enable',
+          }),
+          { params },
+        );
+      const privateEnabled = await enablePrivate(
+        s.assigned.id,
+        privateSkill.revision,
+      );
+      expect(privateEnabled.status).toBe(200);
+      const privateRevision = (await privateEnabled.json()).skill.revision;
       expect(
         (
           await POST(
@@ -653,6 +673,9 @@ suite('browser Skill source preview and confirmation', () => {
         ).status,
       ).toBe(409);
       const enabled = await perform(input(installed, 'enable', sibling.id));
+      expect((await enablePrivate(sibling.id, privateRevision)).status).toBe(
+        409,
+      );
       catalog = await active(sibling.id);
       const pack = catalog.skills.find(
         ({ source }) => source.name === alpha.name,
@@ -672,7 +695,19 @@ suite('browser Skill source preview and confirmation', () => {
       expect(
         (await listPersonalSkills(s.owner.context)).map(({ id }) => id),
       ).toEqual([privateSkill.id]);
+      await setCutover('frozen');
+      const frozen = await GET(request(s.owner.context), { params });
+      expect((await frozen.json()).official).toEqual([]);
+      expect(
+        (
+          await POST(request(s.owner.context, input(removed, 'install')), {
+            params,
+          })
+        ).status,
+      ).toBe(403);
     } finally {
+      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'
+        and value->>'cutoverId'=${cutover.cutoverId}`;
       await setPanelRelease();
     }
   });

@@ -8,6 +8,10 @@ import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import {
+  assertDEntryCutoverAdmission,
+  readDEntryCutoverState,
+} from '../d-entry-account-cutover.ts';
+import {
   dEntryAuthorityChannel,
   dEntryOfficialSkillChange,
 } from '../d-entry-authority-channel.ts';
@@ -72,6 +76,7 @@ export async function getOfficialVocationalSkills(context: RequestContext) {
     async (tx) => {
       if (!(await readContentPrincipal(context, tx)))
         throw new DataAccessError('authorization_denied');
+      if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
       const states = await readSelections(tx, context);
       const employees = await employeeIds(context, tx);
       return skills.map((source) =>
@@ -127,6 +132,7 @@ export async function manageOfficialVocationalSkill(
   if (!source || source.tier === 'builtin')
     throw new PersonalSkillError('unavailable');
   return employeeAccessTransaction(getDatabase(), async (tx) => {
+    await assertDEntryCutoverAdmission(tx, 'account');
     const personId = owner(context);
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
