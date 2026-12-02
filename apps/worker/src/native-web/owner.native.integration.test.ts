@@ -1194,44 +1194,47 @@ it.skipIf(!cli)(
       f.context,
     );
     cleanup.push(() => terminal.close());
-    const page = await terminal.run(signal);
-    const agentId = value.sessionId;
-    const id = randomUUID();
-    await expect(
-      page.invokePage(
-        {
-          kind: 'page',
-          scopeId,
-          endpoint: 'terminal/create',
-          args: { agentId, request: { id, cols: 80, rows: 24 } },
-        },
-        signal,
-      ),
-    ).resolves.toMatchObject({ value: { id, state: 'running' } });
-    delayPongs = true;
-    await waitForPromptFact(firstDelayedPong.promise, signal);
     try {
+      const page = await terminal.run(signal);
+      const agentId = value.sessionId;
+      const id = randomUUID();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/create',
+            args: { agentId, request: { id, cols: 80, rows: 24 } },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { id, state: 'running' } });
+      delayPongs = true;
+      await waitForPromptFact(firstDelayedPong.promise, signal);
       // rc.2 terminates after two unanswered intervals. Time the delay
       // from a real Ping so it exceeds the old 10 s window in every phase.
       await delay(11_500, undefined, { signal });
       expect(f.owner.controlReady()).toBe(true);
       expect(f.owner.revoked.aborted).toBe(false);
-    } finally {
       delayPongs = false;
       for (const send of pendingPongs.splice(0)) send();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/list',
+            args: { sessionId: agentId },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: [{ id, state: 'running' }] });
+      expect(f.child.exitCode).toBeNull();
+    } finally {
+      delayPongs = false;
+      pendingPongs.length = 0;
+      await terminal.close();
     }
-    await expect(
-      page.invokePage(
-        {
-          kind: 'page',
-          scopeId,
-          endpoint: 'terminal/list',
-          args: { sessionId: agentId },
-        },
-        signal,
-      ),
-    ).resolves.toMatchObject({ value: [{ id, state: 'running' }] });
-    expect(f.child.exitCode).toBeNull();
   },
 );
 

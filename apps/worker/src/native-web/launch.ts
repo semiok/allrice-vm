@@ -549,7 +549,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 // rc.2 terminates after two unanswered pings. Give the
                 // private Worker–Guest link 30 s from the first unanswered
                 // ping, matching MSB's published-port write stall budget.
-                // TCP close and exact managed-job exit are still immediate.
+                // TCP close and native job-exit handling stay independent.
                 {
                   id: 'typert-gateway',
                   config: { websocketHeartbeatIntervalMs: 15_000 },
