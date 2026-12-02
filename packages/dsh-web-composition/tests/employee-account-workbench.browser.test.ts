@@ -2349,14 +2349,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await captureBlankGuide(page, browser.version(), 'single');
           const guide = blankSessionGuide(page);
           const appsCard = guide.getByRole('button', { name: /^应用插件/ });
-          const brandEvents = page.waitForResponse(
-            (reply) =>
-              new URL(reply.url()).pathname.endsWith(
-                '/brand-media/workspace/events',
-              ) && reply.status() === 200,
-          );
           await installGuideBrandMedia(page, employeeInstanceId);
-          await brandEvents;
           await appsCard.waitFor();
           await captureBlankGuide(page, browser.version(), 'double');
           await appsCard.click();

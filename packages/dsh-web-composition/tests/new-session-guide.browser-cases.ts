@@ -53,6 +53,8 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     .getByRole('dialog', { name: '交付资料' })
     .waitFor({ state: 'hidden' });
   await guide.getByRole('button', { name: '返回', exact: true }).click();
+  await page.getByRole('tab', { name: /^交付成果/ }).waitFor();
+  await page.getByRole('button', { name: '收起右侧边栏', exact: true }).click();
   await card.waitFor();
 }
 
@@ -72,7 +74,7 @@ export async function installGuideBrandMedia(page: Page, instanceId: string) {
   await picker.getByRole('button', { name: '添加', exact: true }).click();
   expect((await installed).status()).toBe(200);
   await dock.getByRole('button', { name: '打开 品牌自媒体' }).waitFor();
-  await trigger.click();
+  await page.getByRole('button', { name: '收起右侧边栏', exact: true }).click();
   await dock.waitFor({ state: 'hidden' });
 }
 
