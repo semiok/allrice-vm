@@ -4,7 +4,7 @@ import {
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
