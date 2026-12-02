@@ -51,6 +51,7 @@ import {
   createStorageMetadata,
   markStorageReady,
   abandonStorageMetadata,
+  DataAccessError,
 } from '../../../packages/database/src/data.ts';
 import { createReadPathProbe } from '../../../packages/database/src/read-path-probe.fixture.ts';
 import {
@@ -2702,6 +2703,21 @@ suite(
       );
       await execution(a, injected);
       await finish(injected.run.id);
+      const orphan = candidateIntent(a, { sessionId: aSession.id });
+      const refuse = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      try {
+        await generate(a, orphan, 403);
+        expect(refuse).toHaveBeenCalledOnce();
+      } finally {
+        refuse.mockRestore();
+      }
+      const [orphanMessage] = await f.db<
+        { id: string }[]
+      >`select id from allrice_messages
+          where session_id=${aSession.id} and client_message_id=${orphan.requestId}`;
+      expect(orphanMessage).toBeDefined();
       const admitted = await ordinary(a, aSession.id, '这一轮先正常聊聊。');
       const worker = await execution(a, admitted);
       const guard = await productionContentGuard(a, admitted, worker);
@@ -2709,7 +2725,7 @@ suite(
       await includesModule(admitted, true);
       const before = await readBrandMediaConversationHistory(scope(admitted));
       expect(before.nativeKey).toMatch(/^brand-media-[a-f0-9]{64}$/);
-      expect(before.excludedMessageIds).toEqual([]);
+      expect(before.excludedMessageIds).toEqual([orphanMessage!.id]);
 
       await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
       await expect(guard.check()).rejects.toMatchObject({
@@ -2728,6 +2744,7 @@ suite(
       const after = await readBrandMediaConversationHistory(scope(off));
       expect(after.nativeKey).toBe('brand-media-off');
       expect(after.excludedMessageIds).toContain(injected.userMessage.id);
+      expect(after.excludedMessageIds).toContain(orphanMessage!.id);
       expect(after.excludedMessageIds).not.toContain(admitted.userMessage.id);
 
       await f.db`delete from allrice_employee_module_bindings where instance_id=${a.scope.instanceId}`;
