@@ -263,8 +263,18 @@ export function createAccountWorkbenchBrowser(
     },
     openThread,
     async antCollab(root, state, caller) {
-      if (catalogFocus || catalogSelection.threadId !== serverThread)
-        await (catalogFocus?.acknowledged ?? syncCatalogSelection());
+      caller.throwIfAborted();
+      if (catalogFocus || catalogSelection.threadId !== serverThread) {
+        const selected = catalogFocus?.acknowledged ?? syncCatalogSelection();
+        const cancelled = Promise.withResolvers<void>();
+        const stopWaiting = () => cancelled.reject(caller.reason);
+        caller.addEventListener('abort', stopWaiting, { once: true });
+        try {
+          await Promise.race([selected, cancelled.promise]);
+        } finally {
+          caller.removeEventListener('abort', stopWaiting);
+        }
+      }
       caller.throwIfAborted();
       if (root.threadId !== serverThread) throw Error('Session unavailable');
       const endpoint = state

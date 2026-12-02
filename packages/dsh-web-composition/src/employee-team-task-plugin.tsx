@@ -4,7 +4,7 @@ import {
   type TeamTaskPluginView,
 } from '@allrice/contracts/team-task-plugin';
 import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   notifyTeamTaskPluginChange,
   requestTeamTaskPlugin,
@@ -16,6 +16,7 @@ import styles from './employee-team-task-plugin.module.css';
 
 type Dialog = 'details' | TeamTaskPluginChange['operation'];
 const responseTimeoutMs = 8_000;
+const loadError = '暂时无法读取团队任务状态。';
 
 export function EmployeeTeamTaskPlugin({
   scope,
@@ -35,13 +36,23 @@ export function EmployeeTeamTaskPlugin({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const opening = useRef<AbortController | undefined>(undefined);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const { organizationId, personId, workspaceId } = scope;
-    return watchTeamTaskPluginChanges(
+    const stop = watchTeamTaskPluginChanges(
       { organizationId, personId, workspaceId },
-      () => setLoadAttempt((attempt) => attempt + 1),
+      () => {
+        opening.current?.abort();
+        setLoadAttempt((attempt) => attempt + 1);
+      },
     );
+    return () => {
+      stop();
+      const pending = opening.current;
+      opening.current = undefined;
+      pending?.abort();
+    };
   }, [scope]);
 
   useEffect(() => {
@@ -57,11 +68,11 @@ export function EmployeeTeamTaskPlugin({
           setView((current) =>
             current && current.revision > next.revision ? current : next,
           );
-          setError('');
+          setError((previous) => (previous === loadError ? '' : previous));
         }
       },
       () => {
-        if (!active.aborted) setError('暂时无法读取团队任务状态。');
+        if (!active.aborted) setError((previous) => previous || loadError);
       },
     );
     return () => controller.abort();
@@ -99,14 +110,14 @@ export function EmployeeTeamTaskPlugin({
       if (scopeSignal.aborted) return;
       setView(next);
       setDialog('details');
+      notifyTeamTaskPluginChange(scope, change);
     } catch {
       if (scopeSignal.aborted) return;
       setView(undefined);
       setDialog('details');
       setError('暂时无法确认操作结果，请重新读取。');
+      setLoadAttempt((attempt) => attempt + 1);
     } finally {
-      // A missing reply can also mean that the authoritative change committed.
-      notifyTeamTaskPluginChange(scope, change);
       if (!scopeSignal.aborted) setSaving(false);
     }
   }
@@ -119,16 +130,19 @@ export function EmployeeTeamTaskPlugin({
   }
 
   async function open() {
-    if (saving) return;
+    if (saving || opening.current) return;
+    const controller = new AbortController();
+    opening.current = controller;
+    const active = AbortSignal.any([scopeSignal, controller.signal]);
     setSaving(true);
     setError('');
     try {
       const request = AbortSignal.any([
-        scopeSignal,
+        active,
         AbortSignal.timeout(responseTimeoutMs),
       ]);
       const current = await requestTeamTaskPlugin(scope, request);
-      if (scopeSignal.aborted) return;
+      if (active.aborted) return;
       setView(current);
       if (!current.installed) {
         configure('install', current);
@@ -142,9 +156,12 @@ export function EmployeeTeamTaskPlugin({
         setDialog('details');
       }
     } catch {
-      if (!scopeSignal.aborted) setError('暂时无法读取团队任务状态。');
+      if (!active.aborted) setError(loadError);
     } finally {
-      if (!scopeSignal.aborted) setSaving(false);
+      if (opening.current === controller) {
+        opening.current = undefined;
+        if (!scopeSignal.aborted) setSaving(false);
+      }
     }
   }
 
