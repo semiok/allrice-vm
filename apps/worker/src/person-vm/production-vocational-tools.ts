@@ -121,6 +121,59 @@ export function isVocationalNativeTool(name: string) {
   return byName.has(name);
 }
 
+type FailureStage =
+  'binding' | 'observation' | 'proof' | 'admission' | 'dispatch' | 'delivery';
+const diagnosticCodes = new Set([
+  'BACKEND_NOT_CONFIGURED',
+  'RECEIPT_MISSING',
+  'VOCATIONAL_ADMISSION_MISSING',
+  'ARGUMENTS_MISSING',
+  'NATIVE_EVIDENCE_MISMATCH',
+  'SKILL_REVOKED',
+  'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+  'authorization_denied',
+  'd_entry_tool_authority_unavailable',
+  'MARKET_DATA_TIMEOUT',
+  'MARKET_DATA_NETWORK_ERROR',
+  'MARKET_DATA_UNAVAILABLE',
+  'MARKET_DATA_INVALID',
+  'MARKET_SYMBOL_NOT_FOUND',
+  'TOOL_INPUT_INVALID',
+  'TOOL_RESPONSE_TOO_LARGE',
+  '55P03',
+  '57014',
+  'CONNECTION_CLOSED',
+]);
+
+export function logVocationalToolFailure(
+  name: string,
+  stage: FailureStage,
+  signal: AbortSignal,
+  error: unknown,
+) {
+  const tool = byName.get(name);
+  if (!tool) return;
+  const code =
+    error instanceof Error
+      ? 'code' in error
+        ? error.code
+        : error.message
+      : error;
+  const errorCode =
+    typeof code === 'string' && diagnosticCodes.has(code)
+      ? code
+      : signal.aborted
+        ? 'ABORTED'
+        : 'UNKNOWN';
+  // Only the registered tool and vetted reason are safe to log.
+  console.warn('[person-vm.vocational] failed', {
+    tool: tool.ref,
+    stage,
+    errorCode,
+    aborted: signal.aborted,
+  });
+}
+
 const unavailable = () => Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
 type Declaration = { version: string; schemaDigest: string };
 type SkillPin = { id: string; revision: string };
@@ -204,6 +257,12 @@ export async function executeVocationalCall(input: {
     input;
   const { account } = admission;
   const tool = byName.get(fact.name);
+  const report =
+    (stage: FailureStage) =>
+    (error: unknown): never => {
+      logVocationalToolFailure(fact.name, stage, signal, error);
+      throw error;
+    };
   const { run, request } = receipt;
   const declaration = tool && admission.declarations[tool.ref];
   const skillPins = tool && admission.pins.get(tool.ref);
@@ -218,8 +277,15 @@ export async function executeVocationalCall(input: {
     account.execution.runId !== run.runId ||
     account.execution.executionId !== request.executionId ||
     !matchNativeToolObservation(request, fact)
-  )
+  ) {
+    logVocationalToolFailure(
+      fact.name,
+      'proof',
+      signal,
+      'NATIVE_EVIDENCE_MISMATCH',
+    );
     throw unavailable();
+  }
   const db = getDatabase();
   const session = account.session;
   const requestId = randomUUID();
@@ -237,7 +303,7 @@ export async function executeVocationalCall(input: {
     toolSchemaDigest: declaration.schemaDigest,
     argumentsDigest: runtimePolicyDigest(args),
   };
-  const dispatch = await db.begin(async (transaction) => {
+  const prepared = db.begin(async (transaction) => {
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
     await account.lockAdmission(signal, transaction);
@@ -338,16 +404,17 @@ export async function executeVocationalCall(input: {
       }
     };
   });
+  const dispatch = await prepared.catch(report('admission'));
   signal.throwIfAborted();
-  const result = await dispatch();
-  await account.assertAdmission(signal);
+  const result = await dispatch().catch(report('dispatch'));
+  await account.assertAdmission(signal).catch(report('delivery'));
   const { skills } = await readActiveOfficialSkills(
     account.context,
     session.employeeInstanceId,
     signal,
     undefined,
     vocationalManagedTools,
-  );
+  ).catch(report('delivery'));
   const resourceSource =
     tool.ref === 'workspace.skill.read' &&
     result &&
@@ -364,8 +431,10 @@ export async function executeVocationalCall(input: {
           (pin) => pin.id === source.id && pin.revision === revision,
         ),
     )
-  )
+  ) {
+    logVocationalToolFailure(fact.name, 'delivery', signal, 'SKILL_REVOKED');
     throw unavailable();
+  }
   signal.throwIfAborted();
   const text = typeof result === 'string' ? result : JSON.stringify(result);
   if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
