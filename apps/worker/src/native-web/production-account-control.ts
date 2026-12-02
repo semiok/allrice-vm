@@ -45,6 +45,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   type MicrosandboxPersonVm,
   type PersonVmBinding,
@@ -1077,7 +1078,7 @@ export function createProductionStageAAccountControl(input: {
             Buffer.from(digest),
           )
         )
-          throw unavailable();
+          throw new PersonVmAccountAttestationFailed();
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(
             tx,

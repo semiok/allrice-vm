@@ -624,12 +624,13 @@ export function createReadonlyDshDiskVerifier() {
         signal,
         0o444,
       );
+      if (hash(bytes) !== disk.candidateSha256)
+        throw new PersonVmAccountAttestationFailed();
       const receipt = object(JSON.parse(bytes.toString('utf8')));
       const source = object(receipt.source);
       const imageDisk = object(receipt.disk);
       const abi = object(receipt.abi);
       if (
-        hash(bytes) !== disk.candidateSha256 ||
         receipt.schemaVersion !== 1 ||
         receipt.platform !== 'linux/arm64' ||
         image !== BASE ||
@@ -671,7 +672,8 @@ export function createReadonlyDshDiskVerifier() {
       try {
         const stat = await fd.stat({ bigint: true });
         const identity = diskIdentity(stat);
-        if (stat.size !== BigInt(imageDisk.bytes)) invalid();
+        if (stat.size !== BigInt(imageDisk.bytes))
+          throw new PersonVmAccountAttestationFailed();
         const dependency =
           disk.diskPath + ':' + disk.diskSha256 + ':' + identity;
         if (verified !== dependency) {
@@ -681,7 +683,8 @@ export function createReadonlyDshDiskVerifier() {
             signal,
           }))
             checksum.update(chunk);
-          if (checksum.digest('hex') !== disk.diskSha256) invalid();
+          if (checksum.digest('hex') !== disk.diskSha256)
+            throw new PersonVmAccountAttestationFailed();
         }
         if (
           identity !== diskIdentity(await fd.stat({ bigint: true })) ||
@@ -699,8 +702,9 @@ export function createReadonlyDshDiskVerifier() {
         sandboxSha256: source.bubblewrapElfSha256,
         cliSha256: receipt.cliSha256,
       };
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof PersonVmAccountAttestationFailed) throw error;
       invalid();
     }
   };
@@ -766,9 +770,11 @@ export async function verifyReadonlyCommandMemoryDirectory(
           name === 'launch-dsh.sh' ? 0o555 : 0o444,
         ),
       );
-    if (hashCommandMemoryControlFiles(files) !== c.sha256) invalid();
+    if (hashCommandMemoryControlFiles(files) !== c.sha256)
+      throw new PersonVmAccountAttestationFailed();
     signal.throwIfAborted();
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
@@ -814,7 +820,8 @@ async function verifiedSandboxSha256(
     signal,
     0o555,
   );
-  if (hash(executable) !== backend.sha256) invalid();
+  if (hash(executable) !== backend.sha256)
+    throw new PersonVmAccountAttestationFailed();
   return backend.sha256;
 }
 
@@ -836,7 +843,8 @@ export async function verifyReadonlyDshDirectory(
       0o444,
     );
     const sealedHash = hash(bytes);
-    if (sealedHash !== c.sealedManifestSha256) invalid();
+    if (sealedHash !== c.sealedManifestSha256)
+      throw new PersonVmAccountAttestationFailed();
     const descriptor = object(JSON.parse(bytes.toString('utf8')));
     if (
       image !== BASE ||
@@ -858,7 +866,8 @@ export async function verifyReadonlyDshDirectory(
       : undefined;
     signal.throwIfAborted();
     return { descriptorSha256: sealedHash, sandboxSha256 };
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
   }
 }
