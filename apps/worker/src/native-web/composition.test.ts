@@ -34,6 +34,7 @@ import {
   personNativeWebRoster,
 } from './composition.js';
 import * as NativeLaunch from './launch.js';
+import { nativeWebBundlePatches } from './search-tools.js';
 const { dEntryNativePublicUrl } = NativeLaunch;
 const { open, prepareRoster } = vi.hoisted(() => ({
   open: vi.fn(),
@@ -2312,8 +2313,19 @@ it('stages the existing governed Bash overlay for every employee from the same p
       expect.objectContaining({ id: 'skill-filesystem', disabled: true }),
       expect.objectContaining({ id: 'tool-skill' }),
     ]);
+    // The sealed minimal preset does not have a Goal or filesystem Skill plugin.
+    const nativeMinimal = composeEntries(nativeWebBundlePatches()).find(
+      ({ id }) => id === 'preset-minimal',
+    );
+    expect(nativeMinimal?.config?.plugins).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: '@deepseek-ai/dsh-persona' }),
+      ]),
+    );
     for (const patch of patches) {
-      const overlay = JSON.parse(patch.contents);
+      const overlay = JSON.parse(patch.contents) as ReturnType<
+        typeof composeEntries
+      >;
       expect(overlay).toMatchObject([
         { id: 'web-runtime' },
         {
@@ -2350,12 +2362,9 @@ it('stages the existing governed Bash overlay for every employee from the same p
           'preset-cordis',
         ].map((id) => ({
           id,
-          config: {
-            plugins:
-              id === 'preset-minimal'
-                ? expect.any(Array)
-                : governedSkillPlugins,
-          },
+          ...(id !== 'preset-minimal' && {
+            config: { plugins: governedSkillPlugins },
+          }),
         })),
         {
           id: 'sandbox-policy',
@@ -2377,6 +2386,9 @@ it('stages the existing governed Bash overlay for every employee from the same p
         },
         ...disabledIds.map((id) => ({ id, disabled: true })),
       ]);
+      expect(overlay.find(({ id }) => id === 'preset-minimal')?.config).toEqual(
+        nativeMinimal?.config,
+      );
       const composed = composeEntries([
         [
           {
