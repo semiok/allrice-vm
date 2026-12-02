@@ -3545,7 +3545,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 )
                 .toBe(true);
               await page.setViewportSize({ width: 390, height: 900 });
-              if (await expandSidebar.isVisible()) await expandSidebar.click();
+              // The native frame closes its sidebar while crossing this
+              // breakpoint. Wait for that transition before opening the rail.
+              await expandSidebar.click();
               await brandShortcut.click();
               await brandGuide
                 .getByRole('button', { name: '打开品牌自媒体' })
