@@ -35,6 +35,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       platform: 'browser',
       jsx: 'automatic',
       outdir: '/test-plugin-shortcuts',
+      loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
     });
     const browser = await chromium.launch({
       headless: true,

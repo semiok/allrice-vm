@@ -3386,6 +3386,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page
                 .getByRole('button', { name: '收起右侧边栏', exact: true })
                 .click();
+              const expandSidebar = page.getByRole('button', {
+                name: '展开侧边栏',
+                exact: true,
+              });
               const brandShortcut = quickDock.getByRole('button', {
                 name: '品牌自媒体',
                 exact: true,
@@ -3440,14 +3444,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       (value) => window.__a6Observed!.setTheme(value),
                       theme,
                     );
-                    if (!(await brandShortcut.isVisible())) {
-                      await page
-                        .getByRole('button', {
-                          name: '展开侧边栏',
-                          exact: true,
-                        })
-                        .click();
-                    }
+                    if (await expandSidebar.isVisible())
+                      await expandSidebar.click();
                     await brandShortcut.waitFor();
                     expect(
                       await page.evaluate(
@@ -3547,10 +3545,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 )
                 .toBe(true);
               await page.setViewportSize({ width: 390, height: 900 });
-              if (!(await brandShortcut.isVisible()))
-                await page
-                  .getByRole('button', { name: '展开侧边栏', exact: true })
-                  .click();
+              if (await expandSidebar.isVisible()) await expandSidebar.click();
               await brandShortcut.click();
               await brandGuide
                 .getByRole('button', { name: '打开品牌自媒体' })
@@ -3569,10 +3564,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .toBe(true);
               expect(await draft.innerText()).toBe(original);
               await page.setViewportSize({ width: 1440, height: 900 });
-              if (!(await brandShortcut.isVisible()))
-                await page
-                  .getByRole('button', { name: '展开侧边栏', exact: true })
-                  .click();
+              if (await expandSidebar.isVisible()) await expandSidebar.click();
 
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
