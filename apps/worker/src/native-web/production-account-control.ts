@@ -211,6 +211,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ id: nativeId }),
   }),
   z.strictObject({
+    command: z.literal('read-brand-media-grant'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('brand-media'),
     generation: z.uuid(),
     args: z.strictObject({
@@ -218,12 +223,10 @@ const reverseRequest = z.discriminatedUnion('command', [
       requestId: nativeId,
       messageId: nativeId,
       cursor: z.int().nonnegative(),
-      read: z
-        .strictObject({
-          grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-          input: BrandMediaToolReadSchema,
-        })
-        .optional(),
+      read: z.strictObject({
+        grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+        input: BrandMediaToolReadSchema,
+      }),
     }),
   }),
   z.strictObject({
@@ -1888,23 +1891,25 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'read-brand-media-grant') {
+            if (!origin || origin.binding.parentNativeSessionId !== null)
+              throw denied();
+            const grant = await getDatabase().begin((tx) =>
+              readAccountBrandMediaGrant(tx, origin.binding),
+            );
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify({ grant }));
+            return;
+          }
           if (body.command === 'brand-media') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();
             const wanted = body.args;
             const read = wanted.read;
-            if (!read) {
-              const grant = await getDatabase().begin((tx) =>
-                readAccountBrandMediaGrant(tx, origin.binding),
-              );
-              await verify(active);
-              response.writeHead(200, {
-                'content-type': 'application/json',
-                'cache-control': 'no-store',
-              });
-              response.end(JSON.stringify({ grant }));
-              return;
-            }
             const value = await input.store.withWriter(
               entry.host,
               async ({ tx }) => {

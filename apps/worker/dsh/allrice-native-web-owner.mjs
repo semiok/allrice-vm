@@ -1712,13 +1712,17 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
       if (!isNativeOrdinaryRoot(session.header)) return;
+      if (message.source?.kind === 'schedule') state.brandMediaBlocked = true;
       if (readScheduledMessage(message)) {
         state.firstInput ??= 'schedule';
       } else if (nativeOriginInput(message.source)) {
         const direct = nativePromptOccurrence(session, message, turn);
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
-        else if (!record) state.unprovenClaim = true;
+        else {
+          state.brandMediaBlocked = true;
+          if (!record) state.unprovenClaim = true;
+        }
       }
     },
     global,
@@ -1842,6 +1846,22 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       cursor,
     };
   }
+  function brandMediaOrigin(id, phase) {
+    const agent = liveAgent(id);
+    if (!agent || agent.status !== 'running') return null;
+    const session = original(agent.session);
+    const state = turns.get(session);
+    if (
+      !isNativeOrdinaryRoot(session.header) ||
+      state?.firstInput !== 'prompt' ||
+      state.brandMediaBlocked ||
+      state.directClaims.size !== 1
+    )
+      return null;
+    // rc.2 claims the inbox before prompt assembly. The durable message and
+    // cursor become available only after assembly, before model dispatch.
+    return phase === 'assembly' ? state.stop.signal : antOrigin(id);
+  }
   function antChildren(lead) {
     return [...activations.values()]
       .filter(({ team, parent }) => team && parent.id === lead)
@@ -1907,6 +1927,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     rootWake,
     searchOrigin,
     antOrigin,
+    brandMediaOrigin,
     antBusy,
     antChildren,
     drainAntChildren,
@@ -2266,6 +2287,7 @@ export function applyNativeWebOwner(
               delegations.antBusy,
               delegations.antChildren,
               delegations.drainAntChildren,
+              delegations.brandMediaOrigin,
             );
           if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;

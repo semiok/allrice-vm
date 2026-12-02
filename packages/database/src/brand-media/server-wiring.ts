@@ -4,6 +4,7 @@ import {
   BrandMediaGenerateInputSchema,
   BrandMediaInvocationSchema,
   EmployeeExecutionSnapshotSchema,
+  EmployeeManifestSchema,
   brandMediaTools,
   brandMediaIntentReferences,
   allRiceToolManifest,
@@ -1251,16 +1252,38 @@ export async function readAccountBrandMediaGrant(
   employee: AccountBrandMediaEmployee,
   lock = false,
 ) {
+  const scope = accountBrandMediaScope(employee);
+  const [row] = await tx<{ manifest: unknown }[]>`
+    select v.manifest
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    join allrice_employee_versions v on v.id=a.employee_version_id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+    where i.id=${scope.instanceId} and i.organization_id=${scope.organizationId}
+      and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.ownerId}
+      and i.archived_at is null
+    ${lock ? tx`for share of i,a nowait` : tx``}`;
+  const manifest = EmployeeManifestSchema.safeParse(row?.manifest).data;
+  // Storage reads are an ordinary manifest capability, independent of the
+  // tool and Skill grants assembled from an installed module.
+  if (
+    !manifest?.capabilities.includes('storage:read') ||
+    (manifest.schemaVersion === 2 &&
+      manifest.securityPolicy.deniedCapabilities.includes('storage:read'))
+  )
+    return null;
   try {
     const binding = await requireEmployeeModuleBinding(
       tx,
-      accountBrandMediaScope(employee),
+      scope,
       brandMediaRelease,
       undefined,
       lock,
     );
     return brandContentDigest({
-      employee: accountBrandMediaScope(employee),
+      employee: scope,
       release: binding.release,
       enabledAt: binding.enabledAt,
       revision: binding.revision,

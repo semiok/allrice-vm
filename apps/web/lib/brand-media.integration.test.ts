@@ -2706,6 +2706,8 @@ suite(
       const aGrant = await accountGrant(a);
       expect(aGrant).toMatch(/^sha256:[a-f0-9]{64}$/u);
       expect(await accountGrant(b)).toBeNull();
+      const readDenied = await generationActor(undefined, ['storage:read']);
+      expect(await accountGrant(readDenied)).toBeNull();
       const bSession = await session(b);
       const uninstalled = await ordinary(
         b,

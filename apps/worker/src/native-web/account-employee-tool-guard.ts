@@ -43,7 +43,7 @@ type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v5';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v6';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 const scheduleTools = [
@@ -608,7 +608,11 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
-      if (agent && (await options.brandMedia?.observe(agent, signal)))
+      if (
+        agent &&
+        !goalRound(agent) &&
+        (await options.brandMedia?.observe(agent, signal))
+      )
         return ctx.systemPrompt.assemble(context);
       const before = agent && options.antCollab?.definitions(agent);
       // A failed cold restore may recover while the native prompt already

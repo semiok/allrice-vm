@@ -19,7 +19,12 @@ export type AccountBrandMediaDescriptor = Readonly<{
 }>;
 
 type AccountBrandMediaAuthority = {
-  grant(agent: Agent, signal: AbortSignal): Promise<string | null>;
+  input(agent: Agent): string | undefined;
+  grant(
+    agent: Agent,
+    signal: AbortSignal,
+    phase: 'assembly' | 'dispatch',
+  ): Promise<string | null>;
   read(
     agent: Agent,
     grant: string,
@@ -86,7 +91,8 @@ export function createAccountBrandMedia(
           const signal = options.signal
             ? AbortSignal.any([options.signal, lifetime])
             : lifetime;
-          const current = grant && (await authority.grant(agent, signal));
+          const current =
+            grant && (await authority.grant(agent, signal, 'assembly'));
           return current && current === grant
             ? [{ ...skill, rank: 100, locator: grant }]
             : [];
@@ -99,7 +105,7 @@ export function createAccountBrandMedia(
           if (
             !grant ||
             candidate.locator !== grant ||
-            (await authority.grant(agent, signal)) !== grant
+            (await authority.grant(agent, signal, 'dispatch')) !== grant
           )
             return undefined;
           signal.throwIfAborted();
@@ -135,7 +141,7 @@ export function createAccountBrandMedia(
       const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
       const previous = listening.get(agent);
       listening.delete(agent);
-      const grant = await authority.grant(agent, active);
+      const grant = await authority.grant(agent, active, 'assembly');
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (!grant) return false;
@@ -159,22 +165,31 @@ export function createAccountBrandMedia(
       const proof = permitted.get(assembledSignal);
       if (
         proof?.agent !== agent ||
-        (await authority.grant(agent, signal)) !== proof.grant
+        (await authority.grant(agent, signal, 'dispatch')) !== proof.grant
       )
         throw Error(unavailable);
       signal.throwIfAborted();
       return toolScope.run(proof, next);
     },
     async prepare(request: GenerateOptions, join: typeof joinContextSections) {
+      if (request.signal) permitted.delete(request.signal);
       const proof =
         !request.purpose && request.signal && assembled.get(request.signal);
       const signal = request.signal
         ? AbortSignal.any([request.signal, lifetime])
         : lifetime;
+      const input = proof ? authority.input(proof.agent) : undefined;
+      const currentInput = input
+        ? request.messages.findIndex(
+            ({ id, role, source }) =>
+              id === input && role === 'user' && source?.kind === 'user',
+          )
+        : -1;
       const active =
         proof &&
+        currentInput >= 0 &&
         proof.agent.id === request.sessionId &&
-        (await authority.grant(proof.agent, signal)) === proof.grant
+        (await authority.grant(proof.agent, signal, 'dispatch')) === proof.grant
           ? proof
           : undefined;
       if (active && request.signal) permitted.set(request.signal, active);
@@ -184,6 +199,7 @@ export function createAccountBrandMedia(
           Boolean(active),
           join,
           descriptor,
+          currentInput,
         ),
         ...(active && { grant: active.grant }),
       };
@@ -196,31 +212,37 @@ export function projectAccountBrandMediaRequest(
   allowed: boolean,
   join: typeof joinContextSections,
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
+  currentInput = -1,
 ): GenerateOptions {
   const keep = ({ name }: { name: string }) =>
     !toolNames.includes(name) || (allowed && name === readTool.name);
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
   const messages = request.messages.flatMap(
-    (message): GenerateOptions['messages'] => {
+    (message, index): GenerateOptions['messages'] => {
       const source = message.source;
-      if (!allowed && message.role === 'assistant') {
-        const content = message.content.filter((block) => {
-          if (
-            block.type !== 'tool-call' ||
-            (!toolNames.includes(block.name) &&
-              !isBrandSkillCall(block.name, block.arguments, skillName))
+      const allowHistory = allowed && index >= currentInput;
+      if (!allowHistory && message.role === 'assistant') {
+        const calls = message.content.filter(
+          (block) => block.type === 'tool-call',
+        );
+        if (
+          calls.some(
+            ({ name, arguments: args }) =>
+              toolNames.includes(name) ||
+              isBrandSkillCall(name, args, skillName),
           )
-            return true;
-          revokedCalls.add(block.id);
-          return false;
-        });
-        return content.length ? [{ ...message, content }] : [];
+        ) {
+          // The provider replay envelope and other blocks in this message may
+          // contain the same arguments. Drop the entire source and its results.
+          for (const call of calls) revokedCalls.add(call.id);
+          return [];
+        }
       }
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
       if (
-        !allowed &&
+        !allowHistory &&
         message.role === 'user' &&
         source?.kind === 'skill-invocation' &&
         source.name === skillName

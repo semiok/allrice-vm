@@ -267,6 +267,7 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'record-goal-mutation'
       | 'admit-ant-collab'
       | 'read-ant-collab-grant'
+      | 'read-brand-media-grant'
       | 'brand-media'
       | WriteCommand,
     args: object,
@@ -515,6 +516,15 @@ export async function apply(ctx: Context, config: Configuration) {
         cursor: number;
       } | null)
     | undefined;
+  let readBrandMediaOrigin:
+    | {
+        (id: string, phase: 'assembly'): AbortSignal | null;
+        (
+          id: string,
+          phase: 'dispatch',
+        ): ReturnType<NonNullable<typeof readAntOrigin>>;
+      }
+    | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
@@ -695,7 +705,7 @@ export async function apply(ctx: Context, config: Configuration) {
     await preferences?.close();
   });
   function brandMediaRequest(id: string) {
-    const source = readAntOrigin?.(id);
+    const source = readBrandMediaOrigin?.(id, 'dispatch');
     if (!source || source.rootSessionId !== id) return null;
     return source;
   }
@@ -704,18 +714,19 @@ export async function apply(ctx: Context, config: Configuration) {
     createAccountBrandMedia(
       ctx,
       {
-        async grant(agent, signal) {
-          const source = brandMediaRequest(agent.id);
-          if (!source) return null;
-          const active = AbortSignal.any([signal, source.signal]);
+        input(agent) {
+          return brandMediaRequest(agent.id)?.messageId;
+        },
+        async grant(agent, signal, phase) {
+          const claimed =
+            phase === 'assembly'
+              ? readBrandMediaOrigin?.(agent.id, 'assembly')
+              : brandMediaRequest(agent.id)?.signal;
+          if (!claimed) return null;
+          const active = AbortSignal.any([signal, claimed]);
           const response = await reverse(
-            'brand-media',
-            {
-              id: agent.id,
-              requestId: source.requestId,
-              messageId: source.messageId,
-              cursor: source.cursor,
-            },
+            'read-brand-media-grant',
+            { id: agent.id },
             active,
           );
           if (!response.ok) {
@@ -1433,17 +1444,20 @@ export async function apply(ctx: Context, config: Configuration) {
       busy: NonNullable<typeof readAntBusy>,
       children: NonNullable<typeof readAntChildren>,
       drain: NonNullable<typeof drainAntChildren>,
+      brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
       readAntChildren = children;
       drainAntChildren = drain;
+      readBrandMediaOrigin = brandMediaOrigin;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
           readAntChildren = undefined;
           drainAntChildren = undefined;
+          readBrandMediaOrigin = undefined;
         }
       };
     },
