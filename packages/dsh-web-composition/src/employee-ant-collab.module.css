@@ -1,25 +1,11 @@
-.toggle {
-  --dsw-alias-brand-primary: var(--dsw-alias-button-info-fill);
+.status {
+  display: flex;
+  padding: var(--ar-space-1) var(--ar-space-2);
+}
 
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding-inline: 8px;
-  border-radius: var(--dsw-radius-sm);
+.capsule {
+  gap: var(--ar-space-1);
+  border-radius: var(--ar-radius-pill);
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 20px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.toggle:hover:has(button:enabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.toggle:has(button:disabled) {
-  color: var(--dsw-alias-label-dimmed);
-  cursor: default;
 }

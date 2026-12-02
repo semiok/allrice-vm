@@ -12,7 +12,10 @@ import type {
   TeamActionProps,
   TeamActionInjected,
 } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
-import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconCloseOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
@@ -20,12 +23,12 @@ import {
 } from './employee-team-task-plugin-http';
 import type {
   EmployeeAccountSelection,
+  EmployeeAccountActiveRoot,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench.js';
 
-const composer = 'conversation.input.left';
+const composer = 'conversation.input.dock';
 const header = 'conversation.session.header.actions';
-const teamTaskLabel = '团队任务';
 const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
@@ -33,6 +36,22 @@ const teamAvailabilityRefreshMs = 10_000;
 type NativeSessionId = TeamActionProps['sessionId'];
 
 export const antHeaderSlot = 'allrice.ant-collab.header';
+
+export interface EmployeeTeamTaskDock {
+  getSnapshot(): {
+    root: EmployeeAccountActiveRoot | null;
+    installed: boolean;
+    granted: boolean;
+    enabled: boolean | undefined;
+    busy: boolean;
+  };
+  subscribe(listener: () => void): () => void;
+  setEnabled(
+    owns: EmployeeAccountActiveRoot,
+    enabled: boolean,
+  ): Promise<boolean>;
+  retry(owns: EmployeeAccountActiveRoot): void;
+}
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
@@ -49,11 +68,12 @@ export function bindEmployeeAntCollab(
   readOrWrite: NonNullable<EmployeeAccountWorkbenchPort['antCollab']>,
   selection: EmployeeAccountSelection,
   employeeName: (employeeId: string) => string | undefined,
-) {
+): EmployeeTeamTaskDock {
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
   let granted = false;
+  let installed = false;
   let nextAvailabilityRead = 0;
   let renewing = false;
   let retryEntitlement = false;
@@ -65,30 +85,27 @@ export function bindEmployeeAntCollab(
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
-  let snapshot: {
-    root: ReturnType<typeof selection.getSnapshot>;
-    state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
-    busy: boolean;
-    granted: boolean;
-  } = {
+  const snapshotOf = () => ({
     root: current,
-    state,
+    installed,
+    enabled: state?.enabled,
     busy,
     granted,
-  };
+  });
+  let snapshot = snapshotOf();
   function publish() {
     updateTeam?.();
-    snapshot = { root: current, state, busy, granted };
+    snapshot = snapshotOf();
     listeners.forEach((listener) => listener());
   }
 
-  async function load(write: boolean) {
+  async function load(enabled?: boolean) {
     if (!current || busy || !read) return;
     const owns = current;
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const target = owns.root.target;
     const wanted =
-      write && state ? { ...state, enabled: !state.enabled } : undefined;
+      enabled !== undefined && state ? { ...state, enabled } : undefined;
     busy = true;
     publish();
     let checkedGrant = false;
@@ -100,6 +117,7 @@ export function bindEmployeeAntCollab(
       const plugin = await requestTeamTaskPlugin(target, request);
       if (signal.aborted) return;
       retryEntitlement = false;
+      installed = plugin.installed;
       granted =
         plugin.installed &&
         plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
@@ -114,6 +132,7 @@ export function bindEmployeeAntCollab(
       if (signal.aborted) return;
       state = undefined;
       granted = checkedGrant;
+      if (!checkedGrant) installed = false;
       retryEntitlement = true;
       if (wanted && granted) {
         const recovery = AbortSignal.any([
@@ -139,9 +158,10 @@ export function bindEmployeeAntCollab(
     read = new AbortController();
     state = undefined;
     granted = false;
+    installed = false;
     busy = false;
     publish();
-    void load(false);
+    void load();
   }
 
   async function renewGrant() {
@@ -149,7 +169,7 @@ export function bindEmployeeAntCollab(
     if (!granted) {
       if (retryEntitlement || Date.now() >= nextAvailabilityRead) {
         nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
-        void load(false);
+        void load();
       }
       return;
     }
@@ -183,7 +203,7 @@ export function bindEmployeeAntCollab(
   function onForeground() {
     if (document.hidden) return;
     if (granted) void renewGrant();
-    else void load(false);
+    else void load();
   }
   // Local changes already invalidate synchronously. Renew a visible grant
   // for changes made on another device, without another WebSocket.
@@ -209,6 +229,14 @@ export function bindEmployeeAntCollab(
   }
 
   const stop = selection.subscribe(refresh);
+  function ownsCurrent(owns: EmployeeAccountActiveRoot) {
+    return current === owns && !owns.signal.aborted;
+  }
+  async function setEnabled(owns: EmployeeAccountActiveRoot, enabled: boolean) {
+    if (!ownsCurrent(owns) || !granted || busy || !state) return false;
+    if (state.enabled !== enabled) await load(enabled);
+    return ownsCurrent(owns) && granted && state?.enabled === enabled;
+  }
   const stopHeader = ctx.slots.inject(header, () => {
     // Own the placement of the native Team contribution. The actions row
     // mounts beside the native subagent action, and blank sessions use the corner.
@@ -364,31 +392,25 @@ export function bindEmployeeAntCollab(
         const active = useSyncExternalStore(subscribe, () => snapshot);
         if (
           !active.granted ||
+          !active.enabled ||
           active.root?.signal.aborted ||
           active.root?.root.target.nativeSessionId !== sessionId
         )
           return null;
-        if (!active.state && !active.busy)
-          return (
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-label="重新读取团队任务"
-              onClick={() => void load(false)}
-            >
-              团队任务 · 重试
-            </Button>
-          );
         return (
-          <label className={styles.toggle} aria-busy={active.busy}>
-            <span>{teamTaskLabel}</span>
-            <Switch
-              label={teamTaskLabel}
-              checked={active.state?.enabled ?? false}
+          <div className={styles.status}>
+            <Button
+              className={styles.capsule}
+              variant="outline"
+              size="sm"
               disabled={active.busy}
-              onChange={() => void load(Boolean(active.state))}
-            />
-          </label>
+              aria-label="团队任务已开启，关闭团队任务"
+              onClick={() => void setEnabled(active.root!, false)}
+            >
+              团队任务已开启
+              <IconCloseOutlineRegular size={16} />
+            </Button>
+          </div>
         );
       },
     ),
@@ -407,4 +429,12 @@ export function bindEmployeeAntCollab(
     stopHeader();
     listeners.clear();
   });
+  return {
+    subscribe,
+    getSnapshot: () => snapshot,
+    setEnabled,
+    retry(owns) {
+      if (ownsCurrent(owns)) void load();
+    },
+  };
 }

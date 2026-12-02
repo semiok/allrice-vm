@@ -28,6 +28,7 @@ export interface ChatSidebarFrameProps {
   style?: CSSProperties;
   employeeTree: ReactNode;
   settings: ReactNode;
+  pluginShortcuts?: ReactNode;
   onCollapsedChange: (collapsed: boolean) => void;
   onCreateEmployee: () => void;
   onOpenAutomations?: () => void;
@@ -46,6 +47,7 @@ export function ChatSidebarFrame({
   style,
   employeeTree,
   settings,
+  pluginShortcuts,
   onCollapsedChange,
   onCreateEmployee,
   onOpenAutomations,
@@ -194,6 +196,7 @@ export function ChatSidebarFrame({
             </Tooltip>
           )}
         </div>
+        {!collapsed && pluginShortcuts}
         {onOpenAutomations && (
           <Button
             size="sm"
