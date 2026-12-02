@@ -573,18 +573,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
         const [activation] = await queue.listGoalActivations(host);
         await runtime.observe(signal, true);
-        const joined = await guestFixture.guest.close({
-          scope: guestFixture.scope,
-          disposition: 'natural',
-        });
-        expect(joined?.receipt.completion).toEqual(
-          state === 'succeeded'
-            ? { goalId: goal.id, revision: goal.revision + 1, nativeTurn: 1 }
-            : undefined,
-        );
-        expect(
-          await queue.settleGoal(host, activation!, joined!.receipt, 'natural'),
-        ).toBe('settled');
 
         const [row] = await db`
         select source,state,native_receipt_id,native_message_id,native_cursor,claim_id
@@ -598,6 +586,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           native_cursor: String(input.seq),
           claim_id: null,
         });
+        const joined = await guestFixture.guest.close({
+          scope: guestFixture.scope,
+          disposition: 'natural',
+        });
+        expect(joined?.receipt.completion).toEqual(
+          state === 'succeeded'
+            ? { goalId: goal.id, revision: goal.revision + 1, nativeTurn: 1 }
+            : undefined,
+        );
+        expect(
+          await queue.settleGoal(host, activation!, joined!.receipt, 'natural'),
+        ).toBe('settled');
         expect(session.snapshotEvents()).toContainEqual(
           expect.objectContaining({
             type: 'assistant/message',
