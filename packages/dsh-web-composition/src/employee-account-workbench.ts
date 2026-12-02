@@ -1,3 +1,4 @@
+import { bindEmployeePluginQuickDock } from './employee-plugin-quick-dock';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement } from 'react';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -70,6 +71,8 @@ export interface EmployeeAccountWorkbenchPort {
     wanted:
       { enabled: boolean; revision: number; grantEpoch: string } | undefined,
     signal: AbortSignal,
+    /** Stop waiting to send without cancelling a write already on the wire. */
+    beforeDispatch?: AbortSignal,
   ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
@@ -449,12 +452,6 @@ export function bindEmployeeAccountWorkbench(
         )
           native.layout.selectPanel(unavailable);
       });
-      bindEmployeeSidebar(native, {
-        ...port.sidebar,
-        getSnapshot: () => sidebarSnapshot,
-        subscribe,
-        ...(port.loginSessionId && { vocationalSkillsPanel }),
-      });
       bindEmployeePluginCarrier(native, {
         signal: active,
         subscribe,
@@ -468,14 +465,14 @@ export function bindEmployeeAccountWorkbench(
       });
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
-      function employeeName(employeeId: string) {
-        const workspace = port.getDirectory()?.workspace;
-        return workspace
-          ? employeeChoice(workspace, employeeId)?.currentVersion.manifest.name
-          : undefined;
-      }
       native.provide('allriceEmployeeAccountSelection', selection);
-      const teamTasks = port.antCollab
+      const employeeFor = (id: string) => {
+        const workspace = port.getDirectory()?.workspace;
+        return workspace ? employeeChoice(workspace, id) : undefined;
+      };
+      const employeeName = (id: string) =>
+        employeeFor(id)?.currentVersion.manifest.name;
+      const teamDock = port.antCollab
         ? bindEmployeeAntCollab(
             native,
             port.antCollab,
@@ -497,6 +494,20 @@ export function bindEmployeeAccountWorkbench(
             employeeName,
           )
         : undefined;
+      bindEmployeeSidebar(native, {
+        ...port.sidebar,
+        getSnapshot: () => sidebarSnapshot,
+        subscribe,
+        ...(port.loginSessionId && {
+          vocationalSkillsPanel,
+          PluginShortcuts: bindEmployeePluginQuickDock(
+            native,
+            selection,
+            employeeFor,
+            teamDock,
+          ),
+        }),
+      });
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
@@ -504,7 +515,7 @@ export function bindEmployeeAccountWorkbench(
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
           ctx.effect(() =>
             bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
-              teamTasks,
+              teamTasks: teamDock,
             }),
           ),
         );

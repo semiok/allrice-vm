@@ -24,6 +24,7 @@ import {
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
   readEmployeePluginDirectory,
 } from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
@@ -274,6 +275,7 @@ export function EmployeeBrandMediaLauncher({
         employeeName={employeeName}
         close={() => {
           setPluginLayer(null);
+          window.dispatchEvent(new Event(employeePluginDirectoryChanged));
           setAttempt((previous) => previous + 1);
         }}
       />,
@@ -376,7 +378,7 @@ function AccountBrandMediaPicker({
     lifetime,
     () => {
       window.dispatchEvent(
-        new Event(employeePluginDirectoryChanged(selection.scope)),
+        new Event(employeePluginGrantChanged(selection.scope)),
       );
       close();
     },

@@ -5,7 +5,7 @@ import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import { observeBrandMediaGrant } from './employee-brand-media';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
 import {
-  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
@@ -129,7 +129,7 @@ export function watchGuideBrandMedia(
     },
     { signal },
   );
-  window.addEventListener(employeePluginDirectoryChanged(scope), refresh, {
+  window.addEventListener(employeePluginGrantChanged(scope), refresh, {
     signal,
   });
   refresh();

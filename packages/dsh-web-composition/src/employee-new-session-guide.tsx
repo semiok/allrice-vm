@@ -119,7 +119,7 @@ const brandExample: Example = {
 const teamExample: Example = {
   kind: 'team',
   title: '团队任务',
-  description: '在对话输入框下方开启团队开关，再把工作交给团队。',
+  description: '在左侧「应用插件」打开团队任务，开启开关后再把工作交给团队。',
   example:
     '请让团队分工整理我提供的资料，一位梳理证据，一位核对关键结论，最后汇总分歧。',
 };

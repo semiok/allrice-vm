@@ -7,7 +7,7 @@ import {
   watchGuideBrandMedia,
 } from './employee-new-session-guide-catalog';
 import {
-  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import type * as pluginDirectory from './employee-plugin-carrier-http';
@@ -110,11 +110,11 @@ it('requires a current installed grant and removes revoked or stale BrandMedia r
   watchGuideBrandMedia(scope, controller.signal, (value) => values.push(value));
   window.dispatchEvent(
     new Event(
-      employeePluginDirectoryChanged({ ...scope, employeeInstanceId: 'other' }),
+      employeePluginGrantChanged({ ...scope, employeeInstanceId: 'other' }),
     ),
   );
   expect(readEmployeePluginGrant).toHaveBeenCalledTimes(1);
-  window.dispatchEvent(new Event(employeePluginDirectoryChanged(scope)));
+  window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
   first.resolve(grant);
   await vi.waitFor(() =>
     expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1),
@@ -124,12 +124,12 @@ it('requires a current installed grant and removes revoked or stale BrandMedia r
   await vi.waitFor(() => expect(values.at(-1)).toBe(true));
   revoke!();
   expect(values.at(-1)).toBe(false);
-  window.dispatchEvent(new Event(employeePluginDirectoryChanged(scope)));
+  window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
   await vi.waitFor(() =>
     expect(readEmployeePluginGrant).toHaveBeenCalledTimes(3),
   );
   expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1);
   controller.abort();
-  window.dispatchEvent(new Event(employeePluginDirectoryChanged(scope)));
+  window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
   expect(readEmployeePluginGrant).toHaveBeenCalledTimes(3);
 });
