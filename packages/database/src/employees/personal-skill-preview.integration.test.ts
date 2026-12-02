@@ -1,5 +1,9 @@
 import { skillSourceErrorHeader } from '@allrice/contracts';
 import { savePersonalSceneSkill } from './personal-scene-skills.ts';
+import {
+  assertOrdinarySkillSceneName,
+  assertPersonalSceneNamespace,
+} from './personal-scene-names.ts';
 import { sceneSkillFixture } from './employee-scene-skills.fixture.ts';
 import { skillBytesChecksum, skillBundleChecksum } from '../skill-bundles.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -53,7 +57,10 @@ import {
   createChatSession,
   getEmployeeWorkspace,
 } from '../workspace/service.ts';
-import { createEmployeeInstance } from './employee-instances.ts';
+import {
+  createEmployeeInstance,
+  getEmployeeInstance,
+} from './employee-instances.ts';
 import {
   savePlatformEmployeeDraft,
   assignPublishedPlatformEmployeeToWorkspace,
@@ -567,6 +574,39 @@ suite('browser Skill source preview and confirmation', () => {
           },
         ]),
       );
+      const oldWorkflow = sceneSkillFixture();
+      oldWorkflow.body =
+        '## 工作步骤\n1. 核对附件\n## 交付内容\n- 文档\n## 执行细节\n使用本地模板。';
+      const { bundle } = oldWorkflow.skillPackage;
+      bundle.contentChecksum = skillBytesChecksum(oldWorkflow.body);
+      const { checksum: previousChecksum, ...bundleBytes } = bundle;
+      void previousChecksum;
+      bundle.checksum = skillBundleChecksum(bundleBytes);
+      const sceneId = randomUUID();
+      await savePersonalSceneSkill(runContext, s.assigned.id, {
+        workspaceId: s.owner.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        expectedContentRef: null,
+        scene: { id: sceneId, name: '本人协作流程', appliesWhen: '合写文档' },
+        procedure: {
+          kind: 'procedure',
+          title: '本人协作流程',
+          ...oldWorkflow,
+          skillPackage: {
+            ...oldWorkflow.skillPackage,
+            frontmatter: {
+              name: 'doc-coauthoring',
+              description: '使用旧模板合写',
+              whenToUse: '合写文档',
+              metadata: { displayName: '本人协作流程', version: '1.0.0' },
+              invocation: { modelInvocable: true, userInvocable: true },
+            },
+          },
+        },
+        references: [],
+        changeSummary: '保留既有流程样例',
+      });
       await setCutover('new-open');
       const response = await GET(request(s.owner.context), { params });
       expect(response.status).toBe(200);
@@ -626,6 +666,35 @@ suite('browser Skill source preview and confirmation', () => {
         ).status,
       ).toBe(404);
       expect(find('browser-research')).toBeUndefined();
+      // A preserved Workflow with bundled resources is not a competing native
+      // candidate, but the owner can still maintain its original scene.
+      await expect(
+        assertOrdinarySkillSceneName(
+          f.db,
+          runContext,
+          s.assigned.id,
+          'skill-creator',
+        ),
+      ).resolves.toBeUndefined();
+      const instance = await getEmployeeInstance(runContext, s.assigned.id);
+      await expect(
+        assertPersonalSceneNamespace(
+          f.db,
+          runContext,
+          instance,
+          [{ sceneId, name: 'doc-coauthoring' }],
+          { includeOfficial: true },
+        ),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertPersonalSceneNamespace(
+          f.db,
+          runContext,
+          instance,
+          [{ sceneId: randomUUID(), name: 'doc-coauthoring' }],
+          { includeOfficial: true },
+        ),
+      ).rejects.toMatchObject({ code: 'version_conflict' });
       const defaults = find('doc-coauthoring');
       expect(defaults.enabledEmployeeIds).toEqual(
         expect.arrayContaining([s.assigned.id, sibling.id]),

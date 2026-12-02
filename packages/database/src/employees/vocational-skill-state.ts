@@ -25,13 +25,13 @@ import {
   getEmployeeInstance,
   listEmployeeInstances,
 } from './employee-instances.ts';
-import {
-  EmployeeContentError,
-  type ContentSql,
-  type ContentTx,
-} from './employee-content-model.ts';
+import { type ContentSql, type ContentTx } from './employee-content-model.ts';
 import { PersonalSkillError, owner } from './personal-skill-model.ts';
-import { readPersonalSceneNames } from './personal-scene-names.ts';
+import {
+  readEnabledPersonalSkillNames,
+  readPersonalSceneNames,
+} from './personal-scene-names.ts';
+import { readDEntryWorkflowSkills } from './d-entry-workflow-skills.ts';
 import {
   active,
   current,
@@ -71,33 +71,26 @@ function project(
 /** Existing personal bindings retain their native names when a default
  * official package enters an account. Use the same decision on the shelf
  * and when serving the model's exact package. */
-async function existingSkillNames(
+async function invocableSkillNames(
   tx: ContentSql,
   context: RequestContext,
   instanceId: string,
+  signal: AbortSignal,
 ) {
   const [ordinary, scenes] = await Promise.all([
-    tx<{ name: string }[]>`
-      select i.name from allrice_personal_skill_bindings b
-      join allrice_personal_skill_installations i on i.id=b.installation_id
-        and i.organization_id=b.organization_id and i.owner_id=b.owner_id
-        and i.state='installed'
-      where b.instance_id=${instanceId} and b.organization_id=${context.organizationId}
-        and b.workspace_id=${context.workspaceId} and b.owner_id=${owner(context)} and b.enabled`,
-    readPersonalSceneNames(tx, context, instanceId).catch((error: unknown) => {
-      // An unavailable Workflow source has no native command to preserve.
-      if (
-        error instanceof EmployeeContentError &&
-        error.code === 'source_changed'
-      )
-        return [];
-      throw error;
-    }),
+    readEnabledPersonalSkillNames(tx, context, instanceId, true),
+    readDEntryWorkflowSkills(context, instanceId, signal, undefined, tx),
   ]);
-  return new Set([...ordinary, ...scenes].map(({ name }) => name));
+  return new Set([
+    ...ordinary.map(({ name }) => name),
+    ...scenes.flatMap(({ name, userInvocable, modelInvocable }) =>
+      userInvocable || modelInvocable ? [name] : [],
+    ),
+  ]);
 }
 
 async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
+  const signal = new AbortController().signal;
   if (!context.workspaceId) throw new DataAccessError('authorization_denied');
   const employees = await listEmployeeInstances(
     context,
@@ -108,7 +101,7 @@ async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
     await Promise.all(
       employees.map(
         async ({ id }) =>
-          [id, await existingSkillNames(tx, context, id)] as const,
+          [id, await invocableSkillNames(tx, context, id, signal)] as const,
       ),
     ),
   );
@@ -143,7 +136,12 @@ export async function readActiveOfficialSkills(
     async (tx) => {
       if ((await readDEntryCutoverState(tx)) !== 'new-open') return null;
       const states = await readSelections(tx, context);
-      const occupied = await existingSkillNames(tx, context, instanceId);
+      const occupied = await invocableSkillNames(
+        tx,
+        context,
+        instanceId,
+        signal,
+      );
       return { states, occupied };
     },
   );
@@ -219,12 +217,14 @@ export async function manageOfficialVocationalSkill(
       previous.installed === (args.operation === 'install')
     )
       throw new PersonalSkillError('conflict');
-    if (
-      args.operation === 'enable' &&
-      args.instanceId &&
-      (await existingSkillNames(tx, context, args.instanceId)).has(source.name)
-    )
-      throw new PersonalSkillError('name_conflict');
+    if (args.operation === 'enable' && args.instanceId) {
+      const [personal, scenes] = await Promise.all([
+        readEnabledPersonalSkillNames(tx, context, args.instanceId),
+        readPersonalSceneNames(tx, context, args.instanceId),
+      ]);
+      if ([...personal, ...scenes].some(({ name }) => name === source.name))
+        throw new PersonalSkillError('name_conflict');
+    }
     if (args.operation === 'install' || args.operation === 'enable')
       await verifyOfficialSkillPackage(source, read);
     const revision = previous.revision + 1;
