@@ -1962,14 +1962,15 @@ export function createProductionAccountCarrier(
                               // A frame can wait on the Guest transport even
                               // when the Worker did not see a buffered item.
                               const validUntil = await confirm(true);
+                              if (validUntil === undefined)
+                                throw Error(
+                                  'D_ENTRY_GUEST_FOLLOW_PROOF_MISSING',
+                                );
                               await send(
                                 { type: 'item', streamId, value },
                                 () => {
                                   guard();
-                                  if (
-                                    validUntil !== undefined &&
-                                    performance.now() >= validUntil
-                                  )
+                                  if (performance.now() >= validUntil)
                                     throw new FollowAuthorityPending();
                                 },
                               );

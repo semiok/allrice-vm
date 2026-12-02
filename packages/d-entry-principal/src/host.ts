@@ -664,8 +664,18 @@ class Scope implements Projection {
     )
       return;
     const account = !!this.ctx.get('allriceAccountWorkspaceScope');
+    const now = performance.now();
     const delay = account
-      ? Math.max(0, since + accountFollowCatalogIntervalMs - performance.now())
+      ? Math.max(
+          0,
+          Math.min(
+            since + accountFollowCatalogMaxAgeMs - now,
+            Math.max(
+              since + accountFollowCatalogIntervalMs - now,
+              accountFollowCatalogMaxAgeMs - accountFollowCatalogIntervalMs,
+            ),
+          ),
+        )
       : followCatalogIntervalMs;
     this.followTimer = setTimeout(() => this.startFollowRead(), delay);
     this.followTimer.unref();
