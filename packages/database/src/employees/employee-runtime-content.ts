@@ -573,30 +573,61 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
           (entry) => entry.release.moduleId === brandMediaModule.id,
         )
       : undefined;
-  // The BrandMedia button persists a queue_next message before enqueue. A
-  // denied enqueue can leave instructions without a Run or module snapshot.
-  // No unadmitted queue_next message is eligible as automatic model history.
+  // A denied enqueue can leave a queue_next message without a Run. It is
+  // visible to the user but was never admitted as model history.
   const prior = await sql<
-    { assistant_message_id: string | null; user_message_id: string | null }[]
+    {
+      assistant_message_id: string | null;
+      user_message_id: string | null;
+      reference_message_id: string | null;
+    }[]
   >`
+    with scoped_runs as (
+      select er.run_id, er.user_message_id, er.assistant_message_id,
+        er.execution_snapshot->'modules' as modules, er.execution_snapshot ? 'moduleInvocation' as module_invocation,
+        er.prompt_snapshot->'sessionReferences' as session_references
+      from allrice_employee_runs er
+      where er.session_id=${scope.sessionId} and er.organization_id=${scope.organizationId}
+        and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
+    )
     select er.assistant_message_id,
-      case when er.execution_snapshot ? 'moduleInvocation' then er.user_message_id end user_message_id
-    from allrice_employee_runs er
-    where er.session_id=${scope.sessionId} and er.run_id<>${scope.runId}
-      and er.organization_id=${scope.organizationId} and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
-      and er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
-      and not (${module ? sql`er.execution_snapshot->'modules' @> ${sql.json([module])}` : sql`false`})
+      case when er.module_invocation then er.user_message_id end user_message_id,
+      null::uuid reference_message_id
+    from scoped_runs er
+    where er.run_id<>${scope.runId}
+      and er.modules @> ${sql.json(brandMediaModuleMatch)}
+      and not (${module ? sql`er.modules @> ${sql.json([module])}` : sql`false`})
     union all
-    select null::uuid, pending.user_message_id
+    select null, pending.user_message_id, null
     from allrice_chat_input_requests pending
     where pending.session_id=${scope.sessionId}
       and pending.organization_id=${scope.organizationId} and pending.workspace_id=${scope.workspaceId} and pending.owner_id=${scope.ownerId}
       and pending.kind='queue_next'
-      and not exists (
-        select 1 from allrice_employee_runs er
-        where er.session_id=pending.session_id and er.organization_id=pending.organization_id
-          and er.workspace_id=pending.workspace_id and er.owner_id=pending.owner_id and er.user_message_id=pending.user_message_id
-      )`;
+      and not exists (select 1 from scoped_runs er where er.user_message_id=pending.user_message_id)
+    union all
+    select case when receiving.run_id<>${scope.runId} then receiving.assistant_message_id end,
+      null, case when receiving.run_id=${scope.runId} then source.id end
+    from scoped_runs receiving
+    cross join lateral jsonb_to_recordset(receiving.session_references) ref("sessionId" uuid, messages jsonb)
+    cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+    join allrice_messages source on source.id=item.id and source.session_id=ref."sessionId"
+      and source.organization_id=${scope.organizationId} and source.workspace_id=${scope.workspaceId}
+    where exists (
+      select 1 from allrice_employee_runs er
+      where er.session_id=source.session_id and er.organization_id=source.organization_id
+        and er.workspace_id=source.workspace_id and er.owner_id=source.owner_id
+        and er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
+        and (er.assistant_message_id=source.id or
+          (er.user_message_id=source.id and er.execution_snapshot ? 'moduleInvocation'))
+    ) or exists (
+      select 1 from allrice_chat_input_requests pending
+      where pending.user_message_id=source.id and pending.kind='queue_next'
+        and not exists (
+          select 1 from allrice_employee_runs er where er.session_id=source.session_id
+            and er.organization_id=source.organization_id and er.workspace_id=source.workspace_id
+            and er.owner_id=source.owner_id and er.user_message_id=source.id
+        )
+    )`;
   return {
     nativeKey: module
       ? `brand-media-${runtimePolicyDigest(module).slice('sha256:'.length)}`
@@ -610,6 +641,9 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       ])
       .filter((id): id is string => id !== null)
       .sort(),
+    excludedReferenceMessageIds: prior.flatMap(({ reference_message_id }) =>
+      reference_message_id ? [reference_message_id] : [],
+    ),
   };
 }
 

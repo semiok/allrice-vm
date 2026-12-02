@@ -2641,9 +2641,15 @@ suite(
           ).id,
         },
       };
-      const ordinary = (actor: Actor, sessionId: string, text: string) =>
+      const ordinary = (
+        actor: Actor,
+        sessionId: string,
+        text: string,
+        sessionReferenceIds: string[] = [],
+      ) =>
         sendChatMessage(actor.context, actor.scope.workspaceId, sessionId, {
           text,
+          sessionReferenceIds,
           clientMessageId: randomUUID(),
         });
       const session = (actor: Actor) =>
@@ -2691,6 +2697,7 @@ suite(
       ).toEqual({
         nativeKey: undefined,
         excludedMessageIds: [],
+        excludedReferenceMessageIds: [],
       });
       await execution(b, uninstalled);
       await finish(uninstalled.run.id);
@@ -2751,11 +2758,20 @@ suite(
       expect(await readBrandMediaConversationHistory(scope(off))).toEqual(
         after,
       );
-      const other = await ordinary(b, bSession.id, '继续处理我的选题。');
+      const other = await ordinary(b, bSession.id, '继续处理我的选题。', [
+        aSession.id,
+      ]);
       await includesModule(other, true);
-      expect(
-        (await readBrandMediaConversationHistory(scope(other))).nativeKey,
-      ).not.toBe(after.nativeKey);
+      const otherHistory = await readBrandMediaConversationHistory(
+        scope(other),
+      );
+      expect(otherHistory.nativeKey).not.toBe(after.nativeKey);
+      expect(otherHistory.excludedReferenceMessageIds).toEqual(
+        expect.arrayContaining([injected.userMessage.id, orphanMessage!.id]),
+      );
+      expect(otherHistory.excludedReferenceMessageIds).not.toContain(
+        admitted.userMessage.id,
+      );
     });
 
     it('“先想几个选题，我来选” crosses login HTTP → frozen Run → real Broker → immutable JSON and only a human adds a topic', async () => {

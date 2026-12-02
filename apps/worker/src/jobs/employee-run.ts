@@ -406,6 +406,40 @@ export async function executeEmployeeRun({
       },
     };
   }
+  if (brandMediaHistory.excludedReferenceMessageIds.length) {
+    const excluded = new Set(brandMediaHistory.excludedReferenceMessageIds);
+    resolved = {
+      ...resolved,
+      promptSnapshot: {
+        ...resolved.promptSnapshot,
+        sessionReferences: resolved.promptSnapshot.sessionReferences?.flatMap(
+          (reference) => {
+            const messages = reference.messages.filter(
+              ({ id }) => !excluded.has(id),
+            );
+            if (!messages.length) return [];
+            if (messages.length === reference.messages.length)
+              return [reference];
+            const projection = {
+              sessionId: reference.sessionId,
+              label: reference.label,
+              visibility: reference.visibility,
+              capturedAt: reference.capturedAt,
+              originalMessages: reference.originalMessages,
+              truncated: true,
+              messages,
+            };
+            return [
+              {
+                ...projection,
+                checksum: `sha256:${createHash('sha256').update(JSON.stringify(projection)).digest('hex')}`,
+              },
+            ];
+          },
+        ),
+      },
+    };
+  }
   const personalSceneRead = async <T>(read: () => Promise<T>): Promise<T> => {
     try {
       return await read();
