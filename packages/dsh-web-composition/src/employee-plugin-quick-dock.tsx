@@ -198,7 +198,6 @@ export function bindEmployeePluginQuickDock(
         if (invalidate) {
           pending?.abort();
           pending = undefined;
-          setBrandRoot(undefined);
         }
         if (document.hidden || pending) return;
         const request = new AbortController();
@@ -371,7 +370,10 @@ export function bindEmployeePluginQuickDock(
       const owns = shown.root;
       const signal = guideLifetime.current?.signal;
       setError('');
-      if (!(await teamDock.setEnabled(owns, enabled)) && !signal?.aborted)
+      if (
+        !(await teamDock.setEnabled(owns, enabled, signal)) &&
+        !signal?.aborted
+      )
         setError('暂时无法切换团队任务，请重试。');
     }
 
