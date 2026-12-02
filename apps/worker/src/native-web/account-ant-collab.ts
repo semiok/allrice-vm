@@ -310,12 +310,13 @@ export function createAccountAntCollab(
     return store.get(rootId) ?? defaultPreference;
   }
 
-  function read(rootId: string): AntCollabPreference {
+  function read(rootId: string, requiredEpoch?: string): AntCollabPreference {
     const stored = preference(rootId);
     return {
       enabled:
         stored.enabled &&
         stored.grantEpoch !== undefined &&
+        (requiredEpoch === undefined || stored.grantEpoch === requiredEpoch) &&
         mounted.get(rootId)?.epoch === stored.grantEpoch,
       revision: stored.revision,
     };

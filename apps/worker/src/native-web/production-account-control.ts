@@ -2372,9 +2372,9 @@ export function createProductionStageAAccountControl(input: {
               state ? 'set-ant-collab' : 'read-ant-collab',
               {
                 id: rootSessionId,
+                grantEpoch: epoch,
                 ...(state && {
                   state: { enabled: state.enabled, revision: state.revision },
-                  grantEpoch: epoch,
                 }),
               },
               signal,

@@ -447,35 +447,18 @@ export async function apply(ctx: Context, config: Configuration) {
         drain: (ids: readonly SessionId[]) => Promise<void>,
       ) => Promise<void>)
     | undefined;
-  const families = new Map<
-    string,
-    {
-      epoch: string;
-      receipts: Set<() => Promise<void>>;
-      joined: Promise<void>;
-    }
-  >();
+  type TeamFamily = {
+    lead: Agent;
+    epoch: string;
+    receipts: Set<() => Promise<void>>;
+    joined?: Promise<void>;
+  };
+  const families = new Map<string, TeamFamily>();
   const pendingFamilyJoins = new Set<Promise<void>>();
 
-  async function finishFamily(
-    lead: Agent,
-    grantEpoch: string,
-    finish: () => Promise<void>,
-  ) {
-    if (!readAntChildren || !readAntBusy)
-      throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-    if (!readAntChildren(lead.id).length) {
-      if (readAntBusy(lead.id).busy) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-      return finish();
-    }
-    const owned = families.get(lead.id);
-    if (owned) {
-      if (owned.epoch !== grantEpoch)
-        throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-      owned.receipts.add(finish);
-      return;
-    }
-    const receipts = new Set([finish]);
+  function joinFamily(family: TeamFamily) {
+    if (family.joined) return family.joined;
+    const { lead, epoch, receipts } = family;
     const join = (async () => {
       let withdrawing = false;
       for (;;) {
@@ -492,28 +475,53 @@ export async function apply(ctx: Context, config: Configuration) {
             !closing.signal.aborted &&
             (await readAntGrant(lead.id, AbortSignal.timeout(700)).catch(
               () => null,
-            )) === grantEpoch;
+            )) === epoch;
           withdrawing = !allowed;
         }
         if (withdrawing) {
-          // Rejection cannot settle a receipt, even if the native
-          // registry stops showing the activation afterward.
+          // Keep the original receipts pending on an inconclusive drain.
           await drainAntChildren(lead.id, (ids) =>
             ctx.subagents.drainChildren(lead, ids),
           );
         }
         await delay(250, undefined, { ref: false });
       }
-      // The native family is already idle. A later activation has its own
-      // drain while these receipts finish on their original operation IDs.
       families.delete(lead.id);
       await Promise.allSettled([...receipts].map((complete) => complete()));
     })();
-    families.set(lead.id, { epoch: grantEpoch, receipts, joined: join });
+    family.joined = join;
     pendingFamilyJoins.add(join);
     void join
-      .catch(() => ctx.logger.warn('Native Team activation join unconfirmed'))
+      .catch(() => {
+        family.joined = undefined;
+        ctx.logger.warn('Native Team activation join unconfirmed');
+      })
       .finally(() => pendingFamilyJoins.delete(join));
+    return join;
+  }
+
+  async function finishFamily(
+    lead: Agent,
+    grantEpoch: string,
+    finish: () => Promise<void>,
+  ) {
+    const owned = families.get(lead.id);
+    if (owned) {
+      if (owned.epoch !== grantEpoch || owned.lead !== lead)
+        throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+      owned.receipts.add(finish);
+      void joinFamily(owned);
+      return;
+    }
+    if (!readAntChildren || !readAntBusy)
+      throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    if (!readAntChildren(lead.id).length) {
+      if (readAntBusy(lead.id).busy) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+      return finish();
+    }
+    const family = { lead, epoch: grantEpoch, receipts: new Set([finish]) };
+    families.set(lead.id, family);
+    void joinFamily(family);
   }
   const ant = createAccountAntCollab(
     ctx,
@@ -548,7 +556,7 @@ export async function apply(ctx: Context, config: Configuration) {
       readGrant: readAntGrant,
       async waitForPreviousGrant(rootId, epoch) {
         const previous = families.get(rootId);
-        if (previous && previous.epoch !== epoch) await previous.joined;
+        if (previous && previous.epoch !== epoch) await joinFamily(previous);
       },
       async assertExecution(member, lead, signal, name, grantEpoch) {
         const proof = readAntOrigin?.(member.id);
@@ -700,15 +708,19 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
       return readAntBusy(args.lead);
     },
-    'read-ant-collab': async (args: { id: string }, signal: AbortSignal) => {
+    'read-ant-collab': async (
+      args: { id: string; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const epoch = z.uuid().parse(args.grantEpoch);
       const target = await readSession(args.id, signal);
       if (!target || target.binding.parentNativeSessionId !== null)
         throw Error('ANT_COLLAB_UNAVAILABLE');
       await ant.restore(args.id, signal);
       signal.throwIfAborted();
       if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
-      return ant.read(args.id);
+      return ant.read(args.id, epoch);
     },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },

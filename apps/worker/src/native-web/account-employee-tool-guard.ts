@@ -806,7 +806,13 @@ export function installAccountEmployeeToolGuard(
     }
   });
 
-  return function prepareTeamModelRequest(request: GenerateOptions) {
+  return async function prepareTeamModelRequest(
+    request: GenerateOptions,
+    isTeamCompaction?: (
+      sessionId: string,
+      signal: AbortSignal,
+    ) => Promise<boolean>,
+  ) {
     if (!options.joinContextSections || !options.antCollab) return;
     const active =
       !request.purpose && request.signal && dispatches.get(request.signal);
@@ -818,7 +824,11 @@ export function installAccountEmployeeToolGuard(
     const proof =
       active ||
       (agent &&
-        grant && {
+        grant &&
+        (await isTeamCompaction?.(
+          agent.id,
+          request.signal ?? options.lifetime,
+        )) && {
           agent,
           epoch: grant.epoch,
           definitions: grant.definitions,

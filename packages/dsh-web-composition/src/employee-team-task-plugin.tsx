@@ -8,12 +8,14 @@ import { useEffect, useState } from 'react';
 import {
   notifyTeamTaskPluginChange,
   requestTeamTaskPlugin,
+  watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
 import styles from './employee-team-task-plugin.module.css';
 
 type Dialog = 'details' | TeamTaskPluginChange['operation'];
+const responseTimeoutMs = 8_000;
 
 export function EmployeeTeamTaskPlugin({
   scope,
@@ -35,17 +37,31 @@ export function EmployeeTeamTaskPlugin({
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
+    const { organizationId, personId, workspaceId } = scope;
+    return watchTeamTaskPluginChanges(
+      { organizationId, personId, workspaceId },
+      () => setLoadAttempt((attempt) => attempt + 1),
+    );
+  }, [scope]);
+
+  useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, scopeSignal]);
-    void requestTeamTaskPlugin(scope, signal).then(
+    const active = AbortSignal.any([controller.signal, scopeSignal]);
+    const request = AbortSignal.any([
+      active,
+      AbortSignal.timeout(responseTimeoutMs),
+    ]);
+    void requestTeamTaskPlugin(scope, request).then(
       (next) => {
-        if (!signal.aborted) {
-          setView(next);
+        if (!active.aborted) {
+          setView((current) =>
+            current && current.revision > next.revision ? current : next,
+          );
           setError('');
         }
       },
       () => {
-        if (!signal.aborted) setError('暂时无法读取团队任务状态。');
+        if (!active.aborted) setError('暂时无法读取团队任务状态。');
       },
     );
     return () => controller.abort();
@@ -75,7 +91,11 @@ export function EmployeeTeamTaskPlugin({
       change = { operation, revision };
     }
     try {
-      const next = await requestTeamTaskPlugin(scope, scopeSignal, change);
+      const request = AbortSignal.any([
+        scopeSignal,
+        AbortSignal.timeout(responseTimeoutMs),
+      ]);
+      const next = await requestTeamTaskPlugin(scope, request, change);
       if (scopeSignal.aborted) return;
       setView(next);
       setDialog('details');
@@ -91,22 +111,40 @@ export function EmployeeTeamTaskPlugin({
     }
   }
 
-  function configure(operation: 'install' | 'configure') {
-    if (!view) return;
-    setInitial(view);
-    setSelected(view.enabledEmployeeIds);
+  function configure(operation: 'install' | 'configure', current = view) {
+    if (!current) return;
+    setInitial(current);
+    setSelected(current.enabledEmployeeIds);
     setDialog(operation);
   }
 
-  function open() {
-    if (!view?.installed) {
-      configure('install');
-    } else if (!view.enabledEmployeeIds.includes(scope.employeeInstanceId)) {
-      configure('configure');
-    } else if (scope.threadId) {
-      back();
-    } else {
-      setDialog('details');
+  async function open() {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      const request = AbortSignal.any([
+        scopeSignal,
+        AbortSignal.timeout(responseTimeoutMs),
+      ]);
+      const current = await requestTeamTaskPlugin(scope, request);
+      if (scopeSignal.aborted) return;
+      setView(current);
+      if (!current.installed) {
+        configure('install', current);
+      } else if (
+        !current.enabledEmployeeIds.includes(scope.employeeInstanceId)
+      ) {
+        configure('configure', current);
+      } else if (scope.threadId) {
+        back();
+      } else {
+        setDialog('details');
+      }
+    } catch {
+      if (!scopeSignal.aborted) setError('暂时无法读取团队任务状态。');
+    } finally {
+      if (!scopeSignal.aborted) setSaving(false);
     }
   }
 
@@ -161,7 +199,7 @@ export function EmployeeTeamTaskPlugin({
         )}
       </div>
       <p>{teamTaskPlugin.description}</p>
-      <div className={css.meta}>
+      <div className={`${css.meta} ${styles.meta}`}>
         AllRice 官方
         {view?.installed &&
           (enabledEmployees.length
@@ -176,12 +214,19 @@ export function EmployeeTeamTaskPlugin({
             <Button
               type="button"
               size="sm"
+              disabled={saving}
               onClick={() => configure('configure')}
             >
               启用到员工…
             </Button>
           )}
-          <Button type="button" size="sm" variant="outline" onClick={open}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={saving}
+            onClick={() => void open()}
+          >
             打开
           </Button>
         </div>
@@ -194,7 +239,7 @@ export function EmployeeTeamTaskPlugin({
           description={
             dialog === 'details' ? '应用插件 · AllRice 官方' : undefined
           }
-          className={dialog === 'details' ? styles.modal : undefined}
+          className={styles.modal}
           contentClassName={styles.content}
           onClose={() => {
             if (!saving) setDialog(undefined);
@@ -208,6 +253,7 @@ export function EmployeeTeamTaskPlugin({
                     <Button
                       type="button"
                       variant="ghost"
+                      disabled={saving}
                       onClick={() => {
                         setInitial(view);
                         setDialog('uninstall');
@@ -218,6 +264,7 @@ export function EmployeeTeamTaskPlugin({
                     <Button
                       type="button"
                       variant="outline"
+                      disabled={saving}
                       onClick={() => configure('configure')}
                     >
                       启用到员工…
@@ -227,8 +274,8 @@ export function EmployeeTeamTaskPlugin({
                 <Button
                   type="button"
                   variant="primary"
-                  disabled={currentEnabled && !scope.threadId}
-                  onClick={open}
+                  disabled={saving || (currentEnabled && !scope.threadId)}
+                  onClick={() => void open()}
                 >
                   {view.installed ? '打开' : '安装…'}
                 </Button>

@@ -1517,10 +1517,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       revision: stored?.revision ?? 0,
                     };
                     if (!state) {
-                      if (failTeamRead) {
-                        failTeamRead = false;
+                      if (failTeamRead)
                         throw Error('Team preference read failed');
-                      }
                       return { ...current, grantEpoch: epoch };
                     }
                     if (
@@ -2399,13 +2397,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamDialog
               .getByRole('button', { name: '打开', exact: true })
               .click();
+            await page.setViewportSize({ width: 390, height: 280 });
+            const saveTeamEmployees = teamDialog.getByRole('button', {
+              name: '保存',
+              exact: true,
+            });
+            await expect
+              .poll(async () => {
+                const footerButton = await saveTeamEmployees.boundingBox();
+                return (
+                  !!footerButton &&
+                  footerButton.y >= 0 &&
+                  footerButton.y + footerButton.height <= 280
+                );
+              })
+              .toBe(true);
             await teamDialog
               .getByRole('switch', { name: '产品策划', exact: true })
               .click();
-            await teamDialog
-              .getByRole('button', { name: '保存', exact: true })
-              .click();
+            await saveTeamEmployees.click();
             await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await page.setViewportSize({ width: 1440, height: 900 });
             const teamArtifacts =
               process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
               (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
@@ -2448,6 +2460,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await retry.waitFor();
             expect(await antToggle.count()).toBe(0);
+            failTeamRead = false;
             await retry.click();
             await page
               .getByRole('switch', { name: '团队任务', checked: false })
@@ -2509,12 +2522,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               db,
             );
             const plugin = await readTeamTaskPlugin(context, other, db);
-            const reads = () =>
-              calls.filter(
-                ({ method, status }) =>
-                  method === 'allrice-ant-collab/read' && status === 200,
-              ).length;
-            const previousReads = reads();
             await changeTeamTaskPlugin(
               context,
               other,
@@ -2528,22 +2535,60 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active,
               db,
             );
-            await page.evaluate(
+            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
+            const rereadForOtherEmployee = await page.evaluate(
               ({ topic, workspaceId, employeeId }) => {
-                const channel = new BroadcastChannel(topic);
-                channel.postMessage({ workspaceId, employees: [employeeId] });
-                channel.close();
+                const fetch = window.fetch;
+                let requested = false;
+                window.fetch = (input, init) => {
+                  if (String(input).includes('/team-task-plugin?'))
+                    requested = true;
+                  return fetch(input, init);
+                };
+                try {
+                  window.dispatchEvent(
+                    new CustomEvent(topic, {
+                      detail: { workspaceId, employees: [employeeId] },
+                    }),
+                  );
+                  return requested;
+                } finally {
+                  window.fetch = fetch;
+                }
               },
               {
-                topic: `allrice.team-task-plugin:${organizationId}:${viewerId}`,
+                topic: teamPluginTopic,
                 workspaceId,
                 employeeId: other.employeeInstanceId,
               },
             );
-            await expect
-              .poll(reads, { timeout: 7000 })
-              .toBeGreaterThan(previousReads);
-            await expect.poll(() => panel.isVisible()).toBe(true);
+            expect(rereadForOtherEmployee).toBe(false);
+            expect(await panel.isVisible()).toBe(true);
+
+            const checkRequested = Promise.withResolvers<void>();
+            const allowCheck = Promise.withResolvers<void>();
+            const pluginCheckUrl = /\/team-task-plugin\?/;
+            await page.route(pluginCheckUrl, async (route) => {
+              checkRequested.resolve();
+              await allowCheck.promise;
+              await route.continue();
+            });
+            try {
+              await page.evaluate((topic) => {
+                const channel = new BroadcastChannel(topic);
+                channel.postMessage(null);
+                channel.close();
+              }, teamPluginTopic);
+              await checkRequested.promise;
+              await panel.waitFor({ state: 'hidden', timeout: 2_000 });
+              expect(await antToggle.count()).toBe(0);
+            } finally {
+              allowCheck.resolve();
+              await page.unroute(pluginCheckUrl);
+            }
+            await nativeTeam.waitFor();
+            await nativeTeam.click();
+            await panel.waitFor();
             await page.keyboard.press('Escape');
             await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);

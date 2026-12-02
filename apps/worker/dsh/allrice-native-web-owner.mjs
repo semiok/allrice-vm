@@ -1865,6 +1865,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     claimed,
     isTeamRelay,
     pendingTeamPrompts,
+    turn: (session) => turns.get(original(session))?.turn ?? null,
     isTeamChild: (id) => activations.get(id)?.team === true,
     rootWake,
     searchOrigin,
@@ -2566,7 +2567,30 @@ export function applyNativeWebOwner(
                     : {}),
                   lifetime: signal,
                   resolveCallReference,
-                  prepareTeamModelRequest: account?.prepareTeamModelRequest,
+                  prepareTeamModelRequest: account
+                    ? (request) =>
+                        account.prepareTeamModelRequest(
+                          request,
+                          async (sessionId, proofSignal) => {
+                            if (delegations.isTeamChild(sessionId)) return true;
+                            const session = scope.sessions.get(sessionId);
+                            const turn = session
+                              ? delegations.turn(session)
+                              : null;
+                            if (!session || turn === null) return false;
+                            const origin = await observePromptOrigins(
+                              scope,
+                              session,
+                              session.seq - 1,
+                              turn,
+                              'compaction',
+                              delegations,
+                              proofSignal,
+                            );
+                            return origin?.teamRelay === true;
+                          },
+                        )
+                    : undefined,
                 },
               }),
             );

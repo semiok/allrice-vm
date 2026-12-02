@@ -520,7 +520,9 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     const memberId = SessionId(randomUUID());
+    const listTasks = vi.fn(() => []);
     ctx.provide('agentTeams', {
+      listTasks,
       tryMembership: (agent: Agent) =>
         agent.id === memberId
           ? { root: agent, role: 'lead', name: 'lead' }
@@ -550,14 +552,34 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
           }
           return grant;
         },
-        assertExecution: async () => {
-          throw Error('No execution permitted in this test');
-        },
+        assertExecution: async (_member, _lead, signal) => ({
+          signal,
+          async finish() {},
+        }),
       },
     );
-    const readCurrent = vi.fn(async () => {
-      throw Error('No execution permitted in this test');
-    });
+    const employeeInstanceId = randomUUID();
+    const binding = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      vmId: randomUUID(),
+      threadId: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId,
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId: memberId,
+      parentNativeSessionId: null,
+      cwd: '/work/employees/' + employeeInstanceId,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: 'fixture-preset',
+      },
+    };
+    const readCurrent = vi.fn(async () => ({
+      binding,
+      revoked: lifetime.signal,
+    }));
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
@@ -576,6 +598,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       releaseReference = resolve;
     });
     let holdReference = false;
+    let teamCompaction = false;
     const epochs: (string | undefined)[] = [];
     const calls: GatewayModelInput[] = [];
     vi.stubGlobal(
@@ -610,7 +633,8 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
           toolUpdate: 'in-history',
           systemPromptUpdate: 'in-history',
         },
-        prepareTeamModelRequest,
+        prepareTeamModelRequest: (request) =>
+          prepareTeamModelRequest(request, async () => teamCompaction),
         async resolveCallReference(wanted) {
           epochs.push(wanted.teamGrantEpoch);
           if (holdReference) {
@@ -662,24 +686,39 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       const prior = agent.session.requestHeader()!;
       const oldTools = [...prior.tools!];
       expect(oldTools).toHaveLength(9);
-      for await (const chunk of ctx.llm.stream({
-        ...prior.config,
-        messages: [...agent.session.deriveMessages()],
-        tools: oldTools,
-        toolHistory: agent.session.toolHistory(),
-        sessionId: memberId,
-        signal: lifetime.signal,
-        purpose: 'compaction',
-      })) {
-        if (chunk.type === 'finish') expect(chunk.reason.kind).toBe('stop');
+      async function compact() {
+        for await (const chunk of ctx.llm.stream({
+          ...prior.config,
+          messages: [...agent.session.deriveMessages()],
+          tools: oldTools,
+          toolHistory: agent.session.toolHistory(),
+          sessionId: memberId,
+          signal: lifetime.signal,
+          purpose: 'compaction',
+        })) {
+          if (chunk.type === 'finish') expect(chunk.reason.kind).toBe('stop');
+        }
+        const summary = calls.pop()!;
+        expect(summary.purpose).toBe('compaction');
+        expect(summary.tools).toEqual([]);
+        expect(JSON.stringify(summary.messages)).not.toContain(
+          'You are the Team Lead',
+        );
+        return epochs.pop();
       }
-      const summary = calls.pop()!;
-      expect(summary.purpose).toBe('compaction');
-      expect(summary.tools).toEqual([]);
-      expect(JSON.stringify(summary.messages)).not.toContain(
-        'You are the Team Lead',
-      );
-      expect(epochs.pop()).toBe(epoch);
+      const renewed = randomUUID();
+      grant = renewed;
+      failRead = true;
+      await team.restore(memberId);
+      expect(team.read(memberId, renewed)).toEqual({
+        enabled: false,
+        revision: 1,
+      });
+      // A plain summary can still run while the revoked mount is resident.
+      expect(await compact()).toBeUndefined();
+      grant = epoch;
+      teamCompaction = true;
+      expect(await compact()).toBe(epoch);
 
       failRead = true;
       await send('继续说明材料的来源。');
@@ -724,8 +763,11 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         agent,
         signal: freshStep,
       });
-      await expect(list(freshStep)).resolves.toMatchObject({ isError: true });
-      expect(readCurrent).toHaveBeenCalledOnce();
+      await expect(list(freshStep)).resolves.not.toMatchObject({
+        isError: true,
+      });
+      expect(listTasks).toHaveBeenCalledExactlyOnceWith(agent);
+      expect(readCurrent).toHaveBeenCalledTimes(2);
 
       grant = null;
       await send('现在只总结已经收到的材料。');

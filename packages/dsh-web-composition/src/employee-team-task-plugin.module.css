@@ -1,9 +1,18 @@
 .modal[role='dialog'] {
+  display: flex;
+  flex-direction: column;
   inline-size: min(560px, 100%);
+  max-block-size: calc(100dvh - var(--ar-space-8));
 }
 
 .content {
+  min-block-size: 0;
+  overflow-y: auto;
   font: var(--ar-font-body);
+}
+
+.content,
+.meta {
   overflow-wrap: anywhere;
 }
 

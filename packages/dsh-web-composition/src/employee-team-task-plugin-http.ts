@@ -66,7 +66,9 @@ export function notifyTeamTaskPluginChange(
 }
 
 export function watchTeamTaskPluginChanges(
-  scope: VocationalSkillScope,
+  scope: TeamTaskAccount &
+    Pick<VocationalSkillScope, 'workspaceId'> &
+    Partial<Pick<VocationalSkillScope, 'employeeInstanceId'>>,
   invalidate: () => void,
 ) {
   const topic = changeEvent(scope);
@@ -80,7 +82,8 @@ export function watchTeamTaskPluginChanges(
       'employees' in affected &&
       Array.isArray(affected.employees) &&
       (affected.workspaceId !== scope.workspaceId ||
-        !affected.employees.includes(scope.employeeInstanceId))
+        (scope.employeeInstanceId !== undefined &&
+          !affected.employees.includes(scope.employeeInstanceId)))
     )
       return;
     invalidate();
