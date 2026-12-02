@@ -913,7 +913,28 @@ export function createRuntimeOperationLedger(options: {
             )
           )
             throw new RuntimeLedgerError('idempotency_conflict');
-          if (input.dEntrySource) await assertBrowserInput();
+          if (input.dEntrySource) {
+            if (
+              runtimeLedgerInputDigest(input.dEntrySource.claim) !==
+              snapshot.binding.policy.digest
+            )
+              throw new RuntimeLedgerError('scope_mismatch');
+            await assertBrowserInput();
+            const at = await now(tx);
+            ensureRootAdmits(root, at);
+            const decision = await options.admission({
+              transaction: tx,
+              binding: prior.snapshot.binding,
+              phase: 'create',
+              now: at,
+            });
+            if (
+              decision?.status === 'waiting_user' &&
+              prior.snapshot.status !== 'waiting_user'
+            )
+              throw new RuntimeLedgerError('unavailable');
+            ensureRootAdmits(root, await now(tx));
+          }
           await options.assertCreateReplayAuthority?.({
             transaction: tx,
             binding: prior.snapshot.binding,

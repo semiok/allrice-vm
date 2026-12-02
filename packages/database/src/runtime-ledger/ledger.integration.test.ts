@@ -700,6 +700,8 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     ).toHaveLength(0);
     expect((await create(proof)).status).toBe('ready');
     expect((await create(proof)).status).toBe('ready');
+    deny = true;
+    await expect(create(proof)).rejects.toThrow('fixture denied admission');
     expect(
       await db`select id from allrice_run_events where id=${snapshotId}`,
     ).toHaveLength(1);
