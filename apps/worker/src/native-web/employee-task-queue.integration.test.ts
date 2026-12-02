@@ -1927,11 +1927,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nativeInstanceId: randomUUID(),
       revoked: signal,
       readNativeAttemptFor: vi.fn<
-        () => Promise<
-          NonNullable<
-            Awaited<ReturnType<AccountNativeModelGuest['readNativeAttemptFor']>>
-          >
-        >
+        AccountNativeModelGuest['readNativeAttemptFor']
       >(async () => ({
         kind: 'assistant' as const,
         id: randomUUID(),
@@ -1983,8 +1979,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    const native = await guest.readNativeAttemptFor();
-    if (!native.recipient || !native.prompts[0])
+    const native = await guest.readNativeAttemptFor(
+      login,
+      { kind: 'session', sessionId: SessionId(f.a.nativeSessionId) },
+      signal,
+    );
+    if (!native?.recipient || !native.prompts[0])
       throw Error('Missing original fixture prompt');
     const occurrence = { ...native.prompts[0]!, requestId: 'model-source' };
     guest.readNativeAttemptFor.mockResolvedValue({
@@ -2077,7 +2077,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         tx,
         () => wake.lockAdmission(signal, tx),
       );
+    guest.readNativeAttemptFor.mockImplementationOnce(
+      async (_context, _address, active, _kind, assertCurrent) => {
+        if (!assertCurrent) throw Error('Missing locked Guest guard');
+        await assertCurrent(active);
+        return activeRelay;
+      },
+    );
+    const ownerReadsBeforeWire = currentModel.mock.calls.length;
     await isolated.db.begin(dispatchTeamFrame);
+    expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
 
     const toggleLocked = deferred();
     const allowToggleClose = deferred();

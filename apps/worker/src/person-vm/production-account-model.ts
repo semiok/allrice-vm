@@ -187,13 +187,17 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
 
-    function readAttempt(context: RequestContext, signal: AbortSignal) {
+    function readAttempt(
+      context: RequestContext,
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
       return guest.readNativeAttemptFor(
         context,
         address,
         signal,
         kind,
-        assertHostCurrent,
+        (active) => assertHostCurrent(active, tx),
       );
     }
     const attempt = await readAttempt(selector, active);
@@ -451,6 +455,7 @@ export function createProductionAccountModel(
         const current = await readAttempt(
           context,
           AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
+          tx,
         );
         if (
           current?.id !== attempt?.id ||
