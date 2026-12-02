@@ -98,7 +98,7 @@ export async function withDEntryToolOperationPolicy<T>(
     generation: proof.generation,
   };
   const [login] = await tx<{ authenticated_at: Date }[]>`
-    select authenticated_at from allrice_sessions where id=${proof.loginSessionId}
+    select created_at as authenticated_at from allrice_sessions where id=${proof.loginSessionId}
       and user_id=${session.personId} and revoked_at is null
       and expires_at>clock_timestamp() for share`;
   if (!login) throw denied();

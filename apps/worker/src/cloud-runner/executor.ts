@@ -843,7 +843,7 @@ async function executeLeasedCloudOperation(
               : {}),
           } satisfies CloudProjectRunResult;
         }
-        if (!outcome) {
+        if (!native || !outcome) {
           const container = await backend.inspect(attemptId).catch(() => null);
           if (container) {
             await backend.stop(attemptId).catch(() => false);
