@@ -1535,7 +1535,23 @@ export async function recoverCloudCommandOperations(
         await settleCloudToolCall(db, ledger, receipt, binding);
       }
       await backend.cleanup(attemptId, payload);
-      await db`update allrice_cloud_execution_attempts set cleanup_confirmed_at=clock_timestamp() where operation_id=${row.operation_id}`;
+      await db.begin(async (tx) => {
+        const [confirmed] = await tx`update allrice_cloud_execution_attempts
+          set cleanup_confirmed_at=coalesce(cleanup_confirmed_at,clock_timestamp())
+          where operation_id=${row.operation_id} and lease_token=${current.lease_token} returning operation_id`;
+        if (!confirmed) throw Error('CLOUD_ATTEMPT_STOP_UNCONFIRMED');
+        if (binding.policy.source === 'd-entry-a5') {
+          const state =
+            outcome?.stopped && outcome.reason === 'canceled'
+              ? 'canceled'
+              : 'unknown';
+          await tx`update allrice_task_resource_waits set state=${state},
+            finished_at=coalesce(finished_at,clock_timestamp()),updated_at=clock_timestamp()
+            where id=${attemptId} and operation_id=${row.operation_id} and a5_call_id=${binding.policy.snapshotId}
+              and run_id=${binding.task.runId} and organization_id=${binding.task.scope.organizationId}
+              and workspace_id=${binding.task.scope.workspaceId} and state in ('waiting','executing')`;
+        }
+      });
       recovered++;
     } catch {
       failed++;

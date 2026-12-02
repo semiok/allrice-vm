@@ -34,6 +34,7 @@ import {
   createDEntryReconciliationExport,
   executeDEntryProjectWorkspace,
   createStorageMetadata,
+  dEntryOperationResourceObserver,
   recordDEntryBusinessRunOrigin,
   readActiveOfficialSkills,
   markStorageReady,
@@ -81,7 +82,10 @@ import {
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
-import { runCloudCommandOperation } from '../cloud-runner/executor.js';
+import {
+  recoverCloudCommandOperations,
+  runCloudCommandOperation,
+} from '../cloud-runner/executor.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import {
@@ -2881,6 +2885,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ['cloud', 'completed'],
     ['cloud', 'revoked'],
     ['cloud', 'skill_revoked'],
+    ['cloud', 'recover'],
     ['browser', 'completed'],
     ['browser', 'revoked'],
     ['reconciliation', 'completed'],
@@ -3566,6 +3571,68 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           job_id: null,
           a5_call_id: created.snapshot.binding.policy.snapshotId,
         });
+        if (outcome === 'recover') {
+          const { binding } = created.snapshot;
+          const { scope } = binding.task;
+          const { leaseToken } = await created.ledger.dispatch({
+            scope,
+            operationId,
+            leaseOwner: workerId,
+            leaseMs: 15_000,
+          });
+          const began = await created.ledger.startOperation({
+            scope,
+            operationId,
+            leaseToken,
+            attempt: binding.attempt,
+            receiptId: randomUUID(),
+          });
+          expect(began.mayExecute).toBe(true);
+          const wait = dEntryOperationResourceObserver(
+            { binding, leaseToken, workerId, callId },
+            db,
+          );
+          await wait.observe({ stage: 'queued', reason: 'sandbox_capacity' });
+          await wait.observe({ stage: 'executing' });
+          const backend = new CloudRunnerBackend();
+          const inspect = vi.spyOn(backend, 'inspect').mockResolvedValue(null);
+          const cleanup = vi.spyOn(backend, 'cleanup').mockResolvedValue();
+          expect(
+            await recoverCloudCommandOperations({ database: db, backend }),
+          ).toMatchObject({ recovered: 0 });
+          expect(inspect).not.toHaveBeenCalled();
+          const containerId = createHash('sha256')
+            .update(binding.attempt.attemptId)
+            .digest('hex');
+          await db`update allrice_cloud_execution_attempts set container_id=${containerId},outcome=${db.json(
+            {
+              containerId,
+              stopped: true,
+              reason: 'canceled',
+              exitCode: 137,
+              output: '',
+              imageDigest: created.payload.imageDigest,
+              elapsedMs: 1,
+              artifacts: [],
+            },
+          )} where operation_id=${operationId} and lease_token=${leaseToken}`;
+          await created.ledger.cancelDEntryOperation(
+            scope,
+            operationId,
+            randomUUID(),
+          );
+          expect(
+            await recoverCloudCommandOperations({ database: db, backend }),
+          ).toMatchObject({ recovered: 1, failed: 0 });
+          expect(cleanup).toHaveBeenCalledOnce();
+          expect(
+            (await created.ledger.readOperation(scope, operationId)).status,
+          ).toBe('canceled');
+          expect(
+            await db`select state from allrice_task_resource_waits where operation_id=${operationId}`,
+          ).toEqual([{ state: 'canceled' }]);
+          return;
+        }
         const started = deferred();
         const closed = deferred();
         class IsolatedBackend extends CloudRunnerBackend {
