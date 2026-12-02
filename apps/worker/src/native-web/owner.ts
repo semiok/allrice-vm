@@ -1531,7 +1531,14 @@ export async function openNativeWebOwner(input: {
               },
             };
           },
-          context && nativeWebSkillSource(context, issue, binding, input.vm),
+          context &&
+            nativeWebSkillSource(
+              context,
+              issue,
+              binding,
+              input.vm,
+              input.account,
+            ),
         );
         return {
           run: activity.run,

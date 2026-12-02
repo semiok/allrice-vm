@@ -13,6 +13,7 @@ import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   dEntryAuthorityChannel,
+  dEntryOfficialSkillChange,
   dEntrySessionTitleChannel,
 } from './d-entry-authority-channel.ts';
 import {
@@ -227,6 +228,7 @@ export async function subscribeDEntryScopedChanges(
   changed: () => void,
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
+  includeOfficialSkillChanges = false,
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -265,6 +267,12 @@ export async function subscribeDEntryScopedChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
+          change.table === dEntryOfficialSkillChange &&
+          (!includeOfficialSkillChanges ||
+            (change.id && change.id !== identity.employeeInstanceId))
+        )
+          return;
+        if (
           threadId &&
           change.table === 'allrice_chat_sessions' &&
           change.id !== threadId
@@ -285,7 +293,21 @@ export async function subscribeDEntryScopedChanges(
   return { close, throughCommit: feed.observeThroughCommit };
 }
 
-export const subscribeDEntrySkillChanges = subscribeDEntryScopedChanges;
+export function subscribeDEntrySkillChanges(
+  ...[identity, loginId, signal, changed, lost]: Parameters<
+    typeof subscribeDEntryScopedChanges
+  >
+) {
+  return subscribeDEntryScopedChanges(
+    identity,
+    loginId,
+    signal,
+    changed,
+    lost,
+    undefined,
+    true,
+  );
+}
 
 export async function closeDEntryAuthorityFeeds() {
   const results = await Promise.allSettled(
@@ -664,6 +686,7 @@ async function watchDEntryAuthority(
           // current SQL decides, including a permission change during setup.
           if (schema && change.schema !== schema) return;
           if (
+            change.table === dEntryOfficialSkillChange ||
             change.table === 'allrice_personal_skill_bindings' ||
             change.table === 'allrice_personal_skill_installations' ||
             change.table === 'allrice_employee_dsh_skill_bindings' ||

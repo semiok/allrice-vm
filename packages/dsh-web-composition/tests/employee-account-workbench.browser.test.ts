@@ -3251,6 +3251,52 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toBe(0);
               await navigation.click();
               const catalog = page.getByRole('region', { name: '职业技能' });
+              const cards = catalog.locator('article');
+              await expect.poll(() => cards.count()).toBe(24);
+              expect(
+                await cards.getByText('内置', { exact: true }).count(),
+              ).toBe(3);
+              expect(
+                await cards.getByText('已安装', { exact: true }).count(),
+              ).toBe(2);
+              expect(
+                await cards.getByText('未安装', { exact: true }).count(),
+              ).toBe(19);
+              const alpha = cards.filter({
+                hasText: 'AlphaEar 股票基本面研究',
+              });
+              await alpha
+                .getByRole('button', { name: '安装', exact: true })
+                .click();
+              await alpha.getByText('已安装', { exact: true }).waitFor();
+              await alpha
+                .getByRole('button', {
+                  name: 'AlphaEar 股票基本面研究',
+                  exact: true,
+                })
+                .click();
+              const alphaDetails = page.getByRole('dialog');
+              const switches = alphaDetails.getByRole('switch');
+              await expect
+                .poll(() => switches.count())
+                .toBeGreaterThanOrEqual(2);
+              expect(await switches.nth(0).getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              await switches.nth(0).click();
+              await expect
+                .poll(() => switches.nth(0).getAttribute('aria-checked'))
+                .toBe('true');
+              expect(await switches.nth(1).getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              await alphaDetails
+                .getByRole('button', { name: '卸载', exact: true })
+                .click();
+              await alphaDetails
+                .getByRole('button', { name: '确认卸载', exact: true })
+                .click();
+              await alpha.getByText('未安装', { exact: true }).waitFor();
               const add = catalog.getByRole('button', {
                 name: '添加技能',
                 exact: true,

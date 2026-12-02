@@ -55,6 +55,7 @@ const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
+  ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];

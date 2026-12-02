@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import {
   createDEntryAuthorityFeed,
+  closeDEntryAuthorityFeeds,
+  subscribeDEntryScopedChanges,
+  subscribeDEntrySkillChanges,
   DEntryTicketObserverClosed,
   watchDEntryNativeAuthority,
   watchDEntryNativeRosterAuthority,
@@ -13,6 +16,7 @@ import {
 } from './d-entry-authority.ts';
 import {
   dEntryAuthorityChannel,
+  dEntryOfficialSkillChange,
   dEntrySessionTitleChannel,
 } from './d-entry-authority-channel.ts';
 
@@ -142,6 +146,62 @@ describe('authority subscription lifecycle (driver double; not PG commit proof)'
       expect(sessionTitleChanged).toHaveBeenCalledOnce();
     } finally {
       detach();
+    }
+  });
+
+  it('sends official selection changes only to the matched Skill subscriptions', async () => {
+    vi.stubEnv('DATABASE_URL', 'postgres://test.invalid/not-connected');
+    const signal = new AbortController().signal;
+    const follow = vi.fn();
+    const skills = vi.fn();
+    const sibling = vi.fn();
+    const notify = (fields: object) =>
+      state.clients[0]!.emit('notification', {
+        channel: dEntryAuthorityChannel,
+        payload: JSON.stringify({
+          schema: 'isolated',
+          table: dEntryOfficialSkillChange,
+          organizationId: identity.organizationId,
+          workspaceId: identity.workspaceId,
+          personId: identity.personId,
+          id: identity.employeeInstanceId,
+          ...fields,
+        }),
+      });
+    try {
+      await subscribeDEntryScopedChanges(
+        identity,
+        context.sessionId!,
+        signal,
+        follow,
+        vi.fn(),
+      );
+      await subscribeDEntrySkillChanges(
+        identity,
+        context.sessionId!,
+        signal,
+        skills,
+        vi.fn(),
+      );
+      await subscribeDEntrySkillChanges(
+        { ...identity, employeeInstanceId: randomUUID() },
+        context.sessionId!,
+        signal,
+        sibling,
+        vi.fn(),
+      );
+      notify({ personId: randomUUID() });
+      expect(skills).not.toHaveBeenCalled();
+      notify({});
+      expect(skills).toHaveBeenCalledTimes(1);
+      expect(sibling).not.toHaveBeenCalled();
+      notify({ id: null, workspaceId: null });
+      expect(skills).toHaveBeenCalledTimes(2);
+      expect(sibling).toHaveBeenCalledTimes(1);
+      expect(follow).not.toHaveBeenCalled();
+    } finally {
+      await closeDEntryAuthorityFeeds();
+      vi.unstubAllEnvs();
     }
   });
 

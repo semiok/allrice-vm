@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net">
+  <diagram name="报销流程" id="approval">
+    <mxGraphModel grid="1" page="1" pageScale="1" pageWidth="850" pageHeight="550">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="submit" value="提交报销单" style="rounded=1;whiteSpace=wrap;html=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="60" width="120" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="check" value="资料齐全？" style="rhombus;whiteSpace=wrap;html=0;" vertex="1" parent="1">
+          <mxGeometry x="215" y="43" width="120" height="85" as="geometry"/>
+        </mxCell>
+        <mxCell id="archive" value="审批并归档" style="rounded=1;whiteSpace=wrap;html=0;" vertex="1" parent="1">
+          <mxGeometry x="385" y="60" width="120" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="edit" value="补充资料" style="rounded=1;whiteSpace=wrap;html=0;" vertex="1" parent="1">
+          <mxGeometry x="215" y="175" width="120" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="e1" source="submit" target="check" edge="1" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e2" value="是" source="check" target="archive" edge="1" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e3" value="否" source="check" target="edit" edge="1" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e4" value="重新提交" source="edit" target="submit" edge="1" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

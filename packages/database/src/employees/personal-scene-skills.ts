@@ -358,11 +358,19 @@ export async function listCurrentPersonalSceneDefinitions(
   instanceId: string,
   db = getDatabase(),
 ) {
-  return db.begin('isolation level repeatable read read only', async (tx) => {
-    const view = await readPersonalEmployeeSceneLayer(context, instanceId, tx);
-    const packages = await currentPersonalPackages(context, view, tx, false);
-    return packages.map(({ skill }) => skill);
-  });
+  return db.begin('isolation level repeatable read read only', (tx) =>
+    listCurrentPersonalSceneDefinitionsInTransaction(context, instanceId, tx),
+  );
+}
+
+export async function listCurrentPersonalSceneDefinitionsInTransaction(
+  context: Context,
+  instanceId: string,
+  tx: ContentSql,
+) {
+  const view = await readPersonalEmployeeSceneLayer(context, instanceId, tx);
+  const packages = await currentPersonalPackages(context, view, tx, false);
+  return packages.map(({ skill }) => skill);
 }
 
 export async function listPersonalSceneSkills(

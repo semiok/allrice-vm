@@ -47,6 +47,7 @@ import {
   type NativeWebLaunchPlan,
   type NativeWebModelAdapter,
 } from './launch.js';
+import { accountEmployeePresetTools } from './account-employee-tool-guard.js';
 import { openNativeWebOwner } from './owner.js';
 import { nativeWebBundlePatches } from './search-tools.js';
 
@@ -351,6 +352,22 @@ export async function setupNativeWebFixture(
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
+          if (isolated.nativeMemoryEnabled) {
+            // This fixture does not provision employee presets on macOS.
+            // Use the production tool roster for its stock stand-in preset.
+            const standard = composed.find(
+              ({ id }) => id === 'preset-standard',
+            );
+            if (!standard?.config?.plugins)
+              throw Error('Missing standard preset');
+            patch.push({
+              id: standard.id,
+              config: {
+                ...standard.config,
+                plugins: accountEmployeePresetTools(standard.config.plugins),
+              },
+            });
+          }
           // Replace the Linux-only Guest control module. Keep the restrictions
           // assembled by the production account launcher intact.
           type Entry = { id: string; name: string; config?: unknown };
