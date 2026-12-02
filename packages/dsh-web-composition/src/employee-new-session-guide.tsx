@@ -266,7 +266,8 @@ function NewSessionGuide({
 
   useLayoutEffect(() => {
     if (shownDetail?.kind !== 'brand') pendingBrand.current?.abort();
-  }, [shownDetail]);
+    if (detail && !shownDetail && shownPage) backButton.current?.focus();
+  }, [detail, shownDetail, shownPage]);
 
   useEffect(() => {
     if (page && !shownPage) setPage(undefined);

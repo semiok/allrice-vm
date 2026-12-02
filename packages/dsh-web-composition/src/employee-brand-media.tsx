@@ -275,9 +275,6 @@ export function EmployeeBrandMediaLauncher({
         close={() => {
           setPluginLayer(null);
           setAttempt((previous) => previous + 1);
-          window.dispatchEvent(
-            new Event(employeePluginDirectoryChanged(selection.scope)),
-          );
         }}
       />,
     );
@@ -377,7 +374,12 @@ function AccountBrandMediaPicker({
     threadId,
     client,
     lifetime,
-    close,
+    () => {
+      window.dispatchEvent(
+        new Event(employeePluginDirectoryChanged(selection.scope)),
+      );
+      close();
+    },
   );
   const picker = useRef<HTMLElement>(null);
   useCapabilityEscape(picker, true, () => {
