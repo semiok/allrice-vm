@@ -3039,6 +3039,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       () => document.documentElement.scrollWidth,
                     ),
                   ).toBe(width);
+                  if (state === 'vocational') {
+                    const nav = page.getByRole('button', {
+                      name: '职业技能',
+                      exact: true,
+                    });
+                    expect(
+                      (await nav.locator('svg').boundingBox())?.width,
+                    ).toBeGreaterThanOrEqual(16);
+                    const tabs = page.getByRole('tablist', {
+                      name: '职业技能类型',
+                    });
+                    expect(
+                      await tabs
+                        .getByRole('tab')
+                        .evaluateAll((items) =>
+                          items.every(
+                            (item) =>
+                              item.scrollWidth <= item.clientWidth + 1 &&
+                              item.scrollHeight <= item.clientHeight + 1,
+                          ),
+                        ),
+                    ).toBe(true);
+                  }
                   await page.screenshot({
                     animations: 'disabled',
                     path: join(

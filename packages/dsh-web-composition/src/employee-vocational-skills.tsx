@@ -816,7 +816,10 @@ function VocationalView({
                 size="sm"
                 icon={<IconPlusOutlineRegular />}
                 disabled={!host?.addSkill || busy || !!uncertain}
-                onClick={host?.addSkill}
+                onClick={() => {
+                  setNotice('');
+                  host?.addSkill?.();
+                }}
               >
                 添加技能
               </Button>

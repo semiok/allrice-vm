@@ -2106,6 +2106,16 @@ div.composerAttachmentMenu,
   color: var(--dsw-alias-label-primary);
 }
 
+.catalogNavigationCollapsed {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
+}
+
+.catalogNavigationCollapsed > svg {
+  flex: none;
+}
+
 /* Native nested scrollers hand the gesture to their ancestors at an edge.
    Keep this host policy outside the pinned DSH styles; modal body locking
    and every container's size/overflow are unchanged. */
