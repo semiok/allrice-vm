@@ -186,7 +186,7 @@ async function fixture({
         '      openai-codex:\n',
         `      openai-codex:\n        baseURL: ${baseURL}\n`,
       )
-      .replace(/^        transport: .*$/m, '        transport: sse') +
+      .replace(/^ {8}transport: .*$/m, '        transport: sse') +
       (child
         ? `
 - name: '@deepseek-ai/dsh-user-approval'

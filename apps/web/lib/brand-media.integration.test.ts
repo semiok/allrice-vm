@@ -2858,8 +2858,25 @@ suite(
           ),
         ),
       ).rejects.toMatchObject({ code: 'module_version_conflict' });
-    });
 
+      const parkedSession = await session(a);
+      const parked = await ordinary(a, parkedSession.id, '这轮请先问我确认。');
+      await execution(a, parked);
+      const later = candidateIntent(a, { sessionId: parkedSession.id });
+      const rejectLater = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      try {
+        await generate(a, later, 403);
+      } finally {
+        rejectLater.mockRestore();
+      }
+      const parkedHistory = await readBrandMediaConversationHistory(
+        scope(parked),
+      );
+      expect(parkedHistory.legacyHistoryMatches).toBe(true);
+      expect(parkedHistory.excludedMessageIds).toHaveLength(1);
+    });
     it('“先想几个选题，我来选” crosses login HTTP → frozen Run → real Broker → immutable JSON and only a human adds a topic', async () => {
       const a = await generationActor(),
         input = candidateIntent(a);

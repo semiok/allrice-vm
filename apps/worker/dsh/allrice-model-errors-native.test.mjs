@@ -229,7 +229,7 @@ async function scenario({
       join(root, 'profile.yml'),
       checkPhysicalRequests
         ? profile
-        : profile.replace(/^        transport: .*$/m, '        transport: sse'),
+        : profile.replace(/^ {8}transport: .*$/m, '        transport: sse'),
     );
     await writeFile(
       join(root, 'credentials.yaml'),
