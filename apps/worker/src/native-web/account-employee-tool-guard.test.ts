@@ -265,8 +265,8 @@ async function managedFixture(
   const modules = await loadAccountEmployeeToolModules(import.meta.filename);
   await ctx.plugin({
     inject: ['tools'],
-    apply: (scope) =>
-      installAccountEmployeeTools(scope, {
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
         modules,
         linux: { run: shell },
         writes: { register, finish },
@@ -283,7 +283,8 @@ async function managedFixture(
         lifetime: lifetime.signal,
         antCollab,
         readCurrent,
-      }),
+      });
+    },
   });
 
   function call(name: string, args: unknown, scope = agent) {
@@ -359,38 +360,46 @@ it('keeps native file references without mounting preset filesystem tools or the
   ]);
 });
 
-it('joins a retained Guest that has current follow providers but old model tool prompts', async () => {
-  const signal = new AbortController().signal;
-  const providers = accountGuestProviderProof;
-  let confirmStop!: () => void;
-  const stop = vi.fn(
-    () => new Promise<void>((resolve) => (confirmStop = resolve)),
-  );
-  await expect(
-    requireAccountGuestProviders(
-      { providers, toolPrompt: accountEmployeeToolPromptProof },
+it.each([
+  undefined,
+  'account-employee-tool-prompt-v2',
+  'account-employee-tool-prompt-v3',
+  'account-employee-tool-prompt-v4',
+])(
+  'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
+  async (oldToolPrompt) => {
+    const signal = new AbortController().signal;
+    const providers = accountGuestProviderProof;
+    let confirmStop!: () => void;
+    const stop = vi.fn(
+      () => new Promise<void>((resolve) => (confirmStop = resolve)),
+    );
+    await expect(
+      requireAccountGuestProviders(
+        { providers, toolPrompt: accountEmployeeToolPromptProof },
+        stop,
+        signal,
+        accountEmployeeToolPromptProof,
+      ),
+    ).resolves.toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    const rejected = vi.fn();
+    const checked = requireAccountGuestProviders(
+      { providers, ...(oldToolPrompt && { toolPrompt: oldToolPrompt }) },
       stop,
       signal,
       accountEmployeeToolPromptProof,
-    ),
-  ).resolves.toBeUndefined();
-  expect(stop).not.toHaveBeenCalled();
-
-  const rejected = vi.fn();
-  const checked = requireAccountGuestProviders(
-    { providers },
-    stop,
-    signal,
-    accountEmployeeToolPromptProof,
-  ).catch(rejected);
-  expect(stop).toHaveBeenCalledOnce();
-  expect(rejected).not.toHaveBeenCalled();
-  confirmStop();
-  await checked;
-  expect(rejected).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
-  );
-});
+    ).catch(rejected);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(rejected).not.toHaveBeenCalled();
+    confirmStop();
+    await checked;
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+    );
+  },
+);
 
 it('offers and executes the pinned native skill loader only for the scoped employee', async () => {
   const h = await managedFixture();
@@ -729,8 +738,12 @@ it('uses the native Bash contract to run only the authenticated employee shell a
 
 it('reads Team tool ownership once per prompt and omits unapproved tool definitions', async () => {
   const antCollab = {
-    definitions: vi.fn(() => new Map()),
+    liveDefinitions: vi.fn(async () => undefined),
+    liveGrant: vi.fn(async () => undefined),
     definition: vi.fn(() => undefined),
+    definitions: vi.fn(() => undefined),
+    mountGrant: vi.fn(() => undefined),
+    restoreAfterReadFailure: vi.fn(async () => false),
     executeTool: vi.fn(),
   };
   const h = await managedFixture('read-only', antCollab);
@@ -758,7 +771,10 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
     expect(prompt.tools.map(({ name }) => name)).not.toContain(
       'unsupported_search',
     );
-    expect(antCollab.definitions).toHaveBeenCalledExactlyOnceWith(h.agent);
+    expect(antCollab.liveGrant).toHaveBeenCalledExactlyOnceWith(
+      h.agent,
+      expect.any(AbortSignal),
+    );
     expect(antCollab.definition).not.toHaveBeenCalled();
   } finally {
     await h.close();

@@ -26,6 +26,10 @@ import {
   GET as readVocationalSkills,
   POST as manageVocationalSkill,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
+import {
+  GET as readTeamTaskPlugin,
+  POST as changeTeamTaskPlugin,
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
 
@@ -37,7 +41,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
       url.pathname,
     );
   const catalog = /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
@@ -89,6 +93,12 @@ export async function serveAccountBrandMedia(
             incoming.method === 'POST'
               ? manageVocationalSkill
               : readVocationalSkills
+          )(request, route);
+        case 'team-task-plugin':
+          return (
+            incoming.method === 'POST'
+              ? changeTeamTaskPlugin
+              : readTeamTaskPlugin
           )(request, route);
         case 'brand-media':
           return readBrandMedia(request, route);

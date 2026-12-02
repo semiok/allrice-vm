@@ -52,6 +52,16 @@ async function closeSources(
 export interface ProductionNativeModelExecution {
   authority: ModelGatewayAuthority & {
     hasAccountAttribution?(binding: ModelCallBinding): boolean;
+    teamModelDispatchGuard?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+    ):
+      | ((
+          tx: NonNullable<
+            Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+          >,
+        ) => Promise<void>)
+      | undefined;
     lockAccountExecution?(
       binding: ModelCallBinding,
       signal: AbortSignal,
@@ -163,6 +173,7 @@ export function createProductionPersonVmSources(
                   employeeInstanceId: call.employeeInstanceId,
                   codex,
                 };
+
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
@@ -175,17 +186,24 @@ export function createProductionPersonVmSources(
                     (assertLoginCurrent) =>
                       send(transaction, assertLoginCurrent),
                     tx,
-                    transaction || call.native.scheduledMessageIds
+                    call.native.scheduledMessageIds
                       ? undefined
-                      : (locked) => {
-                          if (!execution.authority.lockAccountExecution)
-                            throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                          return execution.authority.lockAccountExecution(
+                      : transaction
+                        ? execution.authority.teamModelDispatchGuard?.(
                             call,
                             signal,
-                            locked,
-                          );
-                        },
+                          )
+                        : (locked) => {
+                            if (!execution.authority.lockAccountExecution)
+                              throw new ModelGatewayError(
+                                'AUTHORIZATION_DENIED',
+                              );
+                            return execution.authority.lockAccountExecution(
+                              call,
+                              signal,
+                              locked,
+                            );
+                          },
                   );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();

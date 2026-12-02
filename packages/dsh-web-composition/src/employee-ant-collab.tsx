@@ -14,6 +14,10 @@ import type {
 } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
 import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
+import {
+  requestTeamTaskPlugin,
+  watchTeamTaskPluginChanges,
+} from './employee-team-task-plugin-http';
 import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
@@ -22,6 +26,9 @@ import type {
 const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 const teamTaskLabel = '团队任务';
+const teamGrantRefreshMs = 2_000;
+const teamGrantResponseMs = 8_000;
+const teamAvailabilityRefreshMs = 10_000;
 
 type NativeSessionId = TeamActionProps['sessionId'];
 
@@ -46,6 +53,12 @@ export function bindEmployeeAntCollab(
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
+  let granted = false;
+  let nextAvailabilityRead = 0;
+  let renewing = false;
+  let retryEntitlement = false;
+  let read: AbortController | undefined;
+  let stopPluginChanges: (() => void) | undefined;
   let updateTeam: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {
@@ -56,59 +69,143 @@ export function bindEmployeeAntCollab(
     root: ReturnType<typeof selection.getSnapshot>;
     state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
     busy: boolean;
+    granted: boolean;
   } = {
     root: current,
     state,
     busy,
+    granted,
   };
   function publish() {
     updateTeam?.();
-    snapshot = { root: current, state, busy };
+    snapshot = { root: current, state, busy, granted };
     listeners.forEach((listener) => listener());
   }
 
   async function load(write: boolean) {
-    if (!current || busy) return;
+    if (!current || busy || !read) return;
     const owns = current;
+    const signal = AbortSignal.any([owns.signal, read.signal]);
+    const target = owns.root.target;
     const wanted =
-      write && state
-        ? { enabled: !state.enabled, revision: state.revision }
-        : undefined;
+      write && state ? { ...state, enabled: !state.enabled } : undefined;
     busy = true;
     publish();
+    let checkedGrant = false;
     try {
-      const response = await readOrWrite(owns.root.target, wanted, owns.signal);
-      if (owns !== current || owns.signal.aborted) return;
-      state = response;
+      const request = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const plugin = await requestTeamTaskPlugin(target, request);
+      if (signal.aborted) return;
+      retryEntitlement = false;
+      granted =
+        plugin.installed &&
+        plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
+      if (!granted) {
+        state = undefined;
+        return;
+      }
+      checkedGrant = true;
+      const response = await readOrWrite(target, wanted, request);
+      if (!signal.aborted) state = response;
     } catch {
-      if (owns !== current || owns.signal.aborted) return;
+      if (signal.aborted) return;
       state = undefined;
-      publish();
-      if (wanted && !owns.signal.aborted) {
-        const restored = await readOrWrite(
-          owns.root.target,
-          undefined,
-          owns.signal,
-        ).catch(() => undefined);
-        if (owns === current && !owns.signal.aborted) state = restored;
+      granted = checkedGrant;
+      retryEntitlement = true;
+      if (wanted && granted) {
+        const recovery = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(teamGrantResponseMs),
+        ]);
+        const restored = await readOrWrite(target, undefined, recovery).catch(
+          () => undefined,
+        );
+        if (!signal.aborted) state = restored;
       }
     } finally {
-      if (owns === current) {
+      if (!signal.aborted) {
         busy = false;
         publish();
       }
     }
   }
+
+  function reloadEntitlement() {
+    retryEntitlement = false;
+    read?.abort();
+    read = new AbortController();
+    state = undefined;
+    granted = false;
+    busy = false;
+    publish();
+    void load(false);
+  }
+
+  async function renewGrant() {
+    if (!current || !read || busy || renewing || document.hidden) return;
+    if (!granted) {
+      if (retryEntitlement || Date.now() >= nextAvailabilityRead) {
+        nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
+        void load(false);
+      }
+      return;
+    }
+    const target = current.root.target;
+    const signal = AbortSignal.any([current.signal, read.signal]);
+    const previous = state;
+    renewing = true;
+    try {
+      const lease = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const next = await readOrWrite(target, undefined, lease).catch(
+        () => null,
+      );
+      if (signal.aborted || busy || state !== previous) return;
+      if (!next) {
+        reloadEntitlement();
+      } else if (
+        previous?.enabled !== next.enabled ||
+        previous.revision !== next.revision ||
+        previous.grantEpoch !== next.grantEpoch
+      ) {
+        state = next;
+        publish();
+      }
+    } finally {
+      renewing = false;
+    }
+  }
+  function onForeground() {
+    if (document.hidden) return;
+    if (granted) void renewGrant();
+    else void load(false);
+  }
+  // Local changes already invalidate synchronously. Renew a visible grant
+  // for changes made on another device, without another WebSocket.
+  const renewTimer = window.setInterval(
+    () => void renewGrant(),
+    teamGrantRefreshMs,
+  );
+  window.addEventListener('focus', onForeground);
+  document.addEventListener('visibilitychange', onForeground);
+
   function refresh() {
     const next = selection.getSnapshot();
     if (current === next && !current?.signal.aborted) return;
     current?.signal.removeEventListener('abort', refresh);
+    stopPluginChanges?.();
+    nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
-    state = undefined;
-    busy = false;
-    publish();
-    void load(false);
+    stopPluginChanges = current
+      ? watchTeamTaskPluginChanges(current.root.target, reloadEntitlement)
+      : undefined;
+    reloadEntitlement();
   }
 
   const stop = selection.subscribe(refresh);
@@ -124,7 +221,7 @@ export function bindEmployeeAntCollab(
       let remove: (() => void) | undefined;
       function synchronize() {
         const entry =
-          state?.enabled && !current?.signal.aborted
+          granted && state?.enabled && !current?.signal.aborted
             ? ctx.slots
                 .entries(header)
                 .find(
@@ -266,6 +363,7 @@ export function bindEmployeeAntCollab(
       ({ sessionId }) => {
         const active = useSyncExternalStore(subscribe, () => snapshot);
         if (
+          !active.granted ||
           active.root?.signal.aborted ||
           active.root?.root.target.nativeSessionId !== sessionId
         )
@@ -298,6 +396,11 @@ export function bindEmployeeAntCollab(
   refresh();
   ctx.effect(() => () => {
     stop();
+    window.clearInterval(renewTimer);
+    window.removeEventListener('focus', onForeground);
+    document.removeEventListener('visibilitychange', onForeground);
+    stopPluginChanges?.();
+    read?.abort();
     current?.signal.removeEventListener('abort', refresh);
     current = null;
     stopInput();
