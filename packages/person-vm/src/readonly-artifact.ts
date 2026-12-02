@@ -267,7 +267,8 @@ export function createReadonlyVolumeResolver(
           signal,
         }))
           checksum.update(chunk);
-        if (checksum.digest('hex') !== sha256) invalid();
+        if (checksum.digest('hex') !== sha256)
+          throw new PersonVmAccountAttestationFailed();
       }
       if (
         diskIdentity(await fd.stat({ bigint: true })) !== identity ||
@@ -315,8 +316,9 @@ export function createReadonlyVolumeResolver(
           workDisk: await verifyWorkDisk(work.receipt, work.binding, signal),
         }),
       });
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof PersonVmAccountAttestationFailed) throw error;
       invalid();
     }
   };
