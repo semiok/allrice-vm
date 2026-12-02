@@ -1347,6 +1347,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   }, 30_000);
 
+  it('settles a witnessed prompt rejection before acceptance while its page terminal stays open', async () => {
+    const f = await setup({ productionFence: true });
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const pageTerminal = randomUUID();
+    await f.hostStore.withWriter(f.initial, ({ tx }) =>
+      recordDEntryA2Write(
+        tx,
+        f.initial,
+        f.jobId,
+        f.a,
+        pageTerminal,
+        'page-terminal',
+      ),
+    );
+    const rejected = await f.prompt(f.a);
+    const other = await f.prompt(f.b);
+    f.send.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: false,
+    }));
+    const worker = f.worker();
+
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await f.state(rejected.id)).toBe('failed');
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send.mock.lastCall![0].id).toBe(other.id);
+    expect(await f.state(other.id)).toBe('running');
+    const [open] = await isolated.db`select finished_at
+      from allrice_d_entry_a2_write_operations where operation_id=${pageTerminal}`;
+    expect(open?.finished_at).toBeNull();
+  });
+
   it('accepts only login-bound Goal source records and keeps them out of legacy dispatch', async () => {
     const f = await setup();
     const task = await f.prompt(f.a);

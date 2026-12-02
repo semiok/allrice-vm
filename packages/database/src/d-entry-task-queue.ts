@@ -920,14 +920,24 @@ export function createDEntryTaskQueue(
       if (!previous) return null;
       if (options.confirmExternalEffects) {
         const current = claim(previous);
+        // A witnessed rejection before the inbox could accept this input
+        // owns no namespace work. Preserve the existing failure settlement
+        // even while the same Session independently has an open page PTY.
+        const rejectedBeforeAcceptance =
+          to === 'failed' &&
+          !options.acceptance &&
+          previous.native_message_id === null &&
+          current.noAcceptance?.retryable === false &&
+          current.noAcceptance.receiptId === options.receiptId;
         if (
           (await hasUnsettledDEntryRootEffects(tx, current)) ||
-          (await hasUnfinishedDEntryTaskWrites(
-            tx,
-            host,
-            current,
-            isCurrentDEntryPromptDispatch(host, current),
-          ))
+          (!rejectedBeforeAcceptance &&
+            (await hasUnfinishedDEntryTaskWrites(
+              tx,
+              host,
+              current,
+              isCurrentDEntryPromptDispatch(host, current),
+            )))
         )
           return null;
       }
