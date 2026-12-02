@@ -338,10 +338,13 @@ function fixture({
     ),
     reserve: vi.fn(async () => {
       let locked = false;
+      let released = false;
       return Object.assign(
         vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (released) throw Error('Recovery connection already released');
           const query = readQuery(strings);
           if (
+            !locked &&
             query === 'select pg_try_advisory_lock(15,hashtext(?)) as locked' &&
             values[0] === operationId
           ) {
@@ -356,15 +359,24 @@ function fixture({
           )
             return readRecoveryRows(sourceMatchesAfterLock);
           if (
+            locked &&
             query === 'select pg_advisory_unlock(15,hashtext(?))' &&
             values[0] === operationId
-          )
+          ) {
+            locked = false;
             return [];
+          }
           throw Error(
             'Unexpected SQL on isolated recovery connection: ' + query,
           );
         }),
-        { release: vi.fn() },
+        {
+          release: vi.fn(() => {
+            if (locked)
+              throw Error('Released recovery connection still locked');
+            released = true;
+          }),
+        },
       );
     }),
   });
