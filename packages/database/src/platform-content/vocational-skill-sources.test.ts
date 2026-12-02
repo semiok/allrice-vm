@@ -53,7 +53,19 @@ it('opens every published vocational package with the actual rc.2 personal Skill
       .filter(({ tier }) => tier === 'preinstalled')
       .map(({ name }) => name),
   ).toEqual(['doc-coauthoring', 'research-synthesis']);
-  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(19);
+  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(20);
+  const brand = skills.find(({ name }) => name === 'brand-topic');
+  expect(brand).toMatchObject({
+    title: '品牌选题',
+    category: '工作流程',
+    tier: 'market',
+    resources: [
+      { path: 'references/brand-brief.md' },
+      { path: 'references/output-contract.md' },
+      { path: 'references/publish-checklist.md' },
+      { path: 'references/retrospective.md' },
+    ],
+  });
   expect(skills.every(({ requiredToolRefs }) => !requiredToolRefs.length)).toBe(
     true,
   );
@@ -72,6 +84,9 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   ])
     expect(names).not.toContain(deferred);
   await checkImports(selected);
+  const brandBody = await readOfficialSkillBody(brand!, selected.read);
+  for (const { path } of brand!.resources)
+    expect(brandBody).toContain(`<skill-resource path="${path}">`);
 }, 15_000);
 
 it('validates all seven real managed packages and requires their complete tool sets', async () => {
@@ -102,6 +117,7 @@ it('validates all seven real managed packages and requires their complete tool s
   const supported = new Set(Object.values(toolSets).flat());
   expect(supported.size).toBe(13);
   const enabled = await readOfficialSkillSources(undefined, supported);
+  expect(enabled.skills).toHaveLength(32);
   const managed = enabled.skills.filter(
     ({ requiredToolRefs }) => requiredToolRefs.length > 0,
   );

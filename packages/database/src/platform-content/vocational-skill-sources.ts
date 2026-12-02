@@ -14,7 +14,7 @@ const schema = z.strictObject({
   schemaVersion: z.literal(1),
   skills: z
     .array(OfficialSkillSourceSchema.extend({ requiredToolRefs: z.tuple([]) }))
-    .length(24),
+    .length(25),
 });
 
 const knownTools = new Set<string>(
