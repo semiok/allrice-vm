@@ -37,6 +37,8 @@ import {
   recordDEntryA2Write,
   revokeSession,
   saveDEntryAccountModelSelection,
+  setRuntimePolicyControls,
+  updateWorkAutomation,
   withDEntryAccountModelPoolDispatch,
   withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
@@ -2905,18 +2907,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         network: 'none',
         maximumConcurrency: 1,
       };
-      const control = {
-        version: 1,
-        enabled: true,
-        mode: 'execute',
-        rules: [{ action: 'cloud.process.execute', effect: 'allow' }],
-      };
       await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
         values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online','["process.execute"]')`;
       await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
         values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
-      await db`insert into allrice_runtime_policy_controls(organization_id,workspace_id,version,controls)
-        values(${organizationId},${workspaceId},1,${db.json(control)})`;
+      const [previousControls] = await db<{ version: number }[]>`
+        select version from allrice_runtime_policy_controls
+        where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+      const previousVersion = previousControls?.version ?? null;
+      await setRuntimePolicyControls(
+        f.context,
+        {
+          version: (previousVersion ?? 0) + 1,
+          enabled: true,
+          mode: 'execute',
+          rules: [{ action: 'cloud.process.execute', effect: 'allow' }],
+        },
+        previousVersion,
+        db,
+      );
+      await updateWorkAutomation(
+        f.context,
+        workspaceId,
+        { expectedRevision: 0, capability: 'cloud', enabled: true },
+        db,
+      );
       const spec = {
         generation: '4.0',
         source: 'dsh-native-prompt',
