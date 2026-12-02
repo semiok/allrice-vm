@@ -1557,6 +1557,13 @@ export function createProductionAccountCarrier(
                     } = jobListArgs.parse(args);
                     const context = await socket.current(child);
                     const target = await authorize(context, sessionId, child);
+                    // Job rows lack the native ancestry fence provided by
+                    // session/follow. Admit only an exact A1 root.
+                    if (
+                      target.nativeSessionId !== target.rootNativeSessionId ||
+                      target.parentNativeSessionId !== null
+                    )
+                      throw denied();
                     const authority = await openAccountStreamAuthority(
                       target.proof.identity,
                       context.sessionId,
