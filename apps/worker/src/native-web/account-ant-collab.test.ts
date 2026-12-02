@@ -589,6 +589,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
     });
+    if (!prepareTeamModelRequest) throw Error('Missing Team model projection');
     let startReference!: () => void;
     const referenceStarted = new Promise<void>((resolve) => {
       startReference = resolve;
