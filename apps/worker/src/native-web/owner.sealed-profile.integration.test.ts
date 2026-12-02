@@ -17,6 +17,7 @@ import {
   holdReleasedProfile,
   readReleasedGuestProfile,
 } from '../d-entry/released-profile.js';
+import { accountOpenAiSolHighModelInfo } from '../person-vm/production-openai-runtime.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import * as NativeTransport from './transport.js';
 
@@ -88,6 +89,7 @@ it.each([false, true])(
       {
         accountHost: true,
         accountGoalEnabled,
+        historicalModels: [accountOpenAiSolHighModelInfo],
         startupTimeoutMs: sealedStartupTimeoutMs,
       },
     );
@@ -104,6 +106,11 @@ it.each([false, true])(
       signal,
       f.seal.manifestSha256,
     );
+    const catalog = await f.owner.readModelCatalogFor(f.context, signal);
+    if (!catalog.ok) throw Error('Native model catalog unavailable');
+    expect(
+      catalog.value.groups.flatMap(({ models }) => models.map(({ id }) => id)),
+    ).not.toContain(accountOpenAiSolHighModelInfo.id);
     const ids = profile.graph.entries.map(({ id }) => id);
     expect(ids).toContain('@allrice/dsh-web-composition');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-attachment');

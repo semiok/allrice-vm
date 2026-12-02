@@ -5,11 +5,13 @@ import type {
   DEntryAccountHostLeaseBusy,
   readPlatformModelSettings,
 } from '@allrice/database';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
 import Llm, {
   createAssistantMessage,
   createToolResultMessage,
+  ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm';
 import {
   AttachmentId,
@@ -20,6 +22,7 @@ import {
   closeServer,
   deferred,
   FixtureAdmission,
+  freshCall,
   gatewayFixture,
   listen,
   modelBinding,
@@ -30,6 +33,7 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
+import { createProductionModelRouting } from './production-model-routing.js';
 import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
@@ -159,6 +163,228 @@ async function saveSyntheticGrant(
     { mode: 0o600 },
   );
 }
+
+it('routes the same root from Codex Sol to official Sol High and back using distinct credentials and call receipts', async () => {
+  const access = [
+    'fixture',
+    Buffer.from(
+      JSON.stringify({
+        'https://api.openai.com/auth': {
+          chatgpt_account_id: 'fixture-account',
+        },
+      }),
+    ).toString('base64url'),
+    'fixture-signature',
+  ].join('.');
+  await saveSyntheticGrant(4102444800000, access);
+  const api = ACCOUNT_OPENAI_SOL_HIGH;
+  const base = modelBinding();
+  const { personId, organizationId } = base.vm;
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'synthetic-official-api');
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
+  const config = {
+    routes: [
+      {
+        id: 'official-sol',
+        provider: api.provider,
+        model: api.model,
+        protocol: 'responses',
+        search: true,
+      },
+    ],
+    rules: [],
+    openAiSolHigh: [{ organizationId, personId }],
+  };
+  const signal = controller().signal;
+  const denyConfig = async (candidate: object) => {
+    vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(candidate));
+    await expect(
+      createProductionModelRouting(signal, 'invalid-route', vi.fn(), {
+        accountHost: true,
+      }),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  };
+  await denyConfig({ ...config, openAiSolHigh: undefined });
+  await denyConfig({
+    ...config,
+    rules: [{ personId, organizationId, route: 'official-sol', scope: 'root' }],
+  });
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
+  await denyConfig(config);
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(config));
+  const routing = await createProductionModelRouting(
+    signal,
+    'dual-sol-fixture',
+    async () => {
+      throw Error('Unexpected fixture image read');
+    },
+    { accountHost: true, accountCodexSearch: true },
+  );
+  const codex = await responsesFixture({
+    codex: true,
+    onRequestBody(body, encoding) {
+      const payload = JSON.parse(
+        (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
+      );
+      expect(payload.tools).toMatchObject([
+        { type: 'function', name: 'lookup' },
+        { type: 'function', name: 'web_search' },
+      ]);
+    },
+  });
+  const openai = await responsesFixture({
+    onRequestBody(bytes) {
+      expect(JSON.parse(bytes.toString())).toMatchObject({
+        model: api.model,
+        reasoning: { effort: 'high' },
+        tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
+      });
+    },
+  });
+  const upstream = {
+    'https://chatgpt.com/backend-api/codex/responses': {
+      url: codex.url,
+      token: access,
+    },
+    'https://api.openai.com/v1/responses': {
+      url: openai.url,
+      token: 'synthetic-official-api',
+    },
+  };
+  const requests: string[] = [];
+  const fetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = input instanceof Request ? input.url : String(input);
+    const target = upstream[href as keyof typeof upstream];
+    if (target && input instanceof Request) {
+      expect(input.headers.get('authorization')).toBe('Bearer ' + target.token);
+      requests.push(href);
+      return fetch(target.url, {
+        ...init,
+        method: input.method,
+        headers: input.headers,
+        signal: input.signal,
+      });
+    }
+    if (new URL(href).hostname !== '127.0.0.1')
+      throw Error('Non-loopback destination');
+    return fetch(input, init);
+  });
+  const fallback = {
+    ...base,
+    provider: routing.fallback.route.provider,
+    model: routing.fallback.route.model,
+    native: { ...base.native, attemptKind: 'assistant' as const },
+    accountModelSelection: routing.accountModelSelection!,
+  };
+  const official = freshCall({
+    ...fallback,
+    provider: api.provider,
+    accountModelSelection: {
+      connectionId: api.connectionId,
+      reasoningEffort: api.reasoningEffort,
+    },
+  });
+  const bindings = [fallback, official, freshCall(fallback)];
+  const gateway = await gatewayFixture({
+    provider: routing.provider,
+    nextBinding: (index) => bindings[index]!,
+    authority: {
+      async assertCall(call, active) {
+        await routing.assertCurrent(call, active);
+      },
+      async authorizeUsage() {
+        throw Error('Unexpected usage query');
+      },
+      async confirmOwnerStopped() {
+        throw Error('Unexpected fixture recovery');
+      },
+    },
+  });
+  try {
+    expect(routing.readAccountSearchSlot).toBeTypeOf('function');
+    expect(routing.rootRoute(base.vm)).toMatchObject({
+      provider: 'openai-codex',
+      model: api.model,
+    });
+    expect(
+      routing.matches({ ...official, accountModelSelection: undefined }),
+    ).toBe(false);
+    const catalog = await routing.guestCatalog(base.vm, signal);
+    expect(catalog?.models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: api.provider, model: api.model }),
+      ]),
+    );
+    const foreign = { ...base.vm, personId: 'unlisted-person' };
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
+    expect(routing.matches({ ...official, vm: foreign })).toBe(false);
+    expect(
+      routing.matches({
+        ...official,
+        native: { ...official.native, parentSessionId: 'parent' },
+      }),
+    ).toBe(false);
+    expect(
+      routing.matches({
+        ...official,
+        accountModelSelection: fallback.accountModelSelection,
+      }),
+    ).toBe(false);
+    for (let i = 0; i < bindings.length; i++) {
+      const input = gateway.input();
+      const chunks = await gateway.collect({
+        ...input,
+        reasoningEffort: ReasoningEffortId('high'),
+        tools: [
+          ...(input.tools ?? []),
+          {
+            name: 'web_search',
+            description: 'Search via the account Host.',
+            parameters: { type: 'object', properties: {} },
+          },
+        ],
+      });
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+    }
+    const [codexUrl, officialUrl] = Object.keys(upstream);
+    expect(requests).toEqual([codexUrl, officialUrl, codexUrl]);
+    expect(
+      [...gateway.store.rows.values()].map((receipt) => [
+        gateway.store.calls.get(receipt.callId)?.binding.provider,
+        gateway.store.calls.get(receipt.callId)?.binding.model,
+        receipt.usage.totalTokens,
+      ]),
+    ).toEqual([
+      ['openai-codex', api.model, 15],
+      ['openai', api.model, 15],
+      ['openai-codex', api.model, 15],
+    ]);
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'new-synthetic-key');
+    expect(routing.offersOpenAiSolHigh(base.vm)).toBe(false);
+    expect(routing.matches(official)).toBe(false);
+    expect(routing.matches(fallback)).toBe(true);
+    const withdrawn = await routing.guestCatalog(base.vm, signal);
+    expect(
+      withdrawn?.models.some(({ provider }) => provider === api.provider),
+    ).toBe(false);
+    expect(withdrawn?.historicalModels).toContainEqual(
+      expect.objectContaining({
+        provider: api.provider,
+        id: api.model,
+        context: { contextWindow: 1_050_000 },
+      }),
+    );
+  } finally {
+    await gateway.close();
+    await Promise.all([routing.close(), codex.close(), openai.close()]);
+  }
+});
 
 it('pins the platform selection to the current Host and reads newer settings for the next Host', async () => {
   await saveSyntheticGrant();

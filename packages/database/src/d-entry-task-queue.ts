@@ -37,6 +37,7 @@ import { getDatabase } from './core/client.ts';
 import {
   assertDEntryA2WriteOpen,
   hasUnfinishedDEntryA2Writes,
+  hasUnfinishedDEntryTaskWrites,
 } from './d-entry-a2-write-revocation.ts';
 import {
   assertDEntryAccountHostWriter,
@@ -208,6 +209,21 @@ export type DEntryTaskClaim = Ticket &
     noAcceptance: DEntryTaskNoAcceptance | null;
     checkpoint: DEntryTaskCheckpoint | null;
   }>;
+
+/** Only an ordinary dispatch still owned by its original Host can settle
+ * independently of a browser PTY. Adoption changes the claim, not the attempt. */
+export function isCurrentDEntryPromptDispatch(
+  host: DEntryTaskHost,
+  task: DEntryTaskClaim,
+): boolean {
+  return (
+    task.source === 'prompt' &&
+    task.state === 'running' &&
+    task.generation === host.generation &&
+    task.attempt?.operation === 'dispatch' &&
+    sameDEntryAccountHost(host, { ...task, ...task.attempt })
+  );
+}
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
@@ -903,16 +919,29 @@ export function createDEntryTaskQueue(
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
       if (!previous) return null;
-      if (
-        options.confirmExternalEffects &&
-        (await hasUnsettledDEntryRootEffects(tx, {
-          ...host,
-          nativeSessionId: previous.native_session_id,
-          workspaceId: previous.workspace_id,
-          threadId: previous.thread_id,
-        }))
-      )
-        return null;
+      if (options.confirmExternalEffects) {
+        const current = claim(previous);
+        // A witnessed rejection before the inbox could accept this input
+        // owns no namespace work. Preserve the existing failure settlement
+        // even while the same Session independently has an open page PTY.
+        const rejectedBeforeAcceptance =
+          to === 'failed' &&
+          !options.acceptance &&
+          previous.native_message_id === null &&
+          current.noAcceptance?.retryable === false &&
+          current.noAcceptance.receiptId === options.receiptId;
+        if (
+          (await hasUnsettledDEntryRootEffects(tx, current)) ||
+          (!rejectedBeforeAcceptance &&
+            (await hasUnfinishedDEntryTaskWrites(
+              tx,
+              host,
+              current,
+              isCurrentDEntryPromptDispatch(host, current),
+            )))
+        )
+          return null;
+      }
       if (
         options.acceptance &&
         previous.native_message_id &&
