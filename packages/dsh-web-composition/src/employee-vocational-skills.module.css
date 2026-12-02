@@ -30,7 +30,7 @@
 
 .header h1 {
   margin: 0;
-  font: var(--ar-font-display);
+  font: var(--dsw-font-xl-24);
 }
 
 .header p {
