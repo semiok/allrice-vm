@@ -177,7 +177,7 @@ export async function setupNativeWebFixture(
     accountControlSecret?: string;
     accountVocationalControl?: true;
     accountGoalEnabled?: boolean;
-    accountBrandMedia?: 'synthetic';
+    accountBrandMedia?: 'synthetic' | 'production-control';
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
@@ -478,7 +478,7 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountGuestSessionBinding, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
@@ -541,7 +541,15 @@ export async function setupNativeWebFixture(
              ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
              writes: {},
-             async readCurrent(agent) {
+             async readCurrent(agent, signal) {
+               if (${isolated.accountBrandMedia === 'production-control'}) {
+                 // Use the authenticated A2 reverse read. The macOS fixture
+                 // uses a temporary cwd and the stand-in native preset.
+                 const current = await readAccountGuestSessionBinding(config, lifetime.signal, agent.id, signal);
+                 if (!current || current.binding.parentNativeSessionId !== null)
+                   throw Error('Missing current account root');
+                 return current;
+               }
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
              },
            });

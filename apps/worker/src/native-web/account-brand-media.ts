@@ -10,21 +10,29 @@ import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
-export function accountBrandMediaUnavailable(
-  stage:
-    | 'tool-registration'
-    | 'tool-execution-scope'
-    | 'tool-model-proof'
-    | 'tool-current-grant'
-    | 'search-current-grant'
-    | 'read-origin'
-    | 'read-http',
+type BrandMediaFailureStage =
+  | 'tool-registration'
+  | 'tool-execution-scope'
+  | 'tool-model-proof'
+  | 'tool-current-grant'
+  | 'search-current-grant'
+  | 'grant-http'
+  | 'read-origin'
+  | 'read-http';
+export function logAccountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
   status?: number,
 ) {
   console.warn('[person-vm] native BrandMedia unavailable', {
     stage,
     ...(status !== undefined && { status }),
   });
+}
+export function accountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
+  status?: number,
+) {
+  logAccountBrandMediaUnavailable(stage, status);
   return Error(unavailable);
 }
 const isVocationalTool = (name: string) =>
@@ -330,12 +338,14 @@ export function projectAccountBrandMediaRequest(
         const isBrandCall = (call: (typeof calls)[number]) =>
           toolNames.includes(call.name) ||
           isBrandSkillCall(call.name, call.arguments, skillName);
+        const afterBrandCall = brandHistory;
         brandHistory ||= calls.some(isBrandCall);
         if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
-          // Follow-up searches and vocational tools can carry BrandMedia
-          // results. Drop the structured call, reply and replay together.
+          // Any later model step can carry a prior result into a tool.
+          // Preserve independent calls in the first assistant frame.
           if (
+            !afterBrandCall &&
             !isBrandCall(call) &&
             !(
               brandHistory &&
@@ -346,7 +356,10 @@ export function projectAccountBrandMediaRequest(
           revokedCalls.add(call.id);
           return false;
         });
-        if (!revokedCalls.size) return [message];
+        // Text and replay state from a reply after a BrandMedia call can
+        // restate its result. Keep the Session transcript, but project only
+        // unrelated structured calls from this part of the model history.
+        if (!revokedCalls.size && !brandHistory) return [message];
         if (!ordinary.length) return [];
         // The original replay envelope can reproduce removed calls. Preserve
         // only neutral calls which still have results, using normal encoding.

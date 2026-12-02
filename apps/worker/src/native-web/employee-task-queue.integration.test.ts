@@ -57,7 +57,6 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
@@ -3362,7 +3361,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const reverse = await openBrandMediaControlFixture(
         host,
         f.hostStore,
-        new PostgresPersonVmStore(() => database.createDedicatedDatabase(db)),
+        db,
         f.jobId,
       );
       let native:

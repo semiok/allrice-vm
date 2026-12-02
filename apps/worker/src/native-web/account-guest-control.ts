@@ -38,6 +38,7 @@ import type { AntCollabPreference } from './account-ant-collab.js';
 import {
   accountBrandMediaUnavailable,
   createAccountBrandMedia,
+  logAccountBrandMediaUnavailable,
   type AccountBrandMediaDescriptor,
 } from './account-brand-media.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
@@ -541,6 +542,7 @@ export function createAccountGuestBrandMedia(
         );
         if (!response.ok) {
           await response.body?.cancel();
+          logAccountBrandMediaUnavailable('grant-http', response.status);
           return null;
         }
         const { grant } = grantReceipt.parse(await response.json());
@@ -577,7 +579,7 @@ export function createAccountGuestBrandMedia(
   );
 }
 
-async function readAccountGuestSessionBinding(
+export async function readAccountGuestSessionBinding(
   config: AccountGuestReverse,
   revoked: AbortSignal,
   id: string,

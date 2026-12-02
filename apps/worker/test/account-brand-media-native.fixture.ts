@@ -119,7 +119,11 @@ export async function openBrandMediaNativeFixture(input: {
             id: randomUUID(),
             ...tool,
           }
-        : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+        : {
+            type: 'text-delta',
+            index: 0,
+            text: assistant && current?.enabled ? title : 'Fixture reply.',
+          };
       response.writeHead(200, { 'content-type': 'application/x-ndjson' });
       response.end(
         JSON.stringify(event) +
@@ -169,7 +173,7 @@ export async function openBrandMediaNativeFixture(input: {
         accountHost: true,
         accountHostKey: input.host,
         accountControlSecret: relay.secret,
-        accountBrandMedia: 'synthetic',
+        accountBrandMedia: 'production-control',
         identity,
         loginSessionId: context.sessionId,
         startupTimeoutMs: 20_000,
