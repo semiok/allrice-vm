@@ -2571,7 +2571,7 @@ export function applyNativeWebOwner(
                     : {}),
                   lifetime: signal,
                   resolveCallReference,
-                  prepareTeamModelRequest: account
+                  prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? (request) =>
                         account.prepareTeamModelRequest(
                           request,
