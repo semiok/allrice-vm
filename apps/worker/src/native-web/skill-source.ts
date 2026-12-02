@@ -4,6 +4,8 @@ import {
   createPostgresPersonalSkillPackageSource,
   getDatabase,
   readDEntryWorkflowSkills,
+  readActiveOfficialSkills,
+  readOfficialSkillBody,
   requireCurrentWorkspaceWriteAuthority,
   requireDEntryNativeIdentity,
   skillBytesChecksum,
@@ -23,13 +25,16 @@ import {
 } from '@allrice/person-vm';
 
 const unavailable = { kind: 'unavailable' } as const;
-type Skill = PrincipalSkillSummary & { content: string };
+type Skill = PrincipalSkillSummary & {
+  content: string | (() => Promise<string>);
+};
 
 export function nativeWebSkillSource(
   original: RequestContext,
   issue: DEntryScopeIssue,
   binding: PersonVmBinding,
   vm: Pick<PersonVmPort, 'assertCurrentBinding'>,
+  account?: true,
 ) {
   const { identity } = issue;
   const context = { ...original, workspaceId: identity.workspaceId };
@@ -164,7 +169,27 @@ export function nativeWebSkillSource(
     }
   }
   async function readAll(signal: AbortSignal, name?: string) {
-    const found = await platform(signal, name);
+    const selected = account
+      ? await readActiveOfficialSkills(
+          context,
+          identity.employeeInstanceId,
+          signal,
+        )
+      : undefined;
+    const official =
+      selected?.skills.filter(({ source }) => !name || source.name === name) ??
+      [];
+    const officialNames = new Set(official.map(({ source }) => source.name));
+    const found: Skill[] = selected
+      ? official.map(({ source, revision }) => ({
+          name: source.name,
+          description: source.shortDescription,
+          userInvocable: true,
+          modelInvocable: true,
+          revision,
+          content: () => readOfficialSkillBody(source, selected.read),
+        }))
+      : await platform(signal, name);
     const personal = createPostgresPersonalSkillPackageSource(getDatabase(), {
       context,
       scope: {
@@ -175,7 +200,11 @@ export function nativeWebSkillSource(
     });
     for (const pin of await personal.listPackagePins(signal)) {
       const { definition, manifest } = await personal.readPackage(pin, signal);
-      if (manifest?.resources.length || (name && name !== definition.name))
+      if (
+        manifest?.resources.length ||
+        officialNames.has(definition.name) ||
+        (name && name !== definition.name)
+      )
         continue;
       found.push({
         name: definition.name,
@@ -198,6 +227,7 @@ export function nativeWebSkillSource(
       Buffer.byteLength('{"kind":"catalog","entries":[]}') +
       found.reduce((total, entry) => total + encodedSize(entry), 0);
     for (const workflow of workflows) {
+      if (officialNames.has(workflow.name)) continue;
       bytes += encodedSize(workflow);
       if (bytes > PRINCIPAL_SKILL_FRAME_MAX_BYTES) break;
       found.push(workflow);
@@ -248,7 +278,11 @@ export function nativeWebSkillSource(
     const exact = stable.find(
       (entry) => entry.name === name && entry.revision === read.revision,
     );
-    return exact ? { kind: 'body', content: exact.content } : unavailable;
+    if (!exact) return unavailable;
+    const content =
+      typeof exact.content === 'string' ? exact.content : await exact.content();
+    await requireCurrent(signal);
+    return { kind: 'body', content };
   };
 
   return {

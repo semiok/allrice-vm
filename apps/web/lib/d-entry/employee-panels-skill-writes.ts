@@ -3,6 +3,7 @@ import {
   PersonalSkillRemoveRequestSchema,
   PersonalSkillRemoveResponseSchema,
   UuidSchema,
+  OfficialSkillWriteSchema,
   sameDEntryIdentity,
 } from '@allrice/contracts';
 import {
@@ -10,6 +11,8 @@ import {
   PersonalSkillError,
   ReferenceLibraryError,
   getEmployeeSkillCatalog,
+  getOfficialVocationalSkills,
+  manageOfficialVocationalSkill,
   listPersonalSkills,
   managePersonalSkill,
   manageVocationalSkill,
@@ -143,16 +146,17 @@ export async function readVocationalSkills(
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');
-    const [employee, library] = await Promise.all([
+    const [employee, library, official] = await Promise.all([
       getEmployeeSkillCatalog(
         scope.context,
         scope.selection.employeeInstanceId,
       ),
       listPersonalSkills(scope.context),
+      getOfficialVocationalSkills(scope.context),
     ]);
     await scope.current();
     return Response.json(
-      { employee, library },
+      { employee, library, official },
       { headers: workbenchFileHeaders },
     );
   } catch (error) {
@@ -169,12 +173,24 @@ export async function manageVocationalSkills(
     const scope = await requireSkillWrite(request, panelEmployeeInstanceId, {
       vocational: true,
     });
-    const skill = await manageVocationalSkill(
-      scope.context,
-      await request.json(),
-      (candidate, tx) =>
-        scope.requireCurrentAccess(candidate, panelEmployeeInstanceId, tx),
-    );
+    const input: unknown = await request.json();
+    const verify: Parameters<typeof manageVocationalSkill>[2] = (
+      candidate,
+      tx,
+    ) => scope.requireCurrentAccess(candidate, panelEmployeeInstanceId, tx);
+    const official = OfficialSkillWriteSchema.safeParse(input);
+    if (official.success) {
+      const skill = await manageOfficialVocationalSkill(
+        scope.context,
+        official.data,
+        verify,
+      );
+      return Response.json(
+        { official: skill },
+        { headers: workbenchFileHeaders },
+      );
+    }
+    const skill = await manageVocationalSkill(scope.context, input, verify);
     return Response.json({ skill }, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'manage');

@@ -10,7 +10,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
-  VocationalSkillManageRequestSchema,
+  type OfficialSkillView,
   type PersonalSkillItem,
 } from '@allrice/contracts';
 import {
@@ -40,6 +40,7 @@ import {
   readVocationalWorkflow,
   readVocationalWorkflows,
   vocationalSkillHeaders,
+  vocationalWriteSchema,
   VocationalSkillRequestError,
   writeVocationalSkill,
   type VocationalCatalog,
@@ -259,6 +260,8 @@ function VocationalPage({
   );
 }
 
+type ShelfSkill = PersonalSkillItem | OfficialSkillView;
+
 type CardDetail = Readonly<{
   id: string;
   title: string;
@@ -268,6 +271,7 @@ type CardDetail = Readonly<{
   version?: string | number | null;
   installationId?: string;
   builtinName?: string;
+  official?: OfficialSkillView;
   workflow?: VocationalWorkflowRef;
 }>;
 
@@ -426,22 +430,26 @@ function VocationalView({
     return () => controller.abort();
   }, [builtinName, scopeSignal, useBuiltinSkill]);
 
-  const skill = catalog?.library.find(
-    ({ id }) => id === selection?.installationId,
-  );
+  const manageable = catalog
+    ? [
+        ...catalog.official.filter(({ state }) => state !== 'builtin'),
+        ...catalog.library,
+      ]
+    : [];
+  const skill = manageable.find(({ id }) => id === selection?.installationId);
   const busy = pending || readBusy;
-  const installed =
-    catalog?.library.filter((item) => item.state === 'installed') ?? [];
-  const skillStatus = (item: PersonalSkillItem): '已安装' | '未安装' =>
+  const installed = manageable.filter((item) => item.state === 'installed');
+  const skillStatus = (item: ShelfSkill): '已安装' | '未安装' =>
     item.state === 'installed' ? '已安装' : '未安装';
   const selectedStatus = skill ? skillStatus(skill) : selection?.status;
   const actionLabel = pending ? '正在保存…' : '保存';
   const makeWrite = (
-    item: PersonalSkillItem,
+    item: ShelfSkill,
     operation: VocationalSkillWrite['operation'],
     instanceId?: string,
   ): VocationalSkillWrite =>
-    VocationalSkillManageRequestSchema.parse({
+    vocationalWriteSchema.parse({
+      ...('tier' in item && { source: 'official' }),
       installationId: item.id,
       expectedRevision: item.revision,
       operation,
@@ -496,15 +504,15 @@ function VocationalView({
     }
   }
 
-  function toggle(
-    item: PersonalSkillItem,
-    employee: { id: string; name: string },
-  ) {
-    const checked = item.bindings.some(
-      (binding) => binding.instanceId === employee.id && binding.enabled,
-    );
+  function toggle(item: ShelfSkill, employee: { id: string; name: string }) {
+    const checked =
+      'tier' in item
+        ? item.enabledEmployeeIds.includes(employee.id)
+        : item.bindings.some(
+            (binding) => binding.instanceId === employee.id && binding.enabled,
+          );
     const disabled = !catalog?.canManage || busy || !!uncertain;
-    if (item.resourceCount)
+    if ('resourceCount' in item && item.resourceCount)
       return (
         <span className={css.catalogActions}>
           <span className={css.muted}>未生效 · 含资源文件</span>
@@ -598,7 +606,7 @@ function VocationalView({
     ...others.map(tab),
   ];
 
-  function installButton(item: PersonalSkillItem) {
+  function installButton(item: ShelfSkill) {
     return (
       <Button
         type="button"
@@ -615,7 +623,7 @@ function VocationalView({
   const cards = (items: readonly CardDetail[]) => (
     <div className={css.grid}>
       {items.map((item) => {
-        const candidate = catalog?.library.find(
+        const candidate = manageable.find(
           ({ id }) => id === item.installationId,
         );
         return (
@@ -729,6 +737,19 @@ function VocationalView({
       );
     if (section === 'skills') {
       const items: CardDetail[] = [
+        ...catalog.official.map((item) => ({
+          id: 'official:' + item.id,
+          title: item.title,
+          description: item.shortDescription,
+          source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
+          status:
+            item.state === 'builtin' ? ('内置' as const) : skillStatus(item),
+          ...(item.state === 'builtin'
+            ? { builtinName: item.name }
+            : { installationId: item.id }),
+          version: item.version,
+          official: item,
+        })),
         ...catalog.platform.map((item) => ({
           id: 'platform:' + item.id,
           title: item.displayName,
@@ -775,7 +796,7 @@ function VocationalView({
                 <ul className={css.bindings}>
                   {installed.map((item) => (
                     <li key={item.id}>
-                      <span>{item.name}</span>
+                      <span>{'title' in item ? item.title : item.name}</span>
                       {toggle(item, employee)}
                     </li>
                   ))}
@@ -998,6 +1019,22 @@ function VocationalView({
               {selection.version ? ` · ${selection.version}` : ''}
             </p>
             <p>{selection.description}</p>
+            {selection.official && (
+              <>
+                <h3>怎么操作</h3>
+                <ol>
+                  {selection.official.details.howToUse.map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ol>
+                <h3>示例任务</h3>
+                <ul>
+                  {selection.official.details.exampleTasks.map((task) => (
+                    <li key={task}>{task}</li>
+                  ))}
+                </ul>
+              </>
+            )}
             {selection.builtinName && scope.threadId && (
               <p role="status" className={css.muted}>
                 {builtinAvailability === 'available'
@@ -1036,7 +1073,7 @@ function VocationalView({
               ) : (
                 <div className={css.workflowBody}>{workflowBody}</div>
               ))}
-            {!!skill?.resourceCount && (
+            {skill && 'resourceCount' in skill && !!skill.resourceCount && (
               <p>此技能包含资源文件，当前工作台无法使用。</p>
             )}
             {skill?.state === 'installed' && (

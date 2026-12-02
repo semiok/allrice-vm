@@ -508,3 +508,6 @@ export {
 export * from './d-entry-account-host.ts';
 export * from './d-entry-account-cutover.ts';
 export * from './d-entry-account-workbench.ts';
+
+export * from './employees/vocational-skill-state.ts';
+export * from './platform-content/vocational-skill-sources.ts';
