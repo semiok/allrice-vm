@@ -140,9 +140,18 @@ declare global {
       openFiles(): void;
       openTerminal(): void;
       cancelNavigation(): void;
+      nextSelectionRpc(): Promise<{
+        threadId: string;
+        nativeSessionId: string;
+        urlThreadId: string | null;
+        outcome: string;
+      }>;
       inspect(): unknown;
       generation(): number | null;
     };
+    __a6SelectionRpc?: ReturnType<
+      NonNullable<Window['__a6Observed']>['nextSelectionRpc']
+    >;
   }
 }
 
@@ -3781,6 +3790,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
+          const employeeA = await requireEmployeePanelsAccess(
+            context,
+            { workspaceId, employeeInstanceId },
+            db,
+          );
+          const team = await readTeamTaskPlugin(context, employeeA, db);
+          await changeTeamTaskPlugin(
+            context,
+            employeeA,
+            {
+              operation: 'configure',
+              revision: team.revision,
+              employeeChanges: [
+                { employeeId: employeeInstanceId, enabled: true },
+              ],
+            },
+            active,
+            db,
+          );
           // Exercise actual origin-storage denial in the top-level account
           // document. This does not model a particular browser extension.
           await page.addInitScript(() => {
@@ -3800,6 +3828,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
           phase = 'explicit-new';
+          const selections: {
+            selection: { threadId?: string };
+            operationId?: string;
+          }[] = [];
+          await page.evaluate(() => {
+            window.__a6SelectionRpc = window.__a6Observed!.nextSelectionRpc();
+          });
+          page.on('request', (request) => {
+            if (
+              new URL(request.url()).pathname ===
+                '/api/v1/d-entry/account/select' &&
+              phase === 'explicit-new'
+            )
+              selections.push(request.postDataJSON());
+          });
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
             .click();
@@ -3815,6 +3858,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
             )
             .waitFor();
+          await expect(
+            page.evaluate(() => window.__a6SelectionRpc),
+          ).resolves.toEqual({
+            threadId: created.threadId,
+            nativeSessionId: created.nativeSessionId,
+            urlThreadId: created.threadId,
+            outcome: 'ok',
+          });
+          expect(selections).toEqual([
+            expect.objectContaining({ operationId: expect.any(String) }),
+          ]);
           expect(await guestSessions()).toEqual(
             [...originalGuestSessions, created.nativeSessionId].sort(),
           );
@@ -3887,6 +3941,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*GPT-6\.1 Sol/,
           });
           await selectedModel.waitFor();
+          phase = 'committed-history-switch';
+          const socketCount = sockets.length;
+          await page.evaluate(() => history.back());
+          await editor(roots[1]!).waitFor();
+          await page.evaluate(() => {
+            window.__a6SelectionRpc = window.__a6Observed!.nextSelectionRpc();
+            history.forward();
+          });
+          await expect(
+            page.evaluate(() => window.__a6SelectionRpc),
+          ).resolves.toEqual({
+            threadId: created.threadId,
+            nativeSessionId: created.nativeSessionId,
+            urlThreadId: created.threadId,
+            outcome: 'ok',
+          });
+          await createdEditor.waitFor();
+          expect(sockets).toHaveLength(socketCount);
+          expect(explicitCreates).toHaveLength(1);
           phase = 'model-refresh';
           expect((await page.reload())?.status()).toBe(200);
           await createdEditor.waitFor();

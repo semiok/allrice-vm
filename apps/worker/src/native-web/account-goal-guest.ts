@@ -511,23 +511,22 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
     pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
   );
   const collected = new Map<string, ToolDefinition>();
-  const scope = ctx.isolate('tools').isolate('systemPrompt');
-  const disposeTools = scope.provide('tools', {
-    register(definition: ToolDefinition) {
-      collected.set(definition.name, definition);
-      return () => collected.delete(definition.name);
+  // Cordis isolate() changes the provider label but keeps the same fiber.
+  // A temporary provide() and dispose() would replace and clear that fiber's
+  // injected services. Shadow the registration APIs without changing them.
+  const scope = ctx.extend({
+    tools: {
+      register(definition: ToolDefinition) {
+        collected.set(definition.name, definition);
+        return () => collected.delete(definition.name);
+      },
+    },
+    systemPrompt: {
+      section: () => () => {},
+      getSectionOrder: () => 0,
     },
   });
-  const disposePrompt = scope.provide('systemPrompt', {
-    section: () => () => {},
-    getSectionOrder: () => 0,
-  });
-  try {
-    native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
-  } finally {
-    await disposeTools();
-    await disposePrompt();
-  }
+  native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
   const read = collected.get('get_goal');
   const update = collected.get('update_goal');
   if (!read || !update) throw denied();
