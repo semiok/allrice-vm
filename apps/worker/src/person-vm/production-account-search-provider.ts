@@ -17,7 +17,7 @@ type CodexSearch = (
 ) => Promise<{
   output: string;
   results: readonly unknown[];
-  truncated: boolean;
+  truncated?: boolean;
 }>;
 
 function optionalText(value: unknown) {
@@ -76,7 +76,7 @@ export function selectAccountSearchProvider(
           value: {
             content: optionalText(result.output),
             sources,
-            truncated: result.truncated,
+            truncated: result.truncated === true,
           },
         };
       } catch (error) {
