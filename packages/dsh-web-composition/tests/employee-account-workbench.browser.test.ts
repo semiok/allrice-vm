@@ -9,7 +9,12 @@ import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Page, type APIResponse } from 'playwright-core';
+import {
+  chromium,
+  type Page,
+  type Locator,
+  type APIResponse,
+} from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
@@ -88,6 +93,32 @@ import {
 } from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
+
+async function selectDraftRange(editor: Locator, start: number, end: number) {
+  await editor.focus();
+  await editor.evaluate(
+    async (element, { start, end }) => {
+      const text = document
+        .createTreeWalker(element, NodeFilter.SHOW_TEXT)
+        .nextNode();
+      const selection = window.getSelection();
+      if (!text || !selection) throw Error('Missing native draft text node');
+      selection.setBaseAndExtent(text, start, text, end);
+      // The browser dispatches selectionchange on a subsequent frame.
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      if (
+        selection.anchorNode !== text ||
+        selection.anchorOffset !== start ||
+        selection.focusNode !== text ||
+        selection.focusOffset !== end
+      )
+        throw Error('Native draft range did not settle');
+    },
+    { start, end },
+  );
+}
 
 // Substitute only Next's request-local Cookie transport. The Web routes use
 // the real authentication adapter, opaque session token and PostgreSQL rows.
@@ -2737,8 +2768,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // Start the example at the caret and keep the rest of the draft.
             const draft = editor(roots[0]!);
             await draft.fill('前后');
-            await page.keyboard.press('Home');
-            await page.keyboard.press('ArrowRight');
+            await selectDraftRange(draft, 1, 1);
             await openTeamGuide();
             const sends = calls.filter(
               ({ method }) => method === 'session/prompt',
@@ -3527,8 +3557,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const draft = editor(roots[1]!);
               const original = await draft.innerText();
               await draft.fill('甲乙');
-              await page.keyboard.press('Home');
-              await page.keyboard.press('Shift+ArrowRight');
+              await selectDraftRange(draft, 0, 1);
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
               const refreshedGrant = page.waitForResponse(

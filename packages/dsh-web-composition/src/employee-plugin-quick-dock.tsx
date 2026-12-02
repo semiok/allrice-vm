@@ -105,6 +105,10 @@ export function bindEmployeePluginQuickDock(
   teamDock?: EmployeeTeamTaskDock,
 ) {
   const editors = new Map<InputDock['sessionId'], Editor>();
+  const lastInsertion = new WeakMap<
+    EmployeeAccountActiveRoot,
+    { actions: Editor; span: ReturnType<Editor['captureInsertion']> }
+  >();
   const launchers = new Map<string, HTMLButtonElement>();
   function mountLauncher(id: string, button: HTMLButtonElement | null) {
     if (button) launchers.set(id, button);
@@ -152,7 +156,37 @@ export function bindEmployeePluginQuickDock(
         useLayoutEffect(() => {
           editors.set(sessionId, inputActions);
           onEditorMount.forEach((ready) => ready(sessionId, inputActions));
+          function rememberInsertion() {
+            const owns = selection.getSnapshot();
+            const focused = document.activeElement;
+            if (
+              !owns ||
+              owns.signal.aborted ||
+              owns.root.target.nativeSessionId !== sessionId ||
+              editors.get(sessionId) !== inputActions ||
+              !(focused instanceof HTMLElement) ||
+              !focused.isContentEditable
+            )
+              return;
+            lastInsertion.set(owns, {
+              actions: inputActions,
+              span: inputActions.captureInsertion(),
+            });
+          }
+          // Capture before pointer or keyboard navigation takes focus away.
+          // Selection changes also cover movement without a shortcut click.
+          const onSelectionChange = () => queueMicrotask(rememberInsertion);
+          document.addEventListener('selectionchange', onSelectionChange);
+          document.addEventListener('pointerdown', rememberInsertion, true);
+          document.addEventListener('keydown', rememberInsertion, true);
           return () => {
+            document.removeEventListener('selectionchange', onSelectionChange);
+            document.removeEventListener(
+              'pointerdown',
+              rememberInsertion,
+              true,
+            );
+            document.removeEventListener('keydown', rememberInsertion, true);
             if (editors.get(sessionId) === inputActions)
               editors.delete(sessionId);
           };
@@ -325,6 +359,7 @@ export function bindEmployeePluginQuickDock(
           }
           return;
         }
+        const remembered = lastInsertion.get(owns);
         // Main panels can unmount the composer. Return to the retained
         // conversation and wait for that exact editor before claiming a range.
         if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
@@ -334,10 +369,13 @@ export function bindEmployeePluginQuickDock(
           AbortSignal.any([signal, AbortSignal.timeout(5000)]),
         );
         if (!current()) return;
-        const { span, text } = exampleInsertion(
-          actions.captureInsertion(),
-          shown.plugin.example,
-        );
+        const live = actions.captureInsertion();
+        const range =
+          remembered?.actions === actions &&
+          remembered.span.draftRev === live.draftRev
+            ? remembered.span
+            : live;
+        const { span, text } = exampleInsertion(range, shown.plugin.example);
         if (
           shown.plugin.kind === 'conversation' &&
           !teamEnabled &&
