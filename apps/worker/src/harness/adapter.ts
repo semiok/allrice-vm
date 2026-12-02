@@ -152,11 +152,15 @@ export interface HarnessExecutionInput {
   storageObjects: StorageObject[];
   images?: readonly HarnessImageInput[];
   nativeSkills?: DshNativeSkillSnapshot[];
+  /** Persisted native history scope selected from the Run's business grants. */
+  nativeHistoryKey?: string;
   /** Server-bound authorization for all model sends, native retries and
    * compaction. No model-supplied dependency list is accepted. */
   contentGuard?: {
     generationId: string;
     nativeContextKey?: string;
+    brandMedia?: true;
+    dispatchBrandMedia?: (send: () => Promise<void>) => Promise<void>;
     check: () => Promise<void>;
     scenes?: EmployeeRuntimeScene[];
     personalScenes?: {

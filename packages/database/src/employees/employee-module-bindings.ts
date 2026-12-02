@@ -88,11 +88,12 @@ export async function addEmployeeModuleBinding(
   tx: postgres.TransactionSql,
   scope: EmployeeModuleScope,
   release: EmployeeModuleRelease,
+  revision = 1,
 ) {
   await tx`insert into allrice_employee_module_bindings
-    (organization_id,workspace_id,owner_id,instance_id,module_id,contract_version,content_version,digest)
+    (organization_id,workspace_id,owner_id,instance_id,module_id,contract_version,content_version,digest,revision)
     values(${scope.organizationId},${scope.workspaceId},${scope.ownerId},${scope.instanceId},
-      ${release.moduleId},${release.contractVersion},${release.contentVersion},${release.digest})
+      ${release.moduleId},${release.contractVersion},${release.contentVersion},${release.digest},${revision})
     on conflict (organization_id,workspace_id,owner_id,instance_id,module_id) do nothing`;
   return requireEmployeeModuleBinding(tx, scope, release);
 }

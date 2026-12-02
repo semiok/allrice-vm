@@ -1,3 +1,4 @@
+import type { BrandMediaRelay } from './brand-media-egress.js';
 /// <reference types="./dsh-web-cancellation-types.d.ts" />
 
 import {
@@ -413,8 +414,14 @@ export class DshProtocolClient {
     sessionId: string,
     runId: string,
     employeeDocuments?: EmployeeDocuments,
+    brandMediaRelay?: BrandMediaRelay,
   ) {
-    await this.request('run/begin', { sessionId, runId, employeeDocuments });
+    await this.request('run/begin', {
+      sessionId,
+      runId,
+      employeeDocuments,
+      brandMediaRelay,
+    });
     this.runId = runId;
   }
 
@@ -595,6 +602,7 @@ export class DshProtocolClient {
     workModel: string;
     imageModel: string;
     prompt: string;
+    brandMediaRelay?: BrandMediaRelay;
     source?: { mediaType: string; data: string };
   }) {
     return this.request('provider/image-generation', input, 310_000);

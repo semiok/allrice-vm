@@ -15,6 +15,7 @@ import {
   createDEntryTaskQueue,
   getDatabase,
   getEmployeeInstance,
+  readAccountBrandMediaGrant,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
@@ -136,6 +137,7 @@ export function createProductionAccountModel(
       adapterId: string;
       recipient: string;
       teamGrantEpoch?: string;
+      brandMediaGrant?: string;
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -265,6 +267,17 @@ export function createProductionAccountModel(
     )
       return denied();
     const prompted = attempt.prompts[0];
+    if (
+      wanted.brandMediaGrant &&
+      (parent ||
+        teamRelay ||
+        teamChild ||
+        goalInput ||
+        messages ||
+        !prompted ||
+        kind !== 'assistant')
+    )
+      return denied();
     const scheduled = messages?.[0];
     const messageId =
       goalInput?.messageId ?? prompted?.messageId ?? scheduled?.messageId;
@@ -509,6 +522,21 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
     const teamEmployee = root.binding;
+    async function assertPluginGrants(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (wanted.brandMediaGrant) {
+        const grant = tx
+          ? await readAccountBrandMediaGrant(tx, teamEmployee, true)
+          : await getDatabase().begin((read) =>
+              readAccountBrandMediaGrant(read, teamEmployee),
+            );
+        if (grant !== wanted.brandMediaGrant) return denied();
+        signal.throwIfAborted();
+      }
+      await assertTeamGrant(signal, tx);
+    }
     async function assertTeamGrant(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -544,7 +572,7 @@ export function createProductionAccountModel(
       }
       signal.throwIfAborted();
     }
-    await assertTeamGrant(active);
+    await assertPluginGrants(active);
     async function assertAdmission(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -560,7 +588,7 @@ export function createProductionAccountModel(
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
-      await assertTeamGrant(active, tx);
+      await assertPluginGrants(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,
@@ -615,6 +643,7 @@ export function createProductionAccountModel(
             loginSessionId: task.loginSessionId,
           }
         : undefined,
+      brandMediaGrant: wanted.brandMediaGrant,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
@@ -630,9 +659,10 @@ export function createProductionAccountModel(
       assertHostCurrent,
       assertAdmission,
       lockAdmission,
-      lockTeamModelDispatch: wanted.teamGrantEpoch
-        ? assertTeamGrant
-        : undefined,
+      lockPluginModelDispatch:
+        wanted.teamGrantEpoch || wanted.brandMediaGrant
+          ? assertPluginGrants
+          : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

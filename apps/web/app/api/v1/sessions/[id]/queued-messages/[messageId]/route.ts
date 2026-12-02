@@ -44,6 +44,8 @@ export async function POST(
         queued_company_templates_require_turn:
           '选用公司范本的消息需要作为下一轮任务处理。',
         queued_attachments_require_turn: '含附件的消息需要作为下一轮任务处理。',
+        queued_module_invocation_requires_turn:
+          '这项插件请求需要作为下一轮任务处理。',
         input_turn_changed: '当前回合已结束或发生变化，消息仍保留在队列中。',
       };
       return Response.json(

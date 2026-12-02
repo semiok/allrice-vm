@@ -19,9 +19,10 @@ import {
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
+import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import type {
-  EmployeeAccountSelection,
   EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench.js';
 
@@ -67,7 +68,7 @@ export function bindEmployeeAntCollab(
   readOrWrite: NonNullable<EmployeeAccountWorkbenchPort['antCollab']>,
   selection: EmployeeAccountSelection,
   employeeName: (employeeId: string) => string | undefined,
-): EmployeeTeamTaskDock {
+): EmployeeTeamTaskDock & NonNullable<NewSessionGuideSources['teamTasks']> {
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
@@ -117,9 +118,7 @@ export function bindEmployeeAntCollab(
       if (signal.aborted) return;
       retryEntitlement = false;
       installed = plugin.installed;
-      granted =
-        plugin.installed &&
-        plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
+      granted = hasGrant(plugin, owns);
       if (!granted) {
         state = undefined;
         return;
@@ -454,12 +453,67 @@ export function bindEmployeeAntCollab(
     stopHeader();
     listeners.clear();
   });
+  // Reuse the composer toggle's authenticated read and renewal. Only the
+  // exact selected root can observe its grant in another UI contribution.
+  function hasGrant(
+    plugin: Awaited<ReturnType<typeof requestTeamTaskPlugin>>,
+    root: EmployeeAccountActiveRoot,
+  ) {
+    return (
+      plugin.installed &&
+      plugin.enabledEmployeeIds.includes(root.root.target.employeeInstanceId)
+    );
+  }
+
   return {
     subscribe,
     getSnapshot: () => snapshot,
     setEnabled,
     retry(owns) {
       if (ownsCurrent(owns)) void load();
+    },
+    watch(root, signal, report) {
+      if (signal.aborted) return;
+      const update = () => {
+        if (!signal.aborted)
+          report(
+            snapshot.root === root && !root.signal.aborted && snapshot.granted,
+          );
+      };
+      const remove = subscribe(update);
+      signal.addEventListener('abort', remove, { once: true });
+      update();
+    },
+    async verify(root, signal) {
+      const owner = read;
+      const grantEpoch = state?.grantEpoch;
+      if (
+        !owner ||
+        signal.aborted ||
+        root.signal.aborted ||
+        snapshot.root !== root
+      )
+        return;
+      if (!snapshot.granted) return false;
+      const lifetime = AbortSignal.any([signal, root.signal, owner.signal]);
+      const request = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const plugin = await requestTeamTaskPlugin(
+        root.root.target,
+        request,
+      ).catch(() => null);
+      if (
+        lifetime.aborted ||
+        snapshot.root !== root ||
+        state?.grantEpoch !== grantEpoch
+      )
+        return;
+      if (request.aborted || !snapshot.granted || !plugin) return false;
+      if (hasGrant(plugin, root)) return true;
+      reloadEntitlement();
+      return false;
     },
   };
 }

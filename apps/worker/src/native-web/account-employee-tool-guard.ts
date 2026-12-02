@@ -2,6 +2,7 @@ import {
   isAccountAntCollabTool,
   type createAccountAntCollab,
 } from './account-ant-collab.js';
+import type { createAccountBrandMedia } from './account-brand-media.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -48,7 +49,7 @@ type VocationalRegistration = {
   refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
 };
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v6';
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v8';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -549,6 +550,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
@@ -584,7 +586,8 @@ export function installAccountEmployeeToolGuard(
       options.goalDefinition?.(agent, name) === definition ||
       (!goalRound(agent) &&
         options.delegationDepthOf(agent) === 0 &&
-        options.vocational?.definition(agent, name) === definition)
+        options.vocational?.definition(agent, name) === definition) ||
+      options.brandMedia?.definition(agent, name) === definition
     )
       return { agent, definition, ant: false };
     if (
@@ -622,6 +625,12 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      if (
+        agent &&
+        !goalRound(agent) &&
+        (await options.brandMedia?.observe(agent, signal))
+      )
+        return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
       if (
         agent &&
@@ -696,18 +705,20 @@ export function installAccountEmployeeToolGuard(
               ? options.vocational?.definition(agent, schema.name)
               : undefined;
           const ant = team?.get(schema.name);
+          const brand = options.brandMedia?.definition(agent, schema.name);
           const goal =
             scope === agent
               ? options.goalDefinition?.(agent, schema.name)
               : undefined;
-          if (!managed && !ant && !goal && !vocational) return false;
+          if (!managed && !ant && !goal && !vocational && !brand) return false;
           const definition = ctx.tools.get(schema.name, agent);
           if (
             !definition ||
             (definition !== managed &&
               definition !== ant &&
               definition !== goal &&
-              definition !== vocational)
+              definition !== vocational &&
+              definition !== brand)
           )
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
@@ -859,19 +870,26 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result;
       try {
-        result = access.ant
-          ? await options.antCollab!.executeTool(
+        result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
+          ? await options.brandMedia.execute(
               access.agent,
-              exec.name,
+              previous,
               active,
-              async (admitted) => {
-                exec.signal = admitted;
-                return next();
-              },
+              next,
             )
-          : shell
-            ? await options.current.run({ binding, signal: active }, next)
-            : await next();
+          : access.ant
+            ? await options.antCollab!.executeTool(
+                access.agent,
+                exec.name,
+                active,
+                async (admitted) => {
+                  exec.signal = admitted;
+                  return next();
+                },
+              )
+            : shell
+              ? await options.current.run({ binding, signal: active }, next)
+              : await next();
       } finally {
         joined.abort();
         await supervision;
@@ -958,6 +976,7 @@ export async function installAccountEmployeeTools(
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
+    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       | 'definition'
@@ -974,6 +993,7 @@ export async function installAccountEmployeeTools(
   const admitted = new Map<string, ToolDefinition>();
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    brandMedia: input.brandMedia,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
     vocational: input.vocational,

@@ -16,6 +16,8 @@ import {
   BrandContextContentSchema,
   BrandContentFileRefSchema,
   brandMediaIntentReferences,
+  brandMediaModule,
+  brandMediaPromptPreamble,
   type Membership,
 } from '@allrice/contracts';
 import { BrandContentError } from '../brand-content/rules.ts';
@@ -540,10 +542,14 @@ function identity(scope: RunScope): ContentIdentity {
     workspaceId: scope.workspaceId,
   };
 }
+const brandMediaModuleMatch = [{ release: { moduleId: brandMediaModule.id } }];
+
 async function ownedRun(scope: RunScope, sql: ContentSql) {
   const [row] = await sql<
     RunRow[]
-  >`select case when er.execution_snapshot ? 'moduleInvocation' then er.execution_snapshot end module_snapshot,er.execution_snapshot->'workflowInvocation' brand_workflow,er.experience_reads,er.execution_snapshot ? 'personalSkills' as has_personal_skills,er.execution_snapshot->'instance'->>'id' as personal_instance_id,(select jsonb_agg(jsonb_build_object('id',n->'id','personal',n->'personal')) from jsonb_array_elements(er.native_skills) n where n ? 'personal') as native_personal_pins,er.execution_snapshot->'personalSkills' as personal_skills,er.execution_snapshot->'content' as content,
+  >`select case when er.execution_snapshot ? 'moduleInvocation'
+      or er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
+      then er.execution_snapshot end module_snapshot,er.execution_snapshot->'workflowInvocation' brand_workflow,er.experience_reads,er.execution_snapshot ? 'personalSkills' as has_personal_skills,er.execution_snapshot->'instance'->>'id' as personal_instance_id,(select jsonb_agg(jsonb_build_object('id',n->'id','personal',n->'personal')) from jsonb_array_elements(er.native_skills) n where n ? 'personal') as native_personal_pins,er.execution_snapshot->'personalSkills' as personal_skills,er.execution_snapshot->'content' as content,
       er.content_generation_id,er.content_scene_state,er.reference_reads,er.prompt_snapshot->>'userRequest' as user_request,er.user_message_id,er.prompt_snapshot->'sessionReferences' as session_references,er.prompt_snapshot->'referenceSelections' as reference_selections
     from allrice_employee_runs er join allrice_chat_sessions s on s.id=er.session_id
     where er.run_id=${scope.runId} and er.session_id=${scope.sessionId}
@@ -551,6 +557,146 @@ async function ownedRun(scope: RunScope, sql: ContentSql) {
       and s.owner_id=er.owner_id and s.organization_id=er.organization_id and s.workspace_id=er.workspace_id and s.archived_at is null`;
   if (!row) return unavailable();
   return row;
+}
+
+/** Pick the native history using the source of the frozen privilege, even
+ * after its live binding row has been removed. Retain ordinary user messages
+ * but never bootstrap removed module instructions or their scoped answers. */
+export async function readBrandMediaConversationHistory(scope: RunScope) {
+  const sql = getDatabase();
+  const run = await ownedRun(scope, sql);
+  const frozen = run.module_snapshot
+    ? EmployeeExecutionSnapshotSchema.parse(run.module_snapshot)
+    : null;
+  const module =
+    frozen?.schemaVersion === 2
+      ? frozen.modules?.find(
+          (entry) => entry.release.moduleId === brandMediaModule.id,
+        )
+      : undefined;
+  // Historical writes did not store a sourceModuleId. Match the exact old
+  // server preamble only on unadmitted queued messages; never grant access
+  // on the basis of message text.
+  const prior = await sql<
+    {
+      assistant_message_id: string | null;
+      user_message_id: string | null;
+      reference_message_id: string | null;
+      legacy_taint: boolean;
+    }[]
+  >`
+    with recursive scoped_runs as (
+      select er.run_id, er.user_message_id, er.assistant_message_id, er.created_at,
+        er.execution_snapshot->'modules' as modules, er.execution_snapshot ? 'moduleInvocation' as module_invocation,
+        er.prompt_snapshot->'sessionReferences' as session_references,
+        er.prompt_snapshot->'conversation' as conversation
+      from allrice_employee_runs er
+      where er.session_id=${scope.sessionId} and er.organization_id=${scope.organizationId}
+        and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
+    ), current_run as (
+      select created_at from scoped_runs where run_id=${scope.runId}
+    ), reference_lineage(run_id, reference_id, message_id, session_id, explicit) as (
+      (
+        select r.run_id, item.id, item.id, ref."sessionId", true
+        from scoped_runs r
+        cross join lateral jsonb_to_recordset(r.session_references) ref("sessionId" uuid, messages jsonb)
+        cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+        union
+        select r.run_id, item.id, item.id, ${scope.sessionId}::uuid, false
+        from scoped_runs r
+        cross join lateral jsonb_to_recordset(r.conversation) item(id uuid)
+        where r.run_id<>${scope.runId} and item.id is not null
+      )
+      union
+      select lineage.run_id, lineage.reference_id, source.id, source.session_id, lineage.explicit
+      from reference_lineage lineage
+      join allrice_employee_runs origin on origin.session_id=lineage.session_id
+        and origin.assistant_message_id=lineage.message_id
+        and origin.organization_id=${scope.organizationId} and origin.workspace_id=${scope.workspaceId}
+      cross join lateral (
+        select item.id,ref."sessionId" as session_id
+        from jsonb_to_recordset(origin.prompt_snapshot->'sessionReferences') ref("sessionId" uuid, messages jsonb)
+        cross join lateral jsonb_to_recordset(ref.messages) item(id uuid)
+        union
+        select item.id,origin.session_id
+        from jsonb_to_recordset(origin.prompt_snapshot->'conversation') item(id uuid)
+        where item.id is not null
+      ) source
+    ), source_messages as (
+      select m.id,m.organization_id,m.workspace_id,m.owner_id,m.session_id
+      from allrice_messages m
+      where m.session_id=${scope.sessionId} and m.organization_id=${scope.organizationId}
+        and m.workspace_id=${scope.workspaceId} and m.owner_id=${scope.ownerId}
+      union
+      select m.id,m.organization_id,m.workspace_id,m.owner_id,m.session_id
+      from reference_lineage lineage
+      join allrice_messages m on m.id=lineage.message_id and m.session_id=lineage.session_id
+        and m.organization_id=${scope.organizationId} and m.workspace_id=${scope.workspaceId}
+    ), orphaned_module_inputs as (
+      select m.id,m.session_id,message.created_at
+      from source_messages m
+      join allrice_chat_input_requests input on input.user_message_id=m.id and input.kind='queue_next'
+      join allrice_messages message on message.id=m.id
+      where (
+        message.content->>'sourceModuleId'=${brandMediaModule.id}
+        or starts_with(message.content->>'text', ${brandMediaPromptPreamble})
+      ) and not exists (
+        select 1 from allrice_employee_runs er
+        where er.session_id=m.session_id and er.organization_id=m.organization_id
+          and er.workspace_id=m.workspace_id and er.owner_id=m.owner_id and er.user_message_id=m.id
+      )
+    ), blocked_references as (
+      select distinct lineage.run_id,lineage.reference_id,lineage.explicit
+      from reference_lineage lineage
+      join source_messages source on source.id=lineage.message_id and source.session_id=lineage.session_id
+      where exists (
+        select 1 from allrice_employee_runs er
+        where er.session_id=source.session_id and er.organization_id=source.organization_id
+          and er.workspace_id=source.workspace_id and er.owner_id=source.owner_id
+          and er.execution_snapshot->'modules' @> ${sql.json(brandMediaModuleMatch)}
+          and (
+            (er.user_message_id=source.id and er.execution_snapshot ? 'moduleInvocation')
+            or (er.assistant_message_id=source.id
+              and not (${module ? sql`er.execution_snapshot->'modules' @> ${sql.json([module])}` : sql`false`}))
+          )
+      ) or exists (select 1 from orphaned_module_inputs orphan where orphan.id=source.id)
+    )
+    select er.assistant_message_id,
+      case when er.module_invocation then er.user_message_id end user_message_id,
+      null::uuid reference_message_id,
+      er.created_at <= (select created_at from current_run) legacy_taint
+    from scoped_runs er
+    where er.run_id<>${scope.runId}
+      and er.modules @> ${sql.json(brandMediaModuleMatch)}
+      and not (${module ? sql`er.modules @> ${sql.json([module])}` : sql`false`})
+    union
+    select null, orphan.id, null, orphan.created_at <= (select created_at from current_run)
+    from orphaned_module_inputs orphan
+    where orphan.session_id=${scope.sessionId}
+    union
+    select case when receiving.run_id<>${scope.runId} then receiving.assistant_message_id end,
+      null, case when receiving.run_id=${scope.runId} and blocked.explicit then blocked.reference_id end,
+      receiving.created_at <= (select created_at from current_run)
+    from blocked_references blocked
+    join scoped_runs receiving on receiving.run_id=blocked.run_id`;
+  return {
+    nativeKey: module
+      ? `brand-media-${runtimePolicyDigest(module).slice('sha256:'.length)}`
+      : prior.some((row) => row.legacy_taint)
+        ? 'brand-media-off'
+        : undefined,
+    legacyHistoryMatches: prior.every((row) => !row.legacy_taint),
+    excludedMessageIds: prior
+      .flatMap(({ assistant_message_id, user_message_id }) => [
+        assistant_message_id,
+        user_message_id,
+      ])
+      .filter((id): id is string => id !== null)
+      .sort(),
+    excludedReferenceMessageIds: prior.flatMap(({ reference_message_id }) =>
+      reference_message_id ? [reference_message_id] : [],
+    ),
+  };
 }
 
 /** Discover only this invocation's immutable business references before taking
@@ -2159,6 +2305,7 @@ export async function assertEmployeeContentContext(
   scope: RunScope,
   generationId: string | null,
   worker?: { workerId: string; jobId: string; leaseToken: string },
+  send?: () => Promise<void>,
 ) {
   const accepted = await withContentLocks(scope, async (tx) => {
     if (!(await validContentLease(scope, worker, tx))) return false;
@@ -2167,12 +2314,18 @@ export async function assertEmployeeContentContext(
       const { assertFrozenBrandMediaModule, BrandMediaError } =
         await import('../brand-media/server-wiring.ts');
       try {
-        await assertFrozenBrandMediaModule(
-          tx,
-          EmployeeExecutionSnapshotSchema.parse(run.module_snapshot),
-          scope,
-          false,
+        const snapshot = EmployeeExecutionSnapshotSchema.parse(
+          run.module_snapshot,
         );
+        if (
+          send &&
+          (snapshot.schemaVersion !== 2 ||
+            !snapshot.modules?.some(
+              (entry) => entry.release.moduleId === brandMediaModule.id,
+            ))
+        )
+          return false;
+        await assertFrozenBrandMediaModule(tx, snapshot, scope, false);
       } catch (error) {
         if (
           error instanceof BrandMediaError ||
@@ -2189,12 +2342,17 @@ export async function assertEmployeeContentContext(
     }
     // A module installed on a historical employee still uses this dispatch
     // boundary even if that employee has no content-generation snapshot.
-    if (generationId === null)
-      return (
-        !!run.module_snapshot &&
-        !run.content &&
-        (await validContentLease(scope, worker, tx))
-      );
+    if (send && !run.module_snapshot) return false;
+    if (generationId === null) {
+      if (
+        !run.module_snapshot ||
+        run.content ||
+        !(await validContentLease(scope, worker, tx))
+      )
+        return false;
+      await send?.();
+      return true;
+    }
     const [context] = await tx<
       ContentContextRow[]
     >`select * from allrice_employee_content_contexts where session_id=${scope.sessionId} and generation_id=${generationId} for update`;
@@ -2215,7 +2373,10 @@ export async function assertEmployeeContentContext(
     );
     // Row/source locks may have waited; a lease read before that wait is stale.
     if (!(await validContentLease(scope, worker, tx))) return false;
-    if (readable) return true;
+    if (readable) {
+      await send?.();
+      return true;
+    }
     await tx`update allrice_employee_content_contexts set invalidated_at=clock_timestamp(),updated_at=clock_timestamp() where generation_id=${generationId}`;
     return false;
   });

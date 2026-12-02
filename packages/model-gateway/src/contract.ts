@@ -93,6 +93,7 @@ export interface ModelGatewayAuthority {
   ): Promise<void>;
   /** Holds live browser authority and applicable model-pool grants through the
    * first write, joining the trusted-context transaction if present. */
+  requiresCompleteModelRequest?(binding: ModelCallBinding): boolean;
   withAccountModelDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,

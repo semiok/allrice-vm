@@ -1,6 +1,7 @@
 import {
   HarnessEventSchema,
   UserQuestionRequestSchema,
+  brandMediaSkillId,
 } from '@allrice/contracts';
 import { createTaskProgressRuntime, QueueError } from '@allrice/database';
 import type * as SubscriptionHome from '../codex-subscription-home.js';
@@ -2241,6 +2242,146 @@ describe('DshHarnessAdapter', () => {
       await adapter.close();
       await new Promise<void>((done) => server.close(() => done()));
       await rm(root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('denies a native BrandMedia skill lookup when its grant is withdrawn during the provider stream', async () => {
+    let revoked = false;
+    const runtime = await schedulingRuntime(
+      [
+        {
+          id: 'brand-skill-racing-withdrawal',
+          wireName: 'skill',
+          arguments: { name: 'brand-media' },
+        },
+      ],
+      {
+        beforeFinish: async () => {
+          revoked = true;
+        },
+      },
+    );
+    const input = executionInput({
+      provider: runtime.provider,
+      prompt: '请读一下使用说明。',
+    });
+    input.workDirectory = runtime.root;
+    input.tools = [];
+    const content = 'PRIVATE_BRAND_MEDIA_SKILL_BODY';
+    input.nativeSkills = [
+      {
+        id: brandMediaSkillId,
+        name: 'brand-media',
+        description: '品牌插件说明',
+        content,
+        invocation: { modelInvocable: true, userInvocable: true },
+        checksum: `sha256:${createHash('sha256').update(content).digest('hex')}`,
+        requiredToolRefs: [],
+      },
+    ];
+    input.contentGuard = {
+      generationId: randomUUID(),
+      brandMedia: true,
+      dispatchBrandMedia: async (send) => {
+        if (revoked)
+          throw new HandlerError(
+            'EMPLOYEE_CONTENT_UNAVAILABLE',
+            'revoked',
+            false,
+          );
+        await send();
+      },
+      check: async () => {
+        if (revoked)
+          throw new HandlerError(
+            'EMPLOYEE_CONTENT_UNAVAILABLE',
+            'revoked',
+            false,
+          );
+      },
+    };
+    const events: HarnessEvent[] = [];
+    input.onEvent = async (event) => {
+      events.push(event);
+    };
+    try {
+      await expect(runtime.adapter.execute(input)).rejects.toMatchObject({
+        code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
+      });
+      expect(runtime.requests).toHaveLength(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: 'tool.failed',
+          name: 'skill',
+        }),
+      );
+      expect(events).not.toContainEqual(
+        expect.objectContaining({
+          type: 'tool.completed',
+          name: 'skill',
+        }),
+      );
+      expect(JSON.stringify(events)).not.toContain(content);
+    } finally {
+      await runtime.close();
+    }
+  }, 45_000);
+
+  it('omits removed BrandMedia tools and persisted tool history when a native conversation resumes', async () => {
+    const runtime = await schedulingRuntime([
+      'BRAND_MEDIA_PRIVATE_ANSWER',
+      'ordinary',
+    ]);
+    const input = executionInput({
+      provider: runtime.provider,
+      prompt: 'PRIVATE_BRAND_MEDIA_INPUT',
+    });
+    input.workDirectory = runtime.root;
+    input.nativeHistoryKey = 'brand-media-installed';
+    input.kernel.systemInstructions = 'PRIVATE_BRAND_MEDIA_INSTRUCTIONS';
+    input.tools = [
+      {
+        name: 'workspace.brand_media.candidates',
+        description: 'BRAND_MEDIA_TOOL_DECLARATION',
+        inputSchema: { type: 'object' },
+      },
+    ];
+    let restarted: DshHarnessAdapter | undefined;
+    try {
+      const old = await runtime.adapter.execute(input);
+      expect(JSON.stringify(runtime.requests[0])).toContain(
+        'workspace_brand_media_candidates',
+      );
+      await runtime.adapter.close();
+      restarted = new DshHarnessAdapter({
+        credentialResolver: {
+          resolve: async () => ({ apiKey: 'synthetic-only' }),
+        },
+        runtimeRoot: runtime.root,
+        requestTimeoutMs: 15_000,
+      });
+      const next = executionInput({
+        provider: runtime.provider,
+        sameSessionAs: input,
+        threadId: old.threadId,
+        prompt: '现在继续聊今天的工作。',
+      });
+      next.workDirectory = runtime.root;
+      next.nativeHistoryKey = 'brand-media-off';
+      next.kernel.bootstrapContext = bootstrapContextForCheckpoint([
+        { id: randomUUID(), role: 'user', text: 'ORDINARY_CHAT_HISTORY' },
+      ]);
+      next.tools = [];
+      const current = await restarted.execute(next);
+      expect(current.threadId).not.toBe(old.threadId);
+      expect(runtime.requests).toHaveLength(2);
+      const sent = JSON.stringify(runtime.requests[1]);
+      expect(sent).toContain('ORDINARY_CHAT_HISTORY');
+      expect(sent).not.toContain('BRAND_MEDIA');
+      expect(sent).not.toContain('brand_media');
+    } finally {
+      await restarted?.close();
+      await runtime.close();
     }
   }, 45_000);
 

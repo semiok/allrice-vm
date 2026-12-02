@@ -1,0 +1,394 @@
+import { URL } from 'node:url';
+import {
+  brandMediaTools,
+  PersonalSkillDefinitionSchema,
+} from '@allrice/contracts';
+import { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import {
+  createAssistantMessage,
+  createToolResultMessage,
+  createUserMessage,
+  type GenerateOptions,
+  type ToolCallId,
+} from '@deepseek-ai/dsh-llm';
+import { createScope } from '@deepseek-ai/dsh-scope';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import SystemPrompt, {
+  joinContextSections,
+} from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
+import { expect, it, vi } from 'vitest';
+import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import {
+  createAccountBrandMedia,
+  projectAccountBrandMediaRequest,
+} from './account-brand-media.js';
+
+const wire = brandMediaTools[0].dshWireName;
+const { skillName } = accountBrandMediaDescriptor;
+
+it('recognizes the first claimed native prompt before its journal receipt and excludes mixed schedule input', async () => {
+  const url = new URL(
+    '../../dsh/allrice-native-web-owner.mjs',
+    import.meta.url,
+  );
+  const { observeDelegatedInputs } = (await import(url.href)) as {
+    observeDelegatedInputs(scope: object): {
+      brandMediaOrigin(id: string, phase: 'assembly' | 'dispatch'): unknown;
+    };
+  };
+  const session = { id: 'current-native-root', header: {}, seq: 1 };
+  const agent = { id: session.id, status: 'running', session };
+  const events = new Map<string, (...input: unknown[]) => void>();
+  const proof = observeDelegatedInputs({
+    agents: new Map([[session.id, agent]]),
+    sessions: new Map([[session.id, session]]),
+    on: (name: string, callback: (...input: unknown[]) => void) =>
+      events.set(name, callback),
+  });
+  const message = {
+    id: 'accepted-prompt',
+    source: {
+      kind: 'user',
+      rpcId: 'native-prompt',
+      principal: { kind: 'allrice-d-entry', scopeId: 'current-scope' },
+    },
+  };
+  events.get('session/event')!(session, {
+    type: 'turn/start',
+    data: { turn: 1 },
+  });
+  events.get('agent/inbox/claimed')!({ agent, message, turn: 1 });
+  expect(proof.brandMediaOrigin(session.id, 'assembly')).toBeInstanceOf(
+    AbortSignal,
+  );
+  expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+  session.seq++;
+  events.get('session/event')!(session, {
+    type: 'user/message',
+    data: message,
+  });
+  expect(proof.brandMediaOrigin(session.id, 'dispatch')).toMatchObject({
+    requestId: message.source.rpcId,
+    messageId: message.id,
+    cursor: 1,
+  });
+  events.get('agent/inbox/claimed')!({
+    agent,
+    message: {
+      id: 'scheduled-message',
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: 'schedule\n1\nreminders_json: [{"schedule_id":"s"}]',
+        },
+      ],
+    },
+    turn: 1,
+  });
+  expect(proof.brandMediaOrigin(session.id, 'assembly')).toBeNull();
+  expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+});
+
+it('registers the original rc.2 tool and Skill only in the authorized employee scope', async () => {
+  const ctx = new Context();
+  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(SkillRegistry, {});
+  await ctx.plugin(SystemPrompt, {});
+  const lifetime = new AbortController();
+  function employee(name: string) {
+    const agent = { id: SessionId(name) } as Agent;
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+    return agent;
+  }
+  const a = employee('brand-a');
+  const b = employee('brand-b');
+  const resumed = employee('resumed-brand-a');
+  a.ctx.get('skills')!.register({
+    name: 'brand-media',
+    description: 'Personal ZIP Skill',
+    content: 'Personal instructions',
+    source: 'custom',
+  });
+  let grant: string | null = 'sha256:' + 'a'.repeat(64);
+  let human = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '看看品牌自媒体发布记录' }],
+  });
+  const read = vi.fn(async () => ({
+    view: 'topics',
+    items: [],
+    nextCursor: null,
+  }));
+  const brand = createAccountBrandMedia(
+    ctx,
+    {
+      input: () => human.id,
+      grant: async (agent) => (agent === b ? null : grant),
+      read,
+    },
+    lifetime.signal,
+    accountBrandMediaDescriptor,
+  );
+  const signal = new AbortController().signal;
+  const options = {
+    provider: 'openai',
+    model: 'placeholder',
+    sessionId: a.id,
+    signal,
+    messages: [human],
+  } satisfies GenerateOptions;
+  try {
+    expect(await brand.observe(b, signal)).toBe(false);
+    expect(ctx.tools.get(wire, b)).toBeUndefined();
+    expect(await ctx.skills.list({ scope: b })).toEqual([]);
+    expect(await brand.observe(a, signal)).toBe(true);
+    expect(ctx.tools.get(wire, a)).toBe(brand.definition(a, wire));
+    expect(await ctx.skills.list({ scope: a })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: skillName,
+          provider: 'allrice-brand-media',
+        }),
+        expect.objectContaining({ name: 'brand-media', source: 'custom' }),
+      ]),
+    );
+    expect(
+      PersonalSkillDefinitionSchema.shape.name.safeParse(skillName).success,
+    ).toBe(false);
+    expect(brand.requiresGrant('skill', { name: skillName })).toBe(true);
+    expect(brand.requiresGrant('skill', { name: 'brand-media' })).toBe(false);
+    expect((await brand.prepare(options, joinContextSections)).grant).toBe(
+      grant,
+    );
+    const received = await brand.execute(a, signal, signal, () =>
+      ctx.tools.execute({
+        agent: a,
+        signal,
+        name: wire,
+        arguments: { view: 'topics' },
+        callId: 'read-brand-media' as ToolCallId,
+      }),
+    );
+    expect(received.isError).toBe(false);
+    expect(read).toHaveBeenCalledOnce();
+    grant = null;
+    await expect(
+      brand.execute(a, signal, signal, async () => read()),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
+    expect(await brand.observe(a, signal)).toBe(false);
+    expect(await ctx.skills.list({ scope: a })).toEqual([
+      expect.objectContaining({ name: 'brand-media', source: 'custom' }),
+    ]);
+    expect(
+      (await brand.prepare(options, joinContextSections)).grant,
+    ).toBeUndefined();
+    expect(read).toHaveBeenCalledOnce();
+    const originalGrant = 'sha256:' + 'a'.repeat(64);
+    const newGrant = 'sha256:' + 'b'.repeat(64);
+    const priorCall = createAssistantMessage({
+      content: [
+        {
+          type: 'tool-call',
+          id: 'earlier-brand-read' as ToolCallId,
+          name: wire,
+          arguments: '{}',
+        },
+      ],
+      source: { provider: 'openai', model: 'placeholder' },
+    });
+    const priorResult = createToolResultMessage({
+      callId: 'earlier-brand-read' as ToolCallId,
+      isError: false,
+      content: [{ type: 'text', text: 'Old installation private result' }],
+    });
+    grant = newGrant;
+    await brand.observe(a, signal);
+    const replay = await brand.prepare(
+      { ...options, messages: [human, priorCall, priorResult] },
+      joinContextSections,
+    );
+    expect(replay.grant).toBeUndefined();
+    expect(replay.request.messages).toEqual([human]);
+    expect(brand.searchGrant(a, human.id)).toBe(originalGrant);
+
+    await brand.observe(resumed, signal);
+    const recovered = await brand.prepare(
+      {
+        ...options,
+        sessionId: resumed.id,
+        messages: [human, priorCall, priorResult],
+      },
+      joinContextSections,
+    );
+    expect(recovered.grant).toBeUndefined();
+    expect(recovered.request.messages).toEqual([human]);
+    expect(() => brand.searchGrant(resumed, human.id)).toThrow(
+      'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE',
+    );
+
+    human = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Read from the new installation' }],
+    });
+    await brand.observe(a, signal);
+    const fresh = await brand.prepare(
+      { ...options, messages: [priorCall, priorResult, human] },
+      joinContextSections,
+    );
+    expect(fresh.grant).toBe(newGrant);
+    expect(fresh.request.messages).toEqual([human]);
+    expect(brand.searchGrant(a, human.id)).toBeUndefined();
+    await brand.observe(resumed, signal);
+    expect(
+      (
+        await brand.prepare(
+          { ...options, sessionId: resumed.id, messages: [human] },
+          joinContextSections,
+        )
+      ).grant,
+    ).toBe(newGrant);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {
+  const content = [{ type: 'text', text: 'ordinary user sentence' }] as const;
+  const tools = [
+    { name: 'skill', description: 'Choose a Skill', parameters: {} },
+    { name: wire, description: 'BrandMedia read', parameters: {} },
+  ];
+  const ordinary = {
+    type: 'tool-call',
+    id: 'ordinary-call' as ToolCallId,
+    name: 'get_date',
+    arguments: '{}',
+  } as const;
+  const brandCall = {
+    type: 'tool-call',
+    id: 'call-0' as ToolCallId,
+    name: wire,
+    arguments: '{}',
+  } as const;
+  const ordinaryResult = createToolResultMessage({
+    callId: ordinary.id,
+    isError: false,
+    content: [{ type: 'text', text: 'current date' }],
+  });
+  const options = {
+    provider: 'openai',
+    model: 'placeholder',
+    tools,
+    messages: [
+      createUserMessage({ content, source: { kind: 'user' } }),
+      createUserMessage({
+        content: [{ type: 'text', text: 'old BrandMedia runtime context' }],
+        source: {
+          kind: 'runtime-context',
+          form: 'snapshot',
+          sections: [
+            { name: 'allrice:brand-media', text: 'private BrandMedia context' },
+            { name: 'ordinary', text: 'ordinary runtime context' },
+          ],
+        },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: 'old BrandMedia catalog' }],
+        source: {
+          kind: 'skill-catalog',
+          form: 'catalog',
+          entries: [
+            { name: skillName, description: 'removed guide' },
+            { name: 'brand-media', description: 'personal ZIP guide' },
+            { name: 'ordinary', description: 'retain' },
+          ],
+        },
+      }),
+      createAssistantMessage({
+        content: [
+          { type: 'text', text: 'this BrandMedia turn includes an old read' },
+          brandCall,
+          ordinary,
+        ],
+        source: {
+          provider: 'openai',
+          model: 'placeholder',
+          replayState: 'old opaque BrandMedia arguments',
+        },
+      }),
+      createToolResultMessage({
+        callId: brandCall.id,
+        isError: false,
+        content: [{ type: 'text', text: 'private BrandMedia records' }],
+      }),
+      ordinaryResult,
+    ],
+  } satisfies GenerateOptions;
+  const output = projectAccountBrandMediaRequest(
+    options,
+    false,
+    joinContextSections,
+    accountBrandMediaDescriptor,
+  );
+  expect(output.tools).toEqual([tools[0]]);
+  expect(output.messages[0]?.content).toEqual(content);
+  expect(output.messages).toHaveLength(5);
+  expect(output.messages[3]?.content).toEqual([ordinary]);
+  expect(output.messages[4]).toBe(ordinaryResult);
+  const ordinaryContext = [
+    { name: 'ordinary', text: 'ordinary runtime context' },
+  ];
+  expect(output.messages[1]?.source).toEqual({
+    kind: 'runtime-context',
+    form: 'snapshot',
+    sections: ordinaryContext,
+  });
+  expect(output.messages[1]?.content).toEqual([
+    { type: 'text', text: joinContextSections(ordinaryContext) },
+  ]);
+  expect(JSON.stringify(output)).toContain('ordinary: retain');
+  expect(JSON.stringify(output)).toContain('brand-media: personal ZIP guide');
+  expect(JSON.stringify(output)).not.toContain(skillName);
+  expect(JSON.stringify(output)).not.toContain('BrandMedia');
+  const current = createUserMessage({
+    content: [{ type: 'text', text: 'new ordinary request' }],
+    source: { kind: 'user' },
+  });
+  const freshResult = createToolResultMessage({
+    callId: brandCall.id,
+    isError: false,
+    content: [{ type: 'text', text: 'fresh authorized result' }],
+  });
+  const reinstalled = projectAccountBrandMediaRequest(
+    {
+      ...options,
+      messages: [
+        ...options.messages,
+        current,
+        createAssistantMessage({
+          content: [brandCall],
+          source: { provider: 'openai', model: 'placeholder' },
+        }),
+        freshResult,
+      ],
+    },
+    true,
+    joinContextSections,
+    accountBrandMediaDescriptor,
+    options.messages.length,
+  );
+  expect(reinstalled.tools).toEqual(tools);
+  expect(reinstalled.messages).toContain(current);
+  expect(reinstalled.messages.at(-1)).toBe(freshResult);
+  expect(JSON.stringify(reinstalled)).not.toContain(
+    'private BrandMedia records',
+  );
+  expect(JSON.stringify(reinstalled)).not.toContain(
+    'old opaque BrandMedia arguments',
+  );
+});

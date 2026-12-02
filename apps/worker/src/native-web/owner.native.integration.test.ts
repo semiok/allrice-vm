@@ -10,6 +10,7 @@ import {
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { brandMediaTools } from '@allrice/contracts';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
@@ -40,6 +41,7 @@ import {
 import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
+import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { readGuestSearch } from '../person-vm/production-web-search.js';
@@ -835,6 +837,256 @@ it.skipIf(!cli)(
     // Join the retained prompt principal while the Host and fixture transport
     // still run. Generic afterEach closes fixture resources in parallel.
     await f.owner.close();
+  },
+);
+
+it.skipIf(!cli)(
+  'forwards BrandMedia with managed search and the Goal profile, then revokes it in the same native session',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const signal = AbortSignal.timeout(55_000);
+    const capability = randomBytes(32).toString('base64url');
+    const wire = brandMediaTools[0].dshWireName;
+    const { skillName } = accountBrandMediaDescriptor;
+    const grant = 'sha256:' + 'a'.repeat(64);
+    const marker = 'synthetic-owned-brand-topic';
+    const guideTitle = '品牌自媒体使用说明';
+    const answer = deferred();
+    const ready = deferred<Awaited<ReturnType<typeof setupNativeWebFixture>>>();
+    const references = new Map<
+      string,
+      { assistant: boolean; grant?: string }
+    >();
+    const reads = vi.fn();
+    const grants = vi.fn();
+    const searches = vi.fn();
+    let enabled = true;
+    let step = 0;
+    void answer.promise.catch(() => {});
+    const server = createServer((request, response) => {
+      void (async () => {
+        if (request.url === '/v1/web/search') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(marker);
+          const f = await ready.promise;
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof.brandMediaGrant).toBe(grant);
+            searches();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ sources: [], truncated: false }));
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        function json(value: unknown) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(value));
+        }
+        if (request.url === '/fixture/brand-media-grant') {
+          grants();
+          json(enabled ? grant : null);
+          return;
+        }
+        if (request.url === '/fixture/brand-media-read') {
+          expect(enabled).toBe(true);
+          expect(body).toMatchObject({ grant, input: { view: 'topics' } });
+          reads();
+          json({
+            view: 'topics',
+            items: [{ title: marker }],
+            nextCursor: null,
+          });
+          return;
+        }
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          references.set(reference, {
+            assistant: request.url === '/v1/reference',
+            grant: body.brandMediaGrant,
+          });
+          json({ reference });
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
+        );
+        const issued = references.get(reference);
+        if (!issued) throw Error('Missing synthetic reference receipt');
+        const respond = (chunk: unknown, kind: 'stop' | 'tool-calls') => {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            [chunk, { type: 'finish', reason: { kind } }]
+              .map((value) => JSON.stringify(value) + '\n')
+              .join(''),
+          );
+        };
+        if (!issued.assistant) {
+          expect(issued.grant).toBeUndefined();
+          respond(
+            { type: 'text-delta', index: 0, text: 'Fixture title' },
+            'stop',
+          );
+          return;
+        }
+        step++;
+        expect(
+          issued.grant,
+          'assistant step ' +
+            step +
+            ' after ' +
+            grants.mock.calls.length +
+            ' grant reads',
+        ).toBe(enabled ? grant : undefined);
+        expect(body.tools).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: 'web_search' }),
+          ]),
+        );
+        const projected = JSON.stringify(body);
+        const skills = body.messages.flatMap(
+          ({
+            source,
+          }: {
+            source?: { kind: string; entries?: { name: string }[] };
+          }) =>
+            source?.kind === 'skill-catalog'
+              ? (source.entries ?? []).map(({ name }) => name)
+              : [],
+        );
+        if (enabled) {
+          expect(body.tools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ name: wire }),
+              expect.objectContaining({ name: 'skill' }),
+            ]),
+          );
+          if (step === 2) expect(projected).toContain(guideTitle);
+          if (step === 3) expect(projected).toContain(marker);
+        } else {
+          expect(projected).not.toContain(wire);
+          expect(projected).not.toContain(marker);
+          expect(projected).not.toContain(guideTitle);
+          expect(projected).not.toContain('allrice:brand-media');
+          expect(skills).not.toContain(skillName);
+        }
+        const tool = step <= 3;
+        const chunk = tool
+          ? {
+              type: 'tool-call-delta',
+              index: 0,
+              id: 'call-0',
+              name: step === 1 ? 'skill' : step === 2 ? wire : 'web_search',
+              argumentsDelta:
+                step === 1
+                  ? JSON.stringify({ name: skillName })
+                  : step === 2
+                    ? '{"view":"topics"}'
+                    : JSON.stringify({ queries: [marker] }),
+            }
+          : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+        respond(chunk, tool ? 'tool-calls' : 'stop');
+        if (!enabled) answer.resolve();
+      })().catch((error: unknown) => {
+        answer.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      {
+        accountHost: true,
+        accountBrandMedia: 'synthetic',
+        accountGoalEnabled: true,
+        startupTimeoutMs: 20_000,
+      },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        webSearchEnabled: true,
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    async function prompt(text: string) {
+      const requestId = randomUUID();
+      const principal = await openPromptScope(f, sessionId, signal);
+      const proof = f.owner.observeAccountPrompt(
+        {
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId,
+          scopeId: principal.issue.scopeId,
+        },
+        f.owner.revoked,
+      );
+      try {
+        await waitForPromptFact(proof.ready, signal);
+        expect(
+          await principal.scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: principal.issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId,
+                    content: [{ type: 'text', text }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).toMatchObject({ value: { accepted: true } });
+        await Promise.race([
+          waitForPromptFact(proof.settled, signal),
+          answer.promise,
+        ]);
+        await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
+          'ended',
+        );
+      } finally {
+        await proof.close();
+        await principal.activity.close();
+      }
+    }
+    await prompt('看看品牌自媒体选题。');
+    expect(step).toBe(4);
+    expect(reads).toHaveBeenCalledOnce();
+    expect(searches).toHaveBeenCalledOnce();
+    enabled = false;
+    await prompt('接下来整理今天的待办。');
+    expect(step).toBe(5);
+    expect(reads).toHaveBeenCalledOnce();
   },
 );
 

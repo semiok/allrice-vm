@@ -173,6 +173,7 @@ export async function setupNativeWebFixture(
   isolated?: {
     accountHost?: true;
     accountGoalEnabled?: boolean;
+    accountBrandMedia?: 'synthetic';
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
@@ -346,6 +347,7 @@ export async function setupNativeWebFixture(
           for (const name of [
             'package.json',
             'account-guest-control.js',
+            'account-brand-media.js',
             'account-attachment-store.js',
             'account-terminal-provider.js',
             'attachment-diagnostics.js',
@@ -367,6 +369,7 @@ export async function setupNativeWebFixture(
             );
           if (
             isolated.nativeMemoryEnabled ||
+            isolated.accountBrandMedia ||
             managedModel?.webSearchEnabled ||
             managedModel?.vocationalTools?.length
           ) {
@@ -470,8 +473,10 @@ export async function setupNativeWebFixture(
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        import { createAccountVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
-         ...(${isolated.accountGoalEnabled === true} ? ['goals', 'systemPrompt'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'systemPrompt', 'connection', 'fileUploads'] : [])];
+         ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
+         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
+         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['agents', 'connection', 'fileUploads'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
@@ -498,7 +503,7 @@ export async function setupNativeWebFixture(
            await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
          }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
-         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(managedModel?.vocationalTools?.length)}) {
+         if (${isolated.nativeMemoryEnabled === true} || goalEnabled || config.webSearchEnabled || ${Boolean(managedModel?.vocationalTools?.length)} || ${Boolean(isolated.accountBrandMedia)}) {
            ctx.provide('allriceAccountWorkspaceScope', {
              permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
                employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
@@ -513,8 +518,30 @@ export async function setupNativeWebFixture(
                if (!response.ok) throw Error('Fixture unavailable');
                return (await response.json()).tools;
              });
+           let brandMedia, brandOrigin, joinContextSections;
+           if (${Boolean(isolated.accountBrandMedia)}) {
+             ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
+             const { createAccountBrandMedia } = await import(${JSON.stringify(new URL('../../dist/native-web/account-brand-media.js', import.meta.url).href)});
+             const ask = async (action, body, signal) => {
+               const response = await fetch(config.reverseOrigin + '/fixture/brand-media-' + action, {
+                 method: 'POST', body: JSON.stringify(body), signal,
+               });
+               if (!response.ok) throw Error('Synthetic BrandMedia authority failed');
+               return response.json();
+             };
+             brandMedia = createAccountBrandMedia(ctx, {
+               input: agent => brandOrigin?.(agent.id, 'dispatch')?.messageId,
+               async grant(agent, signal, phase) {
+                 return brandOrigin?.(agent.id, phase) ? ask('grant', { id: agent.id }, signal) : null;
+               },
+               async read(agent, grant, input, signal) {
+                 return ask('read', { id: agent.id, grant, input }, signal);
+               },
+             }, lifetime.signal, config.brandMedia);
+           }
            const { admitMemoryTools } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
+             brandMedia, joinContextSections,
              webSearchEnabled: config.webSearchEnabled,
              ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
@@ -531,6 +558,14 @@ export async function setupNativeWebFixture(
              admitMemoryTools, ...(vocational && {
                ...vocational.tools,
                async prepareTeamModelRequest(request) { return { request }; },
+             }),
+             ...(brandMedia && {
+               setAntProof(_read, _busy, _children, _drain, readBrandMedia) {
+                 brandOrigin = readBrandMedia;
+                 return () => { brandOrigin = undefined; };
+               },
+               prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
+               brandMediaSearchGrant: brandMedia.searchGrant,
              }),
            });
            return;

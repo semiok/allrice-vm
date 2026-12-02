@@ -38,7 +38,10 @@ import {
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
-import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import {
+  accountBrandMediaDescriptor,
+  readStageAAccountGuestFiles,
+} from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -342,6 +345,7 @@ export async function prepareNativeWebLaunch(
           workspaceId,
         })),
         presets,
+        brandMedia: accountBrandMediaDescriptor,
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,

@@ -82,11 +82,19 @@ import {
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
+  blankSessionGuide,
+  captureNewSessionGuide,
+  clearGuideDraft,
+  exerciseGuideDraft,
+  installGuideBrandMedia,
+} from './new-session-guide.browser-cases';
+import {
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { employeePluginDirectoryChanged } from '../src/employee-plugin-carrier-http';
 import { requireEmployeePanelsAccess } from '@allrice/database';
 import {
   changeTeamTaskPlugin,
@@ -160,6 +168,8 @@ declare global {
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
+      clearDraft(): void;
+      seedDraftReference(label: string): boolean;
       openMain(): void;
       openFiles(): void;
       openTerminal(): void;
@@ -1531,6 +1541,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           >();
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
+          let holdTeamRenewal: Promise<void> | undefined;
           let offerOfficialApi = true;
           const modelSelection = {
             connectionId,
@@ -1566,6 +1577,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       | undefined,
                     signal: AbortSignal,
                   ) {
+                    signal.throwIfAborted();
+                    if (!state && holdTeamRenewal) await holdTeamRenewal;
                     signal.throwIfAborted();
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
@@ -2484,6 +2497,64 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '团队任务',
             exact: true,
           });
+          await exerciseGuideDraft(page, editor(roots[0]!));
+          expect(
+            calls.filter(({ method }) => method === 'session/prompt'),
+          ).toEqual([]);
+          await captureNewSessionGuide(page, browser.version(), 'single');
+          await blankSessionGuide(page)
+            .getByRole('button', { name: /^使用指南/ })
+            .click();
+          await captureNewSessionGuide(page, browser.version(), 'guide');
+          await blankSessionGuide(page)
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
+          const guide = blankSessionGuide(page);
+          const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
+          await installGuideBrandMedia(page, {
+            organizationId,
+            workspaceId,
+            viewerId,
+            employeeInstanceId,
+            threadId,
+          });
+          await appsCard.waitFor();
+          await captureNewSessionGuide(page, browser.version(), 'double');
+          await appsCard.click();
+          await captureNewSessionGuide(page, browser.version(), 'apps');
+          await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
+          const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
+          await brandExample
+            .getByRole('button', { name: '打开品牌自媒体' })
+            .click();
+          const brandWorkspace = page.getByRole('main', {
+            name: '品牌自媒体工作区',
+          });
+          await brandWorkspace
+            .getByRole('button', { name: '返回聊天' })
+            .click();
+          await appsCard.waitFor();
+          await appsCard.click();
+          await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
+          await brandExample.waitFor();
+          expect(
+            await db`update allrice_employee_module_bindings
+            set revoked_at=clock_timestamp(),revision=revision+1
+            where organization_id=${organizationId} and workspace_id=${workspaceId}
+              and owner_id=${viewerId} and instance_id=${employeeInstanceId}
+              and module_id=${brandMediaRelease.moduleId}
+            returning revision`,
+          ).toEqual([{ revision: 2 }]);
+          await brandExample.waitFor({ state: 'hidden' });
+          await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+          expect(await appsCard.count()).toBe(0);
+          // The guide observes revocation and the quick dock independently rereads
+          // its directory. Reconcile that directory before the Team-only checks.
+          await page.evaluate(
+            (event) => window.dispatchEvent(new Event(event)),
+            employeePluginDirectoryChanged,
+          );
+          await quickDock.waitFor({ state: 'detached' });
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
@@ -2598,6 +2669,118 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             failTeamRead = false;
             await retry.click();
             await antToggle.and(page.locator(':enabled')).waitFor();
+            await teamGuide
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await appsCard.click();
+            await captureNewSessionGuide(page, browser.version(), 'team');
+            await guide.getByRole('button', { name: /^团队任务/ }).click();
+            const newSessionTeam = page.getByRole('dialog', {
+              name: '团队任务',
+              exact: true,
+            });
+            await newSessionTeam
+              .getByText(/在左侧「应用插件」打开团队任务/)
+              .waitFor();
+            await newSessionTeam
+              .getByRole('button', { name: '用这个示例' })
+              .click();
+            await expect
+              .poll(() => editor(roots[0]!).innerText())
+              .toContain('请让团队分工');
+            expect(
+              calls.filter(({ method }) => method === 'session/prompt'),
+            ).toEqual([]);
+            expect(await composerTeam.count()).toBe(0);
+            await clearGuideDraft(editor(roots[0]!));
+            await guide
+              .getByRole('button', { name: '返回新会话', exact: true })
+              .click();
+            const guideEmployee = await requireEmployeePanelsAccess(
+              context,
+              { workspaceId, employeeInstanceId },
+              db,
+            );
+            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
+            async function setGuideTeamGrant(enabled: boolean) {
+              const plugin = await readTeamTaskPlugin(
+                context,
+                guideEmployee,
+                db,
+              );
+              await changeTeamTaskPlugin(
+                context,
+                guideEmployee,
+                {
+                  operation: 'configure',
+                  revision: plugin.revision,
+                  employeeChanges: [
+                    { employeeId: employeeInstanceId, enabled },
+                  ],
+                },
+                active,
+                db,
+              );
+            }
+            async function restoreGuideTeamGrant() {
+              await setGuideTeamGrant(true);
+              await page.evaluate(
+                (topic) => window.dispatchEvent(new Event(topic)),
+                teamPluginTopic,
+              );
+              await appsCard.waitFor();
+              await teamShortcut.waitFor();
+            }
+            await appsCard.click();
+            await guide.getByRole('button', { name: /^团队任务/ }).click();
+            const renewal = Promise.withResolvers<void>();
+            holdTeamRenewal = renewal.promise;
+            try {
+              const isPluginRead = (url: URL) =>
+                url.pathname.endsWith('/team-task-plugin');
+              await page.route(
+                isPluginRead,
+                async (route) => {
+                  // Another client withdraws the real PostgreSQL grant just before
+                  // the example action reads it, with no local notification.
+                  await setGuideTeamGrant(false);
+                  await route.continue();
+                },
+                { times: 1 },
+              );
+              const [recheck] = await Promise.all([
+                page.waitForResponse((response) =>
+                  isPluginRead(new URL(response.url())),
+                ),
+                newSessionTeam
+                  .getByRole('button', { name: '用这个示例' })
+                  .click(),
+              ]);
+              expect(await recheck.json()).toMatchObject({
+                enabledEmployeeIds: [],
+              });
+              await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+              expect(await appsCard.count()).toBe(0);
+              expect((await editor(roots[0]!).innerText()).trim()).toBe('');
+            } finally {
+              holdTeamRenewal = undefined;
+              renewal.resolve();
+            }
+            await restoreGuideTeamGrant();
+
+            await appsCard.click();
+            await editor(roots[0]!).focus();
+            await setGuideTeamGrant(false);
+            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+            expect(
+              await editor(roots[0]!).evaluate(
+                (node) => node === document.activeElement,
+              ),
+            ).toBe(true);
+            await restoreGuideTeamGrant();
+
+            await openTeamGuide();
+            await antToggle.and(page.locator(':enabled')).waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await nativeTeam.count()).toBe(0);
             await vi.waitFor(() => expect(antPreferences.size).toBe(0));
@@ -2671,7 +2854,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active,
               db,
             );
-            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
             const rereadForOtherEmployee = await page.evaluate(
               ({ topic, workspaceId, employeeId }) => {
                 const fetch = window.fetch;
@@ -2868,6 +3050,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
             await teamShortcut.waitFor({ state: 'hidden' });
+            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+            await appsCard.waitFor({ state: 'hidden' });
             expect(await composerTeam.count()).toBe(0);
             expect(await nativeTeam.count()).toBe(0);
             expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
@@ -3101,18 +3285,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /请选择模型|选择模型，当前/,
           });
           const codexChoice = page.getByRole('menuitemradio', {
-            name: 'GPT-6.2 Sol · Codex OAuth',
+            name: /^GPT-6\.2 Sol(?: · Codex OAuth)?$/,
           });
           const officialChoice = page.getByRole('menuitemradio', {
             name: ACCOUNT_OPENAI_SOL_HIGH.label,
           });
-          async function openChannelPicker() {
+          async function openModelChoices() {
             await channelPicker.click();
             const stage = page.getByRole('menuitem', { name: /^模型/ });
             await stage.or(codexChoice).first().waitFor();
             if (await stage.isVisible()) await stage.click();
             await codexChoice.waitFor();
-            await officialChoice.waitFor();
           }
           const codexHigh = page.getByRole('button', {
             name: /选择模型，当前.*Codex OAuth.*High/,
@@ -3127,7 +3310,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { cause },
             );
           });
-          await openChannelPicker();
+          await openModelChoices();
+          await officialChoice.waitFor();
           expect(
             (await page.getByRole('menuitemradio').allTextContents())
               .map((v) => v.trim())
@@ -3246,7 +3430,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /选择模型，当前.*OpenAI API.*High/ })
             .waitFor();
-          await openChannelPicker();
+          await openModelChoices();
+          await officialChoice.waitFor();
           await codexChoice.click();
           await page
             .getByRole('button', { name: /选择模型，当前.*Codex OAuth.*High/ })
@@ -3515,16 +3700,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
-          await page
-            .getByRole('button', {
-              name: /请选择模型|选择模型，当前/,
-            })
-            .click();
-          const modelStage = page.getByRole('menuitem', { name: /^模型/ });
-          if (await modelStage.isVisible()) await modelStage.click();
-          await page
-            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
-            .waitFor();
+          await openModelChoices();
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
             .waitFor({ state: 'hidden' });
@@ -4235,6 +4411,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active,
           );
           await page.getByText(/A6-b-complete/).waitFor();
+          await guide.waitFor({ state: 'hidden' });
           const renamedTitle = '账号工作台改名验收';
           await renameAccountSessionFromConversation(page, renamedTitle);
           await expect(
@@ -4437,6 +4614,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const createdEditor = page.locator(
             `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
           );
+          await guide
+            .getByRole('heading', { name: '你好，我是产品策划', exact: true })
+            .waitFor();
+          await createdEditor.fill('已选引用');
+          expect(
+            await page.evaluate(() =>
+              window.__a6Observed!.seedDraftReference('产品策划'),
+            ),
+          ).toBe(true);
+          const chip = createdEditor
+            .locator('[contenteditable="false"]')
+            .first();
+          await expect.poll(() => chip.innerText()).toContain('产品策划');
+          await guide.getByRole('button', { name: /^使用指南/ }).click();
+          await guide.getByRole('button', { name: /^企业资料/ }).click();
+          await page
+            .getByRole('dialog', { name: '企业资料', exact: true })
+            .getByRole('button', { name: '用这个示例' })
+            .click();
+          await expect
+            .poll(() => createdEditor.innerText())
+            .toContain('请根据我引用的企业资料');
+          expect(await chip.innerText()).toContain('产品策划');
+          expect(
+            calls.filter(
+              ({ phase, method }) =>
+                phase === 'explicit-new' && method === 'session/prompt',
+            ),
+          ).toEqual([]);
+          await clearGuideDraft(createdEditor);
+          await guide
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const selectedModel = page.getByRole('button', {
             name: /选择模型，当前.*Codex OAuth.*High/,
           });

@@ -31,6 +31,7 @@ import { trackEmployeePluginSelection } from './employee-plugin-carrier-selectio
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
+import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import {
   bindEmployeeVocationalSkills,
@@ -469,6 +470,8 @@ export function bindEmployeeAccountWorkbench(
         const workspace = port.getDirectory()?.workspace;
         return workspace ? employeeChoice(workspace, id) : undefined;
       };
+      const employeeName = (id: string) =>
+        employeeFor(id)?.currentVersion.manifest.name;
       const teamDock = port.antCollab
         ? bindEmployeeAntCollab(
             native,
@@ -488,8 +491,7 @@ export function bindEmployeeAccountWorkbench(
                   : null;
               },
             },
-            (employeeId) =>
-              employeeFor(employeeId)?.currentVersion.manifest.name,
+            employeeName,
           )
         : undefined;
       bindEmployeeSidebar(native, {
@@ -509,6 +511,13 @@ export function bindEmployeeAccountWorkbench(
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
+        );
+        native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
+          ctx.effect(() =>
+            bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
+              teamTasks: teamDock,
+            }),
+          ),
         );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);

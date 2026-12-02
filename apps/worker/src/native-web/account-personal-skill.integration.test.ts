@@ -51,7 +51,7 @@ afterEach(async () => {
 });
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'reads an enabled ZIP Skill through the exact rc.2 prompt after the ACK and immediately revokes disabled and uninstalled versions',
+  'reads an enabled ZIP Skill named brand-media with the plugin off and revokes disabled and uninstalled versions',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -133,7 +133,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     };
 
     const marker = randomUUID();
-    const name = 'personal-zip-regression';
+    const name = 'brand-media';
     const bytes = await createFileArchive([
       {
         path: 'SKILL.md',
@@ -231,7 +231,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const buffers: Buffer[] = [];
         for await (const chunk of request) buffers.push(Buffer.from(chunk));
         const payload = JSON.parse(Buffer.concat(buffers).toString('utf8'));
+        if (request.url === '/fixture/brand-media-grant') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('null');
+          return;
+        }
         if (request.url?.startsWith('/v1/reference')) {
+          expect(payload.brandMediaGrant).toBeUndefined();
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify({ reference: 'r'.repeat(43) }));
           return;
@@ -299,6 +305,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       undefined,
       {
         accountHost: true,
+        accountBrandMedia: 'synthetic',
         nativeMemoryEnabled: true,
         startupTimeoutMs: 20_000,
         onPublicationDiagnostic: (diagnostic) => publication.push(diagnostic),

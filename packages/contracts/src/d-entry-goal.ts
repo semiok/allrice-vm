@@ -80,6 +80,7 @@ export const DEntryGoalCloseReceiptSchema = z.strictObject({
     }),
   ]),
   join: z.strictObject({ receiptId: nativeId, joined: z.literal(true) }),
+  completion: goalRef.extend({ nativeTurn: z.int().positive() }).optional(),
 });
 
 export type DEntryGoalScope = z.infer<typeof DEntryGoalScopeSchema>;

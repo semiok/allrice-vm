@@ -1,4 +1,5 @@
 import type { WebSearchSource } from '@deepseek-ai/dsh-web';
+import { EgressError } from '@allrice/egress-gateway';
 import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
 import {
   searchWhileAuthorized,
@@ -58,7 +59,11 @@ export function selectAccountSearchProvider(
 ): JoinedSearchProvider | undefined {
   if (deepSeek || !resolveSlot) return deepSeek;
   return {
-    async search({ query, maxResults }, signal) {
+    async search({ query, maxResults }, signal, withRequestWrite) {
+      // The child broker has no callback for a completed outbound write.
+      // Queries carrying BrandMedia authority require that exact fence.
+      if (withRequestWrite)
+        return { ok: false, error: new EgressError('DENIED') };
       try {
         signal.throwIfAborted();
         const checkedAt = performance.now();
