@@ -3323,6 +3323,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '品牌自媒体',
                 exact: true,
               });
+              // Both real plugin grants can coexist in the two-column row.
+              const dockEmployee = await requireEmployeePanelsAccess(
+                context,
+                {
+                  workspaceId,
+                  employeeInstanceId: pendingB.employeeInstanceId,
+                },
+                db,
+              );
+              const teamForDock = await readTeamTaskPlugin(
+                context,
+                dockEmployee,
+                db,
+              );
+              const installedForDock = await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                {
+                  operation: 'install',
+                  revision: teamForDock.revision,
+                  employeeIds: [dockEmployee.employeeInstanceId],
+                },
+                active,
+                db,
+              );
+              const reloadTeamDock = () =>
+                page.evaluate((topic) => {
+                  window.dispatchEvent(new CustomEvent(topic));
+                }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
+              await reloadTeamDock();
+              await teamShortcut.waitFor();
+              await brandShortcut.waitFor();
+              expect(
+                await quickDock.getByRole('button').allTextContents(),
+              ).toEqual(['品牌自媒体', '团队任务']);
               const brandGuide = page.getByRole('dialog', {
                 name: '品牌自媒体（BrandMedia）',
                 exact: true,
@@ -3385,11 +3420,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   window.__a6Observed!.setTheme('light'),
                 );
               }
+              await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                { operation: 'uninstall', revision: installedForDock.revision },
+                active,
+                db,
+              );
+              await reloadTeamDock();
+              await teamShortcut.waitFor({ state: 'hidden' });
               const draft = editor(roots[1]!);
               const original = await draft.innerText();
               await draft.fill('甲乙');
               await page.keyboard.press('Home');
-              await page.keyboard.press('ArrowRight');
+              await page.keyboard.press('Shift+ArrowRight');
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
               const sends = calls.filter(

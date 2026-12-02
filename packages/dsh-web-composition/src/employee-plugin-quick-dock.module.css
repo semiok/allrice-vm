@@ -295,13 +295,17 @@
 }
 
 .primary {
-  --dsw-alias-button-primary-fill: var(--ar-plugin-tone);
-  --dsw-alias-button-primary-hover: color-mix(
+  --dsw-alias-button-primary-fill: color-mix(
     in srgb,
-    var(--ar-plugin-tone) 86%,
+    var(--ar-plugin-tone) 34%,
     var(--dsw-alias-bg-layer-2)
   );
-  --dsw-alias-label-primary-foreground: var(--ar-plugin-on-tone);
+  --dsw-alias-button-primary-hover: color-mix(
+    in srgb,
+    var(--ar-plugin-tone) 43%,
+    var(--dsw-alias-bg-layer-2)
+  );
+  --dsw-alias-label-primary-foreground: var(--dsw-alias-label-primary);
 }
 
 @media (max-width: 460px) {

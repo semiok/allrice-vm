@@ -195,6 +195,7 @@ export function bindEmployeePluginQuickDock(
       launcher: HTMLElement | null;
     }>();
     const [moreRoot, setMoreRoot] = useState<EmployeeAccountActiveRoot>();
+    const moreTrigger = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const guideLifetime = useRef<AbortController | null>(null);
@@ -280,16 +281,12 @@ export function bindEmployeePluginQuickDock(
       setError('');
     }
 
-    function openGuide(plugin: Shortcut) {
+    function openGuide(plugin: Shortcut, launcher: HTMLButtonElement | null) {
       if (!root || root.signal.aborted) return;
       guideLifetime.current?.abort();
       guideLifetime.current = new AbortController();
-      const focused = document.activeElement;
-      setGuide({
-        plugin,
-        root,
-        launcher: focused instanceof HTMLElement ? focused : null,
-      });
+      launcher?.focus();
+      setGuide({ plugin, root, launcher });
       setError('');
       setWorking(false);
     }
@@ -391,6 +388,7 @@ export function bindEmployeePluginQuickDock(
                   size="sm"
                   variant="ghost"
                   className={css.more}
+                  ref={moreTrigger}
                   aria-expanded={moreRoot === root}
                   aria-haspopup="menu"
                   onClick={() =>
@@ -417,7 +415,7 @@ export function bindEmployeePluginQuickDock(
                   const plugin = available.find(
                     (candidate) => candidate.id === id,
                   );
-                  if (plugin) openGuide(plugin);
+                  if (plugin) openGuide(plugin, moreTrigger.current);
                 }
               }}
             />
@@ -449,7 +447,7 @@ export function bindEmployeePluginQuickDock(
                   aria-haspopup="dialog"
                   aria-expanded={shown?.plugin === plugin}
                   data-active={active ? 'true' : undefined}
-                  onClick={() => openGuide(plugin)}
+                  onClick={(event) => openGuide(plugin, event.currentTarget)}
                 >
                   <PluginIcon plugin={plugin} />
                   <span className={css.shortcutName}>{plugin.name}</span>
