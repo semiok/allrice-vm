@@ -36,6 +36,7 @@ import {
 import type postgres from 'postgres';
 import { z } from 'zod';
 import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
+import { assertDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
 import { createPlatformSkillAssetReader } from './platform-content/catalog.ts';
 import { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
@@ -643,7 +644,6 @@ async function checkDEntryCloudCommand(
   original: unknown,
 ) {
   if (
-    'kind' in payload ||
     payload.network !== 'none' ||
     payload.executionBudget ||
     payload.arguments.execution ||
@@ -658,6 +658,36 @@ async function checkDEntryCloudCommand(
     async ({ claim, skills, signal }) => {
       if (digest(original) !== claim.argumentsDigest)
         throw new RuntimePolicyError('cloud_input_changed');
+      if ('kind' in payload) {
+        const content = [payload.arguments.projectSource.project.snapshot];
+        if (
+          claim.tool !== 'workspace.project' ||
+          payload.arguments.background ||
+          digest(payload) !== binding.inputDigest ||
+          !runtimeContractEqual(
+            binding.command,
+            cloudCommandBinding(payload),
+          ) ||
+          !runtimeContractEqual(binding.baseline, content) ||
+          !runtimeContractEqual(
+            binding.dataScope,
+            cloudInputTransferScopes(content, binding.attempt.operationId),
+          )
+        )
+          throw new RuntimePolicyError('cloud_project_identity_changed');
+        await assertDEntryCloudProject(tx, {
+          arguments: original,
+          claim,
+          task: binding.task,
+          profile,
+          payload,
+          pin: {
+            operationId: binding.attempt.operationId,
+            callId: binding.policy.snapshotId,
+          },
+        });
+        return { binding, payload, profile, files: [] };
+      }
       const argumentsExpected = await resolveDEntryCloudCommandArguments({
         tool: claim.tool,
         arguments: original,

@@ -74,6 +74,8 @@ import {
   assertDEntryToolClaimWitness,
   type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
+import { withDEntryNativeToolCallAuthority } from './d-entry-tool-operation.ts';
+import { prepareDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readOfficialSkillSources } from './platform-content/vocational-skill-sources.ts';
 import {
   cloudExecutionEnabled,
@@ -352,6 +354,7 @@ export async function createDEntryCloudOperation(
     claim: Omit<DEntryToolOperationClaim, 'operationId' | 'operationDigest'>;
     arguments: unknown;
     signal: AbortSignal;
+    storage?: StoragePort;
   },
   database: Database = getDatabase(),
 ) {
@@ -407,36 +410,63 @@ export async function createDEntryCloudOperation(
       order by g.created_at desc,g.id limit 1`;
     if (!grant) throw new RuntimePolicyError('cloud_grant_unavailable');
     const profile = CloudExecutionProfileSchema.parse(grant.profile);
-    const args = await resolveDEntryCloudCommandArguments({
-      tool: claim.tool,
-      arguments: input.arguments,
-      defaults: previous
-        ? CloudCommandSchema.parse(previous.payload).arguments.limits
-        : configuredCloudCommandRuntimeLimits(),
-      sources: skills,
-      signal,
-    });
-    const payload = CloudCommandSchema.parse({
-      capability: 'cloud.process.execute',
-      arguments: args,
-      backend: profile.backend,
-      imageDigest: cloudRuntimeImage(profile.imageDigest, args.language),
-      runtime: profile.runtime,
-      network: 'none',
-      ...(claim.tool === 'python.execute' && {
-        origin: {
-          toolName: 'python.execute',
-          callId: claim.callId,
-          purpose: 'python_charts',
-          argumentsDigest: claim.argumentsDigest,
-        },
-      }),
-    });
-    const baseline = args.inputs.map((file) => ({
-      kind: 'storage_object' as const,
-      id: file.objectId,
-      checksum: file.checksum,
-    }));
+    const snapshotId = cloudStableId(key + ':claim');
+    const payload = await (async () => {
+      if (claim.tool === 'workspace.project') {
+        if (!input.storage)
+          throw new RuntimePolicyError('cloud_input_not_authorized');
+        const storage = input.storage;
+        return withDEntryNativeToolCallAuthority(
+          tx,
+          task,
+          claim,
+          input.requestId,
+          () =>
+            prepareDEntryCloudProject(tx, {
+              arguments: input.arguments,
+              task,
+              profile,
+              claim,
+              storage,
+              pin: { operationId, callId: snapshotId },
+            }),
+        );
+      }
+      const args = await resolveDEntryCloudCommandArguments({
+        tool: claim.tool,
+        arguments: input.arguments,
+        defaults: previous
+          ? CloudCommandSchema.parse(previous.payload).arguments.limits
+          : configuredCloudCommandRuntimeLimits(),
+        sources: skills,
+        signal,
+      });
+      return CloudCommandSchema.parse({
+        capability: 'cloud.process.execute',
+        arguments: args,
+        backend: profile.backend,
+        imageDigest: cloudRuntimeImage(profile.imageDigest, args.language),
+        runtime: profile.runtime,
+        network: 'none',
+        ...(claim.tool === 'python.execute' && {
+          origin: {
+            toolName: 'python.execute',
+            callId: claim.callId,
+            purpose: 'python_charts',
+            argumentsDigest: claim.argumentsDigest,
+          },
+        }),
+      });
+    })();
+    const baseline =
+      'kind' in payload
+        ? [payload.arguments.projectSource.project.snapshot]
+        : payload.arguments.inputs.map((file) => ({
+            kind: 'storage_object' as const,
+            id: file.objectId,
+            checksum: file.checksum,
+          }));
+    const { limits } = payload.arguments;
     const principal = {
       actor: { type: 'user' as const, id: personId },
       organizationId,
@@ -477,7 +507,7 @@ export async function createDEntryCloudOperation(
       ...operation,
       policy: {
         source: 'd-entry-a5',
-        snapshotId: cloudStableId(key + ':claim'),
+        snapshotId,
         digest: digest(proof),
       },
     });
@@ -513,9 +543,12 @@ export async function createDEntryCloudOperation(
             metric === 'tool_calls'
               ? 1
               : metric === 'wall_time'
-                ? args.limits.timeoutMs
+                ? limits.timeoutMs
                 : metric === 'output_bytes'
-                  ? args.limits.artifactBytes + args.limits.outputBytes
+                  ? ('kind' in payload
+                      ? projectArtifactLimits.bytes
+                      : payload.arguments.limits.artifactBytes) +
+                    limits.outputBytes
                   : 0,
         })),
         dEntrySource: {
@@ -1247,7 +1280,7 @@ export async function loadCloudCommandInputs(
 export async function loadDEntryCloudCommandInputs(
   input: DEntryOperationLease & {
     principal: RuntimePolicyPrincipal;
-    payload: CloudCommand;
+    payload: CloudExecutionPayload;
   },
   storage: StoragePort,
   database: Database = getDatabase(),

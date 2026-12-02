@@ -2907,7 +2907,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const queued = await nativeQueue.enqueuePrompt(
           f.context,
           f.a,
-          { requestId, input: {} },
+          {
+            requestId,
+            input: {
+              request: {
+                sessionId: f.a.nativeSessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: '请在已授权的云端沙箱执行。' }],
+              },
+            },
+          },
           signal,
         );
         const reserved = (await nativeQueue.reserve(f.initial))!;
@@ -3073,6 +3083,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ],
           };
         }
+        const projectLock = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n";
         const variants = {
           browser: {
             arguments: browserArgs,
@@ -3096,6 +3107,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               action: 'open',
               files: [
                 { path: 'src/main.mjs', text: 'export const ready = true;\n' },
+                { path: 'pnpm-lock.yaml', text: projectLock },
               ],
             },
             tool: 'workspace.project',
@@ -3248,7 +3260,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect(stored).toMatchObject({
               saved: true,
               executed: false,
-              fileCount: 1,
+              fileCount: 2,
               version: 1,
             });
             expect(
@@ -3267,6 +3279,122 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 db,
               ),
             ).rejects.toThrow('d_entry_tool_authority_unavailable');
+            if (!('saved' in stored) || !stored.saved)
+              throw Error('Missing project source');
+            const executeArgs = {
+              action: 'execute',
+              project: stored.project,
+              executable: '/usr/local/bin/node',
+              args: ['src/main.mjs'],
+              path: '.',
+              location: 'cloud',
+              projectPreparation: {
+                version: 1,
+                projectId: stored.project.projectId,
+                sourceDigest: stored.sourceDigest,
+                lockChecksum:
+                  'sha256:' +
+                  createHash('sha256').update(projectLock).digest('hex'),
+                offline: true,
+                manager: 'pnpm',
+                managerVersion: '10.33.3',
+                lockPath: 'pnpm-lock.yaml',
+                scripts: 'disabled',
+                packages: [],
+              },
+              limits: {
+                timeoutMs: 2000,
+                outputBytes: 4096,
+                memoryMiB: 256,
+                cpuMillis: 500,
+                pids: 64,
+              },
+            };
+            const nextCall = randomUUID();
+            const nextWitness = randomUUID();
+            const nextObserved = {
+              ...observed,
+              callId: nextCall,
+              callSequence: observed.callSequence + 1,
+              argumentsDigest: runtimePolicyDigest(executeArgs),
+            };
+            await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+              select ${nextWitness},${organizationId},${workspaceId},${runId},max(sequence)+1,'harness.native',
+                ${db.json({ ...nextObserved, source: 'dsh-native-tool-operation-v1', kind: 'witness' })}
+              from allrice_run_events where run_id=${runId}`;
+            const executeClaim = {
+              ...claim,
+              callId: nextCall,
+              callSequence: nextObserved.callSequence,
+              argumentsDigest: nextObserved.argumentsDigest,
+              witnessId: nextWitness,
+              callKey: runtimePolicyDigest([nativeSessionId, 1, nextCall]),
+            };
+            const operation = await db.begin((transaction) =>
+              createDEntryCloudOperation(
+                {
+                  transaction,
+                  runId,
+                  workerId,
+                  claim: executeClaim,
+                  requestId: randomUUID(),
+                  arguments: executeArgs,
+                  storage,
+                  signal,
+                },
+                db,
+              ),
+            );
+            expect(operation.payload).toMatchObject({
+              kind: 'project',
+              arguments: {
+                projectSource: {
+                  project: stored.project,
+                  origin: {
+                    source: 'd-entry-a5',
+                    runId,
+                    callId: operation.snapshot.binding.policy.snapshotId,
+                  },
+                },
+              },
+            });
+            class ProjectBackend extends CloudRunnerBackend {
+              override async execute(
+                ...[payload, files, controls]: Parameters<
+                  CloudRunnerBackend['execute']
+                >
+              ) {
+                expect(files).toHaveLength(0);
+                expect(await controls.maintainLease()).toBe(true);
+                const containerId = createHash('sha256')
+                  .update(controls.attemptId)
+                  .digest('hex');
+                await controls.onCreated?.(containerId);
+                return {
+                  reason: 'completed' as const,
+                  stopped: true,
+                  output: 'verified project',
+                  exitCode: 0,
+                  containerId,
+                  imageDigest: payload.imageDigest,
+                  elapsedMs: 1,
+                  artifacts: [],
+                };
+              }
+              override async cleanup() {}
+            }
+            expect(
+              await runCloudCommandOperation(operation, {
+                storage,
+                backend: new ProjectBackend(),
+                database: db,
+                signal,
+              }),
+            ).toMatchObject({
+              status: 'succeeded',
+              output: 'verified project',
+              cleanupConfirmed: true,
+            });
           } else {
             const stored = await exportDEntryWorkspaceData(
               authority,

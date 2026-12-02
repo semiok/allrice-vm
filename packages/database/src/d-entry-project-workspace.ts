@@ -8,6 +8,8 @@ import {
   type StoragePort,
 } from '@allrice/contracts';
 import { readArtifactBytes } from './artifact-review.ts';
+import type { TransactionSql } from 'postgres';
+import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { getDatabase } from './core/client.ts';
 import {
@@ -27,6 +29,70 @@ import {
   projectSourceFile,
 } from './project-source.ts';
 
+export async function readDEntryProjectSourceFact(
+  tx: TransactionSql,
+  session: DEntryToolOperationClaim['session'],
+  source: RuntimeContentRef,
+) {
+  const { organizationId, workspaceId, personId, threadId } = session;
+  const versions = await tx<
+    {
+      project_id: string;
+      object_id: string;
+      version_id: string;
+      series_id: string;
+      version: number;
+    }[]
+  >`
+    select event.metadata->>'projectId' as project_id,v.id as version_id,v.object_id,v.series_id,v.version
+    from allrice_audit_events event
+    join allrice_deliverable_versions v on v.id=event.resource_id
+      and v.organization_id=event.organization_id and v.workspace_id=event.workspace_id and v.owner_id=event.actor_id
+    where event.organization_id=${organizationId} and event.workspace_id=${workspaceId}
+      and event.actor_id=${personId} and event.action='project.a5.saved' and event.metadata->>'checksum'=${source.checksum}
+      and event.resource_type='deliverable_version' and event.reason='exact_native_project_source'
+      and v.session_id=${threadId}
+      and (${source.kind === 'storage_object'} and v.object_id=${source.id}
+        or ${source.kind !== 'storage_object'} and v.id=${source.id})
+    limit 2 for share of event,v`;
+  const [version] = versions;
+  if (!version || versions.length !== 1) fail('source_unavailable');
+  if (
+    source.kind === 'deliverable_version' &&
+    (source.objectId !== version.object_id ||
+      source.seriesId !== version.series_id ||
+      source.version !== version.version)
+  )
+    fail('source_changed');
+  const object = await readDEntryOperationInputFile(tx, session, {
+    objectId: version.object_id,
+    checksum: source.checksum,
+  });
+  return {
+    object,
+    projectId: version.project_id,
+    versionId: version.version_id,
+  };
+}
+
+export async function readDEntryRecordedProjectSource(
+  tx: TransactionSql,
+  session: DEntryToolOperationClaim['session'],
+  source: RuntimeContentRef,
+  storage: StoragePort,
+) {
+  const fact = await readDEntryProjectSourceFact(tx, session, source);
+  const document = parseProjectSnapshotBytes(
+    await readArtifactBytes(
+      storage,
+      fact.object,
+      projectSourceLimits.snapshotBytes,
+    ),
+  );
+  if (document.projectId !== fact.projectId) fail('project_mismatch');
+  return { ...fact, document };
+}
+
 /** Pure source work uses the exact native caller and scope. Saved versions
  * never rely on a fabricated Job, or on a model-supplied filesystem path. */
 export async function executeDEntryProjectWorkspace(
@@ -40,54 +106,13 @@ export async function executeDEntryProjectWorkspace(
   const { runId } = authority;
   const tool = 'workspace.project';
   return db.begin(async (tx) => {
-    async function readRecordedSource(source: RuntimeContentRef) {
-      const versions = await tx<
-        {
-          project_id: string;
-          object_id: string;
-          version_id: string;
-          series_id: string;
-          version: number;
-        }[]
-      >`
-        select event.metadata->>'projectId' as project_id,v.id as version_id,v.object_id,v.series_id,v.version
-        from allrice_audit_events event
-        join allrice_deliverable_versions v on v.id=event.resource_id
-          and v.organization_id=event.organization_id and v.workspace_id=event.workspace_id and v.owner_id=event.actor_id
-        where event.organization_id=${organizationId} and event.workspace_id=${workspaceId}
-          and event.actor_id=${personId} and event.action='project.a5.saved' and event.metadata->>'checksum'=${source.checksum}
-          and event.resource_type='deliverable_version' and event.reason='exact_native_project_source'
-          and v.session_id=${threadId}
-          and (${source.kind === 'storage_object'} and v.object_id=${source.id}
-            or ${source.kind !== 'storage_object'} and v.id=${source.id})
-        limit 2 for share of event,v`;
-      const [version] = versions;
-      if (!version || versions.length !== 1) fail('source_unavailable');
-      if (
-        source.kind === 'deliverable_version' &&
-        (source.objectId !== version.object_id ||
-          source.seriesId !== version.series_id ||
-          source.version !== version.version)
-      )
-        fail('source_changed');
-      const object = await readDEntryOperationInputFile(
+    const readRecordedSource = (source: RuntimeContentRef) =>
+      readDEntryRecordedProjectSource(
         tx,
         authority.claim.session,
-        {
-          objectId: version.object_id,
-          checksum: source.checksum,
-        },
+        source,
+        storage,
       );
-      const document = parseProjectSnapshotBytes(
-        await readArtifactBytes(
-          storage,
-          object,
-          projectSourceLimits.snapshotBytes,
-        ),
-      );
-      if (document.projectId !== version.project_id) fail('project_mismatch');
-      return { document, object, versionId: version.version_id };
-    }
     async function readProject(project: ProjectVersionRef) {
       const [head] =
         await tx`select project_id from allrice_project_workspace_heads
