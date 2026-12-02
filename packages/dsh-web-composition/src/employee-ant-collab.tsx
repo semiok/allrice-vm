@@ -1,11 +1,10 @@
 import {
   useLayoutEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { employeeColorPalette } from '@allrice/contracts';
-import type { CSSProperties } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ConversationHeaderActionOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
@@ -14,10 +13,7 @@ import type {
   TeamActionProps,
   TeamActionInjected,
 } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
-import {
-  Button,
-  IconCloseOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
@@ -29,7 +25,7 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench.js';
 
-const composer = 'conversation.input.dock';
+const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
@@ -51,6 +47,7 @@ export interface EmployeeTeamTaskDock {
   setEnabled(
     owns: EmployeeAccountActiveRoot,
     enabled: boolean,
+    caller?: AbortSignal,
   ): Promise<boolean>;
   retry(owns: EmployeeAccountActiveRoot): void;
 }
@@ -101,8 +98,8 @@ export function bindEmployeeAntCollab(
     listeners.forEach((listener) => listener());
   }
 
-  async function load(enabled?: boolean) {
-    if (!current || busy || !read) return;
+  async function load(enabled?: boolean, caller?: AbortSignal) {
+    if (!current || busy || !read || caller?.aborted) return;
     const owns = current;
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const target = owns.root.target;
@@ -128,6 +125,9 @@ export function bindEmployeeAntCollab(
         return;
       }
       checkedGrant = true;
+      // A dismissed guide can cancel an unissued write. Once sent, still
+      // reconcile with the server and publish the authoritative session state.
+      if (wanted && caller?.aborted) return;
       const response = await readOrWrite(target, wanted, request);
       if (!signal.aborted) state = response;
     } catch {
@@ -234,10 +234,20 @@ export function bindEmployeeAntCollab(
   function ownsCurrent(owns: EmployeeAccountActiveRoot) {
     return current === owns && !owns.signal.aborted;
   }
-  async function setEnabled(owns: EmployeeAccountActiveRoot, enabled: boolean) {
-    if (!ownsCurrent(owns) || !granted || busy || !state) return false;
-    if (state.enabled !== enabled) await load(enabled);
-    return ownsCurrent(owns) && granted && state?.enabled === enabled;
+  async function setEnabled(
+    owns: EmployeeAccountActiveRoot,
+    enabled: boolean,
+    caller?: AbortSignal,
+  ) {
+    if (!ownsCurrent(owns) || !granted || busy || !state || caller?.aborted)
+      return false;
+    if (state.enabled !== enabled) await load(enabled, caller);
+    return (
+      !caller?.aborted &&
+      ownsCurrent(owns) &&
+      granted &&
+      state?.enabled === enabled
+    );
   }
   const stopHeader = ctx.slots.inject(header, () => {
     // Own the placement of the native Team contribution. The actions row
@@ -387,37 +397,58 @@ export function bindEmployeeAntCollab(
       unmask();
     };
   });
+  function TeamComposerSwitch({
+    owns,
+    busy,
+  }: {
+    owns: EmployeeAccountActiveRoot;
+    busy: boolean;
+  }) {
+    const [failed, setFailed] = useState(false);
+    async function dismiss() {
+      setFailed(false);
+      if (!(await setEnabled(owns, false)) && ownsCurrent(owns))
+        setFailed(true);
+    }
+    return (
+      <>
+        <label className={styles.toggle} aria-busy={busy}>
+          <span>团队任务</span>
+          <Switch
+            label="当前对话的团队任务"
+            checked
+            disabled={busy}
+            onChange={() => void dismiss()}
+          />
+        </label>
+        {failed && (
+          <Toast
+            text="暂时无法关闭团队任务，请重试。"
+            onDone={() => setFailed(false)}
+          />
+        )}
+      </>
+    );
+  }
   const stopInput = ctx.slots.inject(composer, () =>
     ctx.slots.register(
       { name: composer, id: 'allrice-ant-collab' },
-      ({ sessionId }) => {
+      function TeamStatus({ sessionId }) {
         const active = useSyncExternalStore(subscribe, () => snapshot);
         if (
           !active.granted ||
           !active.enabled ||
-          active.root?.signal.aborted ||
-          active.root?.root.target.nativeSessionId !== sessionId
+          !active.root ||
+          active.root.signal.aborted ||
+          active.root.root.target.nativeSessionId !== sessionId
         )
           return null;
         return (
-          <div className={styles.status}>
-            <Button
-              className={styles.capsule}
-              style={
-                {
-                  '--ar-team-task-tone': employeeColorPalette.blue.value,
-                } as CSSProperties
-              }
-              variant="outline"
-              size="sm"
-              disabled={active.busy}
-              aria-label="团队任务已开启，关闭团队任务"
-              onClick={() => void setEnabled(active.root!, false)}
-            >
-              团队任务已开启
-              <IconCloseOutlineRegular size={16} />
-            </Button>
-          </div>
+          <TeamComposerSwitch
+            key={sessionId}
+            owns={active.root}
+            busy={active.busy}
+          />
         );
       },
     ),

@@ -10,11 +10,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import {
   Button,
-  IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
   IconListPenOutlineRegular,
   IconUsersOutlineRegular,
-  Menu,
   Modal,
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -36,10 +34,13 @@ import {
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
+import { exampleInsertion } from './employee-plugin-quick-dock-model';
 import {
-  exampleInsertion,
-  splitEmployeePluginShortcuts,
-} from './employee-plugin-quick-dock-model';
+  EmployeePluginIcon,
+  EmployeePluginShortcuts,
+  employeePluginTone,
+  morePluginShortcuts,
+} from './employee-plugin-shortcuts';
 import css from './employee-plugin-quick-dock.module.css';
 
 const dockSlot = 'conversation.input.dock';
@@ -72,23 +73,6 @@ type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
 const noTeam: TeamSnapshot | null = null;
 const getNoTeam = () => noTeam;
 const subscribeNoTeam = () => () => {};
-const manageKey = 'manage';
-
-function tone(plugin: Shortcut) {
-  return {
-    '--ar-plugin-tone': employeeColorPalette[plugin.color].value,
-    '--ar-plugin-on-tone': employeeColorForeground(plugin.color),
-  } as CSSProperties;
-}
-
-function PluginIcon({ plugin }: { plugin: Shortcut }) {
-  return (
-    <span className={css.icon} style={tone(plugin)} aria-hidden="true">
-      <plugin.Icon size={16} />
-    </span>
-  );
-}
-
 function SelectedEmployee({ employee }: { employee: Employee }) {
   const { name, appearance } = employee.currentVersion.manifest;
   const accent = employeeAccent(name, appearance?.accentColor);
@@ -102,11 +86,11 @@ function SelectedEmployee({ employee }: { employee: Employee }) {
         } as CSSProperties
       }
     >
-      <span className={css.avatar} aria-hidden="true">
-        {Array.from(name)[0]}
-      </span>
+      <div className={css.caption}>当前协作员工</div>
       <div className={css.employeeIdentity}>
-        <div className={css.caption}>当前协作员工</div>
+        <span className={css.avatar} aria-hidden="true">
+          {Array.from(name)[0]}
+        </span>
         <strong>{name}</strong>
       </div>
       <p>切换员工即可接力</p>
@@ -121,6 +105,11 @@ export function bindEmployeePluginQuickDock(
   teamDock?: EmployeeTeamTaskDock,
 ) {
   const editors = new Map<InputDock['sessionId'], Editor>();
+  const launchers = new Map<string, HTMLButtonElement>();
+  function mountLauncher(id: string, button: HTMLButtonElement | null) {
+    if (button) launchers.set(id, button);
+    else launchers.delete(id);
+  }
   const onEditorMount = new Set<
     (id: InputDock['sessionId'], actions: Editor) => void
   >();
@@ -192,10 +181,8 @@ export function bindEmployeePluginQuickDock(
     const [guide, setGuide] = useState<{
       plugin: Shortcut;
       root: EmployeeAccountActiveRoot;
-      launcher: HTMLElement | null;
+      launcherId: string;
     }>();
-    const [moreRoot, setMoreRoot] = useState<EmployeeAccountActiveRoot>();
-    const moreTrigger = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const guideLifetime = useRef<AbortController | null>(null);
@@ -205,17 +192,21 @@ export function bindEmployeePluginQuickDock(
       const owns = root;
       const owner = new AbortController();
       const signal = AbortSignal.any([owner.signal, root.signal]);
-      let checking = false;
-      async function refresh() {
-        if (checking || signal.aborted || document.hidden) return;
-        checking = true;
+      let pending: AbortController | undefined;
+      async function refresh(invalidate = false) {
+        if (signal.aborted || document.hidden || (pending && !invalidate))
+          return;
+        pending?.abort();
+        const request = new AbortController();
+        pending = request;
+        const requestSignal = AbortSignal.any([signal, request.signal]);
         try {
           const grant = await readEmployeePluginGrant(
             owns.root.target,
             brand.id,
-            AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+            AbortSignal.any([requestSignal, AbortSignal.timeout(8000)]),
           );
-          if (!signal.aborted)
+          if (!requestSignal.aborted)
             setBrandRoot(
               grant?.employee &&
                 sameEmployeePluginGrant(grant, {
@@ -226,16 +217,20 @@ export function bindEmployeePluginQuickDock(
                 : undefined,
             );
         } catch {
-          if (!signal.aborted) setBrandRoot(undefined);
+          if (!requestSignal.aborted) setBrandRoot(undefined);
         } finally {
-          checking = false;
+          if (pending === request) pending = undefined;
         }
       }
       void refresh();
       const timer = window.setInterval(() => void refresh(), 10_000);
       const onForeground = () => void refresh();
+      const onDirectoryChange = () => void refresh(true);
       window.addEventListener('focus', onForeground);
-      window.addEventListener(employeePluginDirectoryChanged, onForeground);
+      window.addEventListener(
+        employeePluginDirectoryChanged,
+        onDirectoryChange,
+      );
       document.addEventListener('visibilitychange', onForeground);
       return () => {
         owner.abort();
@@ -243,7 +238,7 @@ export function bindEmployeePluginQuickDock(
         window.removeEventListener('focus', onForeground);
         window.removeEventListener(
           employeePluginDirectoryChanged,
-          onForeground,
+          onDirectoryChange,
         );
         document.removeEventListener('visibilitychange', onForeground);
       };
@@ -255,7 +250,6 @@ export function bindEmployeePluginQuickDock(
     const available: Shortcut[] = [];
     if (brandGranted) available.push(brand);
     if (teamGranted) available.push(team);
-    const { inline, overflow } = splitEmployeePluginShortcuts(available);
     const shown =
       guide?.root === root && available.includes(guide.plugin)
         ? guide
@@ -281,12 +275,12 @@ export function bindEmployeePluginQuickDock(
       setError('');
     }
 
-    function openGuide(plugin: Shortcut, launcher: HTMLButtonElement | null) {
+    function openGuide(plugin: Shortcut, launcherId: string) {
       if (!root || root.signal.aborted) return;
       guideLifetime.current?.abort();
       guideLifetime.current = new AbortController();
-      launcher?.focus();
-      setGuide({ plugin, root, launcher });
+      launchers.get(launcherId)?.focus();
+      setGuide({ plugin, root, launcherId });
       setError('');
       setWorking(false);
     }
@@ -311,7 +305,15 @@ export function bindEmployeePluginQuickDock(
           if (!carrier) throw Error('Missing plugin carrier');
           await carrier.open(
             shown.plugin.id,
-            () => shown.launcher?.focus(),
+            () => {
+              const button =
+                launchers.get(shown.launcherId) ??
+                launchers.get(shown.plugin.id) ??
+                launchers.get(morePluginShortcuts);
+              if (button?.isConnected && button.getClientRects().length)
+                button.focus();
+              else focusInput?.(id);
+            },
             signal,
           );
           if (current()) {
@@ -336,7 +338,7 @@ export function bindEmployeePluginQuickDock(
         if (
           shown.plugin.kind === 'conversation' &&
           !teamEnabled &&
-          !(await teamDock?.setEnabled(owns, true))
+          !(await teamDock?.setEnabled(owns, true, signal))
         )
           throw Error('Team task state unavailable');
         if (!current()) return;
@@ -377,86 +379,17 @@ export function bindEmployeePluginQuickDock(
 
     return (
       <section className={css.section} aria-label="应用插件快捷区">
-        <div className={css.sectionHeader}>
-          <h2>应用插件</h2>
-          {overflow > 0 ? (
-            <Menu
-              open={moreRoot === root}
-              onClose={() => setMoreRoot(undefined)}
-              anchor={
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={css.more}
-                  ref={moreTrigger}
-                  aria-expanded={moreRoot === root}
-                  aria-haspopup="menu"
-                  onClick={() =>
-                    setMoreRoot(moreRoot === root ? undefined : root)
-                  }
-                >
-                  更多 {overflow} 项
-                  <IconChevronRightOutlineRegular size={16} />
-                </Button>
-              }
-              align="end"
-              portal
-              listClassName={css.moreMenu}
-              items={available.map((plugin) => ({
-                id: plugin.id,
-                label: plugin.name,
-                icon: <PluginIcon plugin={plugin} />,
-              }))}
-              footer={[{ id: manageKey, label: '在职业技能中管理' }]}
-              onSelect={(id) => {
-                setMoreRoot(undefined);
-                if (id === manageKey) openManagement();
-                else {
-                  const plugin = available.find(
-                    (candidate) => candidate.id === id,
-                  );
-                  if (plugin) openGuide(plugin, moreTrigger.current);
-                }
-              }}
-            />
-          ) : (
-            !available.length && (
-              <Button
-                size="sm"
-                variant="ghost"
-                className={css.more}
-                onClick={openManagement}
-              >
-                管理
-              </Button>
-            )
-          )}
-        </div>
-        {!!inline.length && (
-          <div className={css.grid}>
-            {inline.map((plugin) => {
-              const active =
-                plugin.kind === 'conversation' ? teamEnabled : brandActive;
-              return (
-                <Button
-                  key={plugin.id}
-                  className={css.shortcut}
-                  style={tone(plugin)}
-                  size="sm"
-                  variant="outline"
-                  aria-haspopup="dialog"
-                  aria-expanded={shown?.plugin === plugin}
-                  data-active={active ? 'true' : undefined}
-                  onClick={(event) => openGuide(plugin, event.currentTarget)}
-                >
-                  <PluginIcon plugin={plugin} />
-                  <span className={css.shortcutName}>{plugin.name}</span>
-                  {active && <span className={css.dot} aria-hidden="true" />}
-                </Button>
-              );
-            })}
-          </div>
-        )}
+        <EmployeePluginShortcuts
+          key={root.root.target.nativeSessionId}
+          available={available}
+          expanded={shown?.plugin.id}
+          isActive={(plugin) =>
+            plugin.kind === 'conversation' ? teamEnabled : brandActive
+          }
+          mountLauncher={mountLauncher}
+          onOpen={openGuide}
+          openManagement={openManagement}
+        />
         {shown && (
           <Modal
             headless
@@ -465,9 +398,9 @@ export function bindEmployeePluginQuickDock(
             onClose={close}
             className={css.modal}
           >
-            <div className={css.guide} style={tone(shown.plugin)}>
+            <div className={css.guide} style={employeePluginTone(shown.plugin)}>
               <header className={css.guideHeader}>
-                <PluginIcon plugin={shown.plugin} />
+                <EmployeePluginIcon plugin={shown.plugin} />
                 <div className={css.heading}>
                   <h2>{shown.plugin.title}</h2>
                   <p>{shown.plugin.description}</p>
@@ -516,7 +449,7 @@ export function bindEmployeePluginQuickDock(
                     <li>
                       开启后，当前员工可以请同事帮忙，并把各自的成果汇总给你。
                     </li>
-                    <li>只影响这次对话，随时可以在这里或输入框上方关闭。</li>
+                    <li>只影响这次对话，随时可以在这里或输入框下方关闭。</li>
                   </ul>
                 )}
                 <div className={css.example}>

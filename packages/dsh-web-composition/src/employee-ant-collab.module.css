@@ -1,26 +1,25 @@
-.status {
-  display: flex;
-  padding: var(--ar-space-1) var(--ar-space-2);
+.toggle {
+  --dsw-alias-brand-primary: var(--dsw-alias-button-info-fill);
+
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding-inline: 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-.capsule {
-  --ar-team-task-tone: var(--dsw-alias-brand-primary);
+.toggle:hover:has(button:enabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
 
-  gap: var(--ar-space-1);
-  border-radius: var(--ar-radius-pill);
-  background: color-mix(
-    in srgb,
-    var(--ar-team-task-tone) 12%,
-    var(--dsw-alias-bg-layer-2)
-  );
-  border-color: color-mix(
-    in srgb,
-    var(--ar-team-task-tone) 44%,
-    var(--dsw-alias-border-l3)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ar-team-task-tone) 60%,
-    var(--dsw-alias-label-primary)
-  );
+.toggle:has(button:disabled) {
+  color: var(--dsw-alias-label-dimmed);
+  cursor: default;
 }

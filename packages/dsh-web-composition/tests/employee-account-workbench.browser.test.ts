@@ -1467,6 +1467,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           >();
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
+          let failTeamWrite = false;
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1521,6 +1522,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         throw Error('Team preference read failed');
                       return { ...current, grantEpoch: epoch };
                     }
+                    if (failTeamWrite)
+                      throw Error('Team preference write failed');
                     if (
                       current.revision !== state.revision ||
                       state.grantEpoch !== epoch
@@ -2367,8 +2370,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '团队任务',
             exact: true,
           });
-          const capsule = page.getByRole('button', {
-            name: '团队任务已开启，关闭团队任务',
+          const composerTeam = page.getByRole('switch', {
+            name: '当前对话的团队任务',
+            exact: true,
           });
           async function openTeamGuide() {
             await teamShortcut.click();
@@ -2391,7 +2395,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               dockEvidence,
               browser.version(),
             );
-          const antToggle = page.getByRole('switch', {
+          const antToggle = teamGuide.getByRole('switch', {
             name: '团队任务',
             exact: true,
           });
@@ -2419,7 +2423,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // The real Web route persists this in PostgreSQL. The managed
             // Chromium profile never gets a Team toggle just by booting.
             expect(await antToggle.count()).toBe(0);
-            expect(await capsule.count()).toBe(0);
+            expect(await composerTeam.count()).toBe(0);
             expect(await quickDock.count()).toBe(0);
             await openTeamCatalog();
             await teamCard.getByText('未安装', { exact: true }).waitFor();
@@ -2505,7 +2509,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   status === 503,
               ),
             ).toBe(true);
-            expect(await capsule.count()).toBe(0);
+            expect(await composerTeam.count()).toBe(0);
             failTeamRead = false;
             await retry.click();
             await antToggle.and(page.locator(':enabled')).waitFor();
@@ -2525,7 +2529,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '填入示例到对话' })
               .waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('true');
-            await capsule.waitFor();
+            await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
             if (dockEvidence)
               await page.screenshot({
@@ -2544,7 +2548,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await cornerTeam.waitFor();
             if (dockEvidence)
               await page.screenshot({
-                path: join(dockEvidence, 'team-capsule-on.png'),
+                path: join(dockEvidence, 'team-composer-on.png'),
                 animations: 'disabled',
               });
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
@@ -2655,12 +2659,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.keyboard.press('Escape');
             await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-            await capsule.click();
+            phase = 'team-composer-write-failed';
+            failTeamWrite = true;
+            await composerTeam.click();
+            await page.getByText('暂时无法关闭团队任务，请重试。').waitFor();
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              true,
+            );
+            failTeamWrite = false;
+            phase = 'first';
+            await composerTeam.click();
             await nativeTeam.waitFor({ state: 'hidden' });
-            await capsule.waitFor({ state: 'hidden' });
+            await composerTeam.waitFor({ state: 'hidden' });
             if (dockEvidence)
               await page.screenshot({
-                path: join(dockEvidence, 'team-capsule-off.png'),
+                path: join(dockEvidence, 'team-composer-off.png'),
                 animations: 'disabled',
               });
             await openTeamGuide();
@@ -2673,6 +2686,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: false,
               revision: 2,
             });
+            const grantRequested = Promise.withResolvers<void>();
+            const releaseGrant = Promise.withResolvers<void>();
+            await page.route(
+              /\/team-task-plugin\?/,
+              async (route) => {
+                grantRequested.resolve();
+                await releaseGrant.promise;
+                await route.continue();
+              },
+              { times: 1 },
+            );
+            try {
+              await openTeamGuide();
+              await teamGuide
+                .getByRole('button', { name: '开启并填入示例' })
+                .click();
+              await grantRequested.promise;
+              await page.keyboard.press('Escape');
+              await teamGuide.waitFor({ state: 'hidden' });
+            } finally {
+              releaseGrant.resolve();
+            }
+            await openTeamGuide();
+            await antToggle.and(page.locator(':enabled')).waitFor();
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
+            expect(await composerTeam.count()).toBe(0);
+            expect(
+              antPreferences.get(roots[0]!.nativeSessionId)?.revision,
+            ).toBe(2);
+            await page.keyboard.press('Escape');
+
             // Start the example at the caret and keep the rest of the draft.
             const draft = editor(roots[0]!);
             await draft.fill('前后');
@@ -2715,7 +2759,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
             await teamShortcut.waitFor({ state: 'hidden' });
-            expect(await capsule.count()).toBe(0);
+            expect(await composerTeam.count()).toBe(0);
             expect(await nativeTeam.count()).toBe(0);
             expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
               true,
@@ -2808,7 +2852,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
             await teamShortcut.waitFor({ state: 'hidden' });
-            expect(await capsule.count()).toBe(0);
+            expect(await composerTeam.count()).toBe(0);
             expect(await nativeTeam.count()).toBe(0);
           } catch (cause) {
             throw Error(
@@ -3310,6 +3354,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 '品牌账号工作台验收',${sourceRun})`;
           });
           await page.setViewportSize({ width: 1440, height: 900 });
+          const staleBrandRead = Promise.withResolvers<void>();
+          const releaseBrandRead = Promise.withResolvers<void>();
+          const heldDirectory = new RegExp(
+            '/api/v1/d-entry/panels/' +
+              pendingB.employeeInstanceId +
+              '/modules\\?',
+          );
+          await page.route(
+            heldDirectory,
+            async (route) => {
+              const prior = await route.fetch();
+              staleBrandRead.resolve();
+              await releaseBrandRead.promise;
+              await route.fulfill({ response: prior }).catch(() => {});
+            },
+            { times: 1 },
+          );
+          await page.evaluate(() =>
+            window.dispatchEvent(
+              new Event('allrice.employee-plugin-directory-changed'),
+            ),
+          );
+          await staleBrandRead.promise;
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -3323,6 +3390,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '品牌自媒体',
                 exact: true,
               });
+              await brandShortcut.waitFor();
+              releaseBrandRead.resolve();
               // Both real plugin grants can coexist in the two-column row.
               const dockEmployee = await requireEmployeePanelsAccess(
                 context,
@@ -3458,6 +3527,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '品牌自媒体工作区',
               });
               await brandWorkspace.waitFor();
+              await page
+                .getByRole('button', { name: '收起侧边栏', exact: true })
+                .click();
+              await page
+                .getByRole('button', { name: '展开侧边栏', exact: true })
+                .click();
+              await brandShortcut.waitFor();
               await brandWorkspace
                 .getByRole('button', { name: '返回聊天' })
                 .click();
@@ -3470,6 +3546,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ),
                 )
                 .toBe(true);
+              await page.setViewportSize({ width: 390, height: 900 });
+              if (!(await brandShortcut.isVisible()))
+                await page
+                  .getByRole('button', { name: '展开侧边栏', exact: true })
+                  .click();
+              await brandShortcut.click();
+              await brandGuide
+                .getByRole('button', { name: '打开品牌自媒体' })
+                .click();
+              await brandWorkspace.waitFor();
+              await brandShortcut.waitFor({ state: 'hidden' });
+              await brandWorkspace
+                .getByRole('button', { name: '返回聊天' })
+                .click();
+              await expect
+                .poll(() =>
+                  draft.evaluate(
+                    (element) => element === document.activeElement,
+                  ),
+                )
+                .toBe(true);
+              expect(await draft.innerText()).toBe(original);
+              await page.setViewportSize({ width: 1440, height: 900 });
+              if (!(await brandShortcut.isVisible()))
+                await page
+                  .getByRole('button', { name: '展开侧边栏', exact: true })
+                  .click();
+
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
               const navigation = page.getByRole('button', {
@@ -3706,18 +3810,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 returning revision`,
               ).toEqual([{ revision: 2 }]);
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
-            );
-          });
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() => releaseBrandRead.resolve());
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
@@ -3859,7 +3965,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             db,
           );
           await teamShortcut.waitFor({ state: 'hidden', timeout: 20_000 });
-          expect(await capsule.count()).toBe(0);
+          expect(await composerTeam.count()).toBe(0);
           await nativeTeam.waitFor({ state: 'hidden' });
           await teamPanel.waitFor({ state: 'hidden' });
           expect(
@@ -3915,6 +4021,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ((phase === 'first' && status === 503) ||
                     (phase === 'team-plugin-revoked' &&
                       (status === 403 || status === 503)))
+                ) &&
+                !(
+                  phase === 'team-composer-write-failed' &&
+                  method === 'allrice-ant-collab/set' &&
+                  status === 503
                 ) &&
                 // The account queue already proved that the submission
                 // queued and cancelled. The concurrent native reply can
