@@ -3035,6 +3035,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               checksum,
               visibility: 'private',
               immutable: true,
+              retentionUntil: null,
             });
             await storage.put(pending.object, new Blob([bytes]).stream());
             await markStorageReady(f.context, pending.object.id);

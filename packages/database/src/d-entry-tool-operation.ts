@@ -1,6 +1,7 @@
 import {
   type RequestContext,
   type RuntimeActionBinding,
+  type RuntimeTaskRef,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import {
@@ -19,6 +20,22 @@ import {
   runtimePolicyDigest,
   RuntimePolicyError,
 } from './runtime-policy-digest.ts';
+
+type DEntryNativeToolCall = Omit<
+  DEntryToolOperationClaim,
+  'operationId' | 'operationDigest'
+>;
+type CurrentNativeToolCall<T extends DEntryNativeToolCall> = {
+  claim: T;
+  scope: DEntryBusinessScope;
+  context: RequestContext;
+  expiresAt: Date;
+  skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
+  signal: AbortSignal;
+};
+
+const denied = () =>
+  new RuntimePolicyError('d_entry_tool_authority_unavailable');
 
 /** A5 approval and renewals read the immutable exact operation call. The
  * originating login, Run, native step, Host and A4 task remain independent
@@ -40,17 +57,8 @@ export async function withDEntryToolOperationPolicy<T>(
   tx: TransactionSql,
   binding: RuntimeActionBinding,
   requestId: string,
-  use: (input: {
-    claim: DEntryToolOperationClaim;
-    scope: DEntryBusinessScope;
-    context: RequestContext;
-    expiresAt: Date;
-    skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
-    signal: AbortSignal;
-  }) => Promise<T>,
+  use: (input: CurrentNativeToolCall<DEntryToolOperationClaim>) => Promise<T>,
 ) {
-  const denied = () =>
-    new RuntimePolicyError('d_entry_tool_authority_unavailable');
   if (binding.policy.source !== 'd-entry-a5') throw denied();
   const { scope, runId } = binding.task;
   const [record] = await tx<
@@ -87,8 +95,40 @@ export async function withDEntryToolOperationPolicy<T>(
     expiresAt <= record.occurred_at
   )
     throw denied();
-  const declaredTools = await assertDEntryToolClaimWitness(tx, binding, proof);
+  return withDEntryNativeToolCallAuthority(
+    tx,
+    binding.task,
+    proof,
+    requestId,
+    use,
+  );
+}
 
+/** Native authorization for a control-plane-only action in its owning
+ * transaction. Physical adapters additionally require a ledger operation. */
+export async function withDEntryNativeToolCallAuthority<
+  Claim extends DEntryNativeToolCall,
+  T,
+>(
+  tx: TransactionSql,
+  task: RuntimeTaskRef,
+  proof: Claim,
+  requestId: string,
+  use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
+) {
+  const { session } = proof;
+  const { scope, runId } = task;
+  if (
+    scope.organizationId !== session.organizationId ||
+    scope.workspaceId !== session.workspaceId ||
+    task.chatSessionId !== session.threadId ||
+    task.rootRunId !== runId ||
+    task.frozenConfiguration.employeeVersionId !==
+      session.preset.employeeVersionId
+  )
+    throw denied();
+  const expiresAt = new Date(proof.expiresAt);
+  const declaredTools = await assertDEntryToolClaimWitness(tx, { task }, proof);
   const host = {
     personId: session.personId,
     organizationId: session.organizationId,
@@ -105,7 +145,7 @@ export async function withDEntryToolOperationPolicy<T>(
   const context: RequestContext = {
     requestId,
     sessionId: proof.loginSessionId,
-    actor: binding.requestedBy,
+    actor: { type: 'user', id: session.personId },
     organizationId: session.organizationId,
     workspaceId: session.workspaceId,
     authenticatedAt: login.authenticated_at.toISOString(),
@@ -121,7 +161,7 @@ export async function withDEntryToolOperationPolicy<T>(
       await assertDEntryBusinessRunOrigin(transaction, current, runId, source);
       if (
         current.currentEmployeeRelease !==
-        binding.task.frozenConfiguration.employeeVersionId
+        task.frozenConfiguration.employeeVersionId
       )
         throw denied();
       const [exact] = await transaction`
