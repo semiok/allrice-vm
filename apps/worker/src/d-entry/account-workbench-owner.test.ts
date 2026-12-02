@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
   DEntryAccountWorkbenchRoot,
@@ -6,7 +7,9 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
 } from '@allrice/person-vm';
@@ -29,7 +32,12 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntryAccountDirectory: vi.fn(),
 }));
 
-async function fixture(waitForStartupMemory?: VmStartupMemoryWait) {
+async function fixture(
+  waitForStartupMemory?: VmStartupMemoryWait,
+  resumeRunningVm?: Parameters<
+    typeof createStageAAccountWorkbenchOwner
+  >[0]['resumeRunningVm'],
+) {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
     employeeInstanceId: randomUUID(),
@@ -116,6 +124,7 @@ async function fixture(waitForStartupMemory?: VmStartupMemoryWait) {
     lifetime,
     startFirstVm: start,
     waitForStartupMemory,
+    ...(resumeRunningVm && { resumeRunningVm }),
     openCarrier: async () => ({
       host,
       jobId,
@@ -175,6 +184,11 @@ it.each(['replacement', 'shutdown'] as const)(
           f.document.assertCurrent(f.context, f.lifetime),
         ).rejects.toBeInstanceOf(DEntryNativeUnavailable);
         expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+        expect(f.owner.expired?.(f.accountId)).toMatchObject({
+          personId: f.context.actor.id,
+          loginSessionId: f.context.sessionId,
+          scope: f.document.scope,
+        });
       } else {
         f.ownerLifetime.abort();
         expect(() => f.owner.lookup(f.accountId)).toThrow(
@@ -397,6 +411,119 @@ it('reuses a ready empty-account Host while memory admission is paused', async (
     await f.owner.close();
   }
 });
+
+it.each(['ready', 'failed'] as const)(
+  'resolves a retained running Host as %s while new VM admission is paused',
+  async (state) => {
+    const wait = vi.fn(() => Promise.reject(Error('cold path used')));
+    const resume =
+      vi.fn<
+        NonNullable<
+          Parameters<
+            typeof createStageAAccountWorkbenchOwner
+          >[0]['resumeRunningVm']
+        >
+      >();
+    const f = await fixture(wait, resume);
+    f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    if (state === 'ready') {
+      resume.mockImplementation(async () => {
+        f.resolve.mockResolvedValue(f.host);
+        return true;
+      });
+    } else resume.mockRejectedValue(new PersonVmAccountAttestationFailed());
+    const prepare = () =>
+      f.owner.prepare!(
+        f.context,
+        {
+          selection: {
+            workspaceId: f.root.workspaceId,
+            employeeInstanceId: f.root.employeeInstanceId,
+            threadId: f.root.threadId,
+          },
+        },
+        f.lifetime,
+      );
+    try {
+      await expect(prepare()).resolves.toEqual({ state: 'preparing' });
+      await expect.poll(prepare).toEqual({ state });
+      expect(resume).toHaveBeenCalledExactlyOnceWith(
+        f.context,
+        expect.any(AbortSignal),
+        f.identity,
+      );
+      expect(wait).not.toHaveBeenCalled();
+      expect(f.start).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it.each(['native inspection', 'gateway fence'] as const)(
+  'bounds the retained %s without waiting for cold admission',
+  async (source) => {
+    const wait = vi.fn(async () => {});
+    const entered = deferred<AbortSignal>();
+    const joined = deferred<void>();
+    const f = await fixture(wait, async (_, signal) => {
+      entered.resolve(signal);
+      if (source === 'gateway fence') {
+        await joined.promise;
+        throw new PersonVmError('LEASE_CONFLICT');
+      }
+      return delay(3_600_000, false, { signal, ref: false });
+    });
+    const timeout = new AbortController();
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const clock = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) =>
+        ms === 300_000 ? timeout.signal : nativeTimeout(ms),
+      );
+    f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    const prepare = () =>
+      f.owner.prepare!(
+        f.context,
+        {
+          selection: {
+            workspaceId: f.root.workspaceId,
+            employeeInstanceId: f.root.employeeInstanceId,
+            threadId: f.root.threadId,
+          },
+        },
+        f.lifetime,
+      );
+    try {
+      await expect(prepare()).resolves.toEqual({ state: 'preparing' });
+      const attempt = await entered.promise;
+      expect(clock).toHaveBeenCalledWith(300_000);
+      const reason = new DOMException(
+        'Native inspection deadline',
+        'TimeoutError',
+      );
+      timeout.abort(reason);
+      expect(attempt.reason).toBe(reason);
+      joined.resolve();
+      await expect.poll(prepare).toEqual({ state: 'failed' });
+      expect(wait).not.toHaveBeenCalled();
+      expect(f.start).not.toHaveBeenCalled();
+    } finally {
+      timeout.abort();
+      joined.resolve();
+      clock.mockRestore();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
 
 it(
   'observes a recovered Host while the account is still queued for memory',

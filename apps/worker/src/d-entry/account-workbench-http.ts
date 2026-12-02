@@ -47,8 +47,12 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
+import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
-import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import {
+  accountRpcFailures,
+  joinsAccountPresentationWrite,
+} from '../native-web/account-presentation-rpc.js';
 import {
   AccountAttachmentFailure,
   attachmentErrorType,
@@ -68,7 +72,10 @@ const inputs = {
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
-  rpc: accountRpcSchema.safeExtend({ organizationId }),
+  rpc: accountRpcSchema.safeExtend({
+    organizationId,
+    workspaceId: UuidSchema.optional(),
+  }),
   'session-change': accountSessionChangeSchema,
   bundle: accountBundleSchema.extend({ organizationId }),
 };
@@ -88,6 +95,20 @@ export function accountNeedsPreparation(error: unknown) {
         error.code === 'RUNTIME_NOT_READY'))
   );
 }
+
+export function accountCarrierLost(reason: unknown) {
+  return (
+    accountNeedsPreparation(reason) ||
+    (reason instanceof PersonVmError && reason.code === 'PROVIDER_FAILED')
+  );
+}
+
+class AccountDocumentRenewal extends Error {}
+
+type DocumentAddress = Pick<
+  DEntryAccountDocument,
+  'scope' | 'personId' | 'loginSessionId'
+>;
 
 type MaybeAsync<T> = T | Promise<T>;
 
@@ -142,7 +163,11 @@ export interface DEntryAccountDocument {
       options?: { observe: true },
     ): Promise<RequestContext>;
     incoming: AsyncIterable<Frame>;
-    send(frame: string, assertObserved?: () => void): Promise<void>;
+    send(
+      frame: string,
+      assertObserved?: () => void,
+      caller?: AbortSignal,
+    ): Promise<void>;
     publish(directory: DEntryAccountDirectory): Promise<void>;
   }): Promise<void>;
 }
@@ -164,6 +189,7 @@ export interface DEntryAccountWorkbenchOwner {
     signal: AbortSignal,
   ): Promise<DEntryAccountBootstrap>;
   lookup(id: string): MaybeAsync<DEntryAccountDocument | undefined>;
+  expired?(id: string): DocumentAddress | undefined;
 }
 
 let activeOwner: DEntryAccountWorkbenchOwner | undefined;
@@ -311,18 +337,54 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     id: string,
     signal: AbortSignal,
-    options?: { observe: true },
+    options?: {
+      observe?: true;
+      renew?: { signal: AbortSignal; workspaceId?: string };
+    },
   ) {
-    const login = await context(token, org, undefined, signal, options);
+    const observation = options?.observe
+      ? { observe: true as const }
+      : undefined;
+    const login = await context(token, org, undefined, signal, observation);
+    function matchesLogin(
+      facts: DocumentAddress | undefined,
+    ): facts is DocumentAddress {
+      return Boolean(
+        facts &&
+        facts.scope.accountId === id &&
+        facts.scope.organizationId === org &&
+        facts.loginSessionId === login.sessionId &&
+        facts.personId === login.actor.id,
+      );
+    }
+    async function renew(facts: DocumentAddress): Promise<never> {
+      const caller = options?.renew;
+      if (
+        !caller ||
+        (caller.workspaceId && caller.workspaceId !== facts.scope.workspaceId)
+      )
+        throw denied();
+      await dependencies.assertOpen();
+      const current = await context(
+        token,
+        org,
+        facts.scope.workspaceId,
+        caller.signal,
+        { observe: true },
+      );
+      if (
+        current.sessionId !== facts.loginSessionId ||
+        current.actor.id !== facts.personId
+      )
+        throw denied();
+      throw new AccountDocumentRenewal();
+    }
     const document = await owner.lookup(id);
-    if (
-      !document ||
-      document.scope.accountId !== id ||
-      document.scope.organizationId !== org ||
-      document.loginSessionId !== login.sessionId ||
-      document.personId !== login.actor.id
-    )
-      throw denied();
+    if (!document && options?.renew) {
+      const expired = owner.expired?.(id);
+      if (matchesLogin(expired)) await renew(expired);
+    }
+    if (!matchesLogin(document) || !document) throw denied();
     const active = AbortSignal.any([signal, document.revoked]);
     async function current(
       caller: AbortSignal,
@@ -348,7 +410,7 @@ export function createDEntryAccountWorkbenchHandlers(
       check.throwIfAborted();
       return current;
     }
-    return { document, active, current };
+    return { document, active, current, renew: () => renew(document) };
   }
 
   async function handle(
@@ -365,6 +427,9 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       return false;
     const attachmentRequestId = upload ? randomUUID() : undefined;
+    const renewable =
+      operation === 'rpc' || operation === 'status' || operation === 'select';
+    let loss: { revoked: AbortSignal; renew: () => Promise<never> } | undefined;
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
@@ -554,6 +619,12 @@ export function createDEntryAccountWorkbenchHandlers(
 
       const { organizationId, accountId } = inputs[operation].parse(body);
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
+      if (
+        rpc &&
+        clientRequestSchema.parse(JSON.parse(rpc.envelope)).method !==
+          rpc.endpoint
+      )
+        throw denied();
       // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
         operation === 'session-change' ||
@@ -561,14 +632,34 @@ export function createDEntryAccountWorkbenchHandlers(
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
-      const { document, current, active } = await enter(
+      const requestedWorkspace =
+        operation === 'status'
+          ? inputs.status.parse(body).workspaceId
+          : operation === 'select'
+            ? inputs.select.parse(body).selection.workspaceId
+            : rpc?.workspaceId;
+      const { document, current, active, renew } = await enter(
         owner,
         token,
         organizationId,
         accountId,
         operationSignal,
+        renewable
+          ? {
+              renew: {
+                signal,
+                ...(requestedWorkspace && { workspaceId: requestedWorkspace }),
+              },
+            }
+          : undefined,
       );
+      if (renewable) loss = { revoked: document.revoked, renew };
       const login = await current(active);
+      if (
+        requestedWorkspace &&
+        requestedWorkspace !== document.scope.workspaceId
+      )
+        throw denied();
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
         assertDirectory(result, document.scope, login.actor.id, document.vmId);
@@ -590,6 +681,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
         const result = directory(await document.directory(login, active));
         await current(active);
+        active.throwIfAborted();
         json(response, result);
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
@@ -610,7 +702,8 @@ export function createDEntryAccountWorkbenchHandlers(
         )
           throw denied();
         const selected = directory(result.directory);
-        await current(active);
+        await awaitAccountAuthorityRead(active, () => current(active));
+        active.throwIfAborted();
         json(response, { threadId: result.threadId, directory: selected });
       } else if (operation === 'session-change') {
         const input = inputs['session-change'].parse(body);
@@ -620,13 +713,12 @@ export function createDEntryAccountWorkbenchHandlers(
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
-        await current(active);
+        await awaitAccountAuthorityRead(active, () => current(active));
+        active.throwIfAborted();
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
         const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
-        const message = clientRequestSchema.parse(JSON.parse(input.envelope));
-        if (message.method !== input.endpoint) throw denied();
         const reply = await document.rpc(login, input, active);
         const guard = previewRelease.get(reply);
         let writing = false;
@@ -645,7 +737,7 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
-          await current(active);
+          await awaitAccountAuthorityRead(active, () => current(active));
           await guard?.verify(active);
           active.throwIfAborted();
           if (response.destroyed) return true;
@@ -657,6 +749,15 @@ export function createDEntryAccountWorkbenchHandlers(
             })
             .end(bytes, guard ? release : undefined);
           writing = Boolean(guard);
+        } catch (error) {
+          if (
+            active.aborted &&
+            error === active.reason &&
+            (error !== loss?.revoked.reason || !accountCarrierLost(error)) &&
+            accountRpcFailures.has(reply)
+          )
+            throw accountRpcFailures.get(reply);
+          throw error;
         } finally {
           if (!writing) release();
         }
@@ -665,6 +766,7 @@ export function createDEntryAccountWorkbenchHandlers(
         const input = { accountId, reference, revision };
         const bytes = await document.bundle(input, active);
         await current(active);
+        active.throwIfAborted();
         response
           .writeHead(200, {
             'content-type': 'application/javascript',
@@ -673,8 +775,27 @@ export function createDEntryAccountWorkbenchHandlers(
           .end(Buffer.from(bytes));
       }
     } catch (error) {
-      if (!attachmentRequestId) {
-        sendDEntryHttpProblem(response, error);
+      let failure: unknown = error;
+      if (
+        !response.destroyed &&
+        !response.headersSent &&
+        loss?.revoked.aborted &&
+        error === loss.revoked.reason &&
+        accountCarrierLost(error)
+      ) {
+        // Recheck cutoff and original login before distinguishing retirement
+        // from an unauthorized document. No admitted write is replayed.
+        failure = await loss.renew().catch((reason: unknown) => reason);
+      }
+      if (
+        failure instanceof AccountDocumentRenewal &&
+        !response.destroyed &&
+        !response.headersSent
+      ) {
+        response.setHeader('x-allrice-account-renew', '1');
+        json(response, { state: 'renew' }, 409);
+      } else if (!attachmentRequestId) {
+        sendDEntryHttpProblem(response, failure);
       } else {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
@@ -700,10 +821,9 @@ export function createDEntryAccountWorkbenchHandlers(
     if (peer.readyState !== WebSocket.OPEN) return;
     if (status === 401) peer.close(4401);
     else if (
+      status !== 404 &&
       revoked?.aborted &&
-      (accountNeedsPreparation(revoked.reason) ||
-        (revoked.reason instanceof PersonVmError &&
-          revoked.reason.code === 'PROVIDER_FAILED'))
+      accountCarrierLost(revoked.reason)
     ) {
       // The exact document is fenced. Recheck the login and obtain a new
       // document on a live Host without presenting a permission rejection.
@@ -753,7 +873,11 @@ export function createDEntryAccountWorkbenchHandlers(
       // The shared PostgreSQL listener can have been opened during a previous
       // VM start. Rechecks belong to this socket, including when notified from
       // that finished operation's async context.
-      const current = AsyncResource.bind(admission.current);
+      const check = AsyncResource.bind(admission.current);
+      const current: typeof check = (caller, options) =>
+        awaitAccountAuthorityRead(AbortSignal.any([active, caller]), () =>
+          check(caller, options),
+        );
       document = admission.document;
       if (
         scope.workspaceId !== document.scope.workspaceId ||
@@ -833,16 +957,9 @@ export function createDEntryAccountWorkbenchHandlers(
         for await (const [data, binary] of stream) {
           if (binary || !Buffer.isBuffer(data)) throw denied();
           active.throwIfAborted();
-          const frame = parseRemoteStreamClientMessage(data.toString('utf8'));
-          // Keep the real-time login/expiry read on input as well as the
-          // carrier's scoped proof. Input must not write login activity per
-          // byte. Cancel can only stop this peer's own stream.
-          if (frame.type !== 'cancel')
-            await current(
-              active,
-              frame.type === 'open' ? undefined : { observe: true },
-            );
-          yield frame;
+          // Opens and input are checked by the owning stream. Cancel can
+          // always stop this socket's own stream while a proof is pending.
+          yield parseRemoteStreamClientMessage(data.toString('utf8'));
         }
       })();
       service.addEventListener('abort', onStop, { once: true });
@@ -855,11 +972,14 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          async send(frame, assertObserved) {
+          async send(frame, assertObserved, caller) {
+            const delivery = caller
+              ? AbortSignal.any([active, caller])
+              : active;
             if (!assertObserved)
-              await currentOrClose(active, { observe: true });
+              await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
-            active.throwIfAborted();
+            delivery.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();
             assertObserved?.();
             await send(frame);

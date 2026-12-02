@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   PERSON_VM_MEMORY_MIB,
   type PersonVmBinding,
@@ -149,6 +150,23 @@ type AccountArtifactScope = {
   scope: PersonVmStartingScope;
   stage: 'before-layout' | 'host-start';
 };
+
+function assertArtifactFact(
+  account: AccountArtifactScope | undefined,
+  verify: () => void,
+) {
+  try {
+    verify();
+  } catch (error) {
+    if (
+      account &&
+      error instanceof PersonVmError &&
+      error.code === 'PROVIDER_FAILED'
+    )
+      throw new PersonVmAccountAttestationFailed(error);
+    throw error;
+  }
+}
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
   memoryMiB: number;
@@ -731,17 +749,19 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (artifact.status === 'rejected') throw artifact.reason;
     if (inspection.status === 'rejected') throw inspection.reason;
     signal.throwIfAborted();
-    if (c || this.launch)
-      assertReadonlyArtifactInspection(
-        inspection.value,
-        name,
-        c,
-        running,
-        this.options.readonlyCommandMemoryDirectory,
-        artifact.value?.disk,
-        artifact.value?.launch,
-      );
-    else assertNoUnsealedNativeMounts(inspection.value);
+    assertArtifactFact(account, () => {
+      if (c || this.launch)
+        assertReadonlyArtifactInspection(
+          inspection.value,
+          name,
+          c,
+          running,
+          this.options.readonlyCommandMemoryDirectory,
+          artifact.value?.disk,
+          artifact.value?.launch,
+        );
+      else assertNoUnsealedNativeMounts(inspection.value);
+    });
     let snapshot = inspection.value;
     if (running && artifact.value?.launch) {
       const verified = artifact.value;
@@ -785,17 +805,21 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             account?.stage === 'host-start' &&
             !guestHasA2PrivateMount(report)
           )
-            throw new PersonVmError('PROVIDER_FAILED');
-          assertReadonlyGuestMounts(report, mounts);
+            throw new PersonVmAccountAttestationFailed();
+          assertArtifactFact(account, () =>
+            assertReadonlyGuestMounts(report, mounts),
+          );
           const live = await this.inspectJson(binding, active, account?.paths);
-          assertReadonlyArtifactInspection(
-            live,
-            name,
-            c,
-            true,
-            this.options.readonlyCommandMemoryDirectory,
-            verified.disk,
-            verified.launch,
+          assertArtifactFact(account, () =>
+            assertReadonlyArtifactInspection(
+              live,
+              name,
+              c,
+              true,
+              this.options.readonlyCommandMemoryDirectory,
+              verified.disk,
+              verified.launch,
+            ),
           );
           return live;
         },
@@ -944,10 +968,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     try {
       const directory = await lstat(this.options.socketRoot);
       if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       const alias = await lstat(home);
       if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -999,7 +1023,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     for (const directory of [target, paths.userHome]) {
       const stat = await lstat(directory);
       if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
     }
     const hasAlias = await this.hasSocketAlias(home, target);
     if (!hasAlias && !restoreSocketAlias)
@@ -1016,18 +1040,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         (stat.mode & 0o777) !== 0o600 ||
         stat.size !== Buffer.byteLength(expected)
       )
-        throw new PersonVmError('PROVIDER_FAILED');
+        throw new PersonVmAccountAttestationFailed();
       const saved = await config.readFile('utf8');
       if (saved !== expected) {
         // Preflight opens the retained CLI configuration read-only. A sealed
         // memory change takes effect later, under the startup reservation.
         if (!this.options.restartMemory)
-          throw new PersonVmError('PROVIDER_FAILED');
+          throw new PersonVmAccountAttestationFailed();
         let previous: unknown;
         try {
           previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
         } catch (cause) {
-          throw new PersonVmError('PROVIDER_FAILED', { cause });
+          throw new PersonVmAccountAttestationFailed(cause);
         }
         const memory =
           PlatformPersonVmPolicySchema.shape.memoryMiB.safeParse(previous);
@@ -1035,7 +1059,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           !memory.success ||
           saved !== this.configurationBytes(home, target, memory.data)
         )
-          throw new PersonVmError('PROVIDER_FAILED');
+          throw new PersonVmAccountAttestationFailed();
       }
     } finally {
       await config.close();
@@ -1931,7 +1955,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
       JSON.stringify(configured)
     )
-      throw new PersonVmError('PROVIDER_FAILED');
+      throw new PersonVmAccountAttestationFailed();
     await scope.assertCurrent();
     const paths = await this.accountPaths(scope, options.attachedMount);
     const artifact = await this.assertArtifact(
@@ -1950,7 +1974,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       !artifact?.launch?.workDisk ||
       !artifact?.sandboxSha256
     )
-      throw new PersonVmError('PROVIDER_FAILED');
+      throw new PersonVmAccountAttestationFailed();
     await scope.assertCurrent();
     return {
       runtimeDigest,

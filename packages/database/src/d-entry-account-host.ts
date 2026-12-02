@@ -109,6 +109,10 @@ export class DEntryAccountHostFenceError extends Error {
   }
 }
 
+export class DEntryAccountHostLeaseBusy extends DEntryAccountHostFenceError {
+  override readonly name = 'DEntryAccountHostLeaseBusy';
+}
+
 function denied(): never {
   throw new DEntryAccountHostFenceError();
 }
@@ -119,17 +123,29 @@ async function lockCurrentVm(
   freezeOwner: string | null = null,
   evidenceOnly = false,
 ) {
-  const [row] = await tx`select person_id from person_virtual_machines
+  const [row] = await tx<
+    {
+      lease_owner: string | null;
+      lease_live: boolean | null;
+      has_egress: boolean;
+    }[]
+  >`select lease_owner, lease_expires_at > clock_timestamp() as lease_live,
+    egress_receipt is not null as has_egress from person_virtual_machines
     where person_id=${vm.personId} and organization_id=${vm.organizationId}
       and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
       and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
-      and (${evidenceOnly} or (
-        lease_owner is not distinct from ${freezeOwner}::uuid
-        and (lease_owner is null or lease_expires_at > clock_timestamp())
-      ))
     for share`;
   if (!row) denied();
+  if (evidenceOnly) return;
+  if (row.lease_owner !== freezeOwner) {
+    if (freezeOwner === null && row.lease_live && row.has_egress)
+      throw new DEntryAccountHostLeaseBusy();
+    denied();
+  }
+  if (row.lease_owner !== null && !row.lease_live) denied();
 }
+
+export { lockCurrentVm as assertDEntryAccountPhysicalWriter };
 
 async function lockHost(tx: TransactionSql, personId: string) {
   const [row] = await tx<HostRow[]>`select * from allrice_d_entry_account_hosts
@@ -161,13 +177,21 @@ export async function assertDEntryAccountHostWriter(
   requireCutover = false,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
-  await lockCurrentVm(tx, key);
+  let busy: DEntryAccountHostLeaseBusy | undefined;
+  try {
+    await lockCurrentVm(tx, key);
+  } catch (error) {
+    if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
+    busy = error;
+  }
   const [row] = await tx`select generation from allrice_d_entry_account_hosts
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
-      and phase='running' and job_id is not null for share`;
+      and (phase='running' or (${Boolean(busy)} and phase='stopping'))
+      and job_id is not null for share`;
   if (!row) denied();
+  if (busy) throw busy;
 }
 
 async function canReclaimIdleDispatch(

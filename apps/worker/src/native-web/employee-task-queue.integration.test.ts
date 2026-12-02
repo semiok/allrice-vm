@@ -1959,14 +1959,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         register: vi.fn(),
       })),
     };
+    const currentModel = vi.fn(async () => ({
+      key: f.initial,
+      guest,
+      sessions: f.sessionNative,
+      readAcceptedMessage: async () => null,
+    }));
     const authorize = createProductionAccountModel({
       runJournalOwners: () => [],
-      currentModel: async () => ({
-        key: f.initial,
-        guest,
-        sessions: f.sessionNative,
-        readAcceptedMessage: async () => null,
-      }),
+      currentModel,
     });
     const selector = {
       sessionId: f.a.nativeSessionId,
@@ -2109,6 +2110,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await blocker;
     }
     await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
+    const unlockedReads = currentModel.mock.calls.length;
+    await isolated.db.begin((tx) => admitted.assertAdmission(signal, tx));
+    expect(currentModel).toHaveBeenCalledTimes(unlockedReads);
     const binding = await admitted.bind(
       {
         context: admitted.context,

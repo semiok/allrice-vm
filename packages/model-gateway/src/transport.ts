@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Sql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ModelGatewayError } from './contract.ts';
 import type {
   ModelCallBinding,
@@ -33,8 +34,8 @@ import { createOwnedModelTransport } from './owned-transport.ts';
 type Fetch = typeof globalThis.fetch;
 async function waitForWire(
   observed: Promise<void>,
-  sending: Promise<Response>,
   signal: AbortSignal,
+  sending?: Promise<Response>,
 ) {
   signal.throwIfAborted();
   let rejectStopped!: (reason: unknown) => void;
@@ -46,9 +47,13 @@ async function waitForWire(
     await Promise.race([
       observed,
       stopped,
-      sending.then(() => {
-        throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
-      }),
+      ...(sending
+        ? [
+            sending.then(() => {
+              throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+            }),
+          ]
+        : []),
     ]);
     signal.throwIfAborted();
   } finally {
@@ -204,6 +209,8 @@ export function createMeteredTransport(options: {
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
+  waitForModelDelivery?: boolean;
+  retryModelDelivery?(error: unknown): boolean;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -448,13 +455,33 @@ export function createMeteredTransport(options: {
           if (!options.provider.fetchOwned || !request.body)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           const source = request.body.getReader();
+          let head: ReadableStreamReadResult<Uint8Array>;
+          try {
+            do {
+              requestSignal.throwIfAborted();
+              head = await source.read();
+            } while (!head.done && head.value.byteLength === 0);
+            requestSignal.throwIfAborted();
+            if (head.done) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          } catch (error) {
+            try {
+              await source.cancel(error);
+            } finally {
+              source.releaseLock();
+            }
+            throw error;
+          }
+          const first = head.value;
           let releaseBody!: () => void;
           const readyBody = new Promise<void>((resolve) => {
             releaseBody = resolve;
           });
-          let receivedBody = false;
+          let bodyController!: ReadableStreamDefaultController<Uint8Array>;
           const body = new ReadableStream(
             {
+              start(controller) {
+                bodyController = controller;
+              },
               async pull(controller) {
                 await readyBody;
                 requestSignal.throwIfAborted();
@@ -462,11 +489,8 @@ export function createMeteredTransport(options: {
                 requestSignal.throwIfAborted();
                 if (chunk.done) {
                   source.releaseLock();
-                  if (!receivedBody)
-                    throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
                   controller.close();
                 } else {
-                  receivedBody ||= chunk.value.byteLength > 0;
                   controller.enqueue(chunk.value);
                 }
               },
@@ -480,14 +504,24 @@ export function createMeteredTransport(options: {
             },
             { highWaterMark: 0 },
           );
-          const sending = send({ ...dispatchInit, body });
-          void sending.catch(() => {});
           let authorized = false;
+          const sending = send({ ...dispatchInit, body });
+          void sending.then(
+            () => {
+              if (!authorized)
+                contextStop.abort(
+                  new ModelGatewayError('UNSUPPORTED_UPSTREAM'),
+                );
+            },
+            (error: unknown) => {
+              if (!authorized) contextStop.abort(error);
+            },
+          );
           try {
             // The pinned HTTP/1 driver transitions into its body iterator
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
-            await waitForWire(nativeClose.headersReady, sending, requestSignal);
+            await waitForWire(nativeClose.headersReady, requestSignal, sending);
             const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
             const writeFirst = async (active: AbortSignal) => {
               active.throwIfAborted();
@@ -496,12 +530,15 @@ export function createMeteredTransport(options: {
               if (authorized)
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
               authorized = true;
+              // Stage the already decoded first block in the same turn as
+              // the grant check, with no source read between them.
+              bodyController.enqueue(first);
               releaseBody();
               try {
                 await waitForWire(
                   nativeClose.bodyWritten,
-                  sending,
                   AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                  sending,
                 );
               } catch (error) {
                 // Stop the wire before unwinding the SQL locks.
@@ -509,8 +546,11 @@ export function createMeteredTransport(options: {
                 throw error;
               }
             };
-            for (let retry = false; ; retry = true) {
-              await options.observeModelDelivery?.(requestSignal);
+            for (let retried = false; ; retried = true) {
+              const observed = options.observeModelDelivery?.(requestSignal);
+              // The single sending observer above already aborts requestSignal
+              // before dispatch. Each retry attaches only to its own proof.
+              if (observed) await waitForWire(observed, requestSignal);
               try {
                 await options.withContextCurrent(
                   requestSignal,
@@ -528,15 +568,18 @@ export function createMeteredTransport(options: {
                 );
                 break;
               } catch (error) {
-                // A pending delivery proof is retried once after the locked
-                // grant rolls back. Once body release begins, never retry.
+                // Join a fresh proof after the locked grant rolls back. Once
+                // body release begins, never retry this request.
                 if (
-                  retry ||
-                  error !== proofPending ||
+                  (error !== proofPending &&
+                    !options.retryModelDelivery?.(error)) ||
                   authorized ||
-                  nativeClose.wroteBody
+                  nativeClose.wroteBody ||
+                  (retried && !options.waitForModelDelivery)
                 )
                   throw error;
+                if (options.waitForModelDelivery)
+                  await delay(100, undefined, { signal: requestSignal });
               }
             }
             if (!nativeClose.wroteBody)

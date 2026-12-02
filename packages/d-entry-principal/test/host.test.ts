@@ -909,6 +909,8 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
   it.each([
     'cold',
     'account-queued',
+    'account-aged',
+    'account-transient',
     'deleted',
     'archived',
     'reparented',
@@ -924,7 +926,8 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
       fixture.catalog.items = [summary(parent), live, other];
       const archivedSessionIds: SessionId[] = [];
       fixture.host.provide('workspaceRegistry', { archivedSessionIds });
-      if (transition === 'account-queued')
+      const account = transition.startsWith('account-');
+      if (account)
         fixture.host.provide('allriceAccountWorkspaceScope', {
           async permits() {
             return true;
@@ -1003,10 +1006,17 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
             settled = true;
           },
         );
-        fixture.catalog.beforeList = async () => {
-          refreshEntered.resolve();
-          await allowRefresh.promise;
-        };
+        fixture.catalog.beforeList = vi
+          .fn()
+          .mockImplementationOnce(async () => {
+            refreshEntered.resolve();
+            await allowRefresh.promise;
+            if (transition === 'account-transient')
+              throw new RemoteError(
+                'gateway/service-unavailable',
+                'catalog busy',
+              );
+          });
         // rc.2 keeps cwd-bearing cold records, including their parent and
         // origin; its catalog also retains archived records.
         const cold = {
@@ -1044,27 +1054,27 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
             : undefined;
         const otherFrames = otherFollow?.[Symbol.asyncIterator]();
         const otherBaseline = otherFrames?.next();
-        if (!otherFollow) fixture.host.emit('api-session/removed', child);
+        if (transition === 'account-aged' || transition === 'account-transient')
+          await vi.advanceTimersByTimeAsync(950);
+        else if (!otherFollow) fixture.host.emit('api-session/removed', child);
         await refreshEntered.promise;
-        if (transition === 'account-queued')
+        if (account)
           // The periodic account follow queues behind the already-held
           // catalog read for longer than a proof can remain fresh.
-          await vi.advanceTimersByTimeAsync(1_700);
+          await vi.advanceTimersByTimeAsync(3_700);
         sendFirst.resolve();
         await frameProduced.promise;
         await nextTurn();
         expect(settled).toBe(false);
         allowRefresh.resolve();
 
-        if (transition === 'cold' || transition === 'account-queued') {
+        if (transition === 'cold' || account) {
           expect(await pending).toMatchObject({
             value: { type: 'page-item', value: event(1) },
           });
           const periodic = vi.fn(async () => {});
           fixture.catalog.beforeList = periodic;
-          await vi.advanceTimersByTimeAsync(
-            transition === 'account-queued' ? 650 : 5_000,
-          );
+          await vi.advanceTimersByTimeAsync(account ? 950 : 5_000);
           expect(periodic).toHaveBeenCalledTimes(1);
           const next = frames.next();
           sendSecond.resolve();

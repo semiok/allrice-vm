@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { subscribeDEntryScopedChanges } from '@allrice/database';
+import type * as AccountDatabase from '@allrice/database';
 import { openAccountStreamAuthority } from './account-stream-authority.js';
+import { FollowAuthorityPending } from './follow-authority.js';
 
-vi.mock('@allrice/database', () => ({
+vi.mock('@allrice/database', async (actual) => ({
+  ...(await actual<typeof AccountDatabase>()),
   subscribeDEntryScopedChanges: vi.fn(),
 }));
 
@@ -268,33 +271,30 @@ it('invalidates a model delivery before a stalled subscription becomes ready', a
   expect(f.verify).not.toHaveBeenCalled();
 });
 
-it('shares the model startup deadline across the subscription and first proof', async () => {
-  const f = fixture();
-  vi.mocked(subscribeDEntryScopedChanges)
-    .mockReset()
-    .mockImplementationOnce(async () => {
-      await new Promise<void>((resolve) => setTimeout(resolve, 2_500));
-      return { close: f.close, throughCommit: f.throughCommit };
-    });
-  let complete!: () => void;
-  f.verify.mockImplementationOnce(
-    () => new Promise<void>((resolve) => (complete = resolve)),
-  );
-  const opened = f.open({ modelDelivery: true });
-  void opened.catch(() => {});
-  try {
-    await vi.advanceTimersByTimeAsync(2_999);
-    expect(f.verify).toHaveBeenCalledOnce();
+it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
+  'waits through a slow subscription before using its first fresh proof (%j)',
+  async (options) => {
+    const f = fixture();
+    vi.mocked(subscribeDEntryScopedChanges)
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+        return { close: f.close, throughCommit: f.throughCommit };
+      });
+    const opened = f.open(options);
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(f.verify).not.toHaveBeenCalled();
     expect(f.lost).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
-    );
-  } finally {
-    complete?.();
-    await expect(opened).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
-  }
-});
+    const watch = await opened;
+    try {
+      expect(f.verify).toHaveBeenCalledOnce();
+      expect(watch.canDispatch()).toBe(true);
+    } finally {
+      await watch.close();
+    }
+  },
+);
 
 it('holds workbench delivery during multiple slow reads caused by committed changes', async () => {
   const f = fixture();
@@ -304,7 +304,7 @@ it('holds workbench delivery during multiple slow reads caused by committed chan
     signal.throwIfAborted();
   });
   try {
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_300);
     f.invalidate();
     await vi.advanceTimersByTimeAsync(425);
     f.invalidate();
@@ -325,23 +325,110 @@ it('holds workbench delivery during multiple slow reads caused by committed chan
   }
 });
 
-it('does not start a queued model read after its renewal deadline', async () => {
+it('pauses a delivery when a new proof is needed at the actual write edge', async () => {
   const f = fixture();
-  const watch = await f.open({ modelDelivery: true });
+  const watch = await f.open({ workbenchDelivery: true });
+  const delivered = vi.fn();
+  let calls = 0;
   try {
-    f.invalidate();
-    // Simulate the renewal microtask resuming before overdue timer callbacks.
-    const now = vi.spyOn(performance, 'now').mockReturnValue(3_100);
-    try {
-      await expect(watch.pending()).rejects.toThrow('AUTHORITY_EXPIRED');
-      expect(f.verify).toHaveBeenCalledOnce();
-    } finally {
-      now.mockRestore();
-    }
+    await watch.deliver(async (assertObserved, waited) => {
+      if (++calls === 1) {
+        expect(waited).toBe(false);
+        f.invalidate();
+      } else {
+        expect(waited).toBe(true);
+      }
+      assertObserved();
+      delivered();
+    });
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(f.verify).toHaveBeenCalledTimes(2);
   } finally {
     await watch.close();
   }
 });
+
+it('realigns slow Worker and Guest observations that otherwise never overlap', async () => {
+  const f = fixture();
+  f.verify.mockImplementation(async (signal) => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+    signal.throwIfAborted();
+  });
+  const opened = f.open({ workbenchDelivery: true });
+  await vi.advanceTimersByTimeAsync(600);
+  const watch = await opened;
+  const send = vi.fn();
+  try {
+    const result = watch.deliver(async (guard) => {
+      // Guest catalog starts at 450 and renews on the same 950 ms
+      // cadence, with each read consuming 600 ms of its own window.
+      const start = 450 + 950 * Math.floor((performance.now() - 450) / 950);
+      const wait = start + 600 - performance.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      expect(performance.now()).toBeLessThan(start + 950);
+      guard(true);
+      send();
+    });
+    await vi.advanceTimersByTimeAsync(949);
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect(send).toHaveBeenCalledOnce();
+    expect(f.verify).toHaveBeenCalledTimes(3);
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    const close = watch.close();
+    await vi.advanceTimersByTimeAsync(600);
+    await close;
+  }
+});
+
+it.each([false, true])(
+  'uses a completed periodic Worker proof only without a concurrent authority change (%s)',
+  async (changed) => {
+    const f = fixture();
+    f.verify.mockImplementation(async (signal) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 300));
+      signal.throwIfAborted();
+    });
+    const opened = f.open({ workbenchDelivery: true });
+    await vi.advanceTimersByTimeAsync(450);
+    const watch = await opened;
+    const send = vi.fn();
+    const delivery = new AbortController();
+    try {
+      const result = watch.deliver(async (guard) => {
+        // Simulate a real Guest confirmation across 75 ms on each wire leg.
+        // Its first reply arrives at t=1270, after Worker renewed at t=1250.
+        const arrival = performance.now() + 75;
+        const start = 495 + 950 * Math.floor((arrival - 495) / 950);
+        const response = Math.max(arrival, start + 700) + 75;
+        await new Promise((resolve) =>
+          setTimeout(resolve, response - performance.now()),
+        );
+        if (performance.now() >= start + 950 - 75)
+          throw new FollowAuthorityPending();
+        guard(true);
+        send();
+      }, delivery.signal);
+      await vi.advanceTimersByTimeAsync(200);
+      if (changed) f.invalidate();
+      await vi.advanceTimersByTimeAsync(620);
+      expect(send).toHaveBeenCalledTimes(changed ? 0 : 1);
+      if (changed) await vi.advanceTimersByTimeAsync(950);
+      await result;
+      expect(send).toHaveBeenCalledOnce();
+      expect(f.lost).not.toHaveBeenCalled();
+    } finally {
+      delivery.abort();
+      const close = watch.close();
+      await vi.advanceTimersByTimeAsync(1_200);
+      await close;
+    }
+  },
+);
 
 it('holds model bytes until a renewed proof settles after the previous proof expires', async () => {
   const f = fixture();
@@ -351,7 +438,9 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
     () => new Promise<void>((resolve) => (complete = resolve)),
   );
   try {
-    await vi.advanceTimersByTimeAsync(950);
+    await vi.advanceTimersByTimeAsync(949);
+    expect(watch.canDispatch()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
     expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
     expect(watch.canDispatch()).toBe(false);
     expect(f.lost).not.toHaveBeenCalled();
@@ -361,6 +450,39 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
     expect(watch.canDispatch()).toBe(true);
   } finally {
     complete?.();
+    await watch.close();
+  }
+});
+
+it('allows a canceled gateway permit to stop waiting while the authority still joins its read', async () => {
+  const f = fixture();
+  const watch = await f.open({ modelDelivery: true });
+  let release!: () => void;
+  f.verify.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  const permit = new AbortController();
+  const canceled = Error('permit closed');
+  try {
+    await vi.advanceTimersByTimeAsync(950);
+    const wait = watch.pending(permit.signal);
+    expect(wait).toBeDefined();
+    permit.abort(canceled);
+    await expect(wait).rejects.toBe(canceled);
+    expect(watch.signal.aborted).toBe(false);
+    let joined = false;
+    const close = watch.close().then(() => {
+      joined = true;
+    });
+    await Promise.resolve();
+    expect(joined).toBe(false);
+    release();
+    await close;
+  } finally {
+    release?.();
     await watch.close();
   }
 });
@@ -391,26 +513,36 @@ it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
   },
 );
 
-it('ends a completely stalled model renewal at the bounded proof wait', async () => {
-  const f = fixture();
-  const watch = await f.open({ modelDelivery: true });
-  let complete!: () => void;
-  f.verify.mockImplementationOnce(
-    () => new Promise<void>((resolve) => (complete = resolve)),
-  );
-  try {
-    await vi.advanceTimersByTimeAsync(3_649);
-    expect(f.lost).not.toHaveBeenCalled();
-    expect(watch.canDispatch()).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
+  'keeps delivery paused past three seconds and resumes from fresh proof (%j)',
+  async (options) => {
+    const f = fixture();
+    const watch = await f.open(options);
+    let complete!: () => void;
+    f.verify.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (complete = resolve)),
     );
-  } finally {
-    complete?.();
-    await watch.close();
-  }
-});
+    const delivered = vi.fn();
+    try {
+      await vi.advanceTimersByTimeAsync(950);
+      const sending = watch.deliver(async (assertObserved) => {
+        assertObserved();
+        delivered();
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(f.lost).not.toHaveBeenCalled();
+      expect(watch.canDispatch()).toBe(false);
+      expect(delivered).not.toHaveBeenCalled();
+      complete();
+      await sending;
+      expect(f.verify).toHaveBeenCalledTimes(3);
+      expect(delivered).toHaveBeenCalledOnce();
+    } finally {
+      complete?.();
+      await watch.close();
+    }
+  },
+);
 
 it('retires immediately on a disconnected commit feed', async () => {
   const f = fixture();
@@ -421,6 +553,38 @@ it('retires immediately on a disconnected commit feed', async () => {
   await watch.close();
   expect(f.close).toHaveBeenCalledOnce();
   expect(f.lost).toHaveBeenCalledExactlyOnceWith(error);
+});
+
+it('reads the exact grant again after the scoped commit feed reconnects', async () => {
+  const f = fixture();
+  const watch = await f.open({ workbenchDelivery: true });
+  const afterReconnect = vi.fn(async () => {});
+  const restoredClose = vi.fn();
+  vi.mocked(subscribeDEntryScopedChanges)
+    .mockRejectedValueOnce(Error('Connection terminated unexpectedly'))
+    .mockImplementationOnce(async () => ({
+      close: restoredClose,
+      throughCommit: afterReconnect,
+    }));
+  try {
+    const revoked = Error('login revoked while the feed was offline');
+    f.verify.mockResolvedValueOnce(undefined).mockRejectedValueOnce(revoked);
+    f.disconnect(Error('temporary listener disconnect'));
+    expect(watch.canDispatch()).toBe(false);
+    const delivered = vi.fn();
+    await expect(
+      watch.deliver(async (assertObserved) => {
+        assertObserved();
+        delivered();
+      }),
+    ).rejects.toBe(revoked);
+    expect(delivered).not.toHaveBeenCalled();
+    expect(afterReconnect).not.toHaveBeenCalled();
+    expect(f.close).toHaveBeenCalledOnce();
+  } finally {
+    await watch.close();
+  }
+  expect(restoredClose).toHaveBeenCalledOnce();
 });
 
 it('retires immediately with the original document', async () => {
@@ -456,3 +620,31 @@ it('schedules a successful but slow renewal relative to the last check start', a
     await watch.close();
   }
 });
+
+it.each([
+  { duration: 500, nextRead: 950 },
+  { duration: 700, nextRead: 950 },
+])(
+  'lets a successful $duration ms proof complete a slow dispatch check',
+  async ({ duration, nextRead }) => {
+    const f = fixture();
+    f.verify.mockImplementation(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, duration));
+    });
+    const opening = f.open({ modelDelivery: true });
+    await vi.advanceTimersByTimeAsync(duration);
+    const watch = await opening;
+    try {
+      expect(watch.canDispatch()).toBe(true);
+      await vi.advanceTimersByTimeAsync(nextRead - duration - 1);
+      expect(watch.canDispatch()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(watch.canDispatch()).toBe(false);
+      expect(f.verify).toHaveBeenCalledTimes(2);
+    } finally {
+      const closed = watch.close();
+      await vi.advanceTimersByTimeAsync(duration);
+      await closed;
+    }
+  },
+);

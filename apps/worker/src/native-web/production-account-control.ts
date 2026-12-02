@@ -45,6 +45,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
+  PersonVmAccountAttestationFailed,
   PersonVmError,
   type MicrosandboxPersonVm,
   type PersonVmBinding,
@@ -55,6 +56,7 @@ import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
 import {
   readReleasedGuestProfile,
@@ -108,6 +110,11 @@ import {
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
+class AccountGuestIdentityMismatch extends PersonVmError {
+  constructor() {
+    super('AUTHORIZATION_DENIED');
+  }
+}
 class AccountGuestProviderRetired extends PersonVmError {
   constructor() {
     super('RUNTIME_NOT_READY');
@@ -280,7 +287,14 @@ export function createProductionStageAAccountControl(input: {
   >();
   const previousOwners = new Map<
     string,
-    Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>
+    {
+      host: DEntryAccountHostKey;
+      jobId: string;
+      recovery: Promise<Extract<
+        DEntryAccountHostStop,
+        { kind: 'job-joined' }
+      > | void>;
+    }
   >();
 
   const terminalRegistrationMs = 120_000;
@@ -308,11 +322,19 @@ export function createProductionStageAAccountControl(input: {
       !vm?.instanceId ||
       !sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId }) ||
       vm.phase !== 'running' ||
-      vm.leaseOwner ||
       !vm.diskRetained ||
       !vm.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
+    if (vm.leaseOwner) {
+      if (
+        vm.egressReceipt &&
+        vm.leaseExpiresAt &&
+        Date.parse(vm.leaseExpiresAt) > Date.now()
+      )
+        throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('LEASE_LOST');
+    }
     signal.throwIfAborted();
   }
 
@@ -322,18 +344,29 @@ export function createProductionStageAAccountControl(input: {
     allowStarting = false,
   ) {
     entry.stop.signal.throwIfAborted();
-    await assertPhysical(entry.host, signal);
+    let busy: AccountAuthorityLeaseBusy | undefined;
+    try {
+      await assertPhysical(entry.host, signal);
+    } catch (error) {
+      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+      busy = error;
+    }
     const row = await input.store.read(entry.host.personId);
+    const stopping =
+      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (
       entries.get(entry.host.personId) !== entry ||
       !entry.job ||
       !row ||
       !sameDEntryAccountHost(entry.host, row.key) ||
       row.jobId !== entry.job.jobId ||
-      (row.phase !== 'running' && !(allowStarting && row.phase === 'starting'))
+      (row.phase !== 'running' &&
+        !(allowStarting && row.phase === 'starting') &&
+        !stopping)
     )
       throw unavailable();
     signal.throwIfAborted();
+    if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
   }
 
   // A restarted Worker loses upload grants. The trusted Guest's finish
@@ -724,13 +757,10 @@ export function createProductionStageAAccountControl(input: {
     });
     try {
       const evidence = await call(entry, 'prove', {}, active, owner);
-      if (
-        !evidence ||
-        typeof evidence !== 'object' ||
-        !('host' in evidence) ||
-        !sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey)
-      )
+      if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
+      if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
+        throw new AccountGuestIdentityMismatch();
       await exact();
       await requireAccountGuestProviders(
         evidence,
@@ -792,8 +822,9 @@ export function createProductionStageAAccountControl(input: {
     void attempt
       .catch((error: unknown) => {
         if (
-          error instanceof PersonVmError &&
-          error.code === 'CLEANUP_INCOMPLETE'
+          error instanceof AccountGuestIdentityMismatch ||
+          (error instanceof PersonVmError &&
+            error.code === 'CLEANUP_INCOMPLETE')
         )
           entry.failure = error;
         entry.nextAttachAt = Date.now() + 1_000;
@@ -994,7 +1025,14 @@ export function createProductionStageAAccountControl(input: {
     async recoverRetained(host, jobId, signal, read) {
       if (entries.has(host.personId)) return;
       const pending = previousOwners.get(host.personId);
-      if (pending) return pending;
+      if (pending) {
+        if (
+          !sameDEntryAccountHost(pending.host, host) ||
+          pending.jobId !== jobId
+        )
+          throw unavailable();
+        return waitForPromptFact(pending.recovery, signal);
+      }
       const active = AbortSignal.any([
         signal,
         input.lifetime,
@@ -1031,11 +1069,9 @@ export function createProductionStageAAccountControl(input: {
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
-        if (
-          !recovered.success ||
-          !sameDEntryAccountHost(host, recovered.data.host)
-        )
-          throw unavailable();
+        if (!recovered.success) throw unavailable();
+        if (!sameDEntryAccountHost(host, recovered.data.host))
+          throw new AccountGuestIdentityMismatch();
         const access = await input.readEgress(host, active);
         const digest = createHash('sha256')
           .update(access.capability)
@@ -1047,7 +1083,7 @@ export function createProductionStageAAccountControl(input: {
             Buffer.from(digest),
           )
         )
-          throw unavailable();
+          throw new PersonVmAccountAttestationFailed();
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(
             tx,
@@ -1118,11 +1154,12 @@ export function createProductionStageAAccountControl(input: {
           entry.opening = undefined;
         }
       })();
-      previousOwners.set(host.personId, recover);
+      const previous = { host, jobId, recovery: recover };
+      previousOwners.set(host.personId, previous);
       try {
         return await recover;
       } finally {
-        if (previousOwners.get(host.personId) === recover)
+        if (previousOwners.get(host.personId) === previous)
           previousOwners.delete(host.personId);
       }
     },
@@ -2185,7 +2222,9 @@ export function createProductionStageAAccountControl(input: {
     runJournalOwners,
     recover,
     async close() {
-      await Promise.allSettled([...previousOwners.values()]);
+      await Promise.allSettled(
+        [...previousOwners.values()].map(({ recovery }) => recovery),
+      );
       const cleanup = AbortSignal.timeout(input.configuration.cleanupTimeoutMs);
       const settled = await Promise.allSettled(
         [...entries.values()].map((entry) =>
