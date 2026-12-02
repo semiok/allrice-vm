@@ -108,6 +108,7 @@ import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 
 import {
   accountDirectoryReply,
@@ -2426,9 +2427,7 @@ export function createProductionStageAAccountControl(input: {
                 mutation: DEntryGoalMutation,
                 signal: AbortSignal,
                 line?: string,
-                approve?: (
-                  value: import('@deepseek-ai/dsh-util-values').JsonValue,
-                ) => void,
+                approve?: (value: JsonValue) => void,
               ) {
                 const binding = await goalBinding(context, id, signal);
                 return goalRuntime(entry, owner).mutate(

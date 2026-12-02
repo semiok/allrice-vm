@@ -30,7 +30,7 @@ import type {
   GoalView,
 } from '@deepseek-ai/dsh-goal';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
-import type { carrierKeyOf } from '@deepseek-ai/dsh-scope';
+import type { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
@@ -278,7 +278,7 @@ type Activation = {
   acceptedMutation?: DEntryGoalMutationReceipt;
   activationView?: GoalView;
   tools?: Map<string, ToolDefinition>;
-  removeTools?: () => void;
+  removeTools?: () => Promise<void>;
   closeValue?: GoalView;
   closeCommandResult?: CommandExecution;
   pause?: PauseIntent;
@@ -502,6 +502,9 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
   } = await import(
     pathToFileURL(base.resolve('@deepseek-ai/dsh-tool-goal')).href
   );
+  const scopes: { createScope: typeof createScope } = await import(
+    pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
+  );
   const collected = new Map<string, ToolDefinition>();
   const scope = ctx.isolate('tools').isolate('systemPrompt');
   const disposeTools = scope.provide('tools', {
@@ -523,7 +526,11 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
   const read = collected.get('get_goal');
   const update = collected.get('update_goal');
   if (!read || !update) throw denied();
-  return { read, update };
+  return {
+    read,
+    update,
+    toolScope: (agent: Agent) => scopes.createScope(ctx, agent),
+  };
 }
 
 /** The native driver owns continuation and the native journal owns each round.
@@ -622,15 +629,15 @@ export function installAccountGoalGuest(
     return goal;
   }
 
-  function mountTools(state: Activation, agent: Agent) {
+  async function mountTools(state: Activation, agent: Agent) {
     const native = input.tools;
     if (!native) return;
     const install = new Map<string, ToolDefinition>();
-    const dispose: (() => void)[] = [];
+    const toolScope = native.toolScope(agent);
     state.tools = install;
-    state.removeTools = () => {
+    state.removeTools = async () => {
       install.clear();
-      for (const remove of dispose.splice(0).reverse()) remove();
+      await toolScope.dispose();
     };
     const finishArgs = {
       type: 'object',
@@ -696,15 +703,17 @@ export function installAccountGoalGuest(
       },
     };
     try {
+      const registry = toolScope.ctx.get('tools');
+      if (!registry) throw denied();
       for (const tool of [read, update]) {
         if (ctx.tools.get(tool.name, agent)) throw denied();
-        dispose.push(agent.ctx.tools.register(tool));
+        registry.register(tool);
         const installed = ctx.tools.get(tool.name, agent);
         if (!installed) throw denied();
         install.set(tool.name, installed);
       }
     } catch (error) {
-      state.removeTools();
+      await state.removeTools();
       throw error;
     }
   }
@@ -1101,6 +1110,7 @@ export function installAccountGoalGuest(
             throw denied();
         }
         assertIdleFamily();
+        await mountTools(state, agent);
 
         // The original Agent is still exact after the awaited A4 check.
         // Record the position before calling the one-shot native CAS.
@@ -1130,7 +1140,6 @@ export function installAccountGoalGuest(
             if (from === undefined) throw denied();
             state.mutationCursor = from;
             state.activationView = value;
-            mountTools(state, agent);
             driverGoals.set(agent, () =>
               state.stop.signal.aborted
                 ? undefined
@@ -1505,7 +1514,7 @@ export function installAccountGoalGuest(
           commandResult: retiring.closeCommandResult,
         }),
       };
-      retiring.removeTools?.();
+      await retiring.removeTools?.();
       // Keep only the exact receipt for retransmission. The original Agent,
       // its effects and live round candidates leave the activation map here.
       activations.set(scope.nativeSessionId, {

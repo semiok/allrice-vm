@@ -123,7 +123,10 @@ async function fixture(
     whenIdle: () => lifecycle.wait,
   } as unknown as Agent;
   const scopeContext = withTools
-    ? ctx.plugin({ inject: ['tools'], apply() {} }).ctx
+    ? ctx.plugin({
+        inject: ['tools', 'goals', 'agents', 'sessionProjections'],
+        apply() {},
+      }).ctx
     : ctx;
   Object.assign(agent, { ctx: createScope(scopeContext, agent).ctx });
   const detachAgent = await ctx.agents.register(agent);
@@ -163,7 +166,7 @@ async function fixture(
     recordMutation: async () => {},
     ...(withTools && {
       tools: await loadAccountGoalTools(
-        ctx,
+        scopeContext,
         createRequire(
           new URL(
             '../../../../packages/dsh-web-composition/package.json',
