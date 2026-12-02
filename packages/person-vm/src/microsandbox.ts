@@ -150,6 +150,23 @@ type AccountArtifactScope = {
   scope: PersonVmStartingScope;
   stage: 'before-layout' | 'host-start';
 };
+
+function assertArtifactFact(
+  account: AccountArtifactScope | undefined,
+  verify: () => void,
+) {
+  try {
+    verify();
+  } catch (error) {
+    if (
+      account &&
+      error instanceof PersonVmError &&
+      error.code === 'PROVIDER_FAILED'
+    )
+      throw new PersonVmAccountAttestationFailed(error);
+    throw error;
+  }
+}
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
   memoryMiB: number;
@@ -732,17 +749,19 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (artifact.status === 'rejected') throw artifact.reason;
     if (inspection.status === 'rejected') throw inspection.reason;
     signal.throwIfAborted();
-    if (c || this.launch)
-      assertReadonlyArtifactInspection(
-        inspection.value,
-        name,
-        c,
-        running,
-        this.options.readonlyCommandMemoryDirectory,
-        artifact.value?.disk,
-        artifact.value?.launch,
-      );
-    else assertNoUnsealedNativeMounts(inspection.value);
+    assertArtifactFact(account, () => {
+      if (c || this.launch)
+        assertReadonlyArtifactInspection(
+          inspection.value,
+          name,
+          c,
+          running,
+          this.options.readonlyCommandMemoryDirectory,
+          artifact.value?.disk,
+          artifact.value?.launch,
+        );
+      else assertNoUnsealedNativeMounts(inspection.value);
+    });
     let snapshot = inspection.value;
     if (running && artifact.value?.launch) {
       const verified = artifact.value;
@@ -786,17 +805,21 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             account?.stage === 'host-start' &&
             !guestHasA2PrivateMount(report)
           )
-            throw new PersonVmError('PROVIDER_FAILED');
-          assertReadonlyGuestMounts(report, mounts);
+            throw new PersonVmAccountAttestationFailed();
+          assertArtifactFact(account, () =>
+            assertReadonlyGuestMounts(report, mounts),
+          );
           const live = await this.inspectJson(binding, active, account?.paths);
-          assertReadonlyArtifactInspection(
-            live,
-            name,
-            c,
-            true,
-            this.options.readonlyCommandMemoryDirectory,
-            verified.disk,
-            verified.launch,
+          assertArtifactFact(account, () =>
+            assertReadonlyArtifactInspection(
+              live,
+              name,
+              c,
+              true,
+              this.options.readonlyCommandMemoryDirectory,
+              verified.disk,
+              verified.launch,
+            ),
           );
           return live;
         },
@@ -1941,12 +1964,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       true,
       undefined,
       { scope, paths, stage: options.stage },
-    ).catch((error: unknown) => {
-      scope.signal.throwIfAborted();
-      if (error instanceof PersonVmError && error.code === 'PROVIDER_FAILED')
-        throw new PersonVmAccountAttestationFailed(error);
-      throw error;
-    });
+    );
     const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
     const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);
     if (
