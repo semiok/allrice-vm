@@ -1024,6 +1024,13 @@ export function installAccountGoalGuest(
         current.roundsStarted !== goal.roundsStarted
       )
         return refuse();
+      try {
+        if (!state.tools) await mountTools(state, agent);
+      } catch {
+        return refuse();
+      }
+      if (active.aborted || currentActivation(agent.id) !== state)
+        return refuse();
       state.candidates.set(turn, {
         messageId: message.id,
         round: message.source.round,
@@ -1110,7 +1117,6 @@ export function installAccountGoalGuest(
             throw denied();
         }
         assertIdleFamily();
-        await mountTools(state, agent);
 
         // The original Agent is still exact after the awaited A4 check.
         // Record the position before calling the one-shot native CAS.
@@ -1566,7 +1572,6 @@ export function installAccountGoalGuest(
               agent.status !== 'idle' ||
               hasPending(agent) ||
               goal?.activation !== 'disarmed' ||
-              goal.phase === 'active' ||
               goal.id !== expected.id ||
               goal.revision !== expected.revision
             )

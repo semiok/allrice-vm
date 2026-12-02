@@ -219,11 +219,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     ).rejects.toThrow();
     expect(ctx.tools.get('create_goal', agent)).toBeUndefined();
     expect(ctx.tools.get('get_goal')).toBeUndefined();
-    const update = ctx.tools.get('update_goal', agent);
-    expect(update).toBe(guest.toolDefinition(agent, 'update_goal'));
-    expect(update?.parameters).toMatchObject({
-      properties: { action: { enum: ['complete', 'blocked'] } },
-    });
+    expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
     lifecycle.status = 'running';
     session.append('turn/start', { turn: 1 });
     const message = createUserMessage({
@@ -241,6 +237,11 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
       async () => ({ kind: 'enter', messages: [message] }),
     );
     expect(admitted.kind).toBe('enter');
+    const update = ctx.tools.get('update_goal', agent);
+    expect(update).toBe(guest.toolDefinition(agent, 'update_goal'));
+    expect(update?.parameters).toMatchObject({
+      properties: { action: { enum: ['complete', 'blocked'] } },
+    });
     session.append('user/message', message, { surfaceOp: 'append' });
     const finish = () =>
       ctx.agents.withInitiator(agent, () =>

@@ -149,6 +149,7 @@ export function createAccountGoalRuntime({
         disposition === 'pause' && expected
           ? { expected, ...(line && { line }) }
           : undefined;
+      intentSignal?.throwIfAborted();
       if (
         disposition !== 'natural' &&
         !(await queue.fenceGoalClose(
@@ -201,14 +202,18 @@ export function createAccountGoalRuntime({
       line: string,
       signal: AbortSignal,
       transaction: NonNullable<Parameters<Queue['listGoalActivations']>[2]>,
+      selection: AbortSignal,
     ) {
       const active = AbortSignal.any([signal, lifetime]);
       const tasks = await queue.listGoalActivations(
         host,
-        { nativeSessionId: binding.nativeSessionId },
+        { nativeSessionId: binding.nativeSessionId, previousGenerations: true },
         transaction,
       );
       if (tasks.length) throw denied();
+      // Commit the selected root to this authenticated clear before invoking
+      // the Guest. Later navigation cannot change the accepted operation.
+      selection.throwIfAborted();
       active.throwIfAborted();
       return invoke(
         'goal-clear',
@@ -338,8 +343,12 @@ export function createAccountGoalRuntime({
       expected: GoalRef,
       signal: AbortSignal,
       line?: string,
+      selection?: AbortSignal,
     ) {
-      signal.throwIfAborted();
+      const intentSignal = selection
+        ? AbortSignal.any([signal, selection])
+        : signal;
+      intentSignal.throwIfAborted();
       const [ticket] = await queue.listGoalActivations(host, {
         nativeSessionId: binding.nativeSessionId,
       });
@@ -350,7 +359,7 @@ export function createAccountGoalRuntime({
         !(ticket.pause
           ? isDeepStrictEqual(ticket.pause.expected, expected) &&
             ticket.pause.line === line
-          : await queue.readGoalActivationCurrent(host, ticket, signal))
+          : await queue.readGoalActivationCurrent(host, ticket, intentSignal))
       )
         throw denied();
       const result = await close(
@@ -360,7 +369,7 @@ export function createAccountGoalRuntime({
         expected,
         line,
         false,
-        ticket.pause ? undefined : signal,
+        ticket.pause ? undefined : intentSignal,
       );
       signal.throwIfAborted();
       if (!result || (line !== undefined && result.commandResult === undefined))

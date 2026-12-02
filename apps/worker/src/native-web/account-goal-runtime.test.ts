@@ -105,6 +105,37 @@ it('closes a dispatched reservation after a Worker dies before it reaches the Gu
   expect(queue.settleGoal).toHaveBeenCalledWith(host, row, proof, 'revoke');
 });
 
+it('requires a joined root across generations and a still-selected root before clearing', async () => {
+  const f = fixture();
+  const selection = new AbortController();
+  const transaction = {} as Parameters<typeof f.runtime.clear>[4];
+  const binding = {
+    nativeSessionId: f.row.scope.nativeSessionId,
+  } as DEntryEmployeeSessionBinding;
+  const clear = () =>
+    f.runtime.clear(
+      binding,
+      { id: 'goal', revision: 1 },
+      '/goal clear',
+      f.life.signal,
+      transaction,
+      selection.signal,
+    );
+  await expect(clear()).rejects.toThrow();
+  expect(f.queue.listGoalActivations).toHaveBeenCalledWith(
+    f.host,
+    { nativeSessionId: binding.nativeSessionId, previousGenerations: true },
+    transaction,
+  );
+  const checked = deferred<DEntryGoalActivation[]>();
+  f.queue.listGoalActivations.mockReturnValueOnce(checked.promise);
+  const pending = clear();
+  selection.abort();
+  checked.resolve([]);
+  await expect(pending).rejects.toThrow();
+  expect(f.invoke).not.toHaveBeenCalled();
+});
+
 it('keeps the same Worker reservation while the original request is in flight', async () => {
   const { life, queue, invoke, runtime, row } = fixture();
   let resolve!: (row: DEntryGoalActivation | null) => void;

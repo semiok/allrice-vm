@@ -348,6 +348,7 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    let goalSelection = new AbortController();
     const selectionObservers = new Set<(catalogChanged: boolean) => void>();
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
@@ -894,6 +895,10 @@ export function createProductionAccountCarrier(
           native.adapter?.accountModelSelection &&
           selection.nativeSessionId !== next.nativeSessionId,
         );
+        if (selection.nativeSessionId !== next.nativeSessionId) {
+          goalSelection.abort(denied());
+          goalSelection = new AbortController();
+        }
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
@@ -974,6 +979,7 @@ export function createProductionAccountCarrier(
                   .create()
                   .parse(args);
                 const currentRoot = selection;
+                const selected = goalSelection.signal;
                 const target = await authorize(context, agentId, signal);
                 if (
                   submittedAttachments.length > 0 ||
@@ -1007,6 +1013,7 @@ export function createProductionAccountCarrier(
                           plan.expected,
                           signal,
                           line,
+                          selected,
                         )
                       : plan.kind === 'clear'
                         ? await goals.clear(
@@ -1015,6 +1022,7 @@ export function createProductionAccountCarrier(
                             plan.expected,
                             line,
                             signal,
+                            selected,
                           )
                         : await goals.mutate(
                             context,
@@ -1026,7 +1034,7 @@ export function createProductionAccountCarrier(
                             approve,
                           );
                 await native.assertCurrent(context, signal);
-                if (plan.kind !== 'mutation' && selection !== currentRoot)
+                if (plan.kind === 'native-result' && selection !== currentRoot)
                   throw denied();
                 const value = wire.result.create().parse(result);
                 return encodeResult(
@@ -1061,6 +1069,7 @@ export function createProductionAccountCarrier(
                   .parse(args);
                 const id = requested.agentId;
                 const currentRoot = selection;
+                const selected = goalSelection.signal;
                 const target = await authorize(context, id, signal);
                 if (
                   target.rootNativeSessionId !== id ||
@@ -1106,7 +1115,14 @@ export function createProductionAccountCarrier(
                     .parse(args);
                   result =
                     method === 'goals/pause'
-                      ? await goals.pause(context, id, ref, signal)
+                      ? await goals.pause(
+                          context,
+                          id,
+                          ref,
+                          signal,
+                          undefined,
+                          selected,
+                        )
                       : await goals.mutate(
                           context,
                           id,
@@ -1122,10 +1138,7 @@ export function createProductionAccountCarrier(
                         );
                 }
                 await native.assertCurrent(context, signal);
-                if (
-                  (method === 'goals/get' || method === 'goals/pause') &&
-                  selection !== currentRoot
-                )
+                if (method === 'goals/get' && selection !== currentRoot)
                   throw denied();
                 const value = wire.result.create().parse(result);
                 return encodeResult(

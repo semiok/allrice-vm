@@ -2446,6 +2446,7 @@ export function createProductionStageAAccountControl(input: {
                 expected: { id: string; revision: number },
                 signal: AbortSignal,
                 line?: string,
+                selection?: AbortSignal,
               ) {
                 const binding = await goalBinding(context, id, signal);
                 return goalRuntime(entry, owner).pause(
@@ -2454,6 +2455,7 @@ export function createProductionStageAAccountControl(input: {
                   expected,
                   signal,
                   line,
+                  selection,
                 );
               },
               async clear(
@@ -2462,6 +2464,7 @@ export function createProductionStageAAccountControl(input: {
                 expected: { id: string; revision: number },
                 line: string,
                 signal: AbortSignal,
+                selection: AbortSignal,
               ) {
                 const binding = await goalBinding(context, id, signal);
                 const result = await withAccountSessionAuthority(
@@ -2477,6 +2480,7 @@ export function createProductionStageAAccountControl(input: {
                       line,
                       active,
                       tx,
+                      selection,
                     );
                   },
                 );
