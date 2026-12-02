@@ -2,11 +2,14 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import {
   Button,
+  Checkbox,
   IconChevronLeftOutlineRegular,
+  IconChevronRightOutlineRegular,
   IconPlusOutlineRegular,
   Modal,
   SegmentedTabs,
   Switch,
+  Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -186,9 +189,9 @@ export function bindEmployeeVocationalSkills(
                 writeDraft('请帮我把下面的工作方法整理成一项可复用的职业技能：')
             : undefined
         }
-        useBuiltinSkill={
+        useNativeSkill={
           sessionId
-            ? async (name, signal, stage) => {
+            ? async (name, signal, prompt) => {
                 const binding = currentBinding();
                 if (!binding) return false;
                 const catalog = await ctx.remote.skills.list(
@@ -200,7 +203,7 @@ export function bindEmployeeVocationalSkills(
                   currentBinding() === binding &&
                   catalog.ok &&
                   catalog.value.skills.some((entry) => entry.name === name) &&
-                  (!stage || writeDraft(`/${name} `))
+                  (!prompt || writeDraft(prompt))
                 );
               }
             : undefined
@@ -288,7 +291,7 @@ function VocationalView({
   back,
   openPlugin,
   createSkillDraft,
-  useBuiltinSkill,
+  useNativeSkill,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
@@ -298,10 +301,10 @@ function VocationalView({
   back(): void;
   openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
   createSkillDraft?: () => boolean;
-  useBuiltinSkill?: (
+  useNativeSkill?: (
     name: string,
     signal: AbortSignal,
-    stage?: true,
+    prompt?: string,
   ) => Promise<boolean>;
 }) {
   const abort = useRef<AbortController | null>(null);
@@ -324,8 +327,17 @@ function VocationalView({
     'available' | 'unavailable'
   >();
   const [uninstalling, setUninstalling] = useState(false);
+  const [workflowEditing, setWorkflowEditing] = useState<{
+    mode: 'install' | 'employees';
+    revision: number;
+    employeeIds: string[];
+  }>();
+  const [workflowContinuation, setWorkflowContinuation] = useState<{
+    id: string;
+    example: string;
+  }>();
   const [pending, setPending] = useState(false);
-  const [uncertain, setUncertain] = useState<VocationalSkillWrite>();
+  const [uncertain, setUncertain] = useState<VocationalSkillWrite[]>();
   const [expanded, setExpanded] = useState<string>();
   const actionInFlight = useRef(false);
   const id = useId();
@@ -354,6 +366,8 @@ function VocationalView({
         setCatalog(undefined);
         setSelection(undefined);
         setUninstalling(false);
+        setWorkflowEditing(undefined);
+        setWorkflowContinuation(undefined);
         setLoadFailed(true);
         setReadBusy(false);
       },
@@ -426,10 +440,10 @@ function VocationalView({
       .find(({ id }) => id === selection.official?.id)
       ?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
   useEffect(() => {
-    if (!builtinName || !useBuiltinSkill || !officialBuiltinAvailable) return;
+    if (!builtinName || !useNativeSkill || !officialBuiltinAvailable) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, scopeSignal]);
-    void useBuiltinSkill(builtinName, signal).then(
+    void useNativeSkill(builtinName, signal).then(
       (available) => {
         if (!signal.aborted)
           setBuiltinAvailability(available ? 'available' : 'unavailable');
@@ -439,7 +453,7 @@ function VocationalView({
       },
     );
     return () => controller.abort();
-  }, [builtinName, officialBuiltinAvailable, scopeSignal, useBuiltinSkill]);
+  }, [builtinName, officialBuiltinAvailable, scopeSignal, useNativeSkill]);
 
   const manageable = catalog
     ? [
@@ -468,7 +482,7 @@ function VocationalView({
       requestId: window.crypto.randomUUID(),
       ...(instanceId && { instanceId }),
     });
-  async function submit(input: VocationalSkillWrite) {
+  async function submit(write: VocationalSkillWrite | VocationalSkillWrite[]) {
     const owned = abort.current;
     if (
       !owned ||
@@ -482,17 +496,26 @@ function VocationalView({
     actionInFlight.current = true;
     setPending(true);
     setNotice('');
+    const writes = Array.isArray(write) ? write : [write];
+    let input: VocationalSkillWrite | undefined;
+    let confirmed = 0;
     try {
-      await writeVocationalSkill(
-        { ...scope, threadId: scope.threadId },
-        input,
-        signal,
-      );
+      for (input of writes) {
+        signal.throwIfAborted();
+        await writeVocationalSkill(
+          { ...scope, threadId: scope.threadId },
+          input,
+          signal,
+        );
+        confirmed++;
+      }
       if (signal.aborted) return;
       setUncertain(undefined);
-      if (input.operation === 'uninstall') {
+      setWorkflowEditing(undefined);
+      if (input?.operation === 'uninstall') {
         setUninstalling(false);
         setSelection(undefined);
+        setWorkflowContinuation(undefined);
       }
       refresh();
     } catch (error) {
@@ -503,11 +526,16 @@ function VocationalView({
         error.status !== 408
       ) {
         setUncertain(undefined);
+        setWorkflowEditing(undefined);
         setNotice('技能状态或权限已变化，正在刷新。');
         refresh();
       } else {
-        setUncertain(input);
-        setNotice('暂时无法确认保存结果。');
+        setUncertain(writes.slice(confirmed));
+        setNotice(
+          writes.length > 1
+            ? '部分员工设置可能已保存。请核对上次操作，再继续保存剩余设置。'
+            : '暂时无法确认保存结果。',
+        );
       }
     } finally {
       actionInFlight.current = false;
@@ -554,11 +582,11 @@ function VocationalView({
     );
   }
 
-  async function bringIntoConversation(name: string) {
+  async function bringIntoConversation(name: string, example = '') {
     const owned = abort.current;
     if (
       !owned ||
-      !useBuiltinSkill ||
+      !useNativeSkill ||
       actionInFlight.current ||
       scopeSignal.aborted ||
       owned.signal.aborted
@@ -569,7 +597,10 @@ function VocationalView({
     setPending(true);
     setNotice('');
     try {
-      if (!(await useBuiltinSkill(name, signal, true)) && !signal.aborted)
+      if (
+        !(await useNativeSkill(name, signal, `/${name} ${example}`)) &&
+        !signal.aborted
+      )
         setNotice('此技能暂时无法带入当前对话，原输入已保留。');
     } catch {
       if (!signal.aborted) setNotice('暂时无法确认此技能可用，请重试。');
@@ -618,15 +649,21 @@ function VocationalView({
   ];
 
   function installButton(item: ShelfSkill) {
+    const workflow = 'tier' in item && item.details.workflowSteps;
     return (
       <Button
         type="button"
         size="sm"
         variant="outline"
         disabled={busy || !!uncertain}
-        onClick={() => void submit(makeWrite(item, 'install'))}
+        onClick={() => {
+          if (workflow) {
+            setSelection(officialCard(item));
+            configureWorkflow(item);
+          } else void submit(makeWrite(item, 'install'));
+        }}
       >
-        安装
+        {workflow ? '安装…' : '安装'}
       </Button>
     );
   }
@@ -688,18 +725,22 @@ function VocationalView({
         // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
         ({ category }) => (category === '工作流程') === (tab === 'workflows'),
       )
-      .map((item) => ({
-        id: 'official:' + item.id,
-        title: item.title,
-        description: item.shortDescription,
-        source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
-        status: item.state === 'builtin' ? '内置' : skillStatus(item),
-        ...(item.state === 'builtin'
-          ? { builtinName: item.name }
-          : { installationId: item.id }),
-        version: item.version,
-        official: item,
-      }));
+      .map(officialCard);
+  }
+
+  function officialCard(item: OfficialSkillView): CardDetail {
+    return {
+      id: 'official:' + item.id,
+      title: item.title,
+      description: item.shortDescription,
+      source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
+      status: item.state === 'builtin' ? '内置' : skillStatus(item),
+      ...(item.state === 'builtin'
+        ? { builtinName: item.name }
+        : { installationId: item.id }),
+      version: item.version,
+      official: item,
+    };
   }
 
   function capabilityFeedback(expected: 'workflows' | 'plugins') {
@@ -998,6 +1039,9 @@ function VocationalView({
 
   function details() {
     if (!selection) return null;
+    if (selection.official?.details.workflowSteps && !uninstalling) {
+      return workflowDetails(selection.official);
+    }
     return (
       <Modal
         open
@@ -1150,6 +1194,255 @@ function VocationalView({
                   </li>
                 ))}
               </ul>
+            )}
+          </>
+        )}
+        {notice && (
+          <p role="alert" className={css.notice}>
+            {notice}
+          </p>
+        )}
+      </Modal>
+    );
+  }
+
+  function configureWorkflow(item: OfficialSkillView) {
+    setWorkflowEditing({
+      mode: item.state === 'uninstalled' ? 'install' : 'employees',
+      revision: item.revision,
+      employeeIds: item.enabledEmployeeIds,
+    });
+  }
+
+  function saveWorkflowEmployees(item: OfficialSkillView) {
+    if (!workflowEditing || workflowEditing.revision !== item.revision) return;
+    const writes: VocationalSkillWrite[] = [];
+    if (item.state === 'uninstalled') writes.push(makeWrite(item, 'install'));
+    for (const employee of employees) {
+      const enabled = workflowEditing.employeeIds.includes(employee.id);
+      if (enabled === item.enabledEmployeeIds.includes(employee.id)) continue;
+      writes.push(
+        makeWrite(
+          { ...item, revision: item.revision + writes.length },
+          enabled ? 'enable' : 'disable',
+          employee.id,
+        ),
+      );
+    }
+    void submit(writes);
+  }
+
+  function workflowDetails(item: OfficialSkillView) {
+    // The catalog refresh is the source of truth after any install or binding write.
+    const current = skill && 'tier' in skill ? skill : undefined;
+    const canManage = !!current && catalog?.canManage;
+    const disabled = busy || !canManage || !!uncertain;
+    const editingChanged =
+      !!workflowEditing && workflowEditing.revision !== current?.revision;
+    const enabled =
+      current?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
+    const continuation =
+      workflowContinuation?.id === item.id ? workflowContinuation : undefined;
+    function stage(example = '') {
+      if (!current || disabled) return;
+      if (current.state === 'uninstalled' || !enabled) {
+        setWorkflowContinuation({ id: item.id, example });
+        configureWorkflow(current);
+        return;
+      }
+      void bringIntoConversation(current.name, example);
+    }
+    return (
+      <Modal
+        open
+        closeLabel="关闭"
+        title={
+          workflowEditing?.mode === 'install'
+            ? `安装${item.title}`
+            : workflowEditing?.mode === 'employees'
+              ? '启用到员工'
+              : item.title
+        }
+        description={
+          workflowEditing
+            ? item.title
+            : `工作流程 · AllRice 官方 · ${item.version} · /${item.name}`
+        }
+        className={css.workflowDialog}
+        contentClassName={css.workflowDialogContent}
+        onClose={() => {
+          if (pending) return;
+          setWorkflowEditing(undefined);
+          setWorkflowContinuation(undefined);
+          setSelection(undefined);
+        }}
+        footer={
+          uncertain ? (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void submit(uncertain)}
+            >
+              核对上次操作
+            </Button>
+          ) : canManage && current ? (
+            workflowEditing ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setWorkflowEditing(undefined);
+                    setWorkflowContinuation(undefined);
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={disabled || editingChanged}
+                  onClick={() => saveWorkflowEmployees(current)}
+                >
+                  {pending
+                    ? actionLabel
+                    : workflowEditing.mode === 'employees'
+                      ? '保存'
+                      : workflowEditing.employeeIds.length
+                        ? '安装并启用'
+                        : '仅安装'}
+                </Button>
+              </>
+            ) : (
+              <>
+                {current.state === 'installed' && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    disabled={disabled}
+                    onClick={() => setUninstalling(true)}
+                  >
+                    卸载
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() => configureWorkflow(current)}
+                >
+                  {current.state === 'installed' ? '启用到员工…' : '安装…'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={disabled}
+                  onClick={() => stage(continuation?.example)}
+                >
+                  {continuation
+                    ? enabled
+                      ? '填入草稿'
+                      : '启用到当前员工…'
+                    : '@ 带入'}
+                </Button>
+              </>
+            )
+          ) : undefined
+        }
+      >
+        {workflowEditing ? (
+          <>
+            <p>
+              {workflowEditing.mode === 'install'
+                ? '账号只安装一份。可以稍后启用，也可以现在勾选员工。'
+                : '勾选可使用这项工作流程的员工。'}
+            </p>
+            {editingChanged && !uncertain && (
+              <p role="alert" className={css.notice}>
+                员工设置已变化，请返回详情后重新选择。
+              </p>
+            )}
+            <ul className={css.bindings}>
+              {employees.map(({ id, name }) => (
+                <li key={id}>
+                  <Checkbox
+                    label={
+                      id === scope.employeeInstanceId
+                        ? `${name}（当前员工）`
+                        : name
+                    }
+                    checked={workflowEditing.employeeIds.includes(id)}
+                    disabled={disabled || editingChanged}
+                    onChange={(enabled) =>
+                      setWorkflowEditing(
+                        (previous) =>
+                          previous && {
+                            ...previous,
+                            employeeIds: enabled
+                              ? [...previous.employeeIds, id]
+                              : previous.employeeIds.filter(
+                                  (employee) => employee !== id,
+                                ),
+                          },
+                      )
+                    }
+                  />
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <>
+            <p>{item.details.whatItDoes}</p>
+            <ol className={css.workflowSteps}>
+              {item.details.workflowSteps?.map(
+                ({ text, confirmation }, index) => (
+                  <li key={text}>
+                    <span aria-hidden="true">
+                      <Tag tone="neutral">{index + 1}</Tag>
+                    </span>
+                    <span>
+                      {text}
+                      {confirmation && (
+                        <Tag
+                          className={css.workflowConfirmation}
+                          tone={
+                            confirmation === 'required' ? 'warning' : 'quiet'
+                          }
+                        >
+                          {confirmation === 'required'
+                            ? '需要你确认'
+                            : '有疑问时需确认'}
+                        </Tag>
+                      )}
+                    </span>
+                  </li>
+                ),
+              )}
+            </ol>
+            <h3>示例任务</h3>
+            <div className={css.workflowExamples}>
+              {item.details.exampleTasks.map((task) => (
+                <Button
+                  key={task}
+                  type="button"
+                  variant="outline"
+                  className={css.workflowExample}
+                  disabled={disabled}
+                  onClick={() => stage(task)}
+                >
+                  <span>{task}</span>
+                  <IconChevronRightOutlineRegular size={14} />
+                </Button>
+              ))}
+            </div>
+            {continuation && (
+              <p role="status" className={css.workflowContinuation}>
+                {enabled ? '已可以使用。' : '请先给当前员工启用这项工作流程。'}
+                {continuation.example && `待填入：${continuation.example}`}
+              </p>
             )}
           </>
         )}

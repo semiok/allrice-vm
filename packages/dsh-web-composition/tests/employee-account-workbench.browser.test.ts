@@ -4274,28 +4274,107 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await brandTopic.getByText('未安装', { exact: true }).waitFor();
               expect(await brandTopic.count()).toBe(1);
               await captureVocationalCatalog('brand-topic');
-              await brandTopic
-                .getByRole('button', { name: '安装', exact: true })
-                .click();
-              await brandTopic.getByText('已安装', { exact: true }).waitFor();
               await brandTitle.click();
               const brandDetails = page.getByRole('dialog', {
                 name: '品牌选题',
                 exact: true,
               });
-              const brandToggle = brandDetails.getByRole('switch').first();
               await expect
-                .poll(() => brandToggle.getAttribute('aria-checked'))
-                .toBe('false');
-              await brandToggle.click();
-              await expect
-                .poll(() => brandToggle.getAttribute('aria-checked'))
-                .toBe('true');
+                .poll(() => brandDetails.getByRole('listitem').count())
+                .toBe(6);
+              expect(
+                await brandDetails
+                  .getByText('需要你确认', { exact: true })
+                  .count(),
+              ).toBe(2);
+              const exampleTask =
+                '根据这份产品资料，为公众号给我三个选题，分别说明适合的读者。';
+              const useBrandExample = brandDetails.getByRole('button', {
+                name: exampleTask,
+                exact: true,
+              });
+              await useBrandExample.click();
+              const brandInstall = page.getByRole('dialog', {
+                name: '安装品牌选题',
+              });
+              await brandInstall
+                .getByRole('button', { name: '取消', exact: true })
+                .click();
+              await brandDetails
+                .getByRole('button', { name: '@ 带入', exact: true })
+                .waitFor();
+              expect(
+                await brandDetails
+                  .getByText('待填入：', { exact: false })
+                  .count(),
+              ).toBe(0);
+              await useBrandExample.click();
+              await brandInstall
+                .getByRole('button', { name: '仅安装', exact: true })
+                .click();
+              await brandTopic.getByText('已安装', { exact: true }).waitFor();
+              await brandDetails
+                .getByText(`待填入：${exampleTask}`, { exact: false })
+                .waitFor();
+              const configureBrand = brandDetails.getByRole('button', {
+                name: '启用到员工…',
+                exact: true,
+              });
+              const brandEmployees = page.getByRole('dialog', {
+                name: '启用到员工',
+                exact: true,
+              });
+              const brandToggle = brandEmployees.getByRole('checkbox', {
+                name: /^产品策划(?:（当前员工）)?$/,
+              });
+              const saveBrandEmployees = brandEmployees.getByRole('button', {
+                name: '保存',
+                exact: true,
+              });
+              expect(await brandDetails.getByRole('checkbox').count()).toBe(0);
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(false);
+              await brandToggle.check();
+              const dataEmployee = brandEmployees.getByRole('checkbox', {
+                name: /数据分析/,
+              });
+              await dataEmployee.check();
+              let droppedBrandReceipt = false;
+              await page.route(
+                (url) => url.pathname.endsWith('/vocational-skills'),
+                async (route) => {
+                  if (
+                    droppedBrandReceipt ||
+                    route.request().method() !== 'POST'
+                  )
+                    return route.fallback();
+                  droppedBrandReceipt = true;
+                  const reply = await route.fetch();
+                  await route.fulfill(
+                    reply.ok() ? { status: 503 } : { response: reply },
+                  );
+                },
+              );
+              await saveBrandEmployees.click();
+              await brandEmployees
+                .getByRole('button', { name: '核对上次操作', exact: true })
+                .click();
+              await configureBrand.and(page.locator(':enabled')).waitFor();
+              await brandDetails
+                .getByRole('button', { name: '填入草稿', exact: true })
+                .waitFor();
               await captureVocationalCatalog('brand-topic-details');
-              await brandToggle.click();
-              await expect
-                .poll(() => brandToggle.getAttribute('aria-checked'))
-                .toBe('false');
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(true);
+              expect(await dataEmployee.isChecked()).toBe(true);
+              await brandToggle.uncheck();
+              await dataEmployee.uncheck();
+              await saveBrandEmployees.click();
+              await configureBrand.click();
+              expect(await brandToggle.isChecked()).toBe(false);
+              await brandEmployees
+                .getByRole('button', { name: '取消', exact: true })
+                .click();
               await brandDetails
                 .getByRole('button', { name: '关闭', exact: true })
                 .click();
