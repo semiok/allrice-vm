@@ -222,22 +222,35 @@ export function projectAccountBrandMediaRequest(
     (message, index): GenerateOptions['messages'] => {
       const source = message.source;
       const allowHistory = allowed && index >= currentInput;
-      if (!allowHistory && message.role === 'assistant') {
+      if (message.role === 'assistant') {
+        // Native tool call IDs can repeat when a later assistant replies.
+        // Associate the following results only with their owning assistant.
+        revokedCalls.clear();
+        if (allowHistory) return [message];
         const calls = message.content.filter(
           (block) => block.type === 'tool-call',
         );
-        if (
-          calls.some(
-            ({ name, arguments: args }) =>
-              toolNames.includes(name) ||
-              isBrandSkillCall(name, args, skillName),
+        const ordinary = calls.filter((call) => {
+          if (
+            !toolNames.includes(call.name) &&
+            !isBrandSkillCall(call.name, call.arguments, skillName)
           )
-        ) {
-          // The provider replay envelope and other blocks in this message may
-          // contain the same arguments. Drop the entire source and its results.
-          for (const call of calls) revokedCalls.add(call.id);
-          return [];
-        }
+            return true;
+          revokedCalls.add(call.id);
+          return false;
+        });
+        if (!revokedCalls.size) return [message];
+        if (!ordinary.length) return [];
+        // The original replay envelope can reproduce removed calls. Preserve
+        // only neutral calls which still have results, using normal encoding.
+        const { provider, model } = message.source;
+        return [
+          {
+            ...message,
+            content: ordinary,
+            source: { kind: 'model', provider, model },
+          },
+        ];
       }
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];

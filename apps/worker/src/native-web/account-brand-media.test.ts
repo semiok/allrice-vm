@@ -175,6 +175,23 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
     { name: 'skill', description: 'Choose a Skill', parameters: {} },
     { name: wire, description: 'BrandMedia read', parameters: {} },
   ];
+  const ordinary = {
+    type: 'tool-call',
+    id: 'ordinary-call' as ToolCallId,
+    name: 'get_date',
+    arguments: '{}',
+  } as const;
+  const brandCall = {
+    type: 'tool-call',
+    id: 'call-0' as ToolCallId,
+    name: wire,
+    arguments: '{}',
+  } as const;
+  const ordinaryResult = createToolResultMessage({
+    callId: ordinary.id,
+    isError: false,
+    content: [{ type: 'text', text: 'current date' }],
+  });
   const options = {
     provider: 'openai',
     model: 'placeholder',
@@ -206,12 +223,8 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
       createAssistantMessage({
         content: [
           { type: 'text', text: 'this BrandMedia turn includes an old read' },
-          {
-            type: 'tool-call',
-            id: 'old-read' as ToolCallId,
-            name: wire,
-            arguments: '{}',
-          },
+          brandCall,
+          ordinary,
         ],
         source: {
           provider: 'openai',
@@ -220,10 +233,11 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
         },
       }),
       createToolResultMessage({
-        callId: 'old-read' as ToolCallId,
+        callId: brandCall.id,
         isError: false,
         content: [{ type: 'text', text: 'private BrandMedia records' }],
       }),
+      ordinaryResult,
     ],
   } satisfies GenerateOptions;
   const output = projectAccountBrandMediaRequest(
@@ -234,7 +248,9 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
   );
   expect(output.tools).toEqual([tools[0]]);
   expect(output.messages[0]?.content).toEqual(content);
-  expect(output.messages).toHaveLength(3);
+  expect(output.messages).toHaveLength(5);
+  expect(output.messages[3]?.content).toEqual([ordinary]);
+  expect(output.messages[4]).toBe(ordinaryResult);
   const ordinaryContext = [
     { name: 'ordinary', text: 'ordinary runtime context' },
   ];
@@ -252,15 +268,32 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
     content: [{ type: 'text', text: 'new ordinary request' }],
     source: { kind: 'user' },
   });
+  const freshResult = createToolResultMessage({
+    callId: brandCall.id,
+    isError: false,
+    content: [{ type: 'text', text: 'fresh authorized result' }],
+  });
   const reinstalled = projectAccountBrandMediaRequest(
-    { ...options, messages: [...options.messages, current] },
+    {
+      ...options,
+      messages: [
+        ...options.messages,
+        current,
+        createAssistantMessage({
+          content: [brandCall],
+          source: { provider: 'openai', model: 'placeholder' },
+        }),
+        freshResult,
+      ],
+    },
     true,
     joinContextSections,
     accountBrandMediaDescriptor,
     options.messages.length,
   );
   expect(reinstalled.tools).toEqual(tools);
-  expect(reinstalled.messages.at(-1)).toBe(current);
+  expect(reinstalled.messages).toContain(current);
+  expect(reinstalled.messages.at(-1)).toBe(freshResult);
   expect(JSON.stringify(reinstalled)).not.toContain(
     'private BrandMedia records',
   );
