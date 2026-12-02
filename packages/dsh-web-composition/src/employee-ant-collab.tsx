@@ -19,6 +19,7 @@ import {
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
 import type {
+  EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench.js';
@@ -407,4 +408,22 @@ export function bindEmployeeAntCollab(
     stopHeader();
     listeners.clear();
   });
+  // Reuse the composer toggle's authenticated read and renewal. Only the
+  // exact selected root can observe its grant in another UI contribution.
+  return (
+    root: EmployeeAccountActiveRoot,
+    signal: AbortSignal,
+    report: (granted: boolean) => void,
+  ) => {
+    if (signal.aborted) return;
+    const update = () => {
+      if (!signal.aborted)
+        report(
+          snapshot.root === root && !root.signal.aborted && snapshot.granted,
+        );
+    };
+    const remove = subscribe(update);
+    signal.addEventListener('abort', remove, { once: true });
+    update();
+  };
 }

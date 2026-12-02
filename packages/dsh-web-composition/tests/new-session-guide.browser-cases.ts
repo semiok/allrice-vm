@@ -9,6 +9,12 @@ export function blankSessionGuide(page: Page) {
   return page.getByRole('region', { name: '新建对话引导' });
 }
 
+export async function clearGuideDraft(editor: Locator) {
+  await editor.press('ControlOrMeta+a');
+  await editor.press('Backspace');
+  await expect.poll(async () => (await editor.innerText()).trim()).toBe('');
+}
+
 export async function exerciseGuideDraft(page: Page, editor: Locator) {
   const guide = blankSessionGuide(page);
   const card = guide.getByRole('button', { name: /^使用指南/ });
@@ -55,9 +61,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
       editor.evaluate((element) => element === document.activeElement),
     )
     .toBe(true);
-  await editor.press('ControlOrMeta+a');
-  await editor.press('Backspace');
-  await expect.poll(async () => (await editor.innerText()).trim()).toBe('');
+  await clearGuideDraft(editor);
 
   await guide.getByRole('button', { name: /^交付资料/ }).click();
   await page

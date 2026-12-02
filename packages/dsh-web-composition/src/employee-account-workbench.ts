@@ -459,34 +459,37 @@ export function bindEmployeeAccountWorkbench(
           : undefined;
       }
       native.provide('allriceEmployeeAccountSelection', selection);
-      if (port.antCollab)
-        bindEmployeeAntCollab(
-          native,
-          port.antCollab,
-          {
-            subscribe,
-            getSnapshot() {
-              const root = activeRoot();
-              const id = nativeSelection.selected();
-              if (!root || !id) return null;
-              if (id === root.target.nativeSessionId) return selected;
-              const child = native.sessions.binding(id)?.session.getSnapshot()
-                .subagent?.address;
-              return child?.parentSessionId === root.target.nativeSessionId &&
-                child.childSessionId === id
-                ? selected
-                : null;
+      const watchTeamTasks = port.antCollab
+        ? bindEmployeeAntCollab(
+            native,
+            port.antCollab,
+            {
+              subscribe,
+              getSnapshot() {
+                const root = activeRoot();
+                const id = nativeSelection.selected();
+                if (!root || !id) return null;
+                if (id === root.target.nativeSessionId) return selected;
+                const child = native.sessions.binding(id)?.session.getSnapshot()
+                  .subagent?.address;
+                return child?.parentSessionId === root.target.nativeSessionId &&
+                  child.childSessionId === id
+                  ? selected
+                  : null;
+              },
             },
-          },
-          employeeName,
-        );
+            employeeName,
+          )
+        : undefined;
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
         );
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
           ctx.effect(() =>
-            bindEmployeeNewSessionGuide(ctx, selection, employeeName),
+            bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
+              watchTeamTasks,
+            }),
           ),
         );
         bindEmployeeAccountPanels(native, port, selection);

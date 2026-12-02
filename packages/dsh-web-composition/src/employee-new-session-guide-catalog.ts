@@ -1,6 +1,7 @@
 import { brandMediaRelease } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import { observeBrandMediaGrant } from './employee-brand-media';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
 import {
@@ -50,7 +51,11 @@ type WatchCapability<T> = (
 /** Provider values represent only confirmed grants for this exact scope.
  * A provider clears a revoked or uncertain grant before rereading. */
 export interface NewSessionGuideSources {
-  readonly watchTeamTasks?: WatchCapability<boolean>;
+  readonly watchTeamTasks?: (
+    root: EmployeeAccountActiveRoot,
+    signal: AbortSignal,
+    publish: (available: boolean) => void,
+  ) => void;
   readonly watchIndustry?: WatchCapability<readonly IndustryPackGuide[]>;
 }
 

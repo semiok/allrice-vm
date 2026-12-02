@@ -258,7 +258,7 @@ function NewSessionGuide({
     sources.watchIndustry?.(scope, signal, (packs) => {
       if (!signal.aborted) setIndustry(packs);
     });
-    sources.watchTeamTasks?.(scope, signal, (enabled) => {
+    sources.watchTeamTasks?.(root, signal, (enabled) => {
       if (!signal.aborted) setTeamTasks(enabled);
     });
     return () => controller.abort();

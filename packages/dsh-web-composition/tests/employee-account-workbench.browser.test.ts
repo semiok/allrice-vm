@@ -77,6 +77,7 @@ import { createBrowserArtifacts } from './browser-artifacts';
 import {
   blankSessionGuide,
   captureBlankGuide,
+  clearGuideDraft,
   exerciseGuideDraft,
   installGuideBrandMedia,
 } from './new-session-guide.browser-cases';
@@ -2522,6 +2523,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('switch', { name: '团队任务', checked: false })
               .and(page.locator(':enabled'))
               .waitFor();
+            await appsCard.click();
+            await guide.getByRole('button', { name: /^团队任务/ }).click();
+            const teamGuide = page.getByRole('dialog', {
+              name: '团队任务',
+              exact: true,
+            });
+            await teamGuide.getByText(/在对话输入框下方开启团队开关/).waitFor();
+            await teamGuide.getByRole('button', { name: '用这个示例' }).click();
+            await expect
+              .poll(() => editor(roots[0]!).innerText())
+              .toContain('请让团队分工');
+            expect(
+              calls.filter(({ method }) => method === 'session/prompt'),
+            ).toEqual([]);
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
+            await clearGuideDraft(editor(roots[0]!));
+            await guide
+              .getByRole('button', { name: '返回新会话', exact: true })
+              .click();
             const toggleLabel = page
               .locator('label')
               .filter({ has: antToggle });
@@ -2691,6 +2711,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
             await expect.poll(() => antToggle.count()).toBe(0);
+            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
+            await appsCard.waitFor({ state: 'hidden' });
             expect(await nativeTeam.count()).toBe(0);
             expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
               true,
@@ -3582,6 +3604,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active,
           );
           await page.getByText(/A6-b-complete/).waitFor();
+          await guide.waitFor({ state: 'hidden' });
           const renamedTitle = '账号工作台改名验收';
           await renameAccountSessionFromConversation(page, renamedTitle);
           await expect(
@@ -3733,6 +3756,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const createdEditor = page.locator(
             `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
           );
+          await guide
+            .getByRole('heading', { name: '你好，我是产品策划', exact: true })
+            .waitFor();
+          await createdEditor.fill('已选引用');
+          await createdEditor.press('End');
+          await page.keyboard.insertText(' @产品策划');
+          await page
+            .getByRole('option', { name: '产品策划', exact: true })
+            .click();
+          const chip = createdEditor
+            .locator('[contenteditable="false"]')
+            .first();
+          await expect.poll(() => chip.innerText()).toContain('产品策划');
+          await guide.getByRole('button', { name: /^使用指南/ }).click();
+          await guide.getByRole('button', { name: /^企业资料/ }).click();
+          await page
+            .getByRole('dialog', { name: '企业资料', exact: true })
+            .getByRole('button', { name: '用这个示例' })
+            .click();
+          await expect
+            .poll(() => createdEditor.innerText())
+            .toContain('请根据我引用的企业资料');
+          expect(await chip.innerText()).toContain('产品策划');
+          expect(
+            calls.filter(
+              ({ phase, method }) =>
+                phase === 'explicit-new' && method === 'session/prompt',
+            ),
+          ).toEqual([]);
+          await clearGuideDraft(createdEditor);
+          await guide
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const selectedModel = page.getByRole('button', {
             name: /选择模型，当前.*GPT-6\.1 Sol/,
           });
