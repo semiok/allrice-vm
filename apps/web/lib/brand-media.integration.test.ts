@@ -2898,6 +2898,8 @@ suite(
       expect(oldContinuation!.conversation.map(({ id }) => id)).toContain(
         pluginReply!.assistant_message_id,
       );
+      await f.db`update allrice_conversation_followups set state='consumed',consumed_at=clock_timestamp()
+        where run_id=${off.run.id}`;
       await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
         content=${f.db.json({ text: '旧普通聊天转述的合成答复。' })}
         where id=${oldContinuation!.assistant_message_id}`;
