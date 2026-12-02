@@ -169,11 +169,14 @@ async function openCodexGeneration(
     const active = AbortSignal.any([signal, revoked]);
     active.throwIfAborted();
     const record = await host.credentials.describeRecord(credential);
+    active.throwIfAborted();
+    // A known missing grant must retire this generation even if the SQL
+    // subscription lookup would have encountered a transient failure.
+    if (!record.configured || record.kind !== 'grant')
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
     const current = await readSelectedSubscription(connectionId, active);
     active.throwIfAborted();
     if (
-      !record.configured ||
-      record.kind !== 'grant' ||
       current.slot !== selection.slot ||
       current.revision !== selection.revision
     )

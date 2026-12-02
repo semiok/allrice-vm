@@ -6,6 +6,7 @@ import type {
   readPlatformModelSettings,
 } from '@allrice/database';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
+import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
 import Llm, {
   createAssistantMessage,
   createToolResultMessage,
@@ -318,6 +319,33 @@ it('does not enable the route without a grant from the managed store', async () 
   }
 });
 
+it('revokes a missing grant before querying the subscription', async () => {
+  await saveSyntheticGrant();
+  const host = await createProductionCodexRuntime(controller().signal, 'turns');
+  const describe = LocalCredentials.prototype.describeRecord;
+  const lookup = vi.spyOn(LocalCredentials.prototype, 'describeRecord');
+  try {
+    const route = await host.assertCurrent();
+    lookup.mockImplementationOnce(async function (this: LocalCredentials, key) {
+      await this.deleteRecord(key);
+      return describe.call(this, key);
+    });
+    state.subscription.mockClear().mockRejectedValueOnce(
+      Object.assign(Error('fixture subscription read failed'), {
+        code: 'ECONNRESET',
+      }),
+    );
+    await expect(host.assertCurrent()).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(state.subscription).not.toHaveBeenCalled();
+    expect(route.aborted).toBe(true);
+  } finally {
+    lookup.mockRestore();
+    await host.close();
+  }
+});
+
 it.each(['ECONNRESET', '57014'])(
   'delivers successive tool turns when the settled model call loses a subscription read (%s)',
   async (code) => {
@@ -333,16 +361,18 @@ it.each(['ECONNRESET', '57014'])(
       'fixture-signature',
     ].join('.');
     await saveSyntheticGrant(4102444800000, access);
-    const toolOutputs: number[] = [];
+    const toolOutputs: string[][] = [];
     const upstream = await responsesFixture({
       codex: true,
       tools: (callNumber) => callNumber < 3,
       onRequestBody(body, encoding) {
         const { input } = JSON.parse(
           (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
-        ) as { input: { type: string }[] };
+        ) as { input: { type: string; call_id: string }[] };
         toolOutputs.push(
-          input.filter(({ type }) => type === 'function_call_output').length,
+          input
+            .filter(({ type }) => type === 'function_call_output')
+            .map(({ call_id }) => call_id),
         );
       },
     });
@@ -379,10 +409,18 @@ it.each(['ECONNRESET', '57014'])(
     const failure = vi.fn(async () => {
       throw Object.assign(Error('fixture subscription read failed'), { code });
     });
+    const renewing = deferred();
+    const renew = deferred();
     vi.spyOn(admission, 'finish').mockImplementation(async (permit) => {
       await finish(permit);
       if (admission.finished.length === 2)
-        state.subscription.mockImplementationOnce(failure);
+        state.subscription
+          .mockImplementationOnce(failure)
+          .mockImplementationOnce(async () => {
+            renewing.resolve();
+            await renew.promise;
+            return [{ slot: 1, revision: '1' }];
+          });
     });
     const warn = vi.spyOn(console, 'warn');
     const gateway = await gatewayFixture({
@@ -433,15 +471,43 @@ it.each(['ECONNRESET', '57014'])(
         },
       },
     });
+    const reader = controller();
     try {
-      const input = gateway.input(AbortSignal.timeout(6_000));
-      for (const result of ['记忆工具已记录。', '搜索工具已返回。']) {
-        const received = await gateway.collect(input);
+      const input = gateway.input(
+        AbortSignal.any([reader.signal, AbortSignal.timeout(6_000)]),
+      );
+      for (const [index, result] of [
+        '记忆工具已记录。',
+        '搜索工具已返回。',
+      ].entries()) {
+        const received: Awaited<ReturnType<typeof gateway.collect>> = [];
+        const stream = (async () => {
+          for await (const frame of gateway.adapter.stream(input))
+            received.push(frame);
+        })();
+        void stream.catch(() => {});
+        if (index === 1) {
+          await Promise.race([
+            renewing.promise,
+            stream.then(() => {
+              throw Error('tool turn ended without a fresh subscription read');
+            }),
+          ]);
+          expect(received.some(({ type }) => type === 'finish')).toBe(false);
+          expect(upstream.requests).toHaveLength(2);
+          expect(gateway.store.rows.size).toBe(2);
+          expect(route.aborted).toBe(false);
+          renew.resolve();
+        }
+        await stream;
         const terminal = received.at(-1);
         expect(terminal).toMatchObject({
           type: 'finish',
           reason: { kind: 'tool-calls' },
         });
+        expect(received.filter(({ type }) => type === 'finish')).toHaveLength(
+          1,
+        );
         const tool = received.find(
           (frame) =>
             frame.type === 'block-end' && frame.block.type === 'tool-call',
@@ -464,7 +530,11 @@ it.each(['ECONNRESET', '57014'])(
         type: 'finish',
         reason: { kind: 'stop' },
       });
-      expect(toolOutputs).toEqual([0, 1, 2]);
+      expect(toolOutputs).toEqual([
+        [],
+        ['call-fixture-1'],
+        ['call-fixture-1', 'call-fixture-2'],
+      ]);
       expect(failure).toHaveBeenCalledOnce();
       expect(await host.assertCurrent()).toBe(route);
       expect(upstream.requests).toHaveLength(3);
@@ -485,9 +555,12 @@ it.each(['ECONNRESET', '57014'])(
         ),
       ).toEqual([]);
     } finally {
+      reader.abort();
+      renew.resolve();
       warn.mockRestore();
       state.subscribe.mockReset();
       await Promise.all([gateway.close(), upstream.close(), host.close()]);
+      vi.unstubAllGlobals();
     }
   },
   15_000,

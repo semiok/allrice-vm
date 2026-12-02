@@ -254,8 +254,8 @@ export async function responsesFixture(
       ) {
         const item = {
           type: 'function_call',
-          id: 'fc-fixture',
-          call_id: 'call-fixture',
+          id: `fc-fixture-${requests.length}`,
+          call_id: `call-fixture-${requests.length}`,
           name: 'lookup',
           arguments: '',
         };
