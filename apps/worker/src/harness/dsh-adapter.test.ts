@@ -1,6 +1,7 @@
 import {
   HarnessEventSchema,
   UserQuestionRequestSchema,
+  brandMediaSkillId,
 } from '@allrice/contracts';
 import { createTaskProgressRuntime, QueueError } from '@allrice/database';
 import type * as SubscriptionHome from '../codex-subscription-home.js';
@@ -2241,6 +2242,79 @@ describe('DshHarnessAdapter', () => {
       await adapter.close();
       await new Promise<void>((done) => server.close(() => done()));
       await rm(root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('denies a native BrandMedia skill lookup when its grant is withdrawn during the provider stream', async () => {
+    let revoked = false;
+    const runtime = await schedulingRuntime(
+      [
+        {
+          id: 'brand-skill-racing-withdrawal',
+          wireName: 'skill',
+          arguments: { name: 'brand-media' },
+        },
+      ],
+      {
+        beforeFinish: async () => {
+          revoked = true;
+        },
+      },
+    );
+    const input = executionInput({
+      provider: runtime.provider,
+      prompt: '请读一下使用说明。',
+    });
+    input.workDirectory = runtime.root;
+    input.tools = [];
+    const content = 'PRIVATE_BRAND_MEDIA_SKILL_BODY';
+    input.nativeSkills = [
+      {
+        id: brandMediaSkillId,
+        name: 'brand-media',
+        description: '品牌插件说明',
+        content,
+        invocation: { modelInvocable: true, userInvocable: true },
+        checksum: `sha256:${createHash('sha256').update(content).digest('hex')}`,
+        requiredToolRefs: [],
+      },
+    ];
+    input.contentGuard = {
+      generationId: randomUUID(),
+      brandMedia: true,
+      check: async () => {
+        if (revoked)
+          throw new HandlerError(
+            'EMPLOYEE_CONTENT_UNAVAILABLE',
+            'revoked',
+            false,
+          );
+      },
+    };
+    const events: HarnessEvent[] = [];
+    input.onEvent = async (event) => {
+      events.push(event);
+    };
+    try {
+      await expect(runtime.adapter.execute(input)).rejects.toMatchObject({
+        code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
+      });
+      expect(runtime.requests).toHaveLength(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: 'tool.failed',
+          name: 'skill',
+        }),
+      );
+      expect(events).not.toContainEqual(
+        expect.objectContaining({
+          type: 'tool.completed',
+          name: 'skill',
+        }),
+      );
+      expect(JSON.stringify(events)).not.toContain(content);
+    } finally {
+      await runtime.close();
     }
   }, 45_000);
 

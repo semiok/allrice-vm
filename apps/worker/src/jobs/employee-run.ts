@@ -455,10 +455,16 @@ export async function executeEmployeeRun({
       throw error;
     }
   };
+  const hasBrandMediaGrant =
+    resolved.executionSnapshot?.schemaVersion === 2 &&
+    !!resolved.executionSnapshot.modules?.some(
+      (module) => module.release.moduleId === brandMediaModule.id,
+    );
   let contentEvidence: Promise<unknown> | undefined;
   const contentGuard = contentRuntime
     ? {
         generationId: contentRuntime.generationId,
+        ...(hasBrandMediaGrant ? { brandMedia: true as const } : {}),
         nativeContextKey: contentRuntime.nativeContextKey,
         scenes: contentRuntime.scenes,
         ...(contentRuntime.snapshot.personalScenes
@@ -576,12 +582,10 @@ export async function executeEmployeeRun({
         },
       }
     : resolved.executionSnapshot?.schemaVersion === 2 &&
-        (resolved.executionSnapshot.moduleInvocation ||
-          resolved.executionSnapshot.modules?.some(
-            (module) => module.release.moduleId === brandMediaModule.id,
-          ))
+        (resolved.executionSnapshot.moduleInvocation || hasBrandMediaGrant)
       ? {
           generationId: `module-${execution.context.runId}`,
+          ...(hasBrandMediaGrant ? { brandMedia: true as const } : {}),
           check: () =>
             assertEmployeeContentContext(contentScope, null, workflowLease),
         }
@@ -636,9 +640,6 @@ export async function executeEmployeeRun({
               repositoryReviewFingerprint:
                 repositoryReviewTask.frozen.fingerprint,
             }
-          : {}),
-        ...(brandMediaHistory.nativeKey
-          ? { brandMediaHistory: brandMediaHistory.nativeKey }
           : {}),
         provider: resolved.providerSnapshot,
         systemPrompt: resolved.promptSnapshot.systemPrompt,
@@ -1611,6 +1612,7 @@ export async function executeEmployeeRun({
         context: execution.context,
         userMessageId,
       }));
+    if (hasBrandMediaGrant) await contentGuard!.check();
     const result: HarnessExecutionResult = await adapter
       .execute({
         nativeFileRead,
@@ -1689,7 +1691,17 @@ export async function executeEmployeeRun({
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
         contentGuard,
-        nativeHistoryKey: brandMediaHistory.nativeKey,
+        // A parked, still-authorized answer may resume its original Journal
+        // if that Journal has never mixed incompatible grants or references.
+        nativeHistoryKey:
+          hasBrandMediaGrant &&
+          brandMediaHistory.nativeKey &&
+          brandMediaHistory.legacyHistoryMatches &&
+          questionWait?.resume &&
+          runtime.threadId === questionWait.resume.sessionId &&
+          !runtime.threadId.endsWith(`-${brandMediaHistory.nativeKey}`)
+            ? undefined
+            : brandMediaHistory.nativeKey,
         progress: taskProgress,
         questionWait,
         nativeQuestionWait:

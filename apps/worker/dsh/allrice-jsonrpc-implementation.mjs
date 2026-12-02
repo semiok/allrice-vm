@@ -1,6 +1,7 @@
 import {
   brandMediaTools,
   brandMediaNativeParameters,
+  brandMediaSkillId,
 } from '@allrice/contracts/native-runtime';
 import { isBoundedReferenceToolName } from '@allrice/contracts/native-runtime';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -115,7 +116,10 @@ import {
 } from './allrice-program-questions.mjs';
 import { UserQuestionError } from '@deepseek-ai/dsh-user-questions';
 import { installModelErrorNormalization } from './allrice-model-errors.mjs';
-import { installContentGuard } from './allrice-content-guard.mjs';
+import {
+  installContentGuard,
+  installModelFetchAuthority,
+} from './allrice-content-guard.mjs';
 import {
   installSceneProvider,
   installPersonalSceneProvider,
@@ -1254,6 +1258,7 @@ export async function createAllRiceRuntime(
             );
             return this.contentBridge(params, signal);
           },
+          modelFetchAuthority,
         );
       }
       if (params.requireNativeAccounting && !this.nativeAccounting)
@@ -1348,6 +1353,15 @@ export async function createAllRiceRuntime(
               throw Error('personal_skill_unavailable');
           }
           await this.sceneProvider?.beforeSkillRead?.(options?.signal);
+          if (skill.id === brandMediaSkillId) {
+            if (!this.contentGuard || !this.rootId)
+              throw Error('employee_content_guard_unbound');
+            await this.contentBridge(
+              { nativeSessionId: this.rootId },
+              options?.signal,
+            );
+            options?.signal?.throwIfAborted();
+          }
           return {
             name: skill.name,
             description: skill.description,
@@ -2049,6 +2063,10 @@ export async function createAllRiceRuntime(
     process.exit(1);
   }
 
+  const modelFetchAuthority =
+    process.env.ALLRICE_BRAND_MEDIA_AUTHORITY === '1'
+      ? installModelFetchAuthority()
+      : undefined;
   assertInitializationOpen();
   const ctx = await boot(
     runtimeName,

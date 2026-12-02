@@ -110,3 +110,5 @@ export {
   brandMediaTools,
   brandMediaNativeParameters,
 } from './brand-media-tools.ts';
+
+export { brandMediaSkillId } from './brand-media-module.ts';

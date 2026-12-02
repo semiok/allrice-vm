@@ -159,6 +159,7 @@ export interface HarnessExecutionInput {
   contentGuard?: {
     generationId: string;
     nativeContextKey?: string;
+    brandMedia?: true;
     check: () => Promise<void>;
     scenes?: EmployeeRuntimeScene[];
     personalScenes?: {

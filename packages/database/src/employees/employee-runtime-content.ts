@@ -634,6 +634,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
       : prior.length
         ? 'brand-media-off'
         : undefined,
+    legacyHistoryMatches: prior.length === 0,
     excludedMessageIds: prior
       .flatMap(({ assistant_message_id, user_message_id }) => [
         assistant_message_id,

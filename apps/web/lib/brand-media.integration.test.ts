@@ -2559,7 +2559,11 @@ suite(
       return runInNewContext(code, {
         contentRuntime,
         resolved,
-        brandMediaModule,
+        hasBrandMediaGrant:
+          resolved.executionSnapshot?.schemaVersion === 2 &&
+          !!resolved.executionSnapshot.modules?.some(
+            (module) => module.release.moduleId === brandMediaModule.id,
+          ),
         execution: { context: run.context },
         contentScope: scope,
         workflowLease: {
@@ -2697,6 +2701,7 @@ suite(
         await readBrandMediaConversationHistory(scope(uninstalled)),
       ).toEqual({
         nativeKey: undefined,
+        legacyHistoryMatches: true,
         excludedMessageIds: [],
         excludedReferenceMessageIds: [],
       });
@@ -2773,6 +2778,22 @@ suite(
       expect(otherHistory.excludedReferenceMessageIds).not.toContain(
         admitted.userMessage.id,
       );
+      const reinstalled = await install(a);
+      expect(reinstalled.binding.revision).toBe(2);
+      await expect(
+        f.db.begin((tx) =>
+          requireEmployeeModuleBinding(
+            tx,
+            {
+              ...a.scope,
+              organizationId: a.context.organizationId,
+              ownerId: a.context.actor.id,
+            },
+            brandMediaRelease,
+            1,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'module_version_conflict' });
     });
 
     it('“先想几个选题，我来选” crosses login HTTP → frozen Run → real Broker → immutable JSON and only a human adds a topic', async () => {

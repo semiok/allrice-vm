@@ -453,7 +453,22 @@ export async function addEmployeeInstanceModule(
       input,
       'module.add',
       async () => requireEmployeeModuleBinding(tx, scope, brandMediaRelease),
-      () => addEmployeeModuleBinding(tx, scope, brandMediaRelease),
+      async () => {
+        // A maintenance deletion must not make an old panel precondition
+        // current again. Prior installs remain in the idempotency ledger.
+        const [history] = await tx<{ revision: number }[]>`
+          select coalesce(max((response->>'revision')::integer), 0) + 1 as revision
+          from allrice_brand_content_requests
+          where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+            and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+            and response#>>'{release,moduleId}'=${brandMediaModule.id}`;
+        return addEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease,
+          history!.revision,
+        );
+      },
     );
     if (access) {
       if (!(await readContentPrincipal(context, tx))?.writable)
