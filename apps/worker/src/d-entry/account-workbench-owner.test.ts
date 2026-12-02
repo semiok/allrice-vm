@@ -334,7 +334,7 @@ it.each(['first account', 'retained employee account'] as const)(
             { phase: 'prepare', workspaceId: selection.workspaceId },
             signal,
           )
-        : f.owner.prepare(f.context, { selection }, signal);
+        : f.owner.prepare!(f.context, { selection }, signal);
     const original = new AbortController();
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     f.start
@@ -423,7 +423,8 @@ it(
       employeeInstanceId: f.root.employeeInstanceId,
       threadId: f.root.threadId,
     };
-    const prepare = () => f.owner.prepare(f.context, { selection }, f.lifetime);
+    const prepare = () =>
+      f.owner.prepare!(f.context, { selection }, f.lifetime);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
       f.identity,
