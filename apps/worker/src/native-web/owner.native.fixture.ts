@@ -496,12 +496,7 @@ export async function setupNativeWebFixture(
            ctx.on('dispose', () => lifetime.abort());
            let brandMedia, brandOrigin, joinContextSections;
            if (${Boolean(isolated.accountBrandMedia)}) {
-             const { createRequire } = await import('node:module');
-             const { pathToFileURL } = await import('node:url');
-             const req = createRequire(${JSON.stringify(cliPath)});
-             const teamTool = req.resolve('@deepseek-ai/dsh-experimental-tool-agent-team');
-             const promptModule = createRequire(teamTool).resolve('@deepseek-ai/dsh-system-prompt');
-             ({ joinContextSections } = await import(pathToFileURL(promptModule).href));
+             ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              const { createAccountBrandMedia } = await import(${JSON.stringify(new URL('../../dist/native-web/account-brand-media.js', import.meta.url).href)});
              const ask = async (action, body, signal) => {
                const response = await fetch(config.reverseOrigin + '/fixture/brand-media-' + action, {
