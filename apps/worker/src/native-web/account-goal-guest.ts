@@ -32,6 +32,7 @@ import type {
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import type {} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
@@ -564,6 +565,8 @@ export function installAccountGoalGuest(
     Agent,
     { id: string; turn: number; cursor: number }
   >();
+  const proposed = new WeakMap<Agent, { turn: number; message: UserMessage }>();
+  const assembling = new AsyncLocalStorage<Agent>();
 
   function requireScope(scope: DEntryGoalScope) {
     if (
@@ -914,6 +917,71 @@ export function installAccountGoalGuest(
     global,
   );
   ctx.on(
+    'agent/inbox/claimed',
+    ({ agent, message, turn }) => {
+      if (
+        input.tools &&
+        message.source.kind === 'goal' &&
+        currentActivation(agent.id)?.agent === agent
+      )
+        proposed.set(agent, { turn, message });
+    },
+    global,
+  );
+  ctx.on(
+    'system-prompt/assemble',
+    async (_original, context, next) => {
+      const agent = ctx.agents.currentInitiator();
+      if (
+        !agent ||
+        context.scope !== agent ||
+        !context.signal ||
+        assembling.getStore() === agent
+      )
+        return next();
+      const claim = proposed.get(agent);
+      if (!claim) return next();
+      proposed.delete(agent);
+      const state = currentActivation(agent.id);
+      if (state?.agent !== agent || !(await state.ready.promise)) return next();
+      const mutation = state?.acceptedMutation;
+      const goal = ctx.goals.get(agent);
+      if (
+        state?.agent !== agent ||
+        !mutation ||
+        goal?.activation !== 'armed' ||
+        goal.id !== mutation.goalId ||
+        goal.revision !== mutation.revision ||
+        claim.message.source.kind !== 'goal' ||
+        !sameRoundSource(claim.message, mutation) ||
+        claim.message.source.round !== goal.roundsStarted + 1 ||
+        claim.message.source.round > mutation.maxRounds
+      )
+        return next();
+      const signal = AbortSignal.any([
+        context.signal,
+        state.stop.signal,
+        input.lifetime,
+      ]);
+      try {
+        await input.authorizeRound(state.scope, signal);
+        signal.throwIfAborted();
+        if (currentActivation(agent.id) !== state) throw denied();
+        await mountTools(state, agent, claim.turn);
+        signal.throwIfAborted();
+        const prompt = ctx.get('systemPrompt');
+        if (!prompt) throw denied();
+        // rc.2 snapshots the registry before its assemble waterfall. Build
+        // the native assembly once with the now-authorized definitions.
+        return await assembling.run(agent, () => prompt.assemble(context));
+      } catch {
+        await releaseTools(state, claim.turn)?.catch(() => {});
+        return next();
+      }
+    },
+    global,
+  );
+  ctx.on(
     'agent/created',
     ({ agent }) => {
       const state = family(agent);
@@ -1054,12 +1122,11 @@ export function installAccountGoalGuest(
         current.roundsStarted !== goal.roundsStarted
       )
         return refuse();
-      try {
-        await mountTools(state, agent, turn);
-      } catch {
-        return refuse();
-      }
-      if (active.aborted || currentActivation(agent.id) !== state) {
+      if (
+        active.aborted ||
+        currentActivation(agent.id) !== state ||
+        (input.tools && state.tools?.turn !== turn)
+      ) {
         await releaseTools(state, turn)?.catch(() => {});
         return refuse();
       }

@@ -231,6 +231,13 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
         round: 1,
       },
     });
+    native.emit('agent/inbox/claimed', { message, turn: 1 });
+    const assembly = await ctx.agents.withInitiator(agent, () =>
+      ctx.systemPrompt.assemble({ scope: agent, signal }),
+    );
+    expect(assembly.tools.map(({ name }) => name)).toEqual(
+      expect.arrayContaining(['get_goal', 'update_goal']),
+    );
     const admitted = await native.waterfall(
       'agent/pre-step',
       { messages: [message], turn: 1, step: 1, signal },
