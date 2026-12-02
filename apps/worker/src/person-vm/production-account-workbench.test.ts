@@ -109,7 +109,11 @@ describe('production account workbench physical startup', () => {
   });
 
   it('starts a retained VM without provisioning a replacement', async () => {
-    fixture.read.mockResolvedValue({ phase: 'stopped', diskRetained: true });
+    fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
+      phase: 'stopped',
+      diskRetained: true,
+    });
 
     await startVm()();
 
@@ -128,6 +132,7 @@ describe('production account workbench physical startup', () => {
       {} as NonNullable<ConstructorParameters<typeof PersonVmDiskPool>[3]>,
     );
     fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
       phase: 'running',
       instanceId: 'retained',
     });
@@ -201,6 +206,7 @@ describe('production account workbench physical startup', () => {
 
   it('resumes an interrupted first disk create before retrying startup', async () => {
     fixture.read.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      organizationId: context.organizationId,
       vmId: 'reserved-vm',
       leaseEpoch: 3,
       prewarmDeletionFence: 'disk-generation',
