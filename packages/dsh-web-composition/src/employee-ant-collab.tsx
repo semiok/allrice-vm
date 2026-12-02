@@ -14,6 +14,10 @@ import type {
 } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
 import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
+import {
+  requestTeamTaskPlugin,
+  watchTeamTaskPluginChanges,
+} from './employee-team-task-plugin-http';
 import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
@@ -46,6 +50,9 @@ export function bindEmployeeAntCollab(
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
+  let granted = false;
+  let read: AbortController | undefined;
+  let stopPluginChanges: (() => void) | undefined;
   let updateTeam: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {
@@ -56,59 +63,83 @@ export function bindEmployeeAntCollab(
     root: ReturnType<typeof selection.getSnapshot>;
     state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
     busy: boolean;
+    granted: boolean;
   } = {
     root: current,
     state,
     busy,
+    granted,
   };
   function publish() {
     updateTeam?.();
-    snapshot = { root: current, state, busy };
+    snapshot = { root: current, state, busy, granted };
     listeners.forEach((listener) => listener());
   }
 
   async function load(write: boolean) {
-    if (!current || busy) return;
+    if (!current || busy || !read) return;
     const owns = current;
+    const signal = AbortSignal.any([owns.signal, read.signal]);
+    const target = owns.root.target;
     const wanted =
       write && state
         ? { enabled: !state.enabled, revision: state.revision }
         : undefined;
     busy = true;
     publish();
+    let checkedGrant = false;
     try {
-      const response = await readOrWrite(owns.root.target, wanted, owns.signal);
-      if (owns !== current || owns.signal.aborted) return;
-      state = response;
+      const plugin = await requestTeamTaskPlugin(target, signal);
+      if (signal.aborted) return;
+      granted =
+        plugin.installed &&
+        plugin.enabledEmployeeIds.includes(target.employeeInstanceId);
+      if (!granted) {
+        state = undefined;
+        return;
+      }
+      checkedGrant = true;
+      const response = await readOrWrite(target, wanted, signal);
+      if (!signal.aborted) state = response;
     } catch {
-      if (owns !== current || owns.signal.aborted) return;
+      if (signal.aborted) return;
       state = undefined;
-      publish();
-      if (wanted && !owns.signal.aborted) {
-        const restored = await readOrWrite(
-          owns.root.target,
-          undefined,
-          owns.signal,
-        ).catch(() => undefined);
-        if (owns === current && !owns.signal.aborted) state = restored;
+      granted = checkedGrant;
+      if (wanted && granted) {
+        const restored = await readOrWrite(target, undefined, signal).catch(
+          () => undefined,
+        );
+        if (!signal.aborted) state = restored;
       }
     } finally {
-      if (owns === current) {
+      if (!signal.aborted) {
         busy = false;
         publish();
       }
     }
   }
+
+  function reloadEntitlement() {
+    read?.abort();
+    read = new AbortController();
+    state = undefined;
+    granted = false;
+    busy = false;
+    publish();
+    void load(false);
+  }
+
   function refresh() {
     const next = selection.getSnapshot();
     if (current === next && !current?.signal.aborted) return;
     current?.signal.removeEventListener('abort', refresh);
+    stopPluginChanges?.();
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
-    state = undefined;
-    busy = false;
-    publish();
-    void load(false);
+    stopPluginChanges = current
+      ? watchTeamTaskPluginChanges(current.root.target, reloadEntitlement)
+      : undefined;
+    reloadEntitlement();
   }
 
   const stop = selection.subscribe(refresh);
@@ -124,7 +155,7 @@ export function bindEmployeeAntCollab(
       let remove: (() => void) | undefined;
       function synchronize() {
         const entry =
-          state?.enabled && !current?.signal.aborted
+          granted && state?.enabled && !current?.signal.aborted
             ? ctx.slots
                 .entries(header)
                 .find(
@@ -266,6 +297,7 @@ export function bindEmployeeAntCollab(
       ({ sessionId }) => {
         const active = useSyncExternalStore(subscribe, () => snapshot);
         if (
+          !active.granted ||
           active.root?.signal.aborted ||
           active.root?.root.target.nativeSessionId !== sessionId
         )
@@ -298,6 +330,8 @@ export function bindEmployeeAntCollab(
   refresh();
   ctx.effect(() => () => {
     stop();
+    stopPluginChanges?.();
+    read?.abort();
     current?.signal.removeEventListener('abort', refresh);
     current = null;
     stopInput();

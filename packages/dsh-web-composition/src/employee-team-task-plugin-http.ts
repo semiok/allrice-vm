@@ -32,3 +32,39 @@ export async function requestTeamTaskPlugin(
   signal.throwIfAborted();
   return TeamTaskPluginViewSchema.parse(data);
 }
+
+type TeamTaskAccount = Pick<
+  VocationalSkillScope,
+  'organizationId' | 'personId'
+>;
+
+function changeEvent(scope: TeamTaskAccount) {
+  return `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`;
+}
+
+// Notifications only invalidate local reads. The API and Worker still resolve
+// authorization from the current account, employee and session.
+export function notifyTeamTaskPluginChange(scope: TeamTaskAccount) {
+  const topic = changeEvent(scope);
+  window.dispatchEvent(new Event(topic));
+  const channel = new BroadcastChannel(topic);
+  try {
+    channel.postMessage(null);
+  } finally {
+    channel.close();
+  }
+}
+
+export function watchTeamTaskPluginChanges(
+  scope: TeamTaskAccount,
+  invalidate: () => void,
+) {
+  const topic = changeEvent(scope);
+  const channel = new BroadcastChannel(topic);
+  channel.addEventListener('message', invalidate);
+  window.addEventListener(topic, invalidate);
+  return () => {
+    window.removeEventListener(topic, invalidate);
+    channel.close();
+  };
+}

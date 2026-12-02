@@ -5,7 +5,10 @@ import {
 } from '@allrice/contracts/team-task-plugin';
 import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useState } from 'react';
-import { requestTeamTaskPlugin } from './employee-team-task-plugin-http';
+import {
+  notifyTeamTaskPluginChange,
+  requestTeamTaskPlugin,
+} from './employee-team-task-plugin-http';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
 import styles from './employee-team-task-plugin.module.css';
@@ -67,6 +70,8 @@ export function EmployeeTeamTaskPlugin({
       setDialog('details');
       setError('暂时无法确认操作结果，请重新读取。');
     } finally {
+      // A missing reply can also mean that the authoritative change committed.
+      notifyTeamTaskPluginChange(scope);
       if (!scopeSignal.aborted) setSaving(false);
     }
   }
@@ -171,6 +176,9 @@ export function EmployeeTeamTaskPlugin({
           open
           closeLabel="关闭"
           title={title}
+          description={
+            dialog === 'details' ? '应用插件 · AllRice 官方' : undefined
+          }
           className={dialog === 'details' ? styles.modal : undefined}
           contentClassName={styles.content}
           onClose={() => {
@@ -234,7 +242,6 @@ export function EmployeeTeamTaskPlugin({
         >
           {dialog === 'details' ? (
             <>
-              <p className={css.muted}>应用插件 · AllRice 官方</p>
               <p>
                 为员工启用后，在该员工的会话输入框点亮「团队任务」，再发出任务。协作过程可以在顶部的「智能体团队」里查看。
               </p>
