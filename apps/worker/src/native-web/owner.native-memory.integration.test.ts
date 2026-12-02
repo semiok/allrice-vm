@@ -60,9 +60,10 @@ import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 
 const cli = process.env.ALLRICE_NATIVE_WEB_TEST_CLI;
+const recallCode = 'QA-MEMORY-WILLOW-61';
 const candidate = {
   summary: 'Keep the isolated acceptance note',
-  details: 'candidate from the real adopted turn',
+  details: 'Recall code: ' + recallCode,
 };
 const confirmed = {
   summary: 'Previously confirmed for this employee',
@@ -239,11 +240,18 @@ it.skipIf(
       >();
       const attempts = new Map<
         string,
-        NonNullable<Awaited<ReturnType<typeof recordNativeExecutionRequest>>>
+        {
+          receipt: NonNullable<
+            Awaited<ReturnType<typeof recordNativeExecutionRequest>>
+          >;
+          runId: string;
+          threadId: string;
+        }
       >();
       let rootInput: MemoryRootObservation | undefined;
       let indexDocument: string | undefined;
       let assistantCalls = 0;
+      let recallBrandGrantReads = 0;
 
       const recall: {
         binding?: ModelCallBinding;
@@ -261,7 +269,7 @@ it.skipIf(
 
       async function sealRequest() {
         const recalled = recall.current;
-        const first = !!recalled || attempts.size === 0;
+        const first = recalled ? !recall.memory : attempts.size === 0;
         const selectedThread = recalled?.threadId ?? primary.id;
         const selectedRoot = recalled?.sessionId ?? nativeSessionId;
         const selectedRun = recalled ? { ...run, runId: recalled.runId } : run;
@@ -372,8 +380,14 @@ it.skipIf(
         });
         if (!receipt) throw Error('Workflow evidence was not committed');
         expect(receipt.firstIssue).toBe(first);
-        if (!recalled) attempts.set(native.id, receipt);
+        attempts.set(native.id, {
+          receipt,
+          runId: selectedRun.runId,
+          threadId: selectedThread,
+        });
+        if (recalled) recall.binding = step;
         if (!first) {
+          if (recalled) return;
           if (!rootInput) throw Error('No original root input');
           await expect(
             publication.root(
@@ -413,7 +427,6 @@ it.skipIf(
               signal,
             ),
           ).toBe(true);
-          recall.binding = step;
           recall.memory = { ...input, mode: 'restore' };
           recalled.turn.resolve(human.occurrence.turn);
           return;
@@ -560,10 +573,21 @@ it.skipIf(
       });
       const server = createServer((request, response) => {
         void (async () => {
-          if (request.headers.authorization !== 'Bearer ' + capability)
-            throw Error('Fixture capability mismatch');
           const chunks: Buffer[] = [];
           for await (const chunk of request) chunks.push(Buffer.from(chunk));
+          if (request.url === '/fixture/brand-media-grant') {
+            const { id } = z
+              .object({ id: z.string() })
+              .parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            const grant = !!recall.current && id === recall.current.sessionId;
+            if (grant) recallBrandGrantReads++;
+            response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(JSON.stringify(grant ? 'sha256:' + '4'.repeat(64) : null));
+            return;
+          }
+          if (request.headers.authorization !== 'Bearer ' + capability)
+            throw Error('Fixture capability mismatch');
           if (
             request.url === '/v1/reference' ||
             request.url === '/v1/reference/session-title'
@@ -698,6 +722,8 @@ it.skipIf(
           cleanup,
           undefined,
           {
+            accountHost: true,
+            accountBrandMedia: 'synthetic',
             identity,
             loginSessionId: login.id,
             nativeMemoryEnabled: true,
@@ -722,12 +748,12 @@ it.skipIf(
               undefined,
               async (fact, active, args) => {
                 try {
-                  const receipt = attempts.get(fact.attemptId);
-                  if (!receipt)
+                  const attempt = attempts.get(fact.attemptId);
+                  if (!attempt)
                     throw Error('Missing committed attempt receipt');
                   const ref = await recordNativeMemoryToolCall(
-                    receipt,
-                    run.runId,
+                    attempt.receipt,
+                    attempt.runId,
                     fact,
                     active,
                   );
@@ -739,7 +765,7 @@ it.skipIf(
                   if (fact.dispatch.kind !== 'sealed-handler')
                     throw Error('Missing sealed tool body');
                   const input = {
-                    executionRef: run.runId,
+                    executionRef: attempt.runId,
                     nativeRequestRef: ref,
                     nativeSessionRef: fact.executionSessionRef,
                     parentSessionRef: fact.executionParentRef,
@@ -781,7 +807,7 @@ it.skipIf(
                     toolActions,
                     toolId,
                     context,
-                    target(ref),
+                    { ...target(ref), threadId: attempt.threadId },
                     args.value,
                     active,
                   );
@@ -1170,15 +1196,32 @@ it.skipIf(
         modelName,
       );
       cleanup.push(() => codex.close());
+      let upstreamCalls = 0;
       const upstream = await responsesFixture({
         codex: true,
+        tools: (count) => count === 1,
+        toolCall: { name: 'mcp__allrice__memory_read', args: { number: 1 } },
+        responseText: (count) =>
+          count === 1 ? 'Reading the note.' : recallCode,
         onRequestBody(body, encoding) {
           const wire = (
             encoding === 'zstd' ? zstdDecompressSync(body) : body
           ).toString();
-          expect(JSON.parse(wire)).toMatchObject({ model: modelName });
+          const request = JSON.parse(wire);
+          expect(request).toMatchObject({ model: modelName });
           expect(wire).toContain(candidate.summary);
-          expect(wire).not.toContain(candidate.details);
+          if (++upstreamCalls === 1) {
+            expect(wire).not.toContain(recallCode);
+          } else {
+            expect(request.input).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  type: 'function_call_output',
+                  output: expect.stringContaining(recallCode),
+                }),
+              ]),
+            );
+          }
         },
       });
       cleanup.push(() => upstream.close());
@@ -1253,7 +1296,7 @@ it.skipIf(
                 >`select pg_backend_pid() pid`;
                 firstWriter = writer?.pid;
                 expect(firstWriter).toBeTypeOf('number');
-              } else {
+              } else if (wireGrants === 2) {
                 const [writer] = await db<{ active: boolean }[]>`select exists (
                   select 1 from pg_stat_activity where pid=${firstWriter!} and xact_start is not null
                 ) active`;
@@ -1313,7 +1356,7 @@ it.skipIf(
                   sessionId: recallId,
                   requestId: recallPrompt.requestId,
                   content: [
-                    { type: 'text', text: 'What note did I ask you to keep?' },
+                    { type: 'text', text: 'What recall code did I confirm?' },
                   ],
                   mode: 'queue',
                 },
@@ -1334,9 +1377,53 @@ it.skipIf(
           signal,
         ),
       ).resolves.toMatchObject({ reason: 'completed' });
-      expect(upstream.requests).toHaveLength(1);
-      expect(wireGrants).toBe(2);
+      expect(upstream.requests).toHaveLength(2);
+      expect(recallBrandGrantReads).toBeGreaterThan(0);
+      const [recallBudget] = await db`
+        select state from allrice_employee_memory_contexts
+        where budget_ref=${recallPrompt.runId}`;
+      expect(recallBudget?.state).toMatchObject({ toolReads: 1 });
+      const transcript = recallScope.stream(
+        {
+          endpoint: 'session/follow',
+          scopeId: recallScopeId,
+          args: {
+            request: { address: { kind: 'session', sessionId: recallId } },
+          },
+        },
+        signal,
+      );
+      try {
+        const first = await transcript[Symbol.asyncIterator]().next();
+        const snapshot = Native.methods['session/follow'].result
+          .create()
+          .parse(first.value?.value);
+        expect(snapshot).toMatchObject({
+          type: 'snapshot',
+          records: expect.arrayContaining([
+            expect.objectContaining({
+              event: expect.objectContaining({
+                type: 'assistant/message',
+                data: expect.objectContaining({
+                  message: expect.objectContaining({
+                    content: expect.arrayContaining([
+                      expect.objectContaining({
+                        type: 'text',
+                        text: recallCode,
+                      }),
+                    ]),
+                  }),
+                }),
+              }),
+            }),
+          ]),
+        });
+      } finally {
+        await transcript.close();
+      }
+      expect(wireGrants).toBe(3);
       expect([...gateway.store.rows.values()]).toMatchObject([
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
       ]);
       await db`update allrice_sessions set revoked_at=now() where id=${login.id}`;

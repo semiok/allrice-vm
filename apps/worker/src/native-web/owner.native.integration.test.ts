@@ -1494,6 +1494,12 @@ it.skipIf(!cli)(
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
+        if (request.url === '/fixture/brand-media-grant') {
+          request.resume();
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify('sha256:' + 'a'.repeat(64)));
+          return;
+        }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         const input: Buffer[] = [];
         for await (const chunk of request) input.push(Buffer.from(chunk));
@@ -1595,7 +1601,11 @@ it.skipIf(!cli)(
       roots,
       cleanup,
       undefined,
-      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        accountHost: true,
+        nativeMemoryEnabled: true,
+        accountBrandMedia: 'synthetic',
+      },
       {
         ...route,
         origin,
