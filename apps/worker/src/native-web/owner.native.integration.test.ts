@@ -435,48 +435,101 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
-  'uses the account vocational registry and owner carrier for a real rc.2 call, then removes the tool',
-  { tags: [tag], timeout: 45_000 },
+  'uses the account vocational registry and owner carrier for all seven rc.2 Skills and removes disabled tools',
+  { tags: [tag], timeout: 90_000 },
   async () => {
-    const signal = AbortSignal.timeout(40_000);
+    const signal = AbortSignal.timeout(85_000);
     const ready = deferred<Awaited<ReturnType<typeof setup>>>();
     const failure = deferred<never>();
     void failure.promise.catch(() => {});
     const capability = randomBytes(32).toString('base64url');
-    const callId = randomUUID();
-    const requestId = randomUUID();
-    const args = { symbol: 'AAPL' };
-    const tool = vocationalTools.find(({ ref }) => ref === 'market.quote')!;
-    const wire = new Map<string, boolean>();
-    const offered = { sessionId: '' };
-    let allowed = true;
-    let executed = false;
-    let afterResult = false;
+    const catalog = JSON.parse(
+      await readFile(
+        new URL(
+          '../../../../skills/vocational/managed-catalog.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ) as { skills: { name: string; requiredToolRefs: string[] }[] };
+    const testArguments = new Map<string, unknown>([
+      ['wechat.article.search', { query: 'open science' }],
+      ['wechat.article.read', { url: 'https://mp.weixin.qq.com/s/example' }],
+      ['browser.workspace', { command: 'profiles' }],
+      ['browser.run', { url: 'https://example.org/' }],
+      ['workspace.document.read', { objectId: randomUUID() }],
+      [
+        'workspace.skill.read',
+        { skill: 'scientific-analysis', path: 'references/workflow.md' },
+      ],
+      ['python.execute', { script: 'print(2)' }],
+      [
+        'workspace.export.create',
+        { format: 'text', fileName: 'report.txt', content: '2' },
+      ],
+      ['cloud.process.execute', { script: 'console.log(2)' }],
+      [
+        'workspace.reconciliation.export',
+        { artifactId: randomUUID(), fileName: 'result.xlsx' },
+      ],
+      ['market.quote', { symbol: 'AAPL' }],
+      ['market.history', { symbol: 'AAPL' }],
+      [
+        'workspace.project',
+        { action: 'open', files: [{ path: 'README.md', text: 'isolated' }] },
+      ],
+    ]);
+    expect(catalog.skills).toHaveLength(7);
+    expect(
+      new Set(
+        catalog.skills.flatMap(({ requiredToolRefs }) => requiredToolRefs),
+      ),
+    ).toEqual(new Set(testArguments.keys()));
+    type Offer = {
+      name: string;
+      ref: string;
+      version: string;
+      callId: string;
+      args: unknown;
+    };
+    const wire = new Map<string, { offers: Offer[]; tools: string[] }>();
+    const selected = { sessionId: '', refs: [] as string[], offered: false };
+    const witnesses = new Map<string, string>();
+    const arrived = new Set<string>();
     const server = createServer((request, response) => {
       void (async () => {
         const bytes: Buffer[] = [];
         for await (const chunk of request) bytes.push(Buffer.from(chunk));
-        const body = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        const payload = Buffer.concat(bytes).toString('utf8');
+        const body = JSON.parse(payload);
         if (request.url === '/fixture-vocational-grants') {
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(
             JSON.stringify({
-              tools:
-                allowed && body.id === offered.sessionId
-                  ? ['market.quote', 'market.history']
-                  : [],
+              tools: body.id === selected.sessionId ? selected.refs : [],
             }),
           );
           return;
         }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         if (request.url?.startsWith('/v1/reference')) {
-          const mayOffer =
+          const expected =
             request.url === '/v1/reference' &&
-            body.sessionId === offered.sessionId &&
-            allowed &&
-            !executed;
-          if (mayOffer) {
+            body.sessionId === selected.sessionId
+              ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
+              : [];
+          const offers =
+            expected.length && !selected.offered
+              ? expected.map(({ name, ref, version }) => ({
+                  name,
+                  ref,
+                  version,
+                  callId: randomUUID(),
+                  args: testArguments.get(ref),
+                }))
+              : [];
+          if (offers.length) {
+            selected.offered = true;
             const f = await ready.promise;
             const attempt = await f.owner.readNativeAttemptFor(
               f.context,
@@ -485,9 +538,9 @@ it.skipIf(!cli)(
             );
             expect(attempt?.recipient).toBe(body.recipient);
             expect(attempt?.observation?.vocationalToolVersions).toEqual(
-              expect.arrayContaining([
-                { name: tool.name, version: tool.version },
-              ]),
+              expect.arrayContaining(
+                expected.map(({ name, version }) => ({ name, version })),
+              ),
             );
             const [occurrence] = attempt!.prompts;
             const observer = await f.owner.accountMemoryPrompt(
@@ -496,50 +549,70 @@ it.skipIf(!cli)(
             );
             expect(observer).not.toBeNull();
             observer!.register(attempt!.id, async (fact, active, data) => {
-              active.throwIfAborted();
-              expect(fact).toMatchObject({
-                name: tool.name,
-                callId,
-                executionSessionRef: offered.sessionId,
-                dispatch: { kind: 'sealed-handler', version: tool.version },
-              });
-              expect(fact.sequence).toBeGreaterThan(fact.assistantSequence);
-              expect(data?.value).toEqual(args);
-              executed = true;
-              return { outcome: 'result', text: 'isolated vocational result' };
+              try {
+                active.throwIfAborted();
+                const offer = offers.find(
+                  ({ callId }) => callId === fact.callId,
+                )!;
+                expect(offer).toBeDefined();
+                expect(fact).toMatchObject({
+                  name: offer.name,
+                  executionSessionRef: selected.sessionId,
+                  dispatch: { kind: 'sealed-handler', version: offer.version },
+                });
+                expect(fact.sequence).toBeGreaterThan(fact.assistantSequence);
+                expect(data?.value).toEqual(offer.args);
+                expect(witnesses.has(offer.callId)).toBe(false);
+                witnesses.set(offer.callId, offer.ref);
+                return { outcome: 'result', text: 'voc-qa:' + offer.callId };
+              } catch (error) {
+                failure.reject(error);
+                throw error;
+              }
             });
           }
           const reference = randomBytes(32).toString('base64url');
-          wire.set(reference, mayOffer);
+          wire.set(reference, {
+            offers,
+            tools: expected.map(({ name }) => name).sort(),
+          });
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify({ reference }));
           return;
         }
         expect(request.url).toBe('/v1/stream');
-        const offer = wire.get(
-          String(request.headers['x-allrice-model-call-reference']),
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
         );
-        expect(offer).toBeDefined();
-        const tools = (body.tools ?? []).map(
-          ({ name }: { name: string }) => name,
-        );
-        if (offer) expect(tools).toContain(tool.name);
-        if (!allowed) expect(tools).not.toContain(tool.name);
-        if (Buffer.concat(bytes).includes('isolated vocational result'))
-          afterResult = true;
+        const entry = wire.get(reference);
+        wire.delete(reference);
+        expect(entry).toBeDefined();
+        const tools = (body.tools ?? [])
+          .map(({ name }: { name: string }) => name)
+          .filter((name: string) =>
+            name.startsWith('mcp__allrice__vocational_'),
+          )
+          .sort();
+        expect(tools).toEqual(entry!.tools);
+        for (const id of witnesses.keys())
+          if (payload.includes('voc-qa:' + id)) arrived.add(id);
+        const { offers } = entry!;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
-            offer
-              ? {
+            ...(offers.length
+              ? offers.map(({ callId, name, args }, index) => ({
                   type: 'tool-call-delta',
-                  index: 0,
+                  index,
                   id: callId,
-                  name: tool.name,
+                  name,
                   argumentsDelta: JSON.stringify(args),
-                }
-              : { type: 'text-delta', index: 0, text: 'Done.' },
-            { type: 'finish', reason: { kind: offer ? 'tool-calls' : 'stop' } },
+                }))
+              : [{ type: 'text-delta', index: 0, text: 'Done.' }]),
+            {
+              type: 'finish',
+              reason: { kind: offers.length ? 'tool-calls' : 'stop' },
+            },
           ]
             .map((frame) => JSON.stringify(frame) + '\n')
             .join(''),
@@ -573,9 +646,9 @@ it.skipIf(!cli)(
     ready.resolve(f);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
-    offered.sessionId = root.value.sessionId;
+    selected.sessionId = root.value.sessionId;
     async function invoke(id: string) {
-      const sessionId = root.value.sessionId;
+      const sessionId = selected.sessionId;
       const principal = await openPromptScope(f, sessionId, signal);
       const proof = f.owner.observeAccountPrompt(
         {
@@ -601,7 +674,12 @@ it.skipIf(!cli)(
                 request: {
                   sessionId,
                   requestId: id,
-                  content: [{ type: 'text', text: 'Read the public quote.' }],
+                  content: [
+                    {
+                      type: 'text',
+                      text: 'Use the currently enabled vocational Skill.',
+                    },
+                  ],
                   mode: 'queue',
                 },
               }),
@@ -616,11 +694,19 @@ it.skipIf(!cli)(
         await principal.activity.close();
       }
     }
-    await invoke(requestId);
-    expect(executed).toBe(true);
-    expect(afterResult).toBe(true);
-    allowed = false;
+    for (const { requiredToolRefs } of catalog.skills) {
+      selected.refs = requiredToolRefs;
+      selected.offered = false;
+      const previous = witnesses.size;
+      await invoke(randomUUID());
+      expect(witnesses.size - previous).toBe(requiredToolRefs.length);
+      expect(arrived.size).toBe(witnesses.size);
+    }
+    expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
+    selected.refs = [];
+    selected.offered = false;
     await invoke(randomUUID());
+    expect(selected.offered).toBe(false);
   },
 );
 
