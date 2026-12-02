@@ -188,6 +188,7 @@ const searchCallProof = z
     rootSessionId: z.string().min(1).max(256),
     claims: nativePrompts.refine((claims) => claims.length > 0),
     turn: z.number().int().positive(),
+    cursor: z.number().int().nonnegative().optional(),
   })
   .strict();
 

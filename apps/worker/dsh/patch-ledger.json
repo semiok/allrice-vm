@@ -31,7 +31,7 @@
       "upstreamVersion": "0.2.1-rc.2",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-managed-web-search.mjs",
-      "reason": "Register the existing deepseek-official provider ID through public DSH Web APIs. The Person VM capability is scoped to its current host gateway, and the host rechecks the native prompt, user and epoch. DeepSeek provider and credential live only on the host. Native web tool, output and rendering remain DSH-owned."
+      "reason": "Register the existing deepseek-official provider ID through public DSH Web APIs. The Person VM capability is scoped to its current host gateway, and the host rechecks the native prompt, user and epoch. The 4.1 account Host admits the root-session tool only for an authorized A4 prompt and A5 Run. DeepSeek or the pinned platform Codex subscription runs on the host and is joined on revocation. Native web tool, output and rendering remain DSH-owned."
     },
     {
       "id": "allrice-host-model-gateway-v1",

@@ -19,6 +19,7 @@ import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
+  accountWebSearchProof,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
@@ -103,6 +104,7 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  webSearchEnabled?: true;
   goalEnabled?: true;
 };
 
@@ -687,13 +689,17 @@ export async function apply(ctx: Context, config: Configuration) {
     await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
-  const { admitMemoryTools, prepareTeamModelRequest } =
+  const { admitMemoryTools, prepareTeamModelRequest, hasManagedWebSearch } =
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
-      modules: await loadAccountEmployeeToolModules(config.cliPath),
+      modules: await loadAccountEmployeeToolModules(
+        config.cliPath,
+        config.webSearchEnabled,
+      ),
       plugins: config.plugins,
+      webSearchEnabled: config.webSearchEnabled,
       linux: goal ? { run: goal.runLinux } : guest.linux,
       writes: {
         register(id, operationId, signal) {
@@ -766,6 +772,9 @@ export async function apply(ctx: Context, config: Configuration) {
       host,
       ...(goal && { goalEnabled: true }),
       toolPrompt: accountEmployeeToolPromptProof,
+      ...(hasManagedWebSearch() && {
+        webSearch: accountWebSearchProof,
+      }),
       providers:
         readAntBusy &&
         hasAccountTerminalProvider(ctx) &&

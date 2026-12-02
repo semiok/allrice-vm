@@ -21,7 +21,10 @@ import {
   GatewayLlmAdapter,
   type GatewayModelInput,
 } from '@allrice/model-gateway';
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
+import ToolRuntime, {
+  defineTool,
+  type ToolDefinition,
+} from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
@@ -582,8 +585,9 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
     }));
     let goalRound = false;
     const goalTool = 'get_goal';
+    const ordinary = new Map<string, ToolDefinition>();
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
-      admitted: () => new Map(),
+      admitted: () => ordinary,
       goalDefinition: (agent, name) =>
         goalRound && name === goalTool
           ? ctx.tools.get(goalTool, agent)
@@ -851,11 +855,44 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       }
       const { revision } = team.read(memberId, epoch);
       await team.set(memberId, { enabled: true, revision }, epoch);
-      await send('请团队继续整理已经核对过的资料。');
-      expect(epochs.at(-1)).toBe(epoch);
-      expect(
-        calls.at(-1)?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-      ).toHaveLength(9);
+      const webSearch = defineTool({
+        name: 'web_search',
+        description: 'Search public sources.',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, text) => [{ type: 'text', text }],
+        },
+        execute: async () => 'fixture sources',
+      });
+      const removeSearch = ctx.tools.register(webSearch);
+      ordinary.set(webSearch.name, webSearch);
+      try {
+        await send('请团队继续整理已经核对过的资料。');
+        expect(epochs.at(-1)).toBe(epoch);
+        const tools = calls.at(-1)?.tools ?? [];
+        expect(
+          tools.filter(({ name }) => isAccountAntCollabTool(name)),
+        ).toHaveLength(9);
+        expect(tools.find(({ name }) => name === 'web_search')).toBeDefined();
+
+        grant = null;
+        await send('请独立查证公开来源。');
+        expect(epochs.at(-1)).toBeUndefined();
+        const afterRevocation = calls.at(-1)?.tools ?? [];
+        expect(
+          afterRevocation.filter(({ name }) => isAccountAntCollabTool(name)),
+        ).toEqual([]);
+        expect(
+          afterRevocation.find(({ name }) => name === 'web_search'),
+        ).toBeDefined();
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          'You are the Team Lead',
+        );
+      } finally {
+        ordinary.delete(webSearch.name);
+        removeSearch();
+      }
     } finally {
       releaseReference();
       await team.close();
