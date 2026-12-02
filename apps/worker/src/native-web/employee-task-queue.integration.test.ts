@@ -3811,6 +3811,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           );
           expect(workbook.sourceChecksum).toBe(original.checksum);
           expect(workbook.version.fileName).toBe('核对.xlsx');
+          const duplicateRenderer = vi.fn(async () => {
+            throw Error('A settled XLSX was rendered again');
+          });
+          const replayed = await publishDEntryReconciliationExport(
+            planned,
+            storage,
+            duplicateRenderer,
+            db,
+          );
+          expect(replayed.version.id).toBe(workbook.version.id);
+          expect(duplicateRenderer).not.toHaveBeenCalled();
           expect(
             (
               await planned.ledger.readOperation(

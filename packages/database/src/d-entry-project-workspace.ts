@@ -101,8 +101,7 @@ export async function executeDEntryProjectWorkspace(
   db = getDatabase(),
 ) {
   const args = ProjectWorkspaceCommandSchema.parse(authority.arguments);
-  const { organizationId, workspaceId, personId, threadId } =
-    authority.claim.session;
+  const { organizationId, workspaceId, personId } = authority.claim.session;
   const { runId } = authority;
   const tool = 'workspace.project';
   return db.begin(async (tx) => {

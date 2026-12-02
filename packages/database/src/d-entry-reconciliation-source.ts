@@ -13,7 +13,7 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
-import { readArtifactBytes } from './artifact-review.ts';
+import { readArtifact, readArtifactBytes } from './artifact-review.ts';
 import { checkCloudBindingAuthority } from './cloud-authority.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { getDatabase } from './core/client.ts';
@@ -369,6 +369,74 @@ export async function publishDEntryReconciliationExport(
   )
     throw denied();
   created.signal.throwIfAborted();
+  const completed = await created.ledger.readOperation(scope, operationId);
+  if (completed.status === 'succeeded') {
+    return db.begin(async (tx) => {
+      const [root] = await tx`
+        select root_run_id from allrice_runtime_roots
+        where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId} and cancel_request_id is null
+          and deadline_at>clock_timestamp() for update`;
+      if (!root) throw denied();
+      const [current] = await tx`
+        select id from allrice_runtime_operations
+        where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId} and id=${operationId}
+          and snapshot->'binding'=${tx.json(binding)} and snapshot->>'status'='succeeded' for share`;
+      if (!current) throw denied();
+      const { original, claim } = await authorizeExport(
+        tx,
+        binding,
+        created.requestId,
+      );
+      const [receipt] = await tx<
+        {
+          evidence: {
+            objectId: string;
+            versionId: string;
+            checksum: string;
+            sourceObjectId: string;
+            sourceChecksum: string;
+            sourceOperationId: string;
+          };
+        }[]
+      >`
+        select payload->'evidence' as evidence from allrice_runtime_operation_receipts
+        where receipt_id=${cloudStableId(operationId + ':result')} and operation_id=${operationId} and disposition='applied'`;
+      if (
+        !receipt ||
+        receipt.evidence.sourceObjectId !== original.object.id ||
+        receipt.evidence.sourceChecksum !== original.object.checksum ||
+        receipt.evidence.sourceOperationId !==
+          original.binding.attempt.operationId
+      )
+        throw denied();
+      const artifact = await readArtifact(
+        tx,
+        {
+          actor: binding.requestedBy,
+          organizationId: scope.organizationId,
+          workspaceId: scope.workspaceId,
+        },
+        claim.session.threadId,
+        receipt.evidence.versionId,
+      );
+      if (
+        artifact.object.id !== receipt.evidence.objectId ||
+        artifact.object.checksum !== receipt.evidence.checksum ||
+        artifact.provenance.operationId !== operationId ||
+        artifact.provenance.runId !== binding.task.runId
+      )
+        throw denied();
+      created.signal.throwIfAborted();
+      return {
+        object: artifact.object,
+        version: artifact.version,
+        sourceObjectId: original.object.id,
+        sourceChecksum: original.object.checksum,
+      };
+    });
+  }
   const { leaseToken } = await created.ledger.dispatch({
     operationId,
     scope,
