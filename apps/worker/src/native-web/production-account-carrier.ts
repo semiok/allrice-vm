@@ -401,7 +401,7 @@ export function createProductionAccountCarrier(
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
   const modelObservers = new Map<string, Set<(id: string) => void>>();
-  const terminalScopes = new Map<
+  type TerminalScopes = Map<
     string,
     Promise<{
       scope: DEntryPrincipalControlScope;
@@ -412,10 +412,16 @@ export function createProductionAccountCarrier(
       sweep(signal: AbortSignal): Promise<void>;
       close(): Promise<void>;
     }>
-  >();
+  >;
+  // A replacement can authenticate the same Host generation. The original
+  // carrier's unresolved scopes cannot authorize work on its replacement.
+  const terminalScopesByOwner = new WeakMap<AbortSignal, TerminalScopes>();
   const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
+    const terminalScopes: TerminalScopes =
+      terminalScopesByOwner.get(native.revoked) ?? new Map();
+    terminalScopesByOwner.set(native.revoked, terminalScopes);
     const closing = new AbortController();
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();

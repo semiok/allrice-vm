@@ -297,6 +297,155 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
   }
 });
 
+it('opens a fresh terminal scope for the same login after a lost close acknowledgement', async () => {
+  const oldStop = new AbortController();
+  const nextStop = new AbortController();
+  const stop = new AbortController();
+  const context = {
+    requestId: 'request',
+    sessionId: 'same-login',
+    actor: { type: 'user', id: root.personId },
+    organizationId: root.organizationId,
+    workspaceId: root.workspaceId,
+    authenticatedAt: new Date().toISOString(),
+    memberships: [],
+  } satisfies RequestContext;
+  const host = {
+    organizationId: root.organizationId,
+    personId: root.personId,
+    vmId: root.vmId,
+    instanceId: 'same-vm-instance',
+    leaseEpoch: 1,
+    generation: 'same-generation',
+  };
+  function makeOwner(controller: AbortController, lostClose: boolean) {
+    const close = vi.fn(async () => {
+      if (lostClose) throw Error('PRINCIPAL_JOIN_UNKNOWN');
+    });
+    const invokePage = vi.fn(
+      async (
+        call: { endpoint: string; args: { request?: { id: string } } },
+        signal: AbortSignal,
+      ) => {
+        signal.throwIfAborted();
+        return {
+          value:
+            call.endpoint === 'terminal/list'
+              ? [{ id: 'terminal' }]
+              : { id: call.args.request?.id },
+          attachments: [],
+        };
+      },
+    );
+    const acquirePrincipal = vi.fn(() => ({
+      async run() {
+        return { revoked: controller.signal, invokePage };
+      },
+      close,
+    }));
+    return { close, owner: { acquirePrincipal } };
+  }
+  const prior = makeOwner(oldStop, true);
+  const replacement = makeOwner(nextStop, false);
+  const openNative =
+    vi.fn<Parameters<typeof createProductionAccountCarrier>[0]>();
+  type Native = Awaited<ReturnType<typeof openNative>>;
+  for (const [controller, state] of [
+    [oldStop, prior],
+    [nextStop, replacement],
+  ] as const) {
+    openNative.mockResolvedValueOnce({
+      host,
+      revoked: controller.signal,
+      assertCurrent: async (_context: RequestContext, signal: AbortSignal) =>
+        signal.throwIfAborted(),
+      owner: state.owner,
+    } as unknown as Native);
+  }
+  const open = createProductionAccountCarrier(openNative);
+  vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+    directory: 'sealed-fixture',
+  } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+  vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+    injections: [],
+  } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+  vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+    allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
+  );
+  vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+    binding: { ...root, parentNativeSessionId: null },
+  } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+  vi.spyOn(database, 'requireDEntryAccountSessionChangeRoot').mockResolvedValue(
+    {
+      identity: root,
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'same-root',
+      rootBindingRef: 'same-binding',
+    } as unknown as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >,
+  );
+  vi.spyOn(database, 'watchDEntryIdentityAuthority').mockImplementation(
+    async (_context, _input, _identity, signal) =>
+      ({
+        revoked: signal,
+        async close() {},
+      }) as Awaited<ReturnType<typeof database.watchDEntryIdentityAuthority>>,
+  );
+  const input = {
+    host,
+    jobId: 'same-job',
+    context,
+    initial: root,
+    workspaceId: root.workspaceId,
+    signal: stop.signal,
+  } satisfies Parameters<typeof open>[0];
+  const create = (carrier: Awaited<ReturnType<typeof open>>) =>
+    carrier.rpc(
+      context,
+      {
+        accountId: 'account',
+        endpoint: 'terminal/create',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'create',
+          method: 'terminal/create',
+          payload: {
+            args: {
+              agentId: root.nativeSessionId,
+              request: { id: 'terminal', rows: 24, cols: 80 },
+            },
+          },
+        }),
+      },
+      stop.signal,
+    );
+  const carriers: Awaited<ReturnType<typeof open>>[] = [];
+  try {
+    const first = await open(input);
+    carriers.push(first);
+    await expect((await create(first)).json()).resolves.toMatchObject({
+      result: { ok: true },
+    });
+    oldStop.abort();
+    expect(prior.close).toHaveBeenCalledOnce();
+
+    const next = await open(input);
+    carriers.push(next);
+    await expect((await create(next)).json()).resolves.toMatchObject({
+      result: { ok: true },
+    });
+    expect(prior.owner.acquirePrincipal).toHaveBeenCalledOnce();
+    expect(replacement.owner.acquirePrincipal).toHaveBeenCalledOnce();
+  } finally {
+    oldStop.abort();
+    nextStop.abort();
+    stop.abort();
+    await Promise.all(carriers.map((carrier) => carrier.close()));
+    vi.restoreAllMocks();
+  }
+});
+
 it('projects native Job rows only for the authorized session with no private spill path', () => {
   const job = {
     id: 'example-job',

@@ -1145,7 +1145,7 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
-  'reattaches a lost account connection to the same native Host and original session',
+  'reattaches the exact running account Host after a lost carrier with an open PTY',
   { tags: [tag], timeout: 30000 },
   async () => {
     const disconnect: (() => void)[] = [];
@@ -1165,10 +1165,40 @@ it.skipIf(!cli)(
     );
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
       accountHost: true,
+      terminalIdleTimeoutMs: 4_000,
     });
     const signal = AbortSignal.timeout(15000);
-    await f.owner.createRootFor(f.context, {}, signal);
+    const created = await f.owner.createRootFor(f.context, {}, signal);
+    const sessionId = created.value.sessionId;
     const original = await f.owner.readSessions(signal);
+    const issue = {
+      scopeId: randomUUID(),
+      access: 'page' as const,
+      terminalOwner: true as const,
+      identity: {
+        ...f.principalProfile,
+        organizationId: f.context.organizationId,
+        personId: f.owner.binding.personId,
+        threadId: null,
+      },
+    };
+    const terminal = f.owner.acquirePrincipal(issue, signal, f.context);
+    const page = await terminal.run(signal);
+    const terminalId = randomUUID();
+    await expect(
+      page.invokePage(
+        {
+          kind: 'page',
+          scopeId: issue.scopeId,
+          endpoint: 'terminal/create',
+          args: {
+            agentId: sessionId,
+            request: { id: terminalId, cols: 80, rows: 24 },
+          },
+        },
+        signal,
+      ),
+    ).resolves.toMatchObject({ value: { id: terminalId, state: 'running' } });
     const scope = {
       ...f.scope,
       async launch(...[, , own]: Parameters<PersonVmBootstrapScope['launch']>) {
@@ -1191,7 +1221,32 @@ it.skipIf(!cli)(
       const revoked = once(owner.revoked, 'abort', { signal });
       disconnect.splice(0).forEach((close) => close());
       await revoked;
-      await owner.releaseLostAccountCarrier(owner.binding);
+      if (generation === 0) {
+        await expect(
+          owner.releaseLostAccountCarrier({
+            ...owner.binding,
+            instanceId: randomUUID(),
+          }),
+        ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+      }
+      await expect
+        .poll(
+          async () => {
+            try {
+              await owner.releaseLostAccountCarrier(owner.binding);
+              return 'reconciled';
+            } catch (error) {
+              if (
+                !(error instanceof PersonVmError) ||
+                error.code !== 'RUNTIME_NOT_READY'
+              )
+                throw error;
+              return 'waiting for terminal join';
+            }
+          },
+          { timeout: 8_000 },
+        )
+        .toBe('reconciled');
       expect(f.child.exitCode).toBeNull();
       expect(f.kills()).toBe(0);
 
