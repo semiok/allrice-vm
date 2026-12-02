@@ -65,6 +65,7 @@ export async function createControlledWorkspaceExport(
     );
   }
   const format = DeliveryFormatSchema.parse(stringValue(args.format, 'format'));
+  const canPublishWorkbench = Boolean(input.sessionId && workbenchEnabled());
   const hasPython = args.python !== undefined;
   const hasOfficePdf = args.officePdf !== undefined;
   if (args.location !== undefined && !hasPython && !hasOfficePdf)
@@ -100,10 +101,7 @@ export async function createControlledWorkspaceExport(
       'officePdf 原文件转换只能交付 PDF 格式。',
       false,
     );
-  if (
-    hasOfficePdf &&
-    (!input.sessionId || !input.call.id || !workbenchEnabled())
-  )
+  if (hasOfficePdf && (!canPublishWorkbench || !input.call.id))
     throw new HandlerError(
       'OFFICE_PDF_PUBLICATION_UNAVAILABLE',
       '原文件转 PDF 需要当前对话的正式成果发布通道，未读取或转换原文件。',
@@ -135,6 +133,10 @@ export async function createControlledWorkspaceExport(
   }
   input.signal?.throwIfAborted();
   const requestedFileName = stringValue(args.fileName, 'fileName');
+  if (!canPublishWorkbench) {
+    await assertLegacyToolBrokerExportAvailable(input.context);
+    input.signal?.throwIfAborted();
+  }
   const generated = hasOfficePdf
     ? await generateOfficePdfExport(
         input,
@@ -290,7 +292,7 @@ export async function createControlledWorkspaceExport(
       'Changeset 提案需要启用工作台、当前会话和 JSON 格式；不会直接修改文件。',
       false,
     );
-  if (workbenchEnabled() && input.sessionId) {
+  if (canPublishWorkbench && input.sessionId) {
     if (kind !== 'document' && kind !== 'plan' && kind !== 'changeset')
       throw new HandlerError(
         'TOOL_INPUT_INVALID',
@@ -447,8 +449,6 @@ export async function createControlledWorkspaceExport(
     sizeBytes: bytes.byteLength,
     checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
   });
-  input.signal?.throwIfAborted();
-  await assertLegacyToolBrokerExportAvailable(input.context);
   input.signal?.throwIfAborted();
   await storage.put(object, new Blob([Uint8Array.from(bytes)]).stream());
   try {

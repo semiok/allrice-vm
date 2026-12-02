@@ -1068,24 +1068,16 @@ export async function stopCloudProjectServices() {
   );
 }
 
-/** Cold recovery never launches a script or expands authority. Stopped bytes
- * remain in the private journal if the originating Run lost authorization;
- * they are not misrepresented as an approved/downloadable success. */
-export async function recoverCloudCommandOperations(
-  options: { database?: Db; backend?: CloudRunnerBackend } = {},
-) {
-  const db = options.database ?? getDatabase(),
-    backend = options.backend ?? new CloudRunnerBackend();
-  const rows = await db<
-    {
-      operation_id: string;
-      lease_token: string;
-      snapshot: unknown;
-      payload: unknown;
-      outcome: CloudRunResult | null;
-    }[]
-  >`
-    select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome
+type InterruptedCloudAttempt = {
+  operation_id: string;
+  lease_token: string;
+  snapshot: unknown;
+  payload: unknown;
+  outcome: CloudRunResult | null;
+};
+
+function interruptedCloudAttempts(db: Db) {
+  return db`select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome
     from allrice_cloud_execution_attempts a
     join allrice_runtime_operations o on o.id=a.operation_id
     join allrice_cloud_execution_inputs i on i.operation_id=o.id
@@ -1111,8 +1103,19 @@ export async function recoverCloudCommandOperations(
             and j.lease_token=i.job_lease_token and j.status='running'
             and j.lease_expires_at>clock_timestamp() and j.cancel_requested_at is null)
       end
-    )
-    order by a.created_at limit 20`;
+    )`;
+}
+
+/** Cold recovery never launches a script or expands authority. Stopped bytes
+ * remain in the private journal if the originating Run lost authorization;
+ * they are not misrepresented as an approved/downloadable success. */
+export async function recoverCloudCommandOperations(
+  options: { database?: Db; backend?: CloudRunnerBackend } = {},
+) {
+  const db = options.database ?? getDatabase(),
+    backend = options.backend ?? new CloudRunnerBackend();
+  const rows = await db<InterruptedCloudAttempt[]>`
+    ${interruptedCloudAttempts(db)} order by a.created_at limit 20`;
   let recovered = 0,
     failed = 0;
   for (const row of rows) {
@@ -1123,14 +1126,20 @@ export async function recoverCloudCommandOperations(
         { locked: boolean }[]
       >`select pg_try_advisory_lock(15,hashtext(${row.operation_id})) as locked`;
       if (!lock?.locked) continue;
-      const { binding } = RuntimeOperationSnapshotSchema.parse(row.snapshot),
-        payload = CloudExecutionPayloadSchema.parse(row.payload),
+      const [current] = await connection<InterruptedCloudAttempt[]>`
+        select * from (${interruptedCloudAttempts(db)}) orphan
+        where operation_id=${row.operation_id}`;
+      if (!current) continue;
+      const { binding } = RuntimeOperationSnapshotSchema.parse(
+          current.snapshot,
+        ),
+        payload = CloudExecutionPayloadSchema.parse(current.payload),
         attemptId = binding.attempt.attemptId;
       const container = await backend.inspect(attemptId);
       if (container?.State.Running && !(await backend.stop(attemptId)))
         continue;
       const outcome =
-        row.outcome ??
+        current.outcome ??
         (container
           ? await backend.collect(attemptId, payload, Date.now(), 'unknown')
           : null);
@@ -1157,7 +1166,7 @@ export async function recoverCloudCommandOperations(
         await ledger.recordReceipt({
           scope: binding.task.scope,
           operationId: row.operation_id,
-          leaseToken: row.lease_token,
+          leaseToken: current.lease_token,
           attempt: binding.attempt,
           receiptId: cloudStableId(`${row.operation_id}:cold-unknown`),
           signal: { type: 'operation.uncertain', reason: 'receipt_missing' },
@@ -1169,7 +1178,7 @@ export async function recoverCloudCommandOperations(
       // A missing attempt without a durable not-started/result fact can still
       // have an in-flight create request. Keep its journal and work volume for
       // the next recovery; neither absence nor deadline authorizes replay.
-      if (!container && !row.outcome) continue;
+      if (!container && !current.outcome) continue;
       if (
         snapshot.status === 'failed' &&
         outcome &&
@@ -1183,7 +1192,7 @@ export async function recoverCloudCommandOperations(
         const receipt: CloudReceipt = {
           scope: binding.task.scope,
           operationId: row.operation_id,
-          leaseToken: row.lease_token,
+          leaseToken: current.lease_token,
           attempt: binding.attempt,
         };
         await assertNoPublishedCloudArtifacts(db, receipt, binding, outcome);

@@ -408,9 +408,8 @@ export async function assertLegacyToolBrokerExportAvailable(
 ) {
   const [native] = await sql`
     select id from allrice_runs
-    where id=${context.runId} and organization_id=${context.organizationId}
-      and workspace_id=${context.workspaceId} and owner_id=${context.policySnapshot.subjectId}
-      and execution_spec->>'generation'='4.0' for share`;
+    where id=${context.runId} and execution_spec->>'generation'='4.0'
+    for share`;
   if (native) throw new DataAccessError('authorization_denied');
 }
 
