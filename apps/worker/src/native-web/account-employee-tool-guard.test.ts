@@ -360,38 +360,45 @@ it('keeps native file references without mounting preset filesystem tools or the
   ]);
 });
 
-it('joins a retained Guest that has current follow providers but old model tool prompts', async () => {
-  const signal = new AbortController().signal;
-  const providers = accountGuestProviderProof;
-  let confirmStop!: () => void;
-  const stop = vi.fn(
-    () => new Promise<void>((resolve) => (confirmStop = resolve)),
-  );
-  await expect(
-    requireAccountGuestProviders(
-      { providers, toolPrompt: accountEmployeeToolPromptProof },
+it.each([
+  undefined,
+  'account-employee-tool-prompt-v2',
+  'account-employee-tool-prompt-v3',
+])(
+  'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
+  async (oldToolPrompt) => {
+    const signal = new AbortController().signal;
+    const providers = accountGuestProviderProof;
+    let confirmStop!: () => void;
+    const stop = vi.fn(
+      () => new Promise<void>((resolve) => (confirmStop = resolve)),
+    );
+    await expect(
+      requireAccountGuestProviders(
+        { providers, toolPrompt: accountEmployeeToolPromptProof },
+        stop,
+        signal,
+        accountEmployeeToolPromptProof,
+      ),
+    ).resolves.toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    const rejected = vi.fn();
+    const checked = requireAccountGuestProviders(
+      { providers, ...(oldToolPrompt && { toolPrompt: oldToolPrompt }) },
       stop,
       signal,
       accountEmployeeToolPromptProof,
-    ),
-  ).resolves.toBeUndefined();
-  expect(stop).not.toHaveBeenCalled();
-
-  const rejected = vi.fn();
-  const checked = requireAccountGuestProviders(
-    { providers },
-    stop,
-    signal,
-    accountEmployeeToolPromptProof,
-  ).catch(rejected);
-  expect(stop).toHaveBeenCalledOnce();
-  expect(rejected).not.toHaveBeenCalled();
-  confirmStop();
-  await checked;
-  expect(rejected).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
-  );
-});
+    ).catch(rejected);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(rejected).not.toHaveBeenCalled();
+    confirmStop();
+    await checked;
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+    );
+  },
+);
 
 it('offers and executes the pinned native skill loader only for the scoped employee', async () => {
   const h = await managedFixture();
