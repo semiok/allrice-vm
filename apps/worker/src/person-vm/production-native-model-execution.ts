@@ -749,6 +749,7 @@ export function createProductionNativeModelExecution(
           memoryEvidence?: EvidenceReceipt;
           vocationalFileRequest?: {
             request: EvidenceReceipt['request'];
+            fileScope: 'all' | 'document' | 'csv';
             pins: { id: string; revision: string }[];
           };
           confirmedMemoryDocument?: string;
@@ -3213,18 +3214,25 @@ export function createProductionNativeModelExecution(
                           observation?.vocationalFiles &&
                           evidence?.request.human
                         ) {
-                          const pins = [
-                            'workspace.document.read',
-                            'cloud.process.execute',
-                            'python.execute',
-                            'workspace.project',
-                          ].flatMap(
-                            (tool) => vocationalAdmission.pins.get(tool) ?? [],
-                          );
-                          if (pins.length)
+                          const reader = (
+                            [
+                              ['all', ['workspace.project', 'python.execute']],
+                              ['document', ['workspace.document.read']],
+                              ['csv', ['cloud.process.execute']],
+                            ] as const
+                          )
+                            .map(([fileScope, tools]) => ({
+                              fileScope,
+                              pins: tools.flatMap(
+                                (tool) =>
+                                  vocationalAdmission.pins.get(tool) ?? [],
+                              ),
+                            }))
+                            .find(({ pins }) => pins.length > 0);
+                          if (reader)
                             entry.vocationalFileRequest = {
                               request: evidence.request,
-                              pins,
+                              ...reader,
                             };
                         }
                         if (kind === 'assistant')
@@ -3642,7 +3650,7 @@ export function createProductionNativeModelExecution(
           );
           const filesAdmission = entry.vocationalFileRequest;
           if (!filesAdmission) return prepared;
-          const { request, pins } = filesAdmission;
+          const { request, fileScope, pins } = filesAdmission;
           const { account, business } = entry;
           const read = account?.guest.readVocationalFilesFor;
           const occurrence = request.human?.occurrence;
@@ -3684,6 +3692,7 @@ export function createProductionNativeModelExecution(
               cursor: request.nativeCursor,
               turn: request.turn,
               occurrence,
+              fileScope,
             },
             active,
           );

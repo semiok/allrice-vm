@@ -589,6 +589,7 @@ it.skipIf(!cli)(
                 cursor: attempt!.cursor,
                 turn: occurrence!.turn,
                 occurrence: occurrence!,
+                fileScope: 'all' as const,
               };
               await expect(
                 f.owner.readVocationalFilesFor(
@@ -614,6 +615,15 @@ it.skipIf(!cli)(
                   Buffer.from(data, 'base64').toString('utf8'),
                 ]),
               ).toEqual([...attachments]);
+              const csvOnly = await f.owner.readVocationalFilesFor(
+                f.context,
+                { ...proof, fileScope: 'csv' },
+                signal,
+              );
+              expect(csvOnly.map(({ name }) => name)).toEqual([
+                'invoices.csv',
+                'payments.csv',
+              ]);
               readFiles = true;
             }
 

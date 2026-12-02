@@ -2326,6 +2326,7 @@ export async function openNativeWebOwner(input: {
           cursor: number;
           turn: number;
           occurrence: NativePromptOccurrence;
+          fileScope: 'all' | 'document' | 'csv';
         },
         caller: AbortSignal,
       ) {
@@ -2352,6 +2353,7 @@ export async function openNativeWebOwner(input: {
                 cursor: proof.cursor,
                 turn: proof.turn,
                 occurrence: proof.occurrence,
+                fileScope: proof.fileScope,
               }),
               active,
               false,

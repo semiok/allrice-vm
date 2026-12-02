@@ -2751,6 +2751,7 @@ export function applyNativeWebOwner(
               ) {
                 if (
                   value.recipient !== found.recipient ||
+                  !['all', 'document', 'csv'].includes(value.fileScope) ||
                   !ctx.get('allriceAccountGuestReady')
                 )
                   return new globalThis.Response(null, { status: 404 });
@@ -2789,7 +2790,23 @@ export function applyNativeWebOwner(
                 const maximumBytes = 20 * 1024 * 1024;
                 let remaining = maximumBytes;
                 for (const ref of refs) {
+                  const suffix = ref.name.toLowerCase().split('.').at(-1);
                   if (
+                    (value.fileScope === 'csv' && suffix !== 'csv') ||
+                    (value.fileScope === 'document' &&
+                      ![
+                        'csv',
+                        'tsv',
+                        'json',
+                        'txt',
+                        'md',
+                        'yaml',
+                        'yml',
+                        'pdf',
+                        'docx',
+                        'xlsx',
+                        'pptx',
+                      ].includes(suffix)) ||
                     ref.name.length > 124 ||
                     ref.bytes > remaining ||
                     seen.has(ref.attachmentId) ||
