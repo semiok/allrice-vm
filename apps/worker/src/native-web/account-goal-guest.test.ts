@@ -287,12 +287,39 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
       'get_goal',
       'update_goal',
     ]);
-    const foreign = { ...agent } as Agent;
-    const mismatched = await ctx.systemPrompt.assemble({
-      ...assembleContextFor(agent, signal),
-      agent: foreign,
+    const foreign = { ...agent, id: SessionId(randomUUID()) } as Agent;
+    const foreignScope = createScope(ctx, foreign);
+    await foreignScope.ctx.plugin({
+      inject: ['tools'],
+      apply(scope) {
+        for (const { name } of assembly.tools) {
+          const definition = ctx.tools.get(name, agent);
+          expect(definition).toBeDefined();
+          scope.tools.register({ ...definition! });
+        }
+      },
     });
-    expect(mismatched.tools).toEqual([]);
+    const snapshot = vi.fn();
+    const stopSnapshot = ctx.on(
+      'system-prompt/assemble',
+      (input, context, next) => {
+        if (context.scope === foreign)
+          snapshot(input.tools.map(({ name }) => name).sort());
+        return next();
+      },
+      { global: true, prepend: true },
+    );
+    try {
+      const mismatched = await ctx.systemPrompt.assemble({
+        ...assembleContextFor(agent, signal),
+        scope: foreign,
+      });
+      expect(snapshot).toHaveBeenCalledWith(['get_goal', 'update_goal']);
+      expect(mismatched.tools).toEqual([]);
+    } finally {
+      stopSnapshot();
+      await foreignScope.dispose();
+    }
     const admitted = await native.waterfall(
       'agent/pre-step',
       { messages: [message], turn: 1, step: 1, signal },
