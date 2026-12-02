@@ -1,10 +1,57 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import Storage from '@deepseek-ai/dsh-storage';
+import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
+import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createAccountAntCollab,
+  openAccountAntCollabPreferences,
   type AntCollabPreference,
 } from './account-ant-collab.js';
+
+it('opens and persists team preferences in the released DSH JSON storage domain', async () => {
+  const composition = createRequire(
+    new URL(
+      '../../../../packages/dsh-web-composition/package.json',
+      import.meta.url,
+    ),
+  );
+  const dsh = createRequire(
+    composition.resolve('@deepseek-ai/dsh/package.json'),
+  );
+  const jsonPlugin = await import(
+    pathToFileURL(dsh.resolve('@deepseek-ai/dsh-storage-json')).href
+  );
+  const root = await mkdtemp(join(tmpdir(), 'allrice-account-team-store-'));
+  const ctx = new Context();
+  try {
+    await ctx.plugin(Storage);
+    await ctx.plugin(jsonPlugin, { root });
+    await ctx.plugin(domainPlugin, { backend: 'json' });
+
+    const first = await openAccountAntCollabPreferences(ctx, z);
+    expect(first.table('sessions').get('lead-a')).toBeUndefined();
+    await first.table('sessions').put('lead-a', { enabled: true, revision: 1 });
+    await first.close();
+
+    const reopened = await openAccountAntCollabPreferences(ctx, z);
+    expect(reopened.table('sessions').get('lead-a')).toEqual({
+      enabled: true,
+      revision: 1,
+    });
+    expect(reopened.table('sessions').get('lead-b')).toBeUndefined();
+    await reopened.close();
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 type Teams = Context['agentTeams'];
 
