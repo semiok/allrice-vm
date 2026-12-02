@@ -775,12 +775,14 @@ export async function assertFrozenBrandMediaModule(
       module.instanceId !== snapshot.instance?.id
     )
       throw new DataAccessError('authorization_denied');
-    await requireEmployeeModuleBinding(
+    const live = await requireEmployeeModuleBinding(
       tx,
       { ...ownerScope, instanceId: module.instanceId },
       module.release,
       module.revision,
     );
+    if (live.enabledAt !== module.enabledAt)
+      throw new DataAccessError('authorization_denied');
   }
   if (snapshot.moduleInvocation) {
     if (

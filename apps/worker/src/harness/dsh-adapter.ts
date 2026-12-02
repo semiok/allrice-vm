@@ -184,10 +184,18 @@ export class DshHarnessAdapter implements HarnessAdapter {
       throw new TypeError('DSH harness requires a DSH provider snapshot');
     }
     const snapshot = input.providerSnapshot;
-    const expectedThreadId = `dsh-${harnessContextKey(input.kernel)}${input.contentGuard ? `-${input.contentGuard.nativeContextKey ?? input.contentGuard.generationId}` : ''}`;
+    const historyScope = [
+      input.contentGuard?.nativeContextKey ?? input.contentGuard?.generationId,
+      input.nativeHistoryKey,
+    ].filter(Boolean);
+    const expectedThreadId = [
+      'dsh',
+      harnessContextKey(input.kernel),
+      ...historyScope,
+    ].join('-');
     const threadId =
       input.threadId?.startsWith('dsh-') &&
-      (!input.contentGuard || input.threadId === expectedThreadId)
+      (!historyScope.length || input.threadId === expectedThreadId)
         ? input.threadId
         : expectedThreadId;
     // Held until execute() returns, including assistant join and cleanup.

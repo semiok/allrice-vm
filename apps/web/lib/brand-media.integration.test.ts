@@ -21,6 +21,7 @@ import {
   allRiceToolManifest,
   brandMediaModule,
   brandMediaRelease,
+  brandMediaSkillId,
   brandMediaModuleV010,
   brandMediaModuleV020,
   brandMediaTools,
@@ -86,6 +87,7 @@ import { employeeManifestChecksum } from '../../../packages/database/src/employe
 import {
   assertEmployeeContentContext,
   prepareEmployeeContentContext,
+  readBrandMediaConversationHistory,
   EmployeeRuntimeContentError,
 } from '../../../packages/database/src/employees/employee-runtime-content.ts';
 import { acquireConversationRuntime } from '../../../packages/database/src/conversation/conversation-runtime.ts';
@@ -2474,7 +2476,7 @@ suite(
     });
     async function execution(
       a: Actor,
-      sent: Awaited<ReturnType<typeof generate>>,
+      sent: Pick<Awaited<ReturnType<typeof generate>>, 'run' | 'userMessage'>,
     ) {
       const workerId = randomUUID(),
         leaseToken = randomUUID();
@@ -2502,7 +2504,7 @@ suite(
     }
     async function productionContentGuard(
       a: Actor,
-      sent: Awaited<ReturnType<typeof generate>>,
+      sent: Pick<Awaited<ReturnType<typeof generate>>, 'run' | 'userMessage'>,
       run: Awaited<ReturnType<typeof execution>>,
     ) {
       const source = await readFile(
@@ -2556,6 +2558,7 @@ suite(
       return runInNewContext(code, {
         contentRuntime,
         resolved,
+        brandMediaModule,
         execution: { context: run.context },
         contentScope: scope,
         workflowLease: {
@@ -2621,6 +2624,123 @@ suite(
         { title: '冬日新品故事', summary: '面向已有客户' },
       ],
     };
+    it('removes BrandMedia from ordinary sends and rejects an already admitted Run and tool after the employee grant is withdrawn', async () => {
+      const a = await generationActor();
+      const b = {
+        ...a,
+        scope: {
+          ...a.scope,
+          instanceId: (
+            await createEmployeeInstance(a.context, {
+              workspaceId: a.scope.workspaceId,
+              assignmentId: a.assignmentId,
+              requestId: randomUUID(),
+              profile: { name: '另一位写作者' },
+            })
+          ).id,
+        },
+      };
+      const ordinary = (actor: Actor, sessionId: string, text: string) =>
+        sendChatMessage(actor.context, actor.scope.workspaceId, sessionId, {
+          text,
+          clientMessageId: randomUUID(),
+        });
+      const session = (actor: Actor) =>
+        createChatSession(actor.context, {
+          workspaceId: actor.scope.workspaceId,
+          employeeInstanceId: actor.scope.instanceId,
+          title: '普通对话',
+        });
+      const scope = (sent: {
+        run: RunSnapshot;
+        userMessage: { sessionId: string };
+      }) => ({
+        organizationId: a.context.organizationId,
+        workspaceId: a.scope.workspaceId,
+        ownerId: a.context.actor.id,
+        sessionId: sent.userMessage.sessionId,
+        runId: sent.run.id,
+      });
+      const includesModule = async (
+        sent: Parameters<typeof scope>[0],
+        expected: boolean,
+      ) => {
+        const execution = await resolveEmployeeExecution(scope(sent));
+        const names =
+          execution.executionSnapshot!.capabilitySnapshot.bindings.toolNames;
+        expect(names.includes('workspace.brand_media.candidates')).toBe(
+          expected,
+        );
+        expect(
+          execution.nativeSkills.some(
+            (skill) => skill.id === brandMediaSkillId,
+          ),
+        ).toBe(expected);
+      };
+
+      const bSession = await session(b);
+      const uninstalled = await ordinary(
+        b,
+        bSession.id,
+        '你好，先整理一下今天的工作。',
+      );
+      await includesModule(uninstalled, false);
+      expect(
+        await readBrandMediaConversationHistory(scope(uninstalled)),
+      ).toEqual({
+        nativeKey: undefined,
+        excludedMessageIds: [],
+      });
+      await execution(b, uninstalled);
+      await finish(uninstalled.run.id);
+      await install(b);
+
+      const aSession = await session(a);
+      const injected = await generate(
+        a,
+        candidateIntent(a, { sessionId: aSession.id }),
+      );
+      await execution(a, injected);
+      await finish(injected.run.id);
+      const admitted = await ordinary(a, aSession.id, '这一轮先正常聊聊。');
+      const worker = await execution(a, admitted);
+      const guard = await productionContentGuard(a, admitted, worker);
+      await guard.check();
+      await includesModule(admitted, true);
+      const before = await readBrandMediaConversationHistory(scope(admitted));
+      expect(before.nativeKey).toMatch(/^brand-media-[a-f0-9]{64}$/);
+      expect(before.excludedMessageIds).toEqual([]);
+
+      await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
+      await expect(guard.check()).rejects.toMatchObject({
+        code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
+      });
+      await expect(
+        broker(worker, 'workspace.skill.read', {
+          skill: 'brand-media',
+          path: brandMediaUsage.path,
+        }),
+      ).rejects.toMatchObject({ code: 'module_unavailable' });
+      await finish(admitted.run.id);
+
+      const off = await ordinary(a, aSession.id, '现在继续聊今天的工作。');
+      await includesModule(off, false);
+      const after = await readBrandMediaConversationHistory(scope(off));
+      expect(after.nativeKey).toBe('brand-media-off');
+      expect(after.excludedMessageIds).toContain(injected.userMessage.id);
+      expect(after.excludedMessageIds).not.toContain(admitted.userMessage.id);
+
+      await f.db`delete from allrice_employee_module_bindings where instance_id=${a.scope.instanceId}`;
+      expect(await readBrandMediaConversationHistory(scope(off))).toEqual(
+        after,
+      );
+      const other = await ordinary(b, bSession.id, '继续处理我的选题。');
+      await includesModule(other, true);
+      expect(
+        (await readBrandMediaConversationHistory(scope(other))).nativeKey,
+      ).not.toBe(after.nativeKey);
+    });
+
     it('“先想几个选题，我来选” crosses login HTTP → frozen Run → real Broker → immutable JSON and only a human adds a topic', async () => {
       const a = await generationActor(),
         input = candidateIntent(a);

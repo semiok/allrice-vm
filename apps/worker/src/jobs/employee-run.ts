@@ -10,6 +10,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 
 import {
   withPlatformImageTools,
+  brandMediaModule,
   withoutTaskMemoryTools,
   isMemoryIndexDocuments,
   modelProviderRuntimeSupported,
@@ -47,6 +48,7 @@ import {
   releaseConversationRuntime,
   resolveEmployeeExecution,
   prepareEmployeeContentContext,
+  readBrandMediaConversationHistory,
   prepareRunMemoryContext,
   assertRunMemoryContextCurrent,
   assertEmployeeContentContext,
@@ -384,14 +386,22 @@ export async function executeEmployeeRun({
       throw new HandlerError(error.code, error.message, false);
     throw error;
   }
-  if (contentRuntime?.allowedMessageIds) {
-    const allowed = new Set(contentRuntime.allowedMessageIds);
+  const brandMediaHistory =
+    await readBrandMediaConversationHistory(contentScope);
+  const allowedMessages = contentRuntime?.allowedMessageIds
+    ? new Set(contentRuntime.allowedMessageIds)
+    : undefined;
+  const excludedMessages = new Set(brandMediaHistory.excludedMessageIds);
+  if (allowedMessages || excludedMessages.size) {
     resolved = {
       ...resolved,
       promptSnapshot: {
         ...resolved.promptSnapshot,
         conversation: resolved.promptSnapshot.conversation.filter(
-          (m) => m.id && allowed.has(m.id),
+          (message) =>
+            (!allowedMessages ||
+              (message.id && allowedMessages.has(message.id))) &&
+            !(message.id && excludedMessages.has(message.id)),
         ),
       },
     };
@@ -532,7 +542,10 @@ export async function executeEmployeeRun({
         },
       }
     : resolved.executionSnapshot?.schemaVersion === 2 &&
-        resolved.executionSnapshot.moduleInvocation
+        (resolved.executionSnapshot.moduleInvocation ||
+          resolved.executionSnapshot.modules?.some(
+            (module) => module.release.moduleId === brandMediaModule.id,
+          ))
       ? {
           generationId: `module-${execution.context.runId}`,
           check: () =>
@@ -589,6 +602,9 @@ export async function executeEmployeeRun({
               repositoryReviewFingerprint:
                 repositoryReviewTask.frozen.fingerprint,
             }
+          : {}),
+        ...(brandMediaHistory.nativeKey
+          ? { brandMediaHistory: brandMediaHistory.nativeKey }
           : {}),
         provider: resolved.providerSnapshot,
         systemPrompt: resolved.promptSnapshot.systemPrompt,
@@ -1639,6 +1655,7 @@ export async function executeEmployeeRun({
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
         contentGuard,
+        nativeHistoryKey: brandMediaHistory.nativeKey,
         progress: taskProgress,
         questionWait,
         nativeQuestionWait:

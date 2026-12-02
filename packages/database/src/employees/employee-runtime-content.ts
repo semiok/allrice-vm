@@ -16,6 +16,7 @@ import {
   BrandContextContentSchema,
   BrandContentFileRefSchema,
   brandMediaIntentReferences,
+  brandMediaModule,
   type Membership,
 } from '@allrice/contracts';
 import { BrandContentError } from '../brand-content/rules.ts';
@@ -543,7 +544,9 @@ function identity(scope: RunScope): ContentIdentity {
 async function ownedRun(scope: RunScope, sql: ContentSql) {
   const [row] = await sql<
     RunRow[]
-  >`select case when er.execution_snapshot ? 'moduleInvocation' then er.execution_snapshot end module_snapshot,er.execution_snapshot->'workflowInvocation' brand_workflow,er.experience_reads,er.execution_snapshot ? 'personalSkills' as has_personal_skills,er.execution_snapshot->'instance'->>'id' as personal_instance_id,(select jsonb_agg(jsonb_build_object('id',n->'id','personal',n->'personal')) from jsonb_array_elements(er.native_skills) n where n ? 'personal') as native_personal_pins,er.execution_snapshot->'personalSkills' as personal_skills,er.execution_snapshot->'content' as content,
+  >`select case when er.execution_snapshot ? 'moduleInvocation'
+      or er.execution_snapshot->'modules' @> '[{"release":{"moduleId":"brand-media"}}]'::jsonb
+      then er.execution_snapshot end module_snapshot,er.execution_snapshot->'workflowInvocation' brand_workflow,er.experience_reads,er.execution_snapshot ? 'personalSkills' as has_personal_skills,er.execution_snapshot->'instance'->>'id' as personal_instance_id,(select jsonb_agg(jsonb_build_object('id',n->'id','personal',n->'personal')) from jsonb_array_elements(er.native_skills) n where n ? 'personal') as native_personal_pins,er.execution_snapshot->'personalSkills' as personal_skills,er.execution_snapshot->'content' as content,
       er.content_generation_id,er.content_scene_state,er.reference_reads,er.prompt_snapshot->>'userRequest' as user_request,er.user_message_id,er.prompt_snapshot->'sessionReferences' as session_references,er.prompt_snapshot->'referenceSelections' as reference_selections
     from allrice_employee_runs er join allrice_chat_sessions s on s.id=er.session_id
     where er.run_id=${scope.runId} and er.session_id=${scope.sessionId}
@@ -551,6 +554,46 @@ async function ownedRun(scope: RunScope, sql: ContentSql) {
       and s.owner_id=er.owner_id and s.organization_id=er.organization_id and s.workspace_id=er.workspace_id and s.archived_at is null`;
   if (!row) return unavailable();
   return row;
+}
+
+/** Pick the native history using the source of the frozen privilege, even
+ * after its live binding row has been removed. Retain ordinary user messages
+ * but never bootstrap removed module instructions or their scoped answers. */
+export async function readBrandMediaConversationHistory(scope: RunScope) {
+  const sql = getDatabase();
+  const run = await ownedRun(scope, sql);
+  const frozen = run.module_snapshot
+    ? EmployeeExecutionSnapshotSchema.parse(run.module_snapshot)
+    : null;
+  const module =
+    frozen?.schemaVersion === 2
+      ? frozen.modules?.find(
+          (entry) => entry.release.moduleId === brandMediaModule.id,
+        )
+      : undefined;
+  const prior = await sql<
+    { assistant_message_id: string | null; module_message_id: string | null }[]
+  >`
+    select er.assistant_message_id,
+      case when er.execution_snapshot ? 'moduleInvocation' then er.user_message_id end module_message_id
+    from allrice_employee_runs er
+    where er.session_id=${scope.sessionId} and er.run_id<>${scope.runId}
+      and er.organization_id=${scope.organizationId} and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
+      and er.execution_snapshot->'modules' @> '[{"release":{"moduleId":"brand-media"}}]'::jsonb
+      and not (${module ? sql`er.execution_snapshot->'modules' @> ${JSON.stringify([module])}::jsonb` : sql`false`})`;
+  return {
+    nativeKey: module
+      ? `brand-media-${runtimePolicyDigest(module).slice('sha256:'.length)}`
+      : prior.length
+        ? 'brand-media-off'
+        : undefined,
+    excludedMessageIds: prior
+      .flatMap(({ assistant_message_id, module_message_id }) => [
+        assistant_message_id,
+        module_message_id,
+      ])
+      .filter((id): id is string => id !== null),
+  };
 }
 
 /** Discover only this invocation's immutable business references before taking

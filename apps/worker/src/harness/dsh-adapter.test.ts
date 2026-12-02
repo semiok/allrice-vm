@@ -2244,6 +2244,64 @@ describe('DshHarnessAdapter', () => {
     }
   }, 45_000);
 
+  it('omits removed BrandMedia tools and persisted tool history when a native conversation resumes', async () => {
+    const runtime = await schedulingRuntime([
+      'BRAND_MEDIA_PRIVATE_ANSWER',
+      'ordinary',
+    ]);
+    const input = executionInput({
+      provider: runtime.provider,
+      prompt: 'PRIVATE_BRAND_MEDIA_INPUT',
+    });
+    input.workDirectory = runtime.root;
+    input.nativeHistoryKey = 'brand-media-installed';
+    input.kernel.systemInstructions = 'PRIVATE_BRAND_MEDIA_INSTRUCTIONS';
+    input.tools = [
+      {
+        name: 'workspace.brand_media.candidates',
+        description: 'BRAND_MEDIA_TOOL_DECLARATION',
+        inputSchema: { type: 'object' },
+      },
+    ];
+    let restarted: DshHarnessAdapter | undefined;
+    try {
+      const old = await runtime.adapter.execute(input);
+      expect(JSON.stringify(runtime.requests[0])).toContain(
+        'workspace_brand_media_candidates',
+      );
+      await runtime.adapter.close();
+      restarted = new DshHarnessAdapter({
+        credentialResolver: {
+          resolve: async () => ({ apiKey: 'synthetic-only' }),
+        },
+        runtimeRoot: runtime.root,
+        requestTimeoutMs: 15_000,
+      });
+      const next = executionInput({
+        provider: runtime.provider,
+        sameSessionAs: input,
+        threadId: old.threadId,
+        prompt: '现在继续聊今天的工作。',
+      });
+      next.workDirectory = runtime.root;
+      next.nativeHistoryKey = 'brand-media-off';
+      next.kernel.bootstrapContext = bootstrapContextForCheckpoint([
+        { id: randomUUID(), role: 'user', text: 'ORDINARY_CHAT_HISTORY' },
+      ]);
+      next.tools = [];
+      const current = await restarted.execute(next);
+      expect(current.threadId).not.toBe(old.threadId);
+      expect(runtime.requests).toHaveLength(2);
+      const sent = JSON.stringify(runtime.requests[1]);
+      expect(sent).toContain('ORDINARY_CHAT_HISTORY');
+      expect(sent).not.toContain('BRAND_MEDIA');
+      expect(sent).not.toContain('brand_media');
+    } finally {
+      await restarted?.close();
+      await runtime.close();
+    }
+  }, 45_000);
+
   it.each(['complete', 'cancel'] as const)(
     'streams through the actual pinned native process and batcher before provider completion (%s)',
     async (outcome) => {
