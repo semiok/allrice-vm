@@ -43,6 +43,10 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from './runtime.fixture.ts';
+import {
+  createRuntimeOperationLedger,
+  runtimeLedgerInputDigest,
+} from './runtime-ledger/ledger.ts';
 import { LocalStorageAdapter } from '../../storage/src/local.ts';
 
 const suite =
@@ -408,6 +412,139 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       rootSessionId,
     };
   }
+
+  it('waits for an in-flight operation admission before settling a native Run', async () => {
+    const { db } = fixture;
+    const { owner, prompt, rootSessionId, runId } =
+      await prepareNativeDelivery();
+    const candidate = (await listDEntryNativeRunCandidates(owner))
+      .candidates[0]!;
+    const { organizationId, workspaceId, personId } = owner;
+    const targetId = randomUUID();
+    const operationId = randomUUID();
+    const task = {
+      scope: { organizationId, workspaceId, projectId: null },
+      chatSessionId: prompt.threadId,
+      runId,
+      rootRunId: runId,
+      parentRunId: null,
+      frozenConfiguration: {
+        employeeVersionId: prompt.employeeRelease,
+        digest: runtimeLedgerInputDigest(prompt),
+      },
+    };
+    const admitted = deferred<number>();
+    const release = deferred<void>();
+    const ledger = createRuntimeOperationLedger({
+      database: db,
+      async admission({ transaction }) {
+        const [row] = await transaction<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        admitted.resolve(row!.pid);
+        await release.promise;
+      },
+    });
+    await db`insert into allrice_execution_targets
+      (id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
+      values(${targetId},${organizationId},${workspaceId},'a5.recovery','cloud_sandbox','Scoped fixture','online','[]')`;
+    await ledger.createRoot({
+      task,
+      deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      budgets: [
+        {
+          metric: 'tool_calls',
+          unit: 'calls',
+          currency: null,
+          capacity: 1,
+          source: { kind: 'worker', sourceId: 'a5-terminal-fixture' },
+        },
+      ],
+    });
+    const digest = runtimeLedgerInputDigest({});
+    const creation = ledger.createOperation({
+      snapshot: {
+        contractVersion: 1,
+        binding: {
+          task,
+          attempt: {
+            operationId,
+            attemptId: randomUUID(),
+            attemptNumber: 1,
+            generation: owner.leaseEpoch,
+            fence: 1,
+          },
+          requestedBy: { type: 'user', id: personId },
+          policy: { source: 'd-entry-a5', snapshotId: randomUUID(), digest },
+          execution: {
+            targetId,
+            targetKind: 'cloud_sandbox',
+            deviceId: null,
+            grantId: randomUUID(),
+            grantVersion: 1,
+            scopeDigest: digest,
+            workCopy: { id: randomUUID(), kind: 'cloud_copy' },
+          },
+          action: 'cloud.process.execute',
+          inputDigest: digest,
+          dataScope: [],
+          baseline: [],
+          command: null,
+        },
+        stepId: null,
+        agentInstanceId: null,
+        processId: null,
+        cancelRequestId: null,
+        idempotencyKey: randomUUID(),
+        status: 'planned',
+        result: null,
+      },
+      reservations: [
+        { metric: 'tool_calls', accountingId: randomUUID(), amount: 1 },
+      ],
+    });
+    const terminal = () =>
+      publishDEntryNativeRunTerminal(
+        candidate,
+        {
+          sessionId: rootSessionId,
+          turn: 1,
+          sequence: candidate.attempt.cursor + 100,
+          reason: 'completed',
+          occurredAt: new Date().toISOString(),
+        },
+        AbortSignal.timeout(5_000),
+        { owner },
+      );
+    let pending: ReturnType<typeof terminal> | undefined;
+    try {
+      const pid = await Promise.race([
+        admitted.promise,
+        creation.then(() => {
+          throw Error('operation bypassed admission');
+        }),
+      ]);
+      pending = terminal();
+      void pending.catch(() => {});
+      await vi.waitFor(
+        async () => {
+          const blockers = await db`select pid from pg_stat_activity
+          where ${pid}=any(pg_blocking_pids(pid)) and query like '%allrice_runs%'`;
+          expect(blockers).toHaveLength(1);
+        },
+        { timeout: 3_000 },
+      );
+    } finally {
+      release.resolve();
+      await creation;
+    }
+    expect(await pending).toBe(false);
+    expect((await ledger.readOperation(task.scope, operationId)).status).toBe(
+      'ready',
+    );
+    await ledger.cancelDEntryOperation(task.scope, operationId, randomUUID());
+    expect(await terminal()).toBe(true);
+  });
 
   it('recovers an atomic failure through a new owner of the original retained VM and root', async () => {
     const { db } = fixture;

@@ -381,6 +381,12 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     await expect(
       db`update allrice_run_events set payload='{}' where id=${callId}`,
     ).rejects.toThrow('A5 native tool claims are insert-only');
+    await expect(
+      db`insert into allrice_cloud_execution_inputs
+        (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
+        values(${randomUUID()},${organizationId},${workspaceId},${legacy.userId},
+          ${runId},${grant},${worker},${callId},'{}','{}')`,
+    ).rejects.toMatchObject({ code: '23503' });
   });
 
   it('cancels only the selected A5 operation and joins issued work before releasing it', async () => {
@@ -402,6 +408,13 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     const activeId = active.snapshot.binding.attempt.operationId;
     const plannedId = planned.snapshot.binding.attempt.operationId;
     const siblingId = sibling.snapshot.binding.attempt.operationId;
+    const duplicateClaim = makeA5();
+    duplicateClaim.snapshot.binding.policy = active.snapshot.binding.policy;
+    await expect(
+      ledger().createOperation(duplicateClaim),
+    ).rejects.toMatchObject({
+      code: '23505',
+    });
     const cancel = (id: string) =>
       ledger().cancelDEntryOperation(f.scope, id, randomUUID());
     expect((await cancel(activeId)).status).toBe('cancel_requested');

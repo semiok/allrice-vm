@@ -292,7 +292,7 @@ export async function createControlledWorkspaceExport(
       'Changeset 提案需要启用工作台、当前会话和 JSON 格式；不会直接修改文件。',
       false,
     );
-  if (canPublishWorkbench && input.sessionId) {
+  if (input.sessionId && workbenchEnabled()) {
     if (kind !== 'document' && kind !== 'plan' && kind !== 'changeset')
       throw new HandlerError(
         'TOOL_INPUT_INVALID',
@@ -443,6 +443,8 @@ export async function createControlledWorkspaceExport(
       '当前对话的正式成果发布通道已不可用，转换结果未发布。',
       false,
     );
+  if (canPublishWorkbench)
+    await assertLegacyToolBrokerExportAvailable(input.context);
   const object = createToolBrokerExportObject({
     context: input.context,
     mediaType: generated.mediaType,

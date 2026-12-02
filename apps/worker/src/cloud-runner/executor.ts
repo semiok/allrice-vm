@@ -1074,10 +1074,18 @@ type InterruptedCloudAttempt = {
   snapshot: unknown;
   payload: unknown;
   outcome: CloudRunResult | null;
+  source_matches: boolean | null;
 };
 
 function interruptedCloudAttempts(db: Db) {
-  return db`select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome
+  return db`select a.operation_id,a.lease_token,o.snapshot,i.payload,a.outcome,
+      (i.a5_call_id is null and o.snapshot#>>'{binding,policy,source}' is null
+        or i.a5_call_id is not null
+          and o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+          and o.snapshot#>>'{binding,policy,snapshotId}'=i.a5_call_id::text
+          and o.organization_id=i.organization_id and o.workspace_id=i.workspace_id
+          and o.run_id=i.run_id and o.lease_token_hash=encode(sha256(convert_to(a.lease_token,'UTF8')),'hex'))
+      as source_matches
     from allrice_cloud_execution_attempts a
     join allrice_runtime_operations o on o.id=a.operation_id
     join allrice_cloud_execution_inputs i on i.operation_id=o.id
@@ -1130,6 +1138,8 @@ export async function recoverCloudCommandOperations(
         select * from (${interruptedCloudAttempts(db)}) orphan
         where operation_id=${row.operation_id}`;
       if (!current) continue;
+      if (current.source_matches !== true)
+        throw Error('CLOUD_ATTEMPT_SOURCE_MISMATCH');
       const { binding } = RuntimeOperationSnapshotSchema.parse(
           current.snapshot,
         ),

@@ -21,6 +21,10 @@ create index allrice_runtime_operations_a5_run
   on allrice_runtime_operations (organization_id, workspace_id, run_id)
   where snapshot#>>'{binding,policy,source}' = 'd-entry-a5';
 
+create unique index allrice_runtime_operations_a5_call_once
+  on allrice_runtime_operations ((initial_snapshot#>>'{binding,policy,snapshotId}'))
+  where initial_snapshot#>>'{binding,policy,source}' = 'd-entry-a5';
+
 create function allrice_a5_tool_call_immutable()
 returns trigger language plpgsql as $$
 begin
@@ -114,10 +118,13 @@ alter table allrice_static_browser_verifications
 
 create function allrice_require_a5_tool_operation_source()
 returns trigger language plpgsql as $$
+declare
+  owner uuid = nullif(to_jsonb(new)->>'owner_id', '')::uuid;
 begin
   if tg_op = 'UPDATE' and (old.a5_call_id is not null or new.a5_call_id is not null) then
     if row(old.organization_id, old.workspace_id, old.run_id, old.a5_call_id)
       is distinct from row(new.organization_id, new.workspace_id, new.run_id, new.a5_call_id)
+      or to_jsonb(old)->>'owner_id' is distinct from to_jsonb(new)->>'owner_id'
     then
       raise exception 'A5 native tool operation source is immutable';
     end if;
@@ -130,6 +137,7 @@ begin
     where receipt.id = new.a5_call_id
       and receipt.organization_id = new.organization_id
       and receipt.workspace_id = new.workspace_id and receipt.run_id = new.run_id
+      and (owner is null or run.owner_id = owner)
       and run.execution_spec->>'generation' = '4.0'
       and receipt.event_type = 'harness.native'
       and receipt.payload->>'source' = 'dsh-native-tool-operation-v1'
@@ -142,7 +150,7 @@ end;
 $$;
 
 create trigger allrice_cloud_inputs_require_a5_source
-  before insert or update of organization_id, workspace_id, run_id, a5_call_id
+  before insert or update of organization_id, workspace_id, run_id, a5_call_id, owner_id
   on allrice_cloud_execution_inputs for each row
   execute function allrice_require_a5_tool_operation_source();
 
@@ -152,7 +160,7 @@ create trigger allrice_browser_tasks_require_a5_source
   execute function allrice_require_a5_tool_operation_source();
 
 create trigger allrice_browser_workspaces_require_a5_source
-  before insert or update of organization_id, workspace_id, run_id, a5_call_id
+  before insert or update of organization_id, workspace_id, run_id, a5_call_id, owner_id
   on allrice_browser_workspaces for each row
   execute function allrice_require_a5_tool_operation_source();
 
@@ -162,6 +170,6 @@ create trigger allrice_resource_waits_require_a5_source
   execute function allrice_require_a5_tool_operation_source();
 
 create trigger allrice_static_browser_require_a5_source
-  before insert or update of organization_id, workspace_id, run_id, a5_call_id
+  before insert or update of organization_id, workspace_id, run_id, a5_call_id, owner_id
   on allrice_static_browser_verifications for each row
   execute function allrice_require_a5_tool_operation_source();

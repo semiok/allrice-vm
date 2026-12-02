@@ -167,7 +167,15 @@ suite('finite cloud interruption reconciliation', () => {
     await ledger.createRoot({
       task,
       deadlineAt: new Date(Date.now() + 60_000).toISOString(),
-      budgets: [],
+      budgets: [
+        {
+          metric: 'tool_calls',
+          unit: 'calls',
+          currency: null,
+          capacity: 1,
+          source: { kind: 'worker', sourceId: 'a5-cloud-recovery-fixture' },
+        },
+      ],
     });
     await ledger.createOperation({
       snapshot: {
@@ -176,7 +184,9 @@ suite('finite cloud interruption reconciliation', () => {
         status: 'planned',
         idempotencyKey: randomUUID(),
       },
-      reservations: [],
+      reservations: [
+        { metric: 'tool_calls', accountingId: randomUUID(), amount: 1 },
+      ],
     });
     const lease = await ledger.dispatch({
       scope: task.scope,
