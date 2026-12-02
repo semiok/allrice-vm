@@ -4,7 +4,8 @@ import {
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
 import { createHash, randomUUID } from 'node:crypto';
-import { ServerResponse, type IncomingMessage } from 'node:http';
+import { createServer, ServerResponse, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import type {
   DEntryEmployeeSessionBinding,
@@ -17,6 +18,7 @@ import {
   DEntryGoalScopeSchema,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountHostWriter,
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
@@ -81,6 +83,11 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import {
+  createDEntryAccountWorkbenchHandlers,
+  type DEntryAccountDocument,
+} from '../d-entry/account-workbench-http.js';
+import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
@@ -2498,6 +2505,196 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(revokedHuman.id)).toBe('failed');
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
+  it('reads team status while the memory model owns its first-write Host pin', async (t) => {
+    const f = await setup();
+    const { context, a, initial: host } = f;
+    const { db } = isolated;
+    const gate = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    t.onTestFinished(async () => {
+      await db`delete from allrice_settings where scope_type='system'
+        and key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}`;
+    });
+    await gate.openOnce(plan, receipt, async () => receipt);
+    const employee = await requireEmployeePanelsAccess(
+      context,
+      { workspaceId: a.workspaceId, employeeInstanceId: a.employeeInstanceId },
+      db,
+    );
+    const installed = await changeTeamTaskPlugin(
+      context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    // Bound the original writer wait so the HTTP failure can be observed.
+    const writerDb = database.createDedicatedDatabase(db, {
+      max: 1,
+      lockTimeoutMs: 6_000,
+      statementTimeoutMs: 15_000,
+    });
+    t.onTestFinished(() => writerDb.end({ timeout: 1 }));
+    const store = createDEntryAccountHostStore(writerDb, undefined, {
+      requireCutover: true,
+    });
+    const accountId = randomUUID();
+    const endpoint = 'allrice-ant-collab/read';
+    const native = vi.fn(async () => ({ enabled: false, revision: 2 }));
+    const document: DEntryAccountDocument = {
+      scope: {
+        accountId,
+        organizationId: a.organizationId,
+        workspaceId: a.workspaceId,
+      },
+      vmId: a.vmId,
+      personId: a.personId,
+      loginSessionId: context.sessionId,
+      revoked: signal,
+      assertCurrent: async () => {},
+      directory: async () => {
+        throw Error('unexpected directory');
+      },
+      select: async () => {
+        throw Error('unexpected selection');
+      },
+      bundle: async () => {
+        throw Error('unexpected bundle');
+      },
+      mux: async () => {
+        throw Error('unexpected stream');
+      },
+      async rpc(login, request, active) {
+        expect(request.endpoint).toBe(endpoint);
+        const value = await runAccountTeamTaskControl({
+          host,
+          store,
+          context: login,
+          rootSessionId: a.nativeSessionId,
+          state: undefined,
+          signal: active,
+          assertCurrent: async () => {},
+          invoke: native,
+        });
+        return Response.json(value);
+      },
+    };
+    const owner = {
+      lookup: (id: string) => (id === accountId ? document : undefined),
+      bootstrap: async () => {
+        throw Error('unexpected bootstrap');
+      },
+    };
+    const route = createDEntryAccountWorkbenchHandlers(signal, {
+      owner: () => owner,
+      authenticate: authenticateSession,
+      assertOpen: async () => {},
+    });
+    const server = createServer((request, response) => {
+      void route.handle(request, response);
+    });
+    t.onTestFinished(async () => {
+      try {
+        await route.close();
+      } finally {
+        if (server.listening)
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const modelPinned = deferred();
+    const finishModel = deferred();
+    const model = db.begin((tx) =>
+      withDEntryAccountFirstModelDispatch(
+        context,
+        a,
+        signal,
+        async () => {
+          modelPinned.resolve();
+          await finishModel.promise;
+        },
+        tx,
+        () => assertDEntryAccountHostWriter(tx, host, true),
+      ),
+    );
+    const read = () =>
+      fetch(`http://127.0.0.1:${port}/internal/d-entry/account/rpc`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          authorization: 'Bearer ' + f.login.token,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          organizationId: a.organizationId,
+          accountId,
+          endpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: randomUUID(),
+            method: endpoint,
+            payload: { args: { sessionId: a.nativeSessionId } },
+          }),
+        }),
+      });
+    try {
+      await Promise.race([modelPinned.promise, model]);
+      const started = performance.now();
+      const reply = await read();
+      const result: unknown = await reply.json();
+      expect(
+        reply.status,
+        JSON.stringify({
+          elapsedMs: Math.round(performance.now() - started),
+          result,
+        }),
+      ).toBe(200);
+      expect(result).toMatchObject({
+        enabled: false,
+        revision: 2,
+        grantEpoch: expect.any(String),
+      });
+      expect(native).toHaveBeenCalledOnce();
+
+      finishModel.resolve();
+      await model;
+      native.mockImplementationOnce(async () => {
+        await changeTeamTaskPlugin(
+          context,
+          employee,
+          { operation: 'uninstall', revision: installed.revision },
+          signal,
+          db,
+        );
+        return { enabled: true, revision: 3 };
+      });
+      const revoked = await read();
+      const revokedBody: unknown = await revoked.json();
+      expect(revoked.status).toBe(404);
+      expect(revokedBody).toMatchObject({
+        error: { code: 'RESOURCE_NOT_FOUND' },
+      });
+      expect(native).toHaveBeenCalledTimes(2);
+    } finally {
+      finishModel.resolve();
+      await Promise.allSettled([model]);
+    }
+  }, 30_000);
+
   it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async () => {
     const f = await setup();
     const selection = {
