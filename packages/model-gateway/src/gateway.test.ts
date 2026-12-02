@@ -896,6 +896,7 @@ describe.sequential(
       async (outcome) => {
         const f = await setup();
         let providerStarts = 0;
+        const deliverTerminal = vi.fn();
         const second = await gatewayFixture({
           provider: {
             ...f.native.provider,
@@ -907,6 +908,22 @@ describe.sequential(
           store: f.store,
           binding: f.binding,
           admission: f.admission,
+          authority: {
+            async assertCall(_binding, signal) {
+              signal.throwIfAborted();
+            },
+            openDelivery: () => ({
+              signal: new AbortController().signal,
+              deliverTerminal,
+              async close() {},
+            }),
+            async authorizeUsage() {
+              throw Error('unexpected usage request');
+            },
+            async confirmOwnerStopped() {
+              throw Error('unexpected reconciliation request');
+            },
+          },
         });
         cleanup.push(() => second.close());
         const signal = new AbortController().signal;
@@ -960,6 +977,7 @@ describe.sequential(
         }
         expect(f.admission.wakeCount).toBe(outcome === 'ready' ? 1 : 0);
         expect(providerStarts).toBe(0);
+        expect(deliverTerminal).not.toHaveBeenCalled();
         expect(f.upstream.requests).toHaveLength(0);
         expect(f.admission.records.size).toBe(0);
       },

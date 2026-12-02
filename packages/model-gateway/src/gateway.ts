@@ -1009,10 +1009,9 @@ export function createModelGateway(options: {
                       : 503,
               { 'content-type': 'application/x-ndjson' },
             );
-          if (ownedDelivery?.deliverTerminal) {
-            response.end();
-            return;
-          }
+          // Before account streaming, the fixed protocol error is an HTTP
+          // admission receipt. In particular, a deferred caller needs the
+          // rebind code to retire its old execution without dispatching it.
           response.end(
             JSON.stringify({
               type: 'finish',
