@@ -676,6 +676,7 @@ export function createStageAAccountRuntime(input: {
     try {
       await assertPhysical(binding, signal);
     } catch (error) {
+      signal.throwIfAborted();
       if (
         expected &&
         error instanceof PersonVmError &&

@@ -461,18 +461,22 @@ export function createStageAAccountWorkbenchOwner(input: {
             throw error;
           }
         };
-        try {
-          await runtime.service.assertCurrentBinding(next, binding, active);
-        } catch (error) {
-          if (
-            !(error instanceof PersonVmError) ||
-            error.code !== 'LEASE_CONFLICT'
-          )
-            throw error;
-          // The generic Person VM read also returns LEASE_CONFLICT for
-          // stopped instances. Check the exact Host before reading again.
-          await currentControl();
-          await runtime.service.assertCurrentBinding(next, binding, active);
+        for (let retried = false; ; retried = true) {
+          try {
+            await runtime.service.assertCurrentBinding(next, binding, active);
+            break;
+          } catch (error) {
+            active.throwIfAborted();
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_CONFLICT' && error.code !== 'LEASE_LOST')
+            )
+              throw error;
+            // The generic Person VM read conflates a busy lease and a stopped
+            // VM. Check the exact Host before retrying a possibly ended lease.
+            await currentControl();
+            if (retried || error.code === 'LEASE_LOST') throw error;
+          }
         }
         const current = await currentControl();
         if (
