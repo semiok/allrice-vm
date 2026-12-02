@@ -595,6 +595,7 @@ export class DshProtocolClient {
     workModel: string;
     imageModel: string;
     prompt: string;
+    requireSendAuthority?: true;
     source?: { mediaType: string; data: string };
   }) {
     return this.request('provider/image-generation', input, 310_000);

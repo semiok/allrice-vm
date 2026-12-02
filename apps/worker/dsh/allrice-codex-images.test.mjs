@@ -47,6 +47,25 @@ describe('Codex image transport', () => {
       status: 'failed',
     },
   };
+  it('checks a governed image send after credentials resolve and before disclosing the prompt', async () => {
+    let credentialsResolved = false;
+    const credentials = {
+      getAuth: async () => {
+        credentialsResolved = true;
+        return models.getAuth();
+      },
+    };
+    const request = vi.fn();
+    const check = vi.fn(async () => {
+      expect(credentialsResolved).toBe(true);
+      throw Error('IMAGE_SEND_AUTHORITY_DENIED');
+    });
+    await expect(
+      generateCodexImage(credentials, params, request, check),
+    ).rejects.toThrow('IMAGE_SEND_AUTHORITY_DENIED');
+    expect(check).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+  });
   it('records an explicitly failed image only after the response completes', async () => {
     const request = vi.fn(async () =>
       stream([failedImage, failedImage, completed]),

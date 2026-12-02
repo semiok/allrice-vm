@@ -2020,7 +2020,27 @@ export async function createAllRiceRuntime(
           this.ctx.authorization.cancel(codexCredentialKey);
           return { canceled: true };
         case 'provider/image-generation':
-          return generateCodexImage(this.modelsForCodex(), params);
+          return generateCodexImage(
+            this.modelsForCodex(),
+            params,
+            undefined,
+            params?.requireSendAuthority
+              ? async () => {
+                  let allowed;
+                  try {
+                    const receipt = await this.transport.request(
+                      'allrice/image-send-authority',
+                      {},
+                    );
+                    allowed = receipt?.allowed === true;
+                  } catch {
+                    // The send guard is the only code path to the provider.
+                    // A failed handshake definitively did not send the image prompt.
+                  }
+                  if (!allowed) throw Error('IMAGE_SEND_AUTHORITY_DENIED');
+                }
+              : undefined,
+          );
         case 'provider/web-search':
         case 'provider/web-search-cancel': {
           if (

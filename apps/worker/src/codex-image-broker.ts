@@ -23,10 +23,21 @@ export async function requestCodexImage(input: {
   prompt: string;
   source?: { mediaType: string; data: string };
   signal?: AbortSignal;
+  beforeSend?: () => Promise<void>;
 }) {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
   const client = await createCodexProviderClient('codex-images');
+  if (input.beforeSend) {
+    client.setRequestHandler(async (method) => {
+      if (method !== 'allrice/image-send-authority')
+        throw Error('IMAGE_SEND_AUTHORITY_DENIED');
+      input.signal?.throwIfAborted();
+      await input.beforeSend!();
+      input.signal?.throwIfAborted();
+      return { allowed: true };
+    });
+  }
   // Cancellation and final cleanup must join the same owned operation. The
   // event listener observes rejection immediately; the awaited owner below
   // still propagates it, including when generation also fails.
@@ -45,6 +56,7 @@ export async function requestCodexImage(input: {
         workModel: input.configuration.workModel,
         imageModel: input.configuration.imageModel,
         prompt: input.prompt,
+        ...(input.beforeSend ? { requireSendAuthority: true } : {}),
         ...(input.source ? { source: input.source } : {}),
       });
       const failure = CodexImageFailureReceiptSchema.safeParse(result);
@@ -59,6 +71,7 @@ export async function requestCodexImage(input: {
       const code =
         [
           'IMAGE_AUTH_REQUIRED',
+          'IMAGE_SEND_AUTHORITY_DENIED',
           'IMAGE_RATE_LIMITED',
           'IMAGE_MODEL_UNAVAILABLE',
           'IMAGE_GENERATION_FAILED',
@@ -67,6 +80,8 @@ export async function requestCodexImage(input: {
         ].find((c) => message.includes(c)) ?? 'IMAGE_RESULT_UNKNOWN';
       const descriptions: Record<string, string> = {
         IMAGE_AUTH_REQUIRED: '图片授权不可用，请在平台设置中检查 Codex 订阅。',
+        IMAGE_SEND_AUTHORITY_DENIED:
+          '本次图片请求的插件授权已失效，图片未发送。',
         IMAGE_RATE_LIMITED: '图片服务额度或速率受限，请稍后再试。',
         IMAGE_MODEL_UNAVAILABLE: '当前订阅暂不支持所选图片模型或参数。',
         IMAGE_GENERATION_FAILED: '图片服务未完成本次请求。',

@@ -18,7 +18,12 @@ const workModels = new Set([
 ]);
 
 /** One image request, no retries or fallback. OAuth stays inside native DSH. */
-export async function generateCodexImage(models, params, request = fetch) {
+export async function generateCodexImage(
+  models,
+  params,
+  request = fetch,
+  authorizeSend,
+) {
   if (
     !workModels.has(params?.workModel) ||
     !['gpt-image-2.5-flare', 'gpt-image-2.5-sunburst'].includes(
@@ -55,6 +60,7 @@ export async function generateCodexImage(models, params, request = fetch) {
       type: 'input_image',
       image_url: `data:${params.source.mediaType};base64,${params.source.data}`,
     });
+  await authorizeSend?.();
   let response;
   try {
     response = await request(endpoint, {
