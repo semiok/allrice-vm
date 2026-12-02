@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
 type TeamMember = NonNullable<ReturnType<TeamService['tryMembership']>>;
@@ -11,6 +12,24 @@ export type AntCollabPreference = Readonly<{
   enabled: boolean;
   revision: number;
 }>;
+
+export function openAccountAntCollabPreferences(
+  ctx: Pick<Context, 'storageDomain'>,
+  z: typeof Zod,
+) {
+  return ctx.storageDomain.open({
+    name: 'allrice_ant_collab',
+    version: 1,
+    tables: {
+      sessions: {
+        valueSchema: z.strictObject({
+          enabled: z.boolean(),
+          revision: z.int().nonnegative(),
+        }),
+      },
+    },
+  });
+}
 
 type ToolAuthority = Readonly<{
   assertExecution(
