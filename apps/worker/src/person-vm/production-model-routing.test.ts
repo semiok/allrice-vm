@@ -166,7 +166,8 @@ it('keeps account search on the platform Codex slot when the default conversatio
         ...route,
         readSearchSlot: async (signal) => ({
           slot: 1,
-          model: route.route.model,
+          model:
+            route.route.model === 'gpt-6.1-sol' ? 'gpt-6.1-sol' : 'gpt-6.2-sol',
           revoked: signal,
           assertCurrent: async () => {},
         }),

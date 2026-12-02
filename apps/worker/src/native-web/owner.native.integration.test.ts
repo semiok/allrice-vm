@@ -380,15 +380,18 @@ it.skipIf(!cli)(
       ).toMatchObject({ value: { accepted: true } });
     }
     const first = await openPromptScope(f, sessionId, signal);
-    cleanup.push(() => first.activity.close());
     await enqueue(
       first,
       randomUUID(),
       'Keep this turn active until I queue another prompt.',
-    );
+    ).catch((error: unknown) => {
+      throw Error('Search fixture could not send the initial turn', {
+        cause: error,
+      });
+    });
     await waitForPromptFact(firstModelStarted.promise, signal);
+    await first.activity.close();
     const second = await openPromptScope(f, sessionId, signal);
-    cleanup.push(() => second.activity.close());
     // Match the accepted A4 task lifetime. Memory is disabled in this Host.
     const proof = f.owner.observeAccountPrompt(
       {
@@ -399,22 +402,30 @@ it.skipIf(!cli)(
       },
       f.owner.revoked,
     );
+    let phase = 'start accepted prompt observation';
     try {
       await waitForPromptFact(proof.ready, signal);
+      phase = 'queue the search prompt';
       await enqueue(
         second,
         requestId,
         'Search the web to confirm the IANA reserved example domains.',
       );
+      phase = 'read accepted inbox insertion';
       expect(await proof.readInsertedMessageId(signal)).toBeTruthy();
+      phase = 'close the accepted prompt scope';
       await second.activity.close();
       // The queued prompt cannot be claimed until this prior turn ends.
       releaseFirstModel.resolve();
+      phase = 'read the search citation in the next model request';
       await waitForPromptFact(completed.promise, signal);
       expect(observed).toHaveBeenCalledOnce();
+      phase = 'join the native prompt observation';
       await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
         'ended',
       );
+    } catch (error) {
+      throw Error('Search fixture failed to ' + phase, { cause: error });
     } finally {
       releaseFirstModel.resolve();
       await proof.close();
