@@ -83,6 +83,52 @@ describe('account browser directory', () => {
     ).toBeUndefined();
   });
 
+  it('retains native model history while managed roots use the Worker selection', () => {
+    const id = root.nativeSessionId;
+    const lastUsed = {
+      provider: 'openai-codex',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'medium',
+    };
+    const managed = (sessionId: string) => sessionId === id;
+    const modelSelection = { next: lastUsed, lastUsed };
+    const snapshot = {
+      asOfSeq: 12,
+      values: { modelSelection, status: { running: false } },
+    };
+    const frame = {
+      type: 'baseline',
+      value: { projections: { [id]: snapshot, [foreignId]: snapshot } },
+    };
+    const projected = { ...modelSelection, next: null };
+    expect(
+      projectAccountCatalog('session/control', frame, allowed, managed),
+    ).toEqual({
+      type: 'baseline',
+      value: {
+        projections: {
+          [id]: {
+            ...snapshot,
+            values: { ...snapshot.values, modelSelection: projected },
+          },
+        },
+      },
+    });
+    const update = {
+      type: 'projection',
+      sessionId: id,
+      key: 'modelSelection',
+      seq: 13,
+      value: modelSelection,
+    };
+    expect(
+      projectAccountCatalog('session/control', update, allowed, managed),
+    ).toEqual({ ...update, value: projected });
+    expect(projectAccountCatalog('session/control', update, allowed)).toEqual(
+      update,
+    );
+  });
+
   it('rejects incomplete or extra facts in a Remote Event ready frame', () => {
     const frame = {
       type: 'ready',

@@ -1,5 +1,6 @@
 import type {
   DEntryEmployeeSessionBinding,
+  DEntryIdentity,
   RequestContext,
 } from '@allrice/contracts';
 import {
@@ -7,6 +8,7 @@ import {
   DataAccessError,
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
+  IdentityError,
   readDEntryEmployeeSessionOrigin,
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
@@ -55,10 +57,18 @@ export type DEntryTaskRecoveryObservation =
  * recovery accepted means hosted by the current generation. A
  * checkpoint must prove the durable native position and resolved side effects.
  * resume continues that checkpoint without replaying the original input. */
+type PromptAuthority = Pick<
+  DEntryIdentity,
+  'employeeRevision' | 'employeeVersionId'
+> & {
+  context: RequestContext;
+};
+
 export interface DEntryTaskNativeInbox {
   send(
     task: DEntryTaskClaim,
     signal: AbortSignal,
+    authority?: PromptAuthority,
   ): Promise<DEntryTaskInboxReceipt>;
   observe(
     task: DEntryTaskClaim,
@@ -114,6 +124,7 @@ function isDenied(error: unknown) {
     error instanceof ApiSessionNotFound ||
     (error instanceof DataAccessError &&
       (error.code === 'authorization_denied' || error.code === 'not_found')) ||
+    (error instanceof IdentityError && error.code === 'authorization_denied') ||
     (error instanceof EmployeeInstanceError &&
       error.code === 'instance_archived') ||
     (error instanceof Error &&
@@ -154,7 +165,10 @@ export function createEmployeeTaskDispatcher(input: {
   async function guardedSend(
     task: DEntryTaskClaim,
     signal: AbortSignal,
-    send: (active: AbortSignal) => Promise<DEntryTaskInboxReceipt>,
+    send: (
+      active: AbortSignal,
+      authority?: PromptAuthority,
+    ) => Promise<DEntryTaskInboxReceipt>,
     checkpoint?: DEntryTaskCheckpoint,
   ) {
     const origin = await readOrigin(task);
@@ -187,7 +201,14 @@ export function createEmployeeTaskDispatcher(input: {
         binding,
         task.nativeSessionId,
         signal,
-        (_id, active) => send(active),
+        async (_id, active, authority) => {
+          const currentContext = await authority.currentContext();
+          active.throwIfAborted();
+          return send(active, {
+            ...authority.current,
+            context: currentContext,
+          });
+        },
       );
     }
     const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>
@@ -291,12 +312,12 @@ export function createEmployeeTaskDispatcher(input: {
       const receipt = await guardedSend(
         armed,
         signal,
-        (active) => {
+        (active, authority) => {
           active.throwIfAborted();
           invoked = true;
           return checkpoint
             ? nativeInbox.resume(armed, checkpoint.checkpointId, active)
-            : nativeInbox.send(armed, active);
+            : nativeInbox.send(armed, active, authority);
         },
         checkpoint,
       );

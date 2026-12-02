@@ -1,5 +1,6 @@
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  ACCOUNT_SOL_HIGH,
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
   sameDEntryEmployeeSessionTarget,
@@ -126,6 +127,7 @@ export async function readDEntryAccountModelPool(
       provider: 'openai-codex' as const,
       model: model.parse(row.model),
       efforts: available,
+      explicitPolicy: Boolean(grant),
       defaultEffort:
         preferred.success && available.includes(preferred.data)
           ? preferred.data
@@ -153,6 +155,7 @@ export async function readDEntryAccountModelPool(
           provider: api.provider,
           model: api.model,
           efforts: [api.reasoningEffort] as (typeof effort.options)[number][],
+          explicitPolicy: false,
           defaultEffort: api.reasoningEffort,
         },
       ]
@@ -203,7 +206,14 @@ export async function saveDEntryAccountModelSelection(
   signal: AbortSignal,
   openAiSolHigh?: () => boolean,
 ) {
-  if (target.parentNativeSessionId !== null) throw deny();
+  const { model, reasoningEffort } = ACCOUNT_SOL_HIGH;
+  if (
+    target.parentNativeSessionId !== null ||
+    requested.model !== model ||
+    (requested.reasoningEffort !== undefined &&
+      requested.reasoningEffort !== reasoningEffort)
+  )
+    throw deny();
   return withDEntryEmployeeSessionAuthority(
     context,
     host,
@@ -227,13 +237,9 @@ export async function saveDEntryAccountModelSelection(
           entry.provider === requested.provider &&
           entry.model === requested.model,
       );
-      const requestedEffort = effort.safeParse(
-        requested.reasoningEffort ?? route?.defaultEffort,
-      );
       if (
         !route ||
-        !requestedEffort.success ||
-        !route.efforts.includes(requestedEffort.data) ||
+        !route.efforts.includes(reasoningEffort) ||
         (route.provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
           !openAiSolHigh?.())
       )
@@ -241,7 +247,7 @@ export async function saveDEntryAccountModelSelection(
       const selected = DEntryAccountModelChoiceSchema.parse({
         provider: route.provider,
         model: route.model,
-        reasoningEffort: requestedEffort.data,
+        reasoningEffort,
       });
       active.throwIfAborted();
       const [row] = await tx<{ revision: number }[]>`

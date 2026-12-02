@@ -193,6 +193,7 @@ export function projectAccountCatalog(
   endpoint: string,
   value: unknown,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
+  usesManagedModel?: (sessionId: string) => boolean,
 ): JsonValue | undefined {
   if (
     endpoint === '$events' &&
@@ -253,17 +254,45 @@ export function projectAccountCatalog(
     };
   }
   if (endpoint === 'session/control') {
-    if (frame.type === 'projection')
-      return hasSession(frame.sessionId) ? frame : undefined;
+    const managedNext = (selection: unknown) => ({
+      ...jsonObject.parse(selection),
+      next: null,
+    });
+    if (frame.type === 'projection') {
+      if (typeof frame.sessionId !== 'string' || !hasSession(frame.sessionId))
+        return undefined;
+      // For managed roots the Worker supplies the current choice. Keep
+      // lastUsed and the native sequence for historical display.
+      return frame.key === 'modelSelection' &&
+        usesManagedModel?.(frame.sessionId)
+        ? { ...frame, value: managedNext(frame.value) }
+        : frame;
+    }
     if (frame.type !== 'baseline') throw denied();
     const { projections } = jsonObject.parse(frame.value);
     return {
       type: 'baseline',
       value: {
         projections: Object.fromEntries(
-          Object.entries(jsonObject.parse(projections)).filter(([id]) =>
-            hasSession(id),
-          ),
+          Object.entries(jsonObject.parse(projections))
+            .filter(([id]) => hasSession(id))
+            .map(([id, projection]) => {
+              if (!usesManagedModel?.(id)) return [id, projection];
+              const snapshot = jsonObject.parse(projection);
+              const values = jsonObject.parse(snapshot.values);
+              return values.modelSelection === undefined
+                ? [id, projection]
+                : [
+                    id,
+                    {
+                      ...snapshot,
+                      values: {
+                        ...values,
+                        modelSelection: managedNext(values.modelSelection),
+                      },
+                    },
+                  ];
+            }),
         ),
       },
     };
@@ -392,9 +421,13 @@ export function createProductionAccountCarrier(
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
     let goalSelection = new AbortController();
-    const selectionObservers = new Set<(catalogChanged: boolean) => void>();
+    const selectionObservers = new Set<
+      (catalogChanged: boolean, catalogOnly?: boolean) => void
+    >();
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
+    // Keep Worker projections ahead of the native cursor across stream opens.
+    let modelProjectionSequence = 2 ** 52;
 
     function publishModelChange(id: string, shared: boolean) {
       const observers = shared
@@ -543,16 +576,16 @@ export function createProductionAccountCarrier(
       const catalog = codec.parse(value);
       const adapter = native.adapter;
       const option = adapter?.accountModelSelection;
-      if (!option) return catalog;
+      if (!option)
+        return codec.parse({ ...catalog, groups: [], routableProviders: [] });
       const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
       const defaultRoute = pin ?? {
         provider: adapter.provider,
         model: adapter.model,
       };
-      const canChoose = !pin;
-      const choices = canChoose
-        ? await readAccountModelChoices(target, option)
-        : [];
+      const { choices, defaultModel } = pin
+        ? { choices: [], defaultModel: undefined }
+        : await readAccountModelChoices(target, option);
       const hasApi = choices.some(
         ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
       );
@@ -560,11 +593,11 @@ export function createProductionAccountCarrier(
         const models = group.models.flatMap((model) => {
           const key = { provider: group.id, model: model.id };
           const entry = choices.find((choice) => sameModelRoute(choice, key));
-          if (!entry)
-            return !canChoose && sameModelRoute(defaultRoute, key)
-              ? [model]
-              : [];
-          if (!entry.efforts.length) return [];
+          if (!entry) return [];
+          const efforts = model.reasoning?.efforts.filter(({ id }) =>
+            entry.efforts.some((effort) => effort === id),
+          );
+          if (!efforts?.length) return [];
           return [
             {
               ...model,
@@ -575,34 +608,22 @@ export function createProductionAccountCarrier(
                       ? ACCOUNT_OPENAI_SOL_HIGH.label
                       : 'GPT-6.2 Sol · Codex OAuth',
                 }),
-              ...(model.reasoning && {
-                reasoning: {
-                  efforts: model.reasoning.efforts.filter(({ id }) =>
-                    entry.efforts.some((effort) => effort === id),
-                  ),
-                  defaultEffort: entry.defaultEffort,
-                },
-              }),
+              reasoning: { efforts, defaultEffort: entry.defaultEffort },
             },
           ];
         });
         return models.length ? [{ ...group, models }] : [];
       });
-      const allowedDefault =
-        choices.find((choice) => sameModelRoute(choice, defaultRoute)) ??
-        choices.find(({ provider }) => provider === 'openai-codex');
+      const allowedDefault = defaultModel?.defaultEffort
+        ? defaultModel
+        : undefined;
       return codec.parse({
         ...catalog,
         default: allowedDefault
           ? {
               provider: allowedDefault.provider,
               model: allowedDefault.model,
-              reasoningEffort:
-                allowedDefault.efforts.find(
-                  (effort) =>
-                    sameModelRoute(catalog.default, allowedDefault) &&
-                    catalog.default.reasoningEffort === effort,
-                ) ?? allowedDefault.defaultEffort,
+              reasoningEffort: allowedDefault.defaultEffort,
             }
           : sameModelRoute(catalog.default, defaultRoute)
             ? catalog.default
@@ -1995,6 +2016,18 @@ export function createProductionAccountCarrier(
                           ? [stream.failed]
                           : []),
                       ]);
+                      const projectedModels = new Map<string, JsonValue>();
+                      const modelHistory = new Map<string, JsonValue>();
+                      const modelProjection = (sessionId: string) => ({
+                        type: 'projection',
+                        sessionId,
+                        key: 'modelSelection',
+                        seq: ++modelProjectionSequence,
+                        value: {
+                          next: projectedModels.get(sessionId) ?? null,
+                          lastUsed: modelHistory.get(sessionId) ?? null,
+                        },
+                      });
                       let refresh = Promise.resolve();
                       const publishModels = async (
                         sessionId = selection.nativeSessionId,
@@ -2018,26 +2051,22 @@ export function createProductionAccountCarrier(
                             root,
                             option,
                           );
-                          if (!chosen) continue;
                           await pin(context, root, active);
                           active.throwIfAborted();
-                          // This single key projects PostgreSQL selection revisions.
-                          // Keep its monotone revisions above native journal cursors
-                          // without changing asOfSeq or any other projection key.
+                          // Missing or withdrawn choices use the current
+                          // authorized catalog default in the native picker.
+                          projectedModels.set(
+                            root.nativeSessionId,
+                            chosen?.selected ?? null,
+                          );
                           await send({
                             type: 'item',
                             streamId,
-                            value: {
-                              type: 'projection',
-                              sessionId: root.nativeSessionId,
-                              key: 'modelSelection',
-                              seq: 2 ** 52 + chosen.revision,
-                              value: { next: chosen.selected, lastUsed: null },
-                            },
+                            value: modelProjection(root.nativeSessionId),
                           });
                         }
                       };
-                      const notifyModel = (id: string) => {
+                      const notifyModel = (id = selection.nativeSessionId) => {
                         refresh = refresh
                           .then(() => publishModels(id))
                           .catch(async (error: unknown) => {
@@ -2053,8 +2082,13 @@ export function createProductionAccountCarrier(
                               }
                             }
                           });
+                        return refresh;
                       };
-                      const notify = (catalogChanged: boolean) => {
+                      const notify = (
+                        catalogChanged: boolean,
+                        catalogOnly = false,
+                      ) => {
+                        if (catalogOnly && endpoint !== '$events') return;
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
@@ -2071,34 +2105,36 @@ export function createProductionAccountCarrier(
                               await send({ type: 'item', streamId, value });
                           };
                           if (endpoint === '$events') {
-                            const { value } = await scope.invokePage(
-                              {
-                                kind: 'page',
-                                scopeId,
-                                endpoint: 'session/list',
-                                args: { _request: {} },
-                              },
-                              active,
-                            );
-                            const list = jsonObject.parse(
-                              projectAccountCatalog(
-                                'session/list',
-                                value,
-                                current,
-                              ),
-                            );
-                            const row = jsonRows
-                              .parse(list.items)
-                              .find(
-                                (row) =>
-                                  row.sessionId === expected.nativeSessionId,
+                            if (!catalogOnly) {
+                              const { value } = await scope.invokePage(
+                                {
+                                  kind: 'page',
+                                  scopeId,
+                                  endpoint: 'session/list',
+                                  args: { _request: {} },
+                                },
+                                active,
                               );
-                            if (!row) throw denied();
-                            await publish({
-                              type: 'emit',
-                              event: 'api-session/added',
-                              args: [row],
-                            });
+                              const list = jsonObject.parse(
+                                projectAccountCatalog(
+                                  'session/list',
+                                  value,
+                                  current,
+                                ),
+                              );
+                              const row = jsonRows
+                                .parse(list.items)
+                                .find(
+                                  (row) =>
+                                    row.sessionId === expected.nativeSessionId,
+                                );
+                              if (!row) throw denied();
+                              await publish({
+                                type: 'emit',
+                                event: 'api-session/added',
+                                args: [row],
+                              });
+                            }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
                             if (catalogChanged)
@@ -2201,22 +2237,86 @@ export function createProductionAccountCarrier(
                               endpoint,
                               item.value,
                               await directory(current, active),
+                              (id) =>
+                                accountModelSelectionEnabled(
+                                  native.adapter,
+                                  id,
+                                ),
                             );
                           active.throwIfAborted();
                           if (value !== undefined) {
+                            let modelBaseline = false;
+                            if (
+                              endpoint === 'session/control' &&
+                              native.adapter?.accountModelSelection
+                            ) {
+                              const frame = jsonObject.parse(value);
+                              modelBaseline = frame.type === 'baseline';
+                              if (modelBaseline) {
+                                const { projections } = jsonObject.parse(
+                                  frame.value,
+                                );
+                                for (const [id, snapshot] of Object.entries(
+                                  jsonObject.parse(projections),
+                                )) {
+                                  const { modelSelection } = jsonObject.parse(
+                                    jsonObject.parse(snapshot).values,
+                                  );
+                                  if (modelSelection !== undefined)
+                                    modelHistory.set(
+                                      id,
+                                      jsonObject.parse(modelSelection)
+                                        .lastUsed ?? null,
+                                    );
+                                }
+                              } else if (
+                                frame.key === 'modelSelection' &&
+                                typeof frame.sessionId === 'string'
+                              ) {
+                                modelHistory.set(
+                                  frame.sessionId,
+                                  jsonObject.parse(frame.value).lastUsed ??
+                                    null,
+                                );
+                                if (projectedModels.has(frame.sessionId)) {
+                                  await notifyModel(frame.sessionId);
+                                  if (
+                                    frame.sessionId ===
+                                    selection.nativeSessionId
+                                  )
+                                    for (const notify of selectionObservers)
+                                      notify(true, true);
+                                  continue;
+                                }
+                              }
+                            }
                             if (!authority)
                               await send({ type: 'item', streamId, value });
                             if (
-                              endpoint === 'session/control' &&
-                              native.adapter?.accountModelSelection &&
-                              jsonObject.parse(value).type === 'baseline'
+                              endpoint === '$events' &&
+                              native.adapter?.accountModelSelection
                             ) {
+                              const frame = jsonObject.parse(value);
+                              const id = selection.nativeSessionId;
+                              // rc.2 can reuse the last model projection when
+                              // consecutive turns use the same fallback route.
+                              if (
+                                frame.event === 'api-session/status' &&
+                                Array.isArray(frame.args) &&
+                                frame.args[0] === id &&
+                                frame.args[1] === true
+                              ) {
+                                publishModelChange(id, false);
+                                notify(true, true);
+                              }
+                            }
+                            if (modelBaseline) {
                               localModelObservers.add(notifyModel);
                               const observers =
                                 modelObservers.get(modelOwner) ?? new Set();
                               observers.add(notifyModel);
                               modelObservers.set(modelOwner, observers);
-                              await publishModels();
+                              await notifyModel();
                             }
                             if (
                               endpoint === '$events' ||
