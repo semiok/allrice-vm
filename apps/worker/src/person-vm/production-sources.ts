@@ -87,6 +87,7 @@ export interface ProductionNativeModelExecution {
         | 'guestCatalog'
         | 'applies'
         | 'accountModelSelection'
+        | 'offersOpenAiSolHigh'
         | 'allowsAccountSelection'
         | 'accountModelPin'
       >;
@@ -211,6 +212,17 @@ export function createProductionPersonVmSources(
                             );
                           },
                   );
+                if (call.provider === 'openai' && call.accountModelSelection) {
+                  if (!routing.matches(call))
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  return withDEntryAccountModelPoolDispatch(
+                    target,
+                    { ...call.accountModelSelection, model: call.model },
+                    signal,
+                    write,
+                    transaction,
+                  );
+                }
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
                 if (codex?.connectionId !== accountModels.connectionId)

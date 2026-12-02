@@ -1,5 +1,6 @@
 import { promisify } from 'node:util';
 import { zstdCompress, zstdDecompress } from 'node:zlib';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import {
   ModelGatewayError,
   type GatewayFetchClassification,
@@ -192,6 +193,7 @@ export async function prepareOpenAiResponsesRequest(
   model: string,
   hostedSearch: boolean,
   deepSeek = false,
+  managedHostedSearch = hostedSearch,
 ): Promise<Request> {
   const payload = await readModelJsonRequest(request);
   if (
@@ -251,7 +253,22 @@ export async function prepareOpenAiResponsesRequest(
     delete item.id;
     return item;
   });
-  if (hostedSearch) payload.tools = [...tools, { type: 'web_search' }];
+  // The account Host also exposes its managed function to Codex. The
+  // official Sol route does not advertise that function, even when native
+  // maintenance replays the tool declarations from the previous turn.
+  const officialSol =
+    managedHostedSearch && !deepSeek && model === ACCOUNT_OPENAI_SOL_HIGH.model;
+  const localTools = officialSol
+    ? tools.filter((tool) => {
+        const definition = record(tool);
+        return (
+          definition.type !== 'function' || definition.name !== 'web_search'
+        );
+      })
+    : tools;
+  if (hostedSearch) payload.tools = [...localTools, { type: 'web_search' }];
+  else if (officialSol && payload.tools !== undefined)
+    payload.tools = localTools;
   if (deepSeek) {
     // DeepSeek Responses is stateless and does not accept SDK cache and
     // encrypted replay extensions. Plain tool continuation needs no reasoning.
