@@ -469,6 +469,10 @@ it.skipIf(!cli)(
       ['pyproject.toml', '[project]\nname = "fixture"\nversion = "0.0.1"\n'],
       ['uv.lock', 'version = 1\n'],
       ['report.tsv', 'row\tvalue\n1\t42\n'],
+      ['index.html', '<main>fixture</main>'],
+      ['layout.css', 'main { display: block }'],
+      ['view.tsx', 'export const View = () => <main />;'],
+      ['Makefile', 'check:\n\ttrue\n'],
     ]);
     let expectFiles = false;
     let readFiles = false;

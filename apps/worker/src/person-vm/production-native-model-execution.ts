@@ -3732,31 +3732,32 @@ export function createProductionNativeModelExecution(
                 : message,
             ),
             async withCurrent(signal, authority, dispatch, transaction) {
-              const send = async (joined = transaction) => {
-                if (joined && !('savepoint' in joined)) return reject();
-                await business.withDispatch(
-                  signal,
-                  async (current, scoped) => {
-                    await lockDEntryVocationalInputSkills(
-                      current,
-                      account.session.organizationId,
-                    );
-                    await assertFileSkill(scoped, current);
-                    await dispatch(
-                      current as unknown as NonNullable<typeof transaction>,
-                    );
-                  },
-                  joined as BusinessTransaction | undefined,
+              const guard = async (tx: BusinessTransaction) => {
+                await lockDEntryVocationalInputSkills(
+                  tx,
+                  account.session.organizationId,
                 );
+                const joined = tx as unknown as NonNullable<typeof transaction>;
+                const send = async (current = joined) => {
+                  if (!('savepoint' in current)) return reject();
+                  await business.withDispatch(
+                    signal,
+                    async (scopedTx, scoped) => {
+                      await assertFileSkill(scoped, scopedTx);
+                      await dispatch(current);
+                    },
+                    current as BusinessTransaction,
+                  );
+                };
+                if (prepared)
+                  await prepared.withCurrent(signal, authority, send, joined);
+                else await send();
               };
-              if (prepared)
-                await prepared.withCurrent(
-                  signal,
-                  authority,
-                  send,
-                  transaction,
-                );
-              else await send();
+              if (!transaction) await getDatabase().begin(guard);
+              else {
+                if (!('savepoint' in transaction)) return reject();
+                await guard(transaction as BusinessTransaction);
+              }
             },
           };
         },

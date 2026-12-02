@@ -451,6 +451,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             "from pathlib import Path\nPath('answer.txt').write_text('42')",
           outputs: [
             { path: 'answer.txt', fileName: 'answer.txt', format: 'txt' },
+            ...(outcome === 'recover'
+              ? [{ path: 'notes.txt', fileName: 'notes.txt', format: 'txt' }]
+              : []),
           ],
           location: 'cloud',
         };
@@ -883,23 +886,33 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           await expect(
             publish({ ...exact, messageId: randomUUID() }),
           ).rejects.toThrow('d_entry_vocational_input_unavailable');
-          const held = deferred();
+          const ready = Promise.withResolvers<number>();
           const release = deferred();
           const writer = db.begin(async (tx) => {
             await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + organizationId}, 0))`;
-            held.resolve();
+            const [owner] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            ready.resolve(owner!.pid);
             await release.promise;
           });
+          const publisher = Promise.race([ready.promise, writer]).then(() =>
+            publish(exact),
+          );
+          let locators;
           try {
-            await Promise.race([held.promise, writer]);
-            await expect(publish(exact)).rejects.toThrow(
-              'd_entry_vocational_input_unavailable',
-            );
+            const pid = await Promise.race([ready.promise, writer]);
+            if (typeof pid !== 'number')
+              throw Error('Missing skill lock owner');
+            await vi.waitFor(async () => {
+              const [waiting] = await db`select pid from pg_stat_activity
+                where ${pid}=any(pg_blocking_pids(pid)) and wait_event='advisory'`;
+              expect(waiting).toBeDefined();
+            });
           } finally {
             release.resolve();
-            await writer;
+            [, locators] = await Promise.all([writer, publisher]);
           }
-          const locators = await publish(exact);
           expect(locators).toEqual(
             reconciliationArgs!.inputs.map(({ path, ...pin }) => ({
               name: path,
@@ -1850,6 +1863,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           a5_call_id: created.snapshot.binding.policy.snapshotId,
         });
         if (outcome === 'recover') {
+          const duplicate = await witness({
+            ...cloudArgs,
+            outputs: [...cloudArgs.outputs].reverse(),
+            location: 'cloud',
+          });
+          await expect(
+            db.begin((transaction) =>
+              createDEntryCloudOperation(
+                { ...duplicate, transaction, workerId },
+                db,
+              ),
+            ),
+          ).rejects.toMatchObject({ operationId, status: 'ready' });
           const { binding } = created.snapshot;
           const { scope } = binding.task;
           const { leaseToken } = await created.ledger.dispatch({

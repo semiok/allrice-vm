@@ -2789,27 +2789,7 @@ export function applyNativeWebOwner(
                 const maximumBytes = 20 * 1024 * 1024;
                 let remaining = maximumBytes;
                 for (const ref of refs) {
-                  const supported = [
-                    'csv',
-                    'json',
-                    'txt',
-                    'md',
-                    'pdf',
-                    'docx',
-                    'xlsx',
-                    'pptx',
-                    'mjs',
-                    'js',
-                    'ts',
-                    'yaml',
-                    'yml',
-                    'tsv',
-                    'py',
-                    'toml',
-                    'lock',
-                  ].includes(ref.name.toLowerCase().split('.').at(-1));
                   if (
-                    !supported ||
                     ref.name.length > 124 ||
                     ref.bytes > remaining ||
                     seen.has(ref.attachmentId) ||

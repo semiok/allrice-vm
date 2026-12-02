@@ -29,11 +29,13 @@ export async function lockDEntryVocationalInputSkills(
   tx: TransactionSql,
   organizationId: string,
 ) {
-  // Skill disable/uninstall holds the exclusive employee-content lock.
-  // Refuse contention while holding other admission or quota locks.
-  const [skillState] = await tx<{ locked: boolean }[]>`
-    select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + organizationId}, 0)) locked`;
-  if (!skillState?.locked) throw unavailable();
+  // Skill disable/uninstall holds this lock exclusively. Bound the queue
+  // so a stalled catalog write cannot indefinitely hold model admission.
+  const [current] = await tx<{ timeout: string }[]>`
+    select current_setting('lock_timeout') timeout`;
+  await tx`select set_config('lock_timeout', '2000ms', true)`;
+  await tx`select pg_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + organizationId}, 0))`;
+  await tx`select set_config('lock_timeout', ${current!.timeout}, true)`;
 }
 
 /** Carry exact native attachments into the Run under its original authority. */
@@ -83,25 +85,6 @@ export async function publishDEntryVocationalInputs(
     if (
       !name ||
       name.length > 124 ||
-      ![
-        'csv',
-        'json',
-        'txt',
-        'md',
-        'pdf',
-        'docx',
-        'xlsx',
-        'pptx',
-        'mjs',
-        'js',
-        'ts',
-        'yaml',
-        'yml',
-        'tsv',
-        'py',
-        'toml',
-        'lock',
-      ].includes(name.toLowerCase().split('.').at(-1) ?? '') ||
       [...name].some(
         (character) =>
           character.charCodeAt(0) < 32 ||
@@ -138,7 +121,9 @@ export async function publishDEntryVocationalInputs(
         category: 'uploads',
         objectId: id,
       }),
-      mediaType: localFileMediaType(name),
+      mediaType: name.toLowerCase().endsWith('.tsv')
+        ? 'text/tab-separated-values'
+        : localFileMediaType(name),
       immutable: true,
       deletedAt: null,
       retentionUntil: null,

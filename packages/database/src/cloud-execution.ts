@@ -479,11 +479,12 @@ export async function createDEntryCloudOperation(
       });
     })();
     // The provider command is already normalized. Exclude only per-call audit
-    // provenance so another native occurrence cannot launch pending work again.
+    // provenance and ordering of unique named files when comparing effects.
     const [pending] = await tx<{ id: string; status: string }[]>`
       select op.id,case when attempt.operation_id is not null and attempt.cleanup_confirmed_at is null
         then 'unknown' else op.snapshot->>'status' end as status
       from allrice_cloud_execution_inputs i
+      cross join (select ${tx.json(payload)}::jsonb as payload) requested
       join allrice_runtime_operations op on op.id=i.operation_id and op.run_id=i.run_id
         and op.organization_id=i.organization_id and op.workspace_id=i.workspace_id
       left join allrice_cloud_execution_attempts attempt on attempt.operation_id=op.id
@@ -491,9 +492,15 @@ export async function createDEntryCloudOperation(
         and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.a5_call_id is not null
         and op.id<>${operationId} and op.snapshot#>>'{binding,task,chatSessionId}'=${threadId}
         and (i.payload - 'origin' #- '{arguments,projectSource,origin}'
-          #- '{arguments,projectSource,executionOrigin}')=
-          (${tx.json(payload)}::jsonb - 'origin' #- '{arguments,projectSource,origin}'
-          #- '{arguments,projectSource,executionOrigin}')
+          #- '{arguments,projectSource,executionOrigin}'
+          #- '{arguments,inputs}' #- '{arguments,outputs}')=
+          (requested.payload - 'origin' #- '{arguments,projectSource,origin}'
+          #- '{arguments,projectSource,executionOrigin}'
+          #- '{arguments,inputs}' #- '{arguments,outputs}')
+        and coalesce(i.payload#>'{arguments,inputs}','[]') @> coalesce(requested.payload#>'{arguments,inputs}','[]')
+        and coalesce(i.payload#>'{arguments,inputs}','[]') <@ coalesce(requested.payload#>'{arguments,inputs}','[]')
+        and coalesce(i.payload#>'{arguments,outputs}','[]') @> coalesce(requested.payload#>'{arguments,outputs}','[]')
+        and coalesce(i.payload#>'{arguments,outputs}','[]') <@ coalesce(requested.payload#>'{arguments,outputs}','[]')
         and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
           or (attempt.operation_id is not null and attempt.cleanup_confirmed_at is null))
       order by op.created_at,op.id limit 1`;
