@@ -1,13 +1,17 @@
 import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 
+export const ACCOUNT_SOL_HIGH = {
+  model: 'gpt-6.2-sol',
+  reasoningEffort: 'high',
+} as const;
+
 /** Dedicated account-workbench connection. The Worker still grants each account. */
 export const ACCOUNT_OPENAI_SOL_HIGH = {
+  ...ACCOUNT_SOL_HIGH,
   connectionId: '52000000-0000-4000-8000-000000000006',
   providerKey: 'openai-account-responses',
   provider: 'openai',
-  model: 'gpt-6.2-sol',
-  reasoningEffort: 'high',
   label: 'GPT-6.2 Sol · OpenAI API',
 } as const;
 
