@@ -92,6 +92,7 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { employeePluginDirectoryChanged } from '../src/employee-plugin-carrier-http';
 import { requireEmployeePanelsAccess } from '@allrice/database';
 import {
   changeTeamTaskPlugin,
@@ -2502,6 +2503,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await brandExample.waitFor({ state: 'hidden' });
           await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
           expect(await appsCard.count()).toBe(0);
+          // The guide observes revocation and the quick dock independently rereads
+          // its directory. Reconcile that directory before the Team-only checks.
+          await page.evaluate(
+            (event) => window.dispatchEvent(new Event(event)),
+            employeePluginDirectoryChanged,
+          );
+          await quickDock.waitFor({ state: 'detached' });
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
