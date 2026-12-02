@@ -1,5 +1,6 @@
 import { sameDEntryAccountVm, sameDEntryIdentity } from '@allrice/contracts';
 import {
+  DEntryAccountHostFenceError,
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   isDEntryFirstEmployee,
@@ -182,6 +183,24 @@ export function createProductionAccountWorkbench(input: {
             await check(signal);
           } catch (error) {
             signal.throwIfAborted();
+            if (error instanceof DEntryAccountHostFenceError) {
+              const current = await input.vm.store.read(binding.personId);
+              signal.throwIfAborted();
+              if (
+                current?.instanceId &&
+                current.phase === 'running' &&
+                current.diskRetained &&
+                current.leaseOwner &&
+                current.leaseExpiresAt &&
+                Date.parse(current.leaseExpiresAt) >
+                  (input.vm.now?.().getTime() ?? Date.now()) &&
+                sameDEntryAccountVm(binding, {
+                  ...current,
+                  instanceId: current.instanceId,
+                })
+              )
+                throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+            }
             // Node's timer wait wraps the recovery attempt's deadline.
             const deadline =
               error instanceof Error && error.name === 'AbortError'

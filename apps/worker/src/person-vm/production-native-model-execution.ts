@@ -1,4 +1,7 @@
-import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
 import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
@@ -2148,7 +2151,10 @@ export function createProductionNativeModelExecution(
         });
       }
       async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
-        await readAuthorizedCall(call, signal);
+        const read = () => readAuthorizedCall(call, signal);
+        if (calls.get(call.native.callId)?.account)
+          await awaitAccountAuthorityRead(signal, read);
+        else await read();
       }
 
       const withScheduledDispatch: Installed['withScheduledDispatch'] = (
@@ -3225,6 +3231,11 @@ export function createProductionNativeModelExecution(
             signal: entry.delivery,
             canDispatch() {
               return entry.canDispatchDelivery?.() ?? false;
+            },
+            async deliver(write) {
+              const proof = await entry.deliveryAuthority;
+              if (!proof) return reject();
+              await proof.deliver(write);
             },
             async close() {
               lifetime.removeEventListener('abort', cancel);

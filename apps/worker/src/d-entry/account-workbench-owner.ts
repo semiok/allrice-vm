@@ -683,7 +683,12 @@ export function createStageAAccountWorkbenchOwner(input: {
       shutdown();
       input.lifetime.removeEventListener('abort', shutdown);
       try {
-        await Promise.all([...joined]);
+        const results = await Promise.allSettled([...joined]);
+        const errors = results.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : [],
+        );
+        if (errors.length)
+          throw new AggregateError(errors, 'Account workbench shutdown failed');
       } finally {
         setups.clear();
         preparations.clear();

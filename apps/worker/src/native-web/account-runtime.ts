@@ -197,11 +197,12 @@ export function createStageAAccountRuntime(input: {
         instanceId: row.instanceId,
       }) ||
       row.phase !== 'running' ||
-      (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) ||
       !row.diskRetained ||
       !row.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
+    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner)
+      throw new PersonVmError('LEASE_CONFLICT');
     signal.throwIfAborted();
   }
 

@@ -268,33 +268,30 @@ it('invalidates a model delivery before a stalled subscription becomes ready', a
   expect(f.verify).not.toHaveBeenCalled();
 });
 
-it('shares the model startup deadline across the subscription and first proof', async () => {
-  const f = fixture();
-  vi.mocked(subscribeDEntryScopedChanges)
-    .mockReset()
-    .mockImplementationOnce(async () => {
-      await new Promise<void>((resolve) => setTimeout(resolve, 2_500));
-      return { close: f.close, throughCommit: f.throughCommit };
-    });
-  let complete!: () => void;
-  f.verify.mockImplementationOnce(
-    () => new Promise<void>((resolve) => (complete = resolve)),
-  );
-  const opened = f.open({ modelDelivery: true });
-  void opened.catch(() => {});
-  try {
-    await vi.advanceTimersByTimeAsync(2_999);
-    expect(f.verify).toHaveBeenCalledOnce();
+it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
+  'waits through a slow subscription before using its first fresh proof (%j)',
+  async (options) => {
+    const f = fixture();
+    vi.mocked(subscribeDEntryScopedChanges)
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+        return { close: f.close, throughCommit: f.throughCommit };
+      });
+    const opened = f.open(options);
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(f.verify).not.toHaveBeenCalled();
     expect(f.lost).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
-    );
-  } finally {
-    complete?.();
-    await expect(opened).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
-  }
-});
+    const watch = await opened;
+    try {
+      expect(f.verify).toHaveBeenCalledOnce();
+      expect(watch.canDispatch()).toBe(true);
+    } finally {
+      await watch.close();
+    }
+  },
+);
 
 it('holds workbench delivery during multiple slow reads caused by committed changes', async () => {
   const f = fixture();
@@ -325,19 +322,24 @@ it('holds workbench delivery during multiple slow reads caused by committed chan
   }
 });
 
-it('does not start a queued model read after its renewal deadline', async () => {
+it('pauses a delivery when a new proof is needed at the actual write edge', async () => {
   const f = fixture();
-  const watch = await f.open({ modelDelivery: true });
+  const watch = await f.open({ workbenchDelivery: true });
+  const delivered = vi.fn();
+  let calls = 0;
   try {
-    f.invalidate();
-    // Simulate the renewal microtask resuming before overdue timer callbacks.
-    const now = vi.spyOn(performance, 'now').mockReturnValue(3_100);
-    try {
-      await expect(watch.pending()).rejects.toThrow('AUTHORITY_EXPIRED');
-      expect(f.verify).toHaveBeenCalledOnce();
-    } finally {
-      now.mockRestore();
-    }
+    await watch.deliver(async (assertObserved, waited) => {
+      if (++calls === 1) {
+        expect(waited).toBe(false);
+        f.invalidate();
+      } else {
+        expect(waited).toBe(true);
+      }
+      assertObserved();
+      delivered();
+    });
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(f.verify).toHaveBeenCalledTimes(2);
   } finally {
     await watch.close();
   }
@@ -391,26 +393,36 @@ it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
   },
 );
 
-it('ends a completely stalled model renewal at the bounded proof wait', async () => {
-  const f = fixture();
-  const watch = await f.open({ modelDelivery: true });
-  let complete!: () => void;
-  f.verify.mockImplementationOnce(
-    () => new Promise<void>((resolve) => (complete = resolve)),
-  );
-  try {
-    await vi.advanceTimersByTimeAsync(3_649);
-    expect(f.lost).not.toHaveBeenCalled();
-    expect(watch.canDispatch()).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
+  'keeps delivery paused past three seconds and resumes from fresh proof (%j)',
+  async (options) => {
+    const f = fixture();
+    const watch = await f.open(options);
+    let complete!: () => void;
+    f.verify.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (complete = resolve)),
     );
-  } finally {
-    complete?.();
-    await watch.close();
-  }
-});
+    const delivered = vi.fn();
+    try {
+      await vi.advanceTimersByTimeAsync(650);
+      const sending = watch.deliver(async (assertObserved) => {
+        assertObserved();
+        delivered();
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(f.lost).not.toHaveBeenCalled();
+      expect(watch.canDispatch()).toBe(false);
+      expect(delivered).not.toHaveBeenCalled();
+      complete();
+      await sending;
+      expect(f.verify).toHaveBeenCalledTimes(3);
+      expect(delivered).toHaveBeenCalledOnce();
+    } finally {
+      complete?.();
+      await watch.close();
+    }
+  },
+);
 
 it('retires immediately on a disconnected commit feed', async () => {
   const f = fixture();
@@ -421,6 +433,36 @@ it('retires immediately on a disconnected commit feed', async () => {
   await watch.close();
   expect(f.close).toHaveBeenCalledOnce();
   expect(f.lost).toHaveBeenCalledExactlyOnceWith(error);
+});
+
+it('reads the exact grant again after the scoped commit feed reconnects', async () => {
+  const f = fixture();
+  const watch = await f.open({ workbenchDelivery: true });
+  const afterReconnect = vi.fn(async () => {});
+  const restoredClose = vi.fn();
+  vi.mocked(subscribeDEntryScopedChanges).mockImplementationOnce(async () => ({
+    close: restoredClose,
+    throughCommit: afterReconnect,
+  }));
+  try {
+    const revoked = Error('login revoked while the feed was offline');
+    f.verify.mockResolvedValueOnce(undefined).mockRejectedValueOnce(revoked);
+    f.disconnect(Error('temporary listener disconnect'));
+    expect(watch.canDispatch()).toBe(false);
+    const delivered = vi.fn();
+    await expect(
+      watch.deliver(async (assertObserved) => {
+        assertObserved();
+        delivered();
+      }),
+    ).rejects.toBe(revoked);
+    expect(delivered).not.toHaveBeenCalled();
+    expect(afterReconnect).not.toHaveBeenCalled();
+    expect(f.close).toHaveBeenCalledOnce();
+  } finally {
+    await watch.close();
+  }
+  expect(restoredClose).toHaveBeenCalledOnce();
 });
 
 it('retires immediately with the original document', async () => {

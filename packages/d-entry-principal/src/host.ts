@@ -279,6 +279,7 @@ class Scope implements Projection {
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
+  private followObservedAt = -Infinity;
   private readonly notices: Exclude<
     ScopeFrame,
     { type: 'closed' | 'opened' | 'revoked' }
@@ -397,6 +398,37 @@ class Scope implements Projection {
   joinActiveRead() {
     return this.catalogReading;
   }
+  private async readFollowCatalog(
+    signal: AbortSignal,
+    generation: number,
+    continuous: boolean,
+  ) {
+    const account = !!this.ctx.get('allriceAccountWorkspaceScope');
+    const waitForFresh = account && continuous;
+    for (;;) {
+      signal.throwIfAborted();
+      const observedAt = performance.now();
+      try {
+        const catalog = await this.ctx.sessionController.list({}, signal);
+        signal.throwIfAborted();
+        if (generation !== this.refreshGeneration) return;
+        if (
+          !waitForFresh ||
+          performance.now() - observedAt < accountFollowCatalogMaxAgeMs
+        ) {
+          if (account) this.followObservedAt = observedAt;
+          return catalog;
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!waitForFresh) throw error;
+      }
+      if (generation !== this.refreshGeneration) return;
+      // An unavailable or aged catalog is no evidence of withdrawal. Keep
+      // follow fenced until a fresh read proves the exact native ancestry.
+      await delay(100, undefined, { signal });
+    }
+  }
   refresh(signal = this.abort.signal) {
     const pageRefresh = signal === this.abort.signal;
     if (pageRefresh) {
@@ -407,9 +439,14 @@ class Scope implements Projection {
     const task = this.readInOrder(signal, async () => {
       signal.throwIfAborted();
       try {
-        const catalog = await this.ctx.sessionController.list({}, signal);
+        const catalog = await this.readFollowCatalog(
+          signal,
+          generation,
+          this.follows.size > 0,
+        );
         signal.throwIfAborted();
         this.abort.signal.throwIfAborted();
+        if (!catalog) return;
         const bindings =
           this.issue.access === 'page'
             ? projectPageSessions(catalog.items, this.ctx.typert.local.list())
@@ -591,40 +628,43 @@ class Scope implements Projection {
     const delay = account
       ? Math.max(0, since + accountFollowCatalogIntervalMs - performance.now())
       : followCatalogIntervalMs;
-    this.followTimer = setTimeout(() => {
-      this.followTimer = undefined;
-      const signal = this.abort.signal;
-      const generation = this.refreshGeneration;
-      let startedAt = performance.now();
-      this.followRead = this.track(
-        this.readInOrder(signal, async () => {
-          // The pending read already fences delivery while queued. Date the
-          // proof from the actual catalog call, after that queue has drained.
-          startedAt = performance.now();
-          const { items } = await this.ctx.sessionController.list({}, signal);
-          signal.throwIfAborted();
-          if (generation === this.refreshGeneration) {
-            const fresh =
-              !account ||
-              performance.now() - startedAt < accountFollowCatalogMaxAgeMs;
-            this.verifyFollows(
-              new Map(fresh ? items.map((row) => [row.sessionId, row]) : []),
-            );
-          }
-        })
-          .catch(() => {
-            if (generation === this.refreshGeneration)
-              this.verifyFollows(new Map());
-          })
-          .finally(() => {
-            this.followRead = undefined;
-            this.scheduleFollowRead(startedAt);
-          }),
-      );
-    }, delay);
+    this.followTimer = setTimeout(() => this.startFollowRead(), delay);
     this.followTimer.unref();
   }
+  private startFollowRead() {
+    if (this.followTimer) clearTimeout(this.followTimer);
+    this.followTimer = undefined;
+    const signal = this.abort.signal;
+    const generation = this.refreshGeneration;
+    this.followRead = this.track(
+      this.readInOrder(signal, async () => {
+        const catalog = await this.readFollowCatalog(signal, generation, true);
+        if (catalog)
+          this.verifyFollows(
+            new Map(catalog.items.map((row) => [row.sessionId, row])),
+          );
+      })
+        .catch(() => {
+          if (!signal.aborted && generation === this.refreshGeneration)
+            this.verifyFollows(new Map());
+        })
+        .finally(() => {
+          this.followRead = undefined;
+          this.scheduleFollowRead(this.followObservedAt);
+        }),
+    );
+  }
   pendingFollowRead() {
+    if (
+      this.follows.size &&
+      !this.abort.signal.aborted &&
+      !this.pendingPageRefresh &&
+      !this.followRead &&
+      !this.catalogReading &&
+      this.ctx.get('allriceAccountWorkspaceScope') &&
+      performance.now() - this.followObservedAt >= accountFollowCatalogMaxAgeMs
+    )
+      this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
   watchFollow(

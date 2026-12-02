@@ -1,5 +1,6 @@
 import type { Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
@@ -192,10 +193,13 @@ async function send(
   response: ServerResponse,
   chunk: StreamChunk,
   signal: AbortSignal,
+  assertObserved?: () => void,
 ): Promise<void> {
   signal.throwIfAborted();
   if (response.destroyed) throw new ModelGatewayError('ADMISSION_CLOSED');
-  if (response.write(JSON.stringify(chunk) + '\n')) return;
+  const frame = JSON.stringify(chunk) + '\n';
+  assertObserved?.();
+  if (response.write(frame)) return;
   await new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       response.off('drain', onDrain);
@@ -522,6 +526,12 @@ export function createModelGateway(options: {
           throw error;
         }
       };
+      const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
+        ownedDelivery?.deliver
+          ? ownedDelivery.deliver((guard) =>
+              send(response, chunk, active, guard),
+            )
+          : send(response, chunk, active);
       const key = vmKey(binding.vm);
       let finish!: () => void;
       const entry = {
@@ -750,7 +760,7 @@ export function createModelGateway(options: {
                 // Never forward provider-synthesized zeros, nor announce success
                 // before the actual upstream body and durable receipt have settled.
                 else if (result.value.type !== 'usage')
-                  await send(response, result.value, signal);
+                  await sendObserved(result.value, signal);
               }
               await transport.drain();
               await assertCurrent(signal);
@@ -824,8 +834,7 @@ export function createModelGateway(options: {
                 if (last.usage.usageComplete && last.usage.cacheUsageKnown) {
                   const usage = last.usage;
                   if (ownedDelivery) await assertDelivery(signal);
-                  await send(
-                    response,
+                  await sendObserved(
                     {
                       type: 'usage',
                       usage: {
@@ -922,14 +931,14 @@ export function createModelGateway(options: {
               }
             : undefined,
         );
-        // Observation joined before admission released. Bound the fresh
-        // terminal check so an earlier SQL fact cannot authorize a late frame
-        // across a stalled Guest/route read.
+        // Observation joined before admission released. Renew terminal proof
+        // until a fresh read settles or the request or authority is withdrawn.
         requestStage = 'terminal-delivery';
         const terminalProofAgeMs = 950;
-        const terminalSignal = ownedDelivery
-          ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
-          : signal;
+        const terminalSignal =
+          ownedDelivery && !ownedDelivery.deliver
+            ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
+            : signal;
         try {
           for (;;) {
             const startedAt = performance.now();
@@ -939,6 +948,8 @@ export function createModelGateway(options: {
               performance.now() - startedAt < terminalProofAgeMs
             )
               break;
+            if (ownedDelivery.deliver)
+              await delay(100, undefined, { signal: terminalSignal });
           }
         } catch (error) {
           reportFailure('delivery-authorization', error);

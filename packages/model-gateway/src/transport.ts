@@ -509,7 +509,7 @@ export function createMeteredTransport(options: {
                 throw error;
               }
             };
-            for (let retry = false; ; retry = true) {
+            for (;;) {
               await options.observeModelDelivery?.(requestSignal);
               try {
                 await options.withContextCurrent(
@@ -528,10 +528,9 @@ export function createMeteredTransport(options: {
                 );
                 break;
               } catch (error) {
-                // A pending delivery proof is retried once after the locked
-                // grant rolls back. Once body release begins, never retry.
+                // Join a fresh proof after the locked grant rolls back. Once
+                // body release begins, never retry this request.
                 if (
-                  retry ||
                   error !== proofPending ||
                   authorized ||
                   nativeClose.wroteBody

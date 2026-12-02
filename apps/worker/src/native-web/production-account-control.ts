@@ -311,11 +311,11 @@ export function createProductionStageAAccountControl(input: {
       !vm?.instanceId ||
       !sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId }) ||
       vm.phase !== 'running' ||
-      vm.leaseOwner ||
       !vm.diskRetained ||
       !vm.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
+    if (vm.leaseOwner) throw new PersonVmError('LEASE_CONFLICT');
     signal.throwIfAborted();
   }
 
@@ -727,13 +727,10 @@ export function createProductionStageAAccountControl(input: {
     });
     try {
       const evidence = await call(entry, 'prove', {}, active, owner);
-      if (
-        !evidence ||
-        typeof evidence !== 'object' ||
-        !('host' in evidence) ||
-        !sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey)
-      )
+      if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
+      if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
+        throw denied();
       await exact();
       await requireAccountGuestProviders(
         evidence,
@@ -1002,7 +999,7 @@ export function createProductionStageAAccountControl(input: {
           pending.jobId !== jobId
         )
           throw unavailable();
-        return pending.recovery;
+        return waitForPromptFact(pending.recovery, signal);
       }
       const active = AbortSignal.any([
         signal,
@@ -1040,11 +1037,8 @@ export function createProductionStageAAccountControl(input: {
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
-        if (
-          !recovered.success ||
-          !sameDEntryAccountHost(host, recovered.data.host)
-        )
-          throw unavailable();
+        if (!recovered.success) throw unavailable();
+        if (!sameDEntryAccountHost(host, recovered.data.host)) throw denied();
         const access = await input.readEgress(host, active);
         const digest = createHash('sha256')
           .update(access.capability)

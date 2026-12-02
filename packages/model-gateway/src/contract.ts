@@ -102,6 +102,10 @@ export interface ModelGatewayAuthority {
         readonly signal: AbortSignal;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
+        /** Guard the synchronous response write after pending proof settles. */
+        deliver?(
+          write: (assertObserved: () => void) => Promise<void>,
+        ): Promise<void>;
         close(): Promise<void>;
       }
     | undefined;

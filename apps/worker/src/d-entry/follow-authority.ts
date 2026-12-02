@@ -1,8 +1,15 @@
 import type { DEntryAuthorityObservation } from '@allrice/database';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // Match the existing notification connection's query budget. Even if a
 // writer's hint was missed, an established stream must renew its evidence.
 const continuityIntervalMs = 5000;
+
+class FollowAuthorityPending extends Error {
+  constructor() {
+    super('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+  }
+}
 
 export async function openFollowAuthority(
   observation: DEntryAuthorityObservation,
@@ -12,8 +19,8 @@ export async function openFollowAuthority(
     refreshMs: number;
     expiresMs: number;
     allowPendingRenewal?: true;
-    /** Model proof can retry an aged read inside this bounded renewal. */
-    proofWaitMs?: number;
+    /** Keep delivery paused across aged proofs until a fresh read settles. */
+    retryAgedProof?: true;
     lost(reason: unknown): void;
   },
 ) {
@@ -39,13 +46,15 @@ export async function openFollowAuthority(
   }
   function assertCurrent() {
     signal.throwIfAborted();
+    if (lease?.retryAgedProof && performance.now() >= validUntil && !pending)
+      scheduleCheck();
     if (pending && lease?.allowPendingRenewal)
-      throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+      throw new FollowAuthorityPending();
     if (performance.now() >= validUntil) {
       lose(expired());
       signal.throwIfAborted();
     }
-    if (pending) throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+    if (pending) throw new FollowAuthorityPending();
   }
 
   // The first-wire transaction has its own locked grant checks. Never wait for
@@ -65,30 +74,25 @@ export async function openFollowAuthority(
     dirty = true;
     if (pending) return;
     if (timer) clearTimeout(timer);
-    const modelDeadline =
-      lease?.proofWaitMs === undefined
-        ? undefined
-        : performance.now() + lease.proofWaitMs;
-    if (lease?.proofWaitMs !== undefined) armExpiry(lease.proofWaitMs);
+    if (lease?.retryAgedProof && expiry) clearTimeout(expiry);
     pending = Promise.resolve()
       .then(async () => {
         signal.throwIfAborted();
         const startedAt = performance.now();
-        if (startedAt >= (modelDeadline ?? validUntil)) throw expired();
+        if (!lease?.retryAgedProof && startedAt >= validUntil) throw expired();
         // Bytes wait until all checks and commit markers agree.
         // Changes during a check share this budget, including repeated reads.
         const renewalDeadline =
-          modelDeadline ??
-          (lease?.allowPendingRenewal
+          lease?.allowPendingRenewal && !lease.retryAgedProof
             ? startedAt + lease.expiresMs
-            : undefined);
-        if (modelDeadline === undefined && renewalDeadline !== undefined)
+            : undefined;
+        if (renewalDeadline !== undefined)
           armExpiry(renewalDeadline - startedAt);
         do {
           dirty = false;
           signal.throwIfAborted();
           const observedAt = performance.now();
-          if (lease && validUntil === Infinity) {
+          if (lease && !lease.retryAgedProof && validUntil === Infinity) {
             validUntil = observedAt + lease.expiresMs;
             if (renewalDeadline === undefined) armExpiry(lease.expiresMs);
           }
@@ -98,15 +102,21 @@ export async function openFollowAuthority(
           if (lease) {
             const deadline = observedAt + lease.expiresMs;
             const now = performance.now();
-            if (now >= (renewalDeadline ?? validUntil)) throw expired();
+            if (!lease.retryAgedProof && now >= (renewalDeadline ?? validUntil))
+              throw expired();
             if (now >= deadline) {
-              if (lease.proofWaitMs === undefined) throw expired();
-              // The old proof must not cross a frame or the first-wire fence.
+              if (!lease.retryAgedProof) throw expired();
+              // Start a new proof after the aged read has joined. Keep both
+              // directions fenced while the store or Guest catches up.
               dirty = true;
+              await delay(100, undefined, { signal });
               continue;
             }
             validUntil = deadline;
-            if (renewalDeadline === undefined || !dirty)
+            if (
+              !lease.retryAgedProof &&
+              (renewalDeadline === undefined || !dirty)
+            )
               armExpiry(deadline - now);
           }
         } while (dirty);
@@ -141,12 +151,39 @@ export async function openFollowAuthority(
     changePending = true;
     scheduleCheck();
   });
+  function currentRead() {
+    if (lease?.retryAgedProof && performance.now() >= validUntil && !pending)
+      scheduleCheck();
+    return pending;
+  }
   async function settle() {
-    while (pending) {
+    for (;;) {
       signal.throwIfAborted();
-      await pending;
+      const reading = currentRead();
+      if (!reading) return assertCurrent();
+      await reading;
     }
-    assertCurrent();
+  }
+  async function deliver<T>(
+    write: (assertObserved: () => void, waited: boolean) => Promise<T>,
+  ) {
+    let waited = false;
+    for (;;) {
+      if (currentRead()) {
+        waited = true;
+        await settle();
+      }
+      const observed = revision;
+      try {
+        return await write(() => {
+          assertCurrent();
+          if (observed !== revision) throw new FollowAuthorityPending();
+        }, waited);
+      } catch (error) {
+        if (!(error instanceof FollowAuthorityPending)) throw error;
+        waited = true;
+      }
+    }
   }
   function abort() {
     if (timer) clearTimeout(timer);
@@ -167,8 +204,9 @@ export async function openFollowAuthority(
       signal,
       assertCurrent,
       canDispatch,
+      deliver,
       /** Synchronous steady state. Join a check only when observation is dirty. */
-      pending: () => (pending ? settle() : undefined),
+      pending: () => (currentRead() ? settle() : undefined),
       /** Remembers changes even after the corresponding check has settled. */
       revision: () => revision,
       close,

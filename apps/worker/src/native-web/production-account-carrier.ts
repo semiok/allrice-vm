@@ -33,7 +33,10 @@ import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
-import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
@@ -404,7 +407,9 @@ export function createProductionAccountCarrier(
     }
 
     async function directory(context: RequestContext, signal: AbortSignal) {
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       const current = await readDEntryAccountDirectory(
         context,
         selection,
@@ -412,7 +417,9 @@ export function createProductionAccountCarrier(
         signal,
         { allowArchivedAnchor: true },
       );
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       return current;
     }
 
@@ -570,7 +577,9 @@ export function createProductionAccountCarrier(
     ) {
       const target = await authorize(context, id, signal);
       if (target.nativeSessionId !== target.rootNativeSessionId) throw denied();
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       return target;
     }
 
@@ -1045,7 +1054,7 @@ export function createProductionAccountCarrier(
                   [],
                 );
               } catch (error) {
-                signal.throwIfAborted();
+                if (signal.aborted && error === signal.reason) throw error;
                 return Response.json({
                   type: 'server-response',
                   rpcId,
@@ -1487,22 +1496,13 @@ export function createProductionAccountCarrier(
                             { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
-                          const admit = async () => {
-                            let pending;
-                            while ((pending = authority.pending()))
-                              await pending;
-                            assertDelivery();
-                          };
-                          function assertDelivery() {
-                            active.throwIfAborted();
-                            authority.assertCurrent();
-                          }
                           if (record.terminalUplink) {
-                            record.input = async (frame) => {
-                              await admit();
-                              assertDelivery();
-                              stream.send(frame);
-                            };
+                            record.input = (frame) =>
+                              authority.deliver(async (assertObserved) => {
+                                active.throwIfAborted();
+                                assertObserved();
+                                stream.send(frame);
+                              });
                           }
                           for await (const item of stream) {
                             if (
@@ -1510,10 +1510,14 @@ export function createProductionAccountCarrier(
                               !isRemoteJsonValue(item.value)
                             )
                               throw denied();
-                            await admit();
-                            await send(
-                              { type: 'item', streamId, value: item.value },
-                              assertDelivery,
+                            await authority.deliver((assertObserved) =>
+                              send(
+                                { type: 'item', streamId, value: item.value },
+                                () => {
+                                  active.throwIfAborted();
+                                  assertObserved();
+                                },
+                              ),
                             );
                           }
                         } finally {
@@ -1611,11 +1615,6 @@ export function createProductionAccountCarrier(
                             },
                             active,
                           );
-                          const assertDelivery = () => {
-                            active.throwIfAborted();
-                            rows.revoked?.throwIfAborted();
-                            authority.assertCurrent();
-                          };
                           for await (const item of rows) {
                             if (item.scopeId !== scopeId) throw denied();
                             const value = projectAccountJobRows(
@@ -1624,16 +1623,17 @@ export function createProductionAccountCarrier(
                             );
                             const projected = JSON.stringify(value);
                             if (projected === previous) continue;
-                            let pending;
-                            while ((pending = authority.pending()))
-                              await pending;
-                            await send(
-                              { type: 'item', streamId, value },
-                              assertDelivery,
+                            await authority.deliver((assertObserved) =>
+                              send({ type: 'item', streamId, value }, () => {
+                                active.throwIfAborted();
+                                rows.revoked?.throwIfAborted();
+                                assertObserved();
+                              }),
                             );
                             previous = projected;
                           }
-                          assertDelivery();
+                          active.throwIfAborted();
+                          rows.revoked?.throwIfAborted();
                         },
                       );
                       await send({ type: 'end', streamId });
@@ -1904,28 +1904,22 @@ export function createProductionAccountCarrier(
                             'confirmDelivery' in stream
                               ? stream.confirmDelivery
                               : undefined;
-                          const assertDelivery = () => {
-                            active.throwIfAborted();
-                            authority?.assertCurrent();
-                            if ('revoked' in stream)
-                              stream.revoked?.throwIfAborted();
-                          };
                           if (authority) {
                             if (!confirm) throw denied();
                             value = z.json().parse(item.value);
-                            let revision: number;
-                            do {
-                              let pending;
-                              let waited = false;
-                              while ((pending = authority.pending())) {
-                                waited = true;
-                                await pending;
-                              }
-                              revision = authority.revision();
-                              assertDelivery();
+                            await authority.deliver(async (guard, waited) => {
                               const confirmed = confirm(waited);
                               if (confirmed) await confirmed;
-                            } while (revision !== authority.revision());
+                              await send(
+                                { type: 'item', streamId, value },
+                                () => {
+                                  active.throwIfAborted();
+                                  if ('revoked' in stream)
+                                    stream.revoked?.throwIfAborted();
+                                  guard();
+                                },
+                              );
+                            });
                           } else
                             value = projectAccountCatalog(
                               endpoint,
@@ -1934,10 +1928,8 @@ export function createProductionAccountCarrier(
                             );
                           active.throwIfAborted();
                           if (value !== undefined) {
-                            await send(
-                              { type: 'item', streamId, value },
-                              authority && assertDelivery,
-                            );
+                            if (!authority)
+                              await send({ type: 'item', streamId, value });
                             if (
                               endpoint === 'session/control' &&
                               native.adapter?.accountModelSelection &&

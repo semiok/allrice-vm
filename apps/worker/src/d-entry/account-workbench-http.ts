@@ -47,6 +47,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
+import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import {
@@ -852,7 +853,11 @@ export function createDEntryAccountWorkbenchHandlers(
       // The shared PostgreSQL listener can have been opened during a previous
       // VM start. Rechecks belong to this socket, including when notified from
       // that finished operation's async context.
-      const current = AsyncResource.bind(admission.current);
+      const check = AsyncResource.bind(admission.current);
+      const current: typeof check = (caller, options) =>
+        awaitAccountAuthorityRead(AbortSignal.any([active, caller]), () =>
+          check(caller, options),
+        );
       document = admission.document;
       if (
         scope.workspaceId !== document.scope.workspaceId ||
