@@ -464,6 +464,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
+                  ...(goalEnabled && { goalCommandAvailable: true }),
                 },
               },
               {

@@ -77,6 +77,9 @@ it('limits the employee menu and native execution to the approved commands', () 
   expect(projectEmployeePageCatalog('commands/list', list)).toEqual(
     commands.map((name) => ({ name })),
   );
+  expect(projectEmployeePageCatalog('commands/list', list, true)).toEqual(
+    [...commands, 'goal'].map((name) => ({ name })),
+  );
   const invoke = (name: string) =>
     requirePageNativeMethod(
       { get: () => descriptor('commands', 'execute') },

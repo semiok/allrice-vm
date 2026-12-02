@@ -19,12 +19,19 @@ const employeeCommands = new Set(['file', 'plan', 'compact', 'model']);
 
 const commandRows = z.array(z.record(z.string(), z.unknown()));
 
-export function projectEmployeePageCatalog(endpoint: string, result: unknown) {
+export function projectEmployeePageCatalog(
+  endpoint: string,
+  result: unknown,
+  goalCommandAvailable = false,
+) {
   return endpoint === 'commands/list'
     ? commandRows
         .parse(result)
         .filter(
-          ({ name }) => typeof name === 'string' && employeeCommands.has(name),
+          ({ name }) =>
+            typeof name === 'string' &&
+            (employeeCommands.has(name) ||
+              (goalCommandAvailable && name === 'goal')),
         )
     : result;
 }

@@ -186,7 +186,9 @@ describe('sealed account Goal RPC', () => {
     const life = new AbortController();
     const host = { ...root, generation: 'epoch' };
     const get = vi.fn(async () => null);
-    const mutate = vi.fn(async () => ({ id: 'goal-1', revision: 1 }));
+    const mutate = vi.fn<(...args: unknown[]) => Promise<unknown>>(
+      async () => ({ id: 'goal-1', revision: 1 }),
+    );
     const command = vi.fn(async () => ({
       kind: 'mutation',
       mutation: { operation: 'create', objective: 'Check progress' },
@@ -240,7 +242,7 @@ describe('sealed account Goal RPC', () => {
     return { carrier, command, get, mutate, rpc };
   }
 
-  it('keeps both native mutation entrances closed by default', async () => {
+  it('keeps both native mutation entrances closed when Goal is disabled', async () => {
     const { carrier, command, mutate, rpc } = await open(false);
     try {
       const agentId = root.nativeSessionId;
@@ -259,6 +261,40 @@ describe('sealed account Goal RPC', () => {
       ).toMatchObject({ ok: false });
       expect(command).not.toHaveBeenCalled();
       expect(mutate).not.toHaveBeenCalled();
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('sends the native slash command through sealed Goal admission', async () => {
+    const { carrier, command, mutate, rpc } = await open(true);
+    const agentId = root.nativeSessionId;
+    const line = '/goal Check progress';
+    const result = { commandId: 'goal-command', result: { kind: 'success' } };
+    mutate.mockResolvedValueOnce(result);
+    try {
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line,
+          submittedAttachments: [],
+        }),
+      ).toEqual({ ok: true, value: result });
+      expect(command).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        line,
+        expect.any(AbortSignal),
+        'plan',
+      );
+      expect(mutate).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        'goal-rpc',
+        { operation: 'create', objective: 'Check progress' },
+        expect.any(AbortSignal),
+        line,
+      );
     } finally {
       await carrier.close();
     }
