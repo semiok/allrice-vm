@@ -82,9 +82,11 @@ export async function executeResearchTool(input: {
   }
   if (input.name === 'wechat.article.search') {
     const query = stringValue(args.query, 'query');
-    const articles = await (
-      input.overrides?.wechatSearch ?? searchWechatArticles
-    )(query, limitValue(args.limit, 5, 10), signal && { signal });
+    const limit = limitValue(args.limit, 5, 10);
+    const search = input.overrides?.wechatSearch ?? searchWechatArticles;
+    const articles = await (signal
+      ? search(query, limit, { signal })
+      : search(query, limit));
     signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify({
@@ -98,10 +100,9 @@ export async function executeResearchTool(input: {
     };
   }
   if (input.name === 'wechat.article.read') {
-    const article = await (input.overrides?.wechatRead ?? readWechatArticle)(
-      stringValue(args.url, 'url'),
-      signal && { signal },
-    );
+    const url = stringValue(args.url, 'url');
+    const read = input.overrides?.wechatRead ?? readWechatArticle;
+    const article = await (signal ? read(url, { signal }) : read(url));
     signal?.throwIfAborted();
     return {
       modelContent: JSON.stringify(article),
