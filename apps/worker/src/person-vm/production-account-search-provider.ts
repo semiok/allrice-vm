@@ -1,0 +1,88 @@
+import type { WebSearchSource } from '@deepseek-ai/dsh-web';
+import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
+import type { JoinedSearchProvider } from './production-web-search.js';
+
+export type AccountCodexSearchSlot = Readonly<{
+  slot: 1 | 2;
+  model: string;
+  revoked: AbortSignal;
+  assertCurrent(signal: AbortSignal): Promise<void>;
+}>;
+
+type CodexSearch = (
+  query: string,
+  maxResults: number,
+  signal: AbortSignal,
+  selection: Pick<AccountCodexSearchSlot, 'slot' | 'model'>,
+) => Promise<{
+  output: string;
+  results: readonly unknown[];
+  truncated: boolean;
+}>;
+
+function optionalText(value: unknown) {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function sourceFromCodex(value: unknown): WebSearchSource | null {
+  if (!value || typeof value !== 'object' || !('url' in value)) return null;
+  if (typeof value.url !== 'string') return null;
+  const url = URL.parse(value.url);
+  if (
+    !url ||
+    (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+    url.username ||
+    url.password
+  )
+    return null;
+  const { title, snippet, publishedAt } = value as Record<string, unknown>;
+  return {
+    url: url.href,
+    title: optionalText(title),
+    snippet: optionalText(snippet),
+    publishedAt: optionalText(publishedAt),
+  };
+}
+
+/** Select the provider before dispatch. A failing paid request never becomes a
+ * second request against a subscription. The Codex adapter returns the rc.2
+ * ctx.web result shape only after the original broker has joined. */
+export function selectAccountSearchProvider(
+  deepSeek: JoinedSearchProvider | undefined,
+  resolveSlot:
+    ((signal: AbortSignal) => Promise<AccountCodexSearchSlot>) | undefined,
+  searchCodex: CodexSearch,
+): JoinedSearchProvider | undefined {
+  if (deepSeek || !resolveSlot) return deepSeek;
+  return {
+    async search({ query, maxResults }, signal) {
+      try {
+        signal.throwIfAborted();
+        const selected = await resolveSlot(signal);
+        const active = AbortSignal.any([signal, selected.revoked]);
+        active.throwIfAborted();
+        const result = await searchCodex(query, maxResults ?? 10, active, {
+          slot: selected.slot,
+          model: selected.model,
+        });
+        await selected.assertCurrent(active);
+        active.throwIfAborted();
+        const sources = result.results.flatMap((value) => {
+          const source = sourceFromCodex(value);
+          return source ? [source] : [];
+        });
+        return {
+          ok: true,
+          value: {
+            content: optionalText(result.output),
+            sources,
+            truncated: result.truncated,
+          },
+        };
+      } catch (error) {
+        if (error instanceof DshClientCleanupError) throw error;
+        return { ok: false, error };
+      }
+    },
+  };
+}

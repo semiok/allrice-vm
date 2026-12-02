@@ -1,0 +1,115 @@
+import { expect, it, vi } from 'vitest';
+import { DshClientCleanupError } from '../harness/dsh-client-cleanup.js';
+import { selectAccountSearchProvider } from './production-account-search-provider.js';
+
+function fixture() {
+  const slot = new AbortController();
+  const assertCurrent = vi.fn(async () => {});
+  const resolve = vi.fn(async () => ({
+    slot: 2 as const,
+    model: 'gpt-6.2-sol',
+    revoked: slot.signal,
+    assertCurrent,
+  }));
+  const call = vi.fn(
+    async (_query: string, _limit: number, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      return {
+        output: 'Public search evidence',
+        results: [
+          {
+            url: 'https://www.iana.org/domains/reserved',
+            title: 'Reserved domains',
+            publishedAt: '2026-11-30',
+          },
+          { url: 'http://example.org/guide', snippet: 'A cited guide' },
+          { url: 'javascript:alert(1)' },
+          { url: 'https://user:secret@example.org/' },
+          { title: 'missing URL' },
+        ],
+        truncated: true,
+      };
+    },
+  );
+  const route = selectAccountSearchProvider(undefined, resolve, call)!;
+  return { route, slot, assertCurrent, resolve, call };
+}
+
+it('routes a configured DeepSeek key exclusively, including provider errors', async () => {
+  const { resolve, call } = fixture();
+  const deepSeek = {
+    search: vi.fn(async () => ({
+      ok: false as const,
+      error: Error('unavailable'),
+    })),
+  };
+  const signal = new AbortController().signal;
+  const route = selectAccountSearchProvider(deepSeek, resolve, call);
+  await expect(
+    route!.search({ query: 'public query' }, signal),
+  ).resolves.toMatchObject({ ok: false });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(call).not.toHaveBeenCalled();
+  expect(
+    selectAccountSearchProvider(undefined, undefined, call),
+  ).toBeUndefined();
+});
+
+it('projects real search text and only portable citation fields from the pinned slot', async () => {
+  const { route, call, assertCurrent } = fixture();
+  await expect(
+    route.search(
+      { query: 'IANA example domains', maxResults: 3 },
+      new AbortController().signal,
+    ),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: {
+      content: 'Public search evidence',
+      sources: [
+        {
+          url: 'https://www.iana.org/domains/reserved',
+          title: 'Reserved domains',
+          publishedAt: '2026-11-30',
+        },
+        { url: 'http://example.org/guide', snippet: 'A cited guide' },
+      ],
+      truncated: true,
+    },
+  });
+  expect(call).toHaveBeenCalledExactlyOnceWith(
+    'IANA example domains',
+    3,
+    expect.any(AbortSignal),
+    { slot: 2, model: 'gpt-6.2-sol' },
+  );
+  expect(assertCurrent).toHaveBeenCalledOnce();
+});
+
+it('cancels the joined provider on slot revocation, and never returns results after logout', async () => {
+  const { route, slot, call, assertCurrent } = fixture();
+  call.mockImplementationOnce(async (_query, _limit, signal) => {
+    slot.abort(Error('slot changed'));
+    signal.throwIfAborted();
+    throw Error('unexpected success');
+  });
+  await expect(
+    route.search({ query: 'public' }, new AbortController().signal),
+  ).resolves.toMatchObject({ ok: false });
+  expect(assertCurrent).not.toHaveBeenCalled();
+
+  const next = fixture();
+  next.assertCurrent.mockRejectedValueOnce(Error('slot changed during search'));
+  await expect(
+    next.route.search({ query: 'public' }, new AbortController().signal),
+  ).resolves.toMatchObject({ ok: false });
+  expect(next.call).toHaveBeenCalledOnce();
+});
+
+it('keeps unconfirmed broker termination out of the joined result channel', async () => {
+  const { route, call } = fixture();
+  call.mockRejectedValueOnce(new DshClientCleanupError(Error('still active')));
+  await expect(
+    route.search({ query: 'public' }, new AbortController().signal),
+  ).rejects.toBeInstanceOf(DshClientCleanupError);
+});
