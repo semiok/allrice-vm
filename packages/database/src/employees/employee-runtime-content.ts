@@ -541,11 +541,15 @@ function identity(scope: RunScope): ContentIdentity {
     workspaceId: scope.workspaceId,
   };
 }
+const brandMediaModuleMatch = JSON.stringify([
+  { release: { moduleId: brandMediaModule.id } },
+]);
+
 async function ownedRun(scope: RunScope, sql: ContentSql) {
   const [row] = await sql<
     RunRow[]
   >`select case when er.execution_snapshot ? 'moduleInvocation'
-      or er.execution_snapshot->'modules' @> '[{"release":{"moduleId":"brand-media"}}]'::jsonb
+      or er.execution_snapshot->'modules' @> ${brandMediaModuleMatch}::jsonb
       then er.execution_snapshot end module_snapshot,er.execution_snapshot->'workflowInvocation' brand_workflow,er.experience_reads,er.execution_snapshot ? 'personalSkills' as has_personal_skills,er.execution_snapshot->'instance'->>'id' as personal_instance_id,(select jsonb_agg(jsonb_build_object('id',n->'id','personal',n->'personal')) from jsonb_array_elements(er.native_skills) n where n ? 'personal') as native_personal_pins,er.execution_snapshot->'personalSkills' as personal_skills,er.execution_snapshot->'content' as content,
       er.content_generation_id,er.content_scene_state,er.reference_reads,er.prompt_snapshot->>'userRequest' as user_request,er.user_message_id,er.prompt_snapshot->'sessionReferences' as session_references,er.prompt_snapshot->'referenceSelections' as reference_selections
     from allrice_employee_runs er join allrice_chat_sessions s on s.id=er.session_id
@@ -579,7 +583,7 @@ export async function readBrandMediaConversationHistory(scope: RunScope) {
     from allrice_employee_runs er
     where er.session_id=${scope.sessionId} and er.run_id<>${scope.runId}
       and er.organization_id=${scope.organizationId} and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
-      and er.execution_snapshot->'modules' @> '[{"release":{"moduleId":"brand-media"}}]'::jsonb
+      and er.execution_snapshot->'modules' @> ${brandMediaModuleMatch}::jsonb
       and not (${module ? sql`er.execution_snapshot->'modules' @> ${JSON.stringify([module])}::jsonb` : sql`false`})`;
   return {
     nativeKey: module
