@@ -127,9 +127,12 @@ const sessionEvents = new Set([
   'api-session/error',
 ]);
 
-export function projectAccountJobRows(value: unknown, sessionId: string) {
+export function projectAccountJobRows(
+  value: unknown,
+  sessionId: string,
+): JsonValue {
   const { jobs } = jobListResult.parse(value);
-  return {
+  return z.json().parse({
     type: 'rows',
     jobs: jobs.flatMap((job) =>
       job.owner === sessionId
@@ -144,7 +147,7 @@ export function projectAccountJobRows(value: unknown, sessionId: string) {
           ]
         : [],
     ),
-  };
+  });
 }
 
 /** A native Workspace directory is Host-wide. Project it against active A1
@@ -1560,7 +1563,12 @@ export function createProductionAccountCarrier(
                       async (scope, scopeId, active) => {
                         let previous: string | undefined;
                         const rows = scope.streamPage(
-                          { kind: 'page', scopeId, endpoint, args: request },
+                          {
+                            kind: 'page',
+                            scopeId,
+                            endpoint,
+                            args: { request: { sessionId } },
+                          },
                           active,
                         );
                         for await (const item of rows) {
