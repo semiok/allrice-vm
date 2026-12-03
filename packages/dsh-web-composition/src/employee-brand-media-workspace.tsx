@@ -374,10 +374,13 @@ export function EmployeeBrandMediaWorkspace({
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [savedTopic, setSavedTopic] = useState<BrandMediaTopic>();
   const picker = useRef<HTMLInputElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const focusArticle = useRef<HTMLElement | null>(null);
   const activeFilter = useRef<HTMLButtonElement>(null);
+  const savedTopicAction = useRef<HTMLButtonElement>(null);
+  const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
 
@@ -409,16 +412,46 @@ export function EmployeeBrandMediaWorkspace({
   const article =
     detail?.data?.view === 'article' ? detail.data.article : undefined;
   const list = collection?.data;
+  const topicList = list?.view === 'topics' ? list : undefined;
+  // A confirmed write receipt lets the user proceed when unrelated old
+  // references make the refreshed collection unavailable.
+  const topics = topicList?.items ?? (savedTopic ? [savedTopic] : undefined);
 
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
   }, []);
+
+  useEffect(() => {
+    const button = savedTopicAction.current;
+    if (
+      !savedTopic ||
+      pendingTopicFocus.current !== savedTopic.id ||
+      operation ||
+      tab !== 'topics' ||
+      !button
+    )
+      return;
+    const previous = document.activeElement;
+    const frame = requestAnimationFrame(() => {
+      pendingTopicFocus.current = undefined;
+      if (
+        !panel.signal.aborted &&
+        button.isConnected &&
+        (document.activeElement === previous ||
+          document.activeElement === document.body)
+      )
+        button.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [operation, panel.signal, savedTopic, tab, topicList]);
 
   function changeTab(next: Tab) {
     setTab(next);
     setSelected(undefined);
     setCursor(undefined);
     setNotice('');
+    setSavedTopic(undefined);
+    pendingTopicFocus.current = undefined;
   }
 
   function openArticle(id: string, trigger?: HTMLElement) {
@@ -606,8 +639,15 @@ export function EmployeeBrandMediaWorkspace({
       if (submittedUpload && uploadRetry.pending === submittedUpload)
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
-      if (result.kind === 'article') openArticle(result.article.id);
-      if (operation.kind === 'add-topic') setCursor(undefined);
+      if (result.kind === 'article') {
+        setSavedTopic(undefined);
+        openArticle(result.article.id);
+      }
+      if (result.kind === 'topic' && operation.kind === 'add-topic') {
+        pendingTopicFocus.current = result.topic.id;
+        setSavedTopic(result.topic);
+        setCursor(undefined);
+      }
       setNotice(
         operation.kind === 'add-topic'
           ? '选题已保存。'
@@ -773,6 +813,12 @@ export function EmployeeBrandMediaWorkspace({
             </span>
           </div>
         )}
+        {tab === 'topics' && (
+          <div className={css['section-bar']}>
+            <h2>选题库</h2>
+            {topicActions}
+          </div>
+        )}
         {(context?.error || collection?.error) && (
           <BrandMediaReadError
             message={context?.error ?? collection?.error ?? ''}
@@ -800,14 +846,10 @@ export function EmployeeBrandMediaWorkspace({
             openArticle={openArticle}
           />
         )}
-        {list?.view === 'topics' && (
+        {tab === 'topics' && topics && (
           <>
-            <div className={css['section-bar']}>
-              <h2>选题库</h2>
-              {topicActions}
-            </div>
-            {list.items.length ? (
-              list.items.map((topic) => (
+            {topics.length ? (
+              topics.map((topic) => (
                 <div
                   key={topic.id}
                   className={`${css['topic-row']} ${css['section-bar']}`}
@@ -820,6 +862,9 @@ export function EmployeeBrandMediaWorkspace({
                     )}
                   </div>
                   <Button
+                    ref={
+                      savedTopic?.id === topic.id ? savedTopicAction : undefined
+                    }
                     variant="outline"
                     onClick={() =>
                       openOperation({
@@ -845,8 +890,10 @@ export function EmployeeBrandMediaWorkspace({
             {cursor && (
               <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
             )}
-            {list.nextCursor && (
-              <Button onClick={() => setCursor(list.nextCursor ?? undefined)}>
+            {topicList?.nextCursor && (
+              <Button
+                onClick={() => setCursor(topicList.nextCursor ?? undefined)}
+              >
                 下一页
               </Button>
             )}

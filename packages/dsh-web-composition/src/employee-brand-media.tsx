@@ -148,13 +148,13 @@ export function bindEmployeeBrandMedia(ctx: Context) {
               generateTopics={
                 loginSessionId && insertDraft
                   ? () =>
-                      insertDraft(panel, topicDraft, (signal, revoke) =>
-                        observeBrandMediaGrant(
-                          { ...panel, loginSessionId, signal },
-                          signal,
-                          revoke,
-                        ),
-                      )
+                      insertDraft(panel, topicDraft, async (signal, revoke) => {
+                        const target = { ...panel, loginSessionId, signal };
+                        await observeBrandMediaGrant(target, signal, revoke);
+                        // Buffered readiness may predate withdrawal. Recheck
+                        // current authority while the feed still watches it.
+                        await createEmployeeBrandMediaClient(target).context();
+                      })
                   : undefined
               }
             />

@@ -172,6 +172,7 @@ export async function exerciseAccountBrandMedia({
   revoke,
   promptCount,
   verifyTopic,
+  cancelNavigation,
 }: {
   page: Page;
   editor: Locator;
@@ -182,6 +183,7 @@ export async function exerciseAccountBrandMedia({
   revoke: () => Promise<void>;
   promptCount: () => number;
   verifyTopic: () => Promise<void>;
+  cancelNavigation: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
   const dock = page.locator('[data-employee-capabilities]');
@@ -235,21 +237,28 @@ export async function exerciseAccountBrandMedia({
   expect(await addTopic.count()).toBe(2);
   await capture('topics-empty');
 
+  const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
+  async function reopenTopics() {
+    if (!(await dock.isVisible())) await button.click();
+    await launch.click();
+    await topicsTab.click();
+  }
   const threadUrl = page.url();
   const sent = promptCount();
-  // The composer can mount before the new grant feed returns. A denial then
-  // must leave the existing draft untouched, even though the thread is live.
-  const grantRoute = (url: URL) =>
-    url.pathname ===
-    `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace/events`;
+  // A revoked stream may deliver a buffered ready frame followed by EOF.
+  const grantRoute = (url: URL) => url.pathname === workspacePath + '/events';
   const checking = Promise.withResolvers<void>();
-  const deny = Promise.withResolvers<void>();
+  const releaseGrant = Promise.withResolvers<void>();
   await page.route(grantRoute, async (route) => {
     if (!route.request().headers()['x-allrice-expected-session-id'])
       return route.fallback();
     checking.resolve();
-    await deny.promise;
-    await route.fulfill({ status: 403 });
+    await releaseGrant.promise;
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: 'event: ready\ndata: {}\n\n',
+    });
   });
   try {
     await ai.first().click();
@@ -257,18 +266,60 @@ export async function exerciseAccountBrandMedia({
     await editor.waitFor();
     await checking.promise;
     expect(await editor.innerHTML()).toBe(before);
-    deny.resolve();
+    releaseGrant.resolve();
     await page
       .getByText('暂时无法填入选题草稿，请重试。', { exact: true })
       .waitFor();
     expect(await editor.innerHTML()).toBe(before);
   } finally {
-    deny.resolve();
+    releaseGrant.resolve();
     await page.unroute(grantRoute);
   }
-  if (!(await dock.isVisible())) await button.click();
-  await launch.click();
-  await topicsTab.click();
+
+  async function expectAbandonedDraft(supersede: () => Promise<void>) {
+    await reopenTopics();
+    await workspace.getByText('栏目', { exact: true }).waitFor();
+    const contextRoute = (url: URL) =>
+      url.pathname === workspacePath + '/context';
+    const pending = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route(contextRoute, async (route) => {
+      pending.resolve();
+      await release.promise;
+      await route.fallback().catch(() => {});
+    });
+    try {
+      await ai.first().click();
+      await editor.waitFor();
+      await pending.promise;
+      const aborted = page.waitForEvent('requestfailed', (request) =>
+        contextRoute(new URL(request.url())),
+      );
+      await supersede();
+      release.resolve();
+      await aborted;
+      expect(await editor.innerHTML()).toBe(before);
+      expect(page.url()).toBe(threadUrl);
+    } finally {
+      release.resolve();
+      await page.unroute(contextRoute);
+    }
+  }
+  await expectAbandonedDraft(cancelNavigation);
+  const guide = page.getByRole('dialog', {
+    name: '品牌自媒体（BrandMedia）',
+    exact: true,
+  });
+  await expectAbandonedDraft(async () => {
+    await page.getByRole('button', { name: '品牌自媒体', exact: true }).click();
+    await guide.waitFor();
+  });
+  expect(
+    await guide.evaluate((el) => el.contains(document.activeElement)),
+  ).toBe(true);
+  await guide.getByRole('button', { name: '关闭', exact: true }).click();
+
+  await reopenTopics();
   await ai.first().click();
   await workspace.waitFor({ state: 'hidden' });
   await expect
@@ -284,9 +335,29 @@ export async function exerciseAccountBrandMedia({
   await capture('topic-draft');
   await editor.fill('保留这份尚未发送的账号草稿。');
 
-  if (!(await dock.isVisible())) await button.click();
-  await launch.click();
-  await topicsTab.click();
+  const topicsRead = (url: URL) =>
+    url.pathname === workspacePath && url.searchParams.get('view') === 'topics';
+  const blockedList = {
+    status: 409,
+    json: {
+      error: {
+        code: 'CONFLICT',
+        message: '选题的参考资料已撤回。',
+        requestId: crypto.randomUUID(),
+        retryable: false,
+      },
+    },
+  };
+  await page.route(topicsRead, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
+  await reopenTopics();
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  expect(await ai.isEnabled()).toBe(true);
+  expect(await addTopic.isEnabled()).toBe(true);
+  await workspace.getByRole('button', { name: '重试', exact: true }).click();
   await workspace.getByText('还没有选题', { exact: true }).waitFor();
   await addTopic.last().click();
   const form = page.getByRole('dialog', { name: '新建选题', exact: true });
@@ -300,12 +371,14 @@ export async function exerciseAccountBrandMedia({
     .getByRole('combobox', { name: '目标栏目' })
     .selectOption('xiaohongshu');
   await capture('topic-form');
+  await page.route(topicsRead, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
   const added = page.waitForResponse((reply) => {
     const request = reply.request();
     return (
       request.method() === 'POST' &&
-      new URL(reply.url()).pathname ===
-        `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace` &&
+      new URL(reply.url()).pathname === workspacePath &&
       request.postDataJSON()?.operation === 'topic.add'
     );
   });
@@ -330,6 +403,12 @@ export async function exerciseAccountBrandMedia({
     name: '创建稿件',
     exact: true,
   });
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  await expect
+    .poll(() => topic.evaluate((el) => el === document.activeElement))
+    .toBe(true);
   await topic.click();
   await page
     .getByRole('dialog')

@@ -4776,6 +4776,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
+            cancelNavigation: () =>
+              page.evaluate(() => window.__a6Observed!.cancelNavigation()),
             promptCount: () =>
               calls.filter(({ method }) => method === 'session/prompt').length,
             async verifyTopic() {

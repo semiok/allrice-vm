@@ -83,7 +83,7 @@ declare module '@deepseek-ai/cordis' {
     allriceEmployeePluginDraft: (
       panel: EmployeePluginPanel,
       text: string,
-      observeGrant: (signal: AbortSignal, revoke: () => void) => Promise<void>,
+      reauthorize: (signal: AbortSignal, revoke: () => void) => Promise<void>,
     ) => Promise<void>;
   }
 }
@@ -173,11 +173,9 @@ export function bindEmployeePluginQuickDock(
     owns: EmployeeAccountActiveRoot,
     example: string,
     signal: AbortSignal,
-    showConversation: () => void,
+    remembered: ReturnType<typeof lastInsertion.get>,
   ) {
     const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
-    const remembered = lastInsertion.get(owns);
-    showConversation();
     const actions = await waitForEditor(
       id,
       AbortSignal.any([signal, AbortSignal.timeout(5000)]),
@@ -199,7 +197,7 @@ export function bindEmployeePluginQuickDock(
 
   ctx.provide(
     'allriceEmployeePluginDraft',
-    async (panel, text, observeGrant) => {
+    async (panel, text, reauthorize) => {
       const owns = selection.getSnapshot();
       if (
         !owns ||
@@ -209,24 +207,48 @@ export function bindEmployeePluginQuickDock(
       )
         throw Error('当前对话已切换，请重新打开品牌自媒体。');
       const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+      const remembered = lastInsertion.get(owns);
+      panel.returnToChat({ restoreFocus: false });
+      if (
+        selection.getSnapshot() !== owns ||
+        ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+      )
+        return;
+      const navigation = ctx.layout.beginNavigation();
       const handoff = new AbortController();
+      const interaction = new AbortController();
       const signal = AbortSignal.any([
         owns.signal,
+        navigation,
         handoff.signal,
+        interaction.signal,
         AbortSignal.timeout(5000),
       ]);
       const current = () =>
         !owns.signal.aborted &&
+        !navigation.aborted &&
+        !interaction.signal.aborted &&
         selection.getSnapshot() === owns &&
         ctx.layout.panelInfo.getSnapshot().activePanelId === null;
+      const options = { capture: true, signal };
+      const supersede = () => interaction.abort();
+      document.addEventListener('pointerdown', supersede, options);
+      document.addEventListener('keydown', supersede, options);
+      document.addEventListener(
+        'focusin',
+        (event) => {
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[role="dialog"]')
+          )
+            supersede();
+        },
+        options,
+      );
       try {
-        const insert = await prepareInsertion(owns, text, signal, () =>
-          panel.returnToChat({ restoreFocus: false }),
-        );
+        const insert = await prepareInsertion(owns, text, signal, remembered);
         if (!current()) return;
-        // The panel's grant feed has ended. Qualify the draft under the same
-        // grant after the editor mounts and observe it through insertion.
-        await observeGrant(signal, () => handoff.abort());
+        await reauthorize(signal, () => handoff.abort());
         if (current() && insert()) inputFor?.(id)?.focus();
       } catch {
         if (current())
@@ -463,14 +485,14 @@ export function bindEmployeePluginQuickDock(
         }
         // Main panels can unmount the composer. Return to the retained
         // conversation and wait for that exact editor before claiming a range.
+        const remembered = lastInsertion.get(owns);
+        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
+          ctx.layout.selectPanel(null);
         const insert = await prepareInsertion(
           owns,
           shown.plugin.example,
           signal,
-          () => {
-            if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
-              ctx.layout.selectPanel(null);
-          },
+          remembered,
         );
         if (!current()) return;
         if (
