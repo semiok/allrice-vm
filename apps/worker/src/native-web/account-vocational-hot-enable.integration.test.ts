@@ -331,7 +331,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             expect(body.generation).toBe(host.generation);
             if (body.command === 'delegate') {
-              expect(body.args.id).toBe(sessionId);
+              expect(body.args.id).toBe(turn.armed?.nativeSessionId);
               const { id, callId, messageId, grantEpoch, preferenceRevision } =
                 body.args;
               const request = DEntryDelegationToolInputSchema.parse(
@@ -828,7 +828,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         async selectBlankPreset(id, agentPreset, active = signal) {
           await fixtureControl(
             'select-blank-preset',
-            { id, agentPreset },
+            { id, preset: agentPreset },
             active,
           );
         },
@@ -1346,6 +1346,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         delivery: receiver,
       });
       expect(receivedTurn.runId).toBe(receiver.id);
+      expect(receivedTurn.terminal.reason).toBe('completed');
       expect(
         await db`select r.state, o.origin->'source' source
         from allrice_runs r join allrice_d_entry_business_run_origins o on o.run_id=r.id
@@ -1365,7 +1366,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({ enabled: true, revision: 1 });
-      await prompt(false, false, undefined, { receiver: receiver.root });
+      const directTurn = await prompt(
+        false,
+        false,
+        {
+          name: DEntryDelegationToolName,
+          args: {
+            operation: 'list',
+            employeeInstanceId: null,
+            instructions: null,
+          },
+        },
+        { receiver: receiver.root },
+      );
+      expect(directTurn.terminal.reason).toBe('completed');
+      expect(directTurn.result?.isError).toBe(false);
+      const directRoster = JSON.parse(directTurn.result!.text);
+      expect(directRoster.colleagues).toContainEqual(
+        expect.objectContaining({ id: employee.id }),
+      );
+      expect(directRoster.colleagues).not.toContainEqual(
+        expect.objectContaining({ id: colleague.id }),
+      );
       const {
         confirmEmployeePanelAuthoredSkill,
         readEmployeePanelAuthoredSkill,

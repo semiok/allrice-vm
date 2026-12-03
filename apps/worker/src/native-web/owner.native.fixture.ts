@@ -550,16 +550,27 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              const preferences = new Map();
+             const enrolled = new Map();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
                delegationTool: createAccountGuestDelegationTool(ctx, config, lifetime.signal, z, {
                  readOrigin: id => delegationOrigin?.(id) ?? null,
-                 assertAgent: (agent, binding) =>
-                   assertNativeEmployeeAgent(ctx, agent, {
-                     ...binding,
-                     cwd: ${JSON.stringify(configuration.workdir)},
-                     preset: { ...binding.preset, agentPreset: 'standard' },
-                   }),
+                 assertAgent(agent, binding) {
+                   const workspace = enrolled.get(binding.employeeInstanceId);
+                   if (workspace) {
+                     if (workspace.id !== binding.nativeWorkspaceId)
+                       throw Error('Unexpected colleague workspace');
+                     assertNativeEmployeeAgent(ctx, agent, { ...binding, cwd: workspace.cwd });
+                   } else {
+                     if (binding.employeeInstanceId !== config.employees[0].employeeInstanceId)
+                       throw Error('Missing colleague enrollment');
+                     assertNativeEmployeeAgent(ctx, agent, {
+                       ...binding,
+                       cwd: ${JSON.stringify(configuration.workdir)},
+                       preset: { ...binding.preset, agentPreset: 'standard' },
+                     });
+                   }
+                 },
                }),
              }, {
                get: id => preferences.get(id),
@@ -598,7 +609,9 @@ export async function setupNativeWebFixture(
                    const cwd = join(${JSON.stringify(configuration.workdir)}, 'colleagues', id);
                    await mkdir(cwd, { recursive: true });
                    const workspace = await ctx.workspaceRegistry.create(cwd);
-                   return Response.json({ value: { id: workspace.id, cwd: workspace.path } });
+                   const attachment = { id: workspace.id, cwd: workspace.path };
+                   enrolled.set(id, attachment);
+                   return Response.json({ value: attachment });
                  }
                  if (body.command === 'ensure-preset') {
                    await sessions.ensurePreset(body.args.preset, signal);
@@ -611,7 +624,7 @@ export async function setupNativeWebFixture(
                      value: await sessions.inspect(id, body.args.workspaceId, signal),
                    });
                  if (body.command === 'select-blank-preset') {
-                   await sessions.selectBlankPreset(id, body.args.agentPreset, signal);
+                   await sessions.selectBlankPreset(id, body.args.preset, signal);
                    return Response.json({ value: null });
                  }
                  return new Response(null, {status: 404});
