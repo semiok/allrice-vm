@@ -237,14 +237,35 @@ async function claimEmployeeSessionRoot(
     (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
     values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
     on conflict (thread_id) do nothing returning thread_id`;
-  if (claim) return { operationId, fresh: true };
+  if (claim) return { operationId, fresh: true, snapshot };
   if (!delegatedOperationId) return null;
-  const [sameClaim] =
-    await tx`select thread_id from allrice_d_entry_employee_root_claims
-    where thread_id=${target.threadId} and operation_id=${operationId}
-      and vm_id=${target.vmId} and native_workspace_id=${target.nativeWorkspaceId}
-      and preset_id=${agentPreset} for share`;
-  return sameClaim ? { operationId, fresh: false } : null;
+  const [original] = await tx<
+    {
+      id: string;
+      employee_revision: number;
+      employee_version_id: string;
+      instructions: string;
+    }[]
+  >`
+    select p.id, p.employee_revision, p.employee_version_id, p.instructions
+    from allrice_d_entry_employee_root_claims c
+    join allrice_d_entry_employee_presets p on p.id=c.preset_id
+    where c.thread_id=${target.threadId} and c.operation_id=${operationId}
+      and c.vm_id=${target.vmId} and c.native_workspace_id=${target.nativeWorkspaceId}
+      and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
+      and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+    for share of c,p`;
+  if (!original) return null;
+  return {
+    operationId,
+    fresh: false,
+    snapshot: {
+      agentPreset: original.id,
+      employeeRevision: original.employee_revision,
+      employeeVersionId: original.employee_version_id,
+      instructions: original.instructions,
+    },
+  };
 }
 
 /** The dispatch owner calls this only if its actual native create was never

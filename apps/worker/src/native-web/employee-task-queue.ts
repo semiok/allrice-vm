@@ -170,6 +170,13 @@ export function createEmployeeTaskDispatcher(input: {
   const readOrigin = input.readOrigin ?? readDEntryEmployeeSessionOrigin;
   const gate = createDEntryEmployeeSessionGate(input.sessionNative);
   const unofferedArms = new Map<string, DEntryTaskClaim>();
+  const rejectedDelegations = new Map<
+    string,
+    {
+      task: DEntryTaskClaim;
+      receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>;
+    }
+  >();
 
   async function guardedSend(
     task: DEntryTaskClaim,
@@ -344,7 +351,12 @@ export function createEmployeeTaskDispatcher(input: {
           await queue.accepted(host, armed, receipt);
           break;
         case 'not-accepted':
+          // Keep the positive no-intake proof if PG disconnects before the
+          // first settlement write. Only the original claim can consume it.
+          if (armed.source === 'delegation')
+            rejectedDelegations.set(armed.id, { task: armed, receipt });
           await disposeRejection(armed, receipt);
+          rejectedDelegations.delete(armed.id);
           break;
         default:
           throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
@@ -533,6 +545,12 @@ export function createEmployeeTaskDispatcher(input: {
             return false;
         }
         unofferedArms.delete(id);
+      }
+      const rejected = rejectedDelegations.values().next().value;
+      if (rejected) {
+        await disposeRejection(rejected.task, rejected.receipt);
+        rejectedDelegations.delete(rejected.task.id);
+        return true;
       }
       const unaccepted = await queue.readUnacceptedDispatch(host);
       if (unaccepted?.noAcceptance)

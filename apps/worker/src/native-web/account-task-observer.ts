@@ -13,7 +13,7 @@ export function createAccountTaskObserver(input: {
     root: string,
     wanted: {
       messageId: string;
-      source: 'prompt' | 'schedule';
+      source: 'prompt' | 'schedule' | 'delegation';
       requestId?: string;
     },
     signal: AbortSignal,
@@ -51,7 +51,7 @@ export function createAccountTaskObserver(input: {
       root,
       {
         messageId: attempt.messageId,
-        source: task.source === 'schedule' ? 'schedule' : 'prompt',
+        source: task.source,
         ...(task.source !== 'schedule' && { requestId: task.requestId }),
       },
       signal,

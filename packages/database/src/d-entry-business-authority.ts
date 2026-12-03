@@ -402,8 +402,13 @@ export async function withDEntryBusinessAuthority<T>(
       }));
       return receipt.value;
     });
-  return transaction(async (tx) => {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  const disconnected = new AbortController();
+  async function authorize(tx: TransactionSql) {
+    const active = AbortSignal.any([
+      signal,
+      disconnected.signal,
+      AbortSignal.timeout(3_000),
+    ]);
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     const selected = await readDEntryEmployeeSessionOrigin(address, tx);
@@ -611,7 +616,19 @@ export async function withDEntryBusinessAuthority<T>(
     );
     active.throwIfAborted();
     return value;
-  });
+  }
+  if (source.kind !== 'delegation') return transaction(authorize);
+
+  // A disconnected transaction releases its authority locks even while its
+  // callback is still joining a native control request.
+  let joined: ReturnType<typeof authorize> | undefined;
+  const pending = transaction((tx) => (joined = authorize(tx))).catch(
+    (error: unknown) => {
+      disconnected.abort(error);
+      throw error;
+    },
+  );
+  return joinCallerSave(pending, () => joined);
 }
 
 /** Attach provenance only to the billing Run that already exists. An existing

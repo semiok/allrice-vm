@@ -69,7 +69,17 @@ function nativeFixture() {
     async () => {},
   );
   const create = vi.fn<DEntryEmployeeSessionNativePort['create']>(
-    async ({ workspaceId, agentPreset, sessionId = randomUUID() }) => {
+    async ({
+      workspaceId,
+      agentPreset,
+      sessionId = randomUUID(),
+      recoverOnly,
+    }) => {
+      if (recoverOnly) {
+        if (sessions.get(sessionId)?.agentPreset !== agentPreset)
+          throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+        return { sessionId, agentPreset };
+      }
       sessions.set(sessionId, {
         nativeSessionId: sessionId,
         parentNativeSessionId: null,
@@ -406,11 +416,20 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       await expect(openDelegation()).rejects.toThrow(
         'native delegation create ACK lost',
       );
+      await db`update allrice_employee_instances set revision=revision+1
+        where id=${employeeB.id}`;
       await expect(openDelegation()).resolves.toMatchObject({
         employeeInstanceId: employeeB.id,
         nativeSessionId: operationId,
       });
       expect(n.sessions.size).toBe(beforeDelegation + 1);
+      expect(n.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          recoverOnly: true,
+          agentPreset: b.preset.agentPreset,
+          sessionId: operationId,
+        }),
+      );
       const revised = await thread(employeeB, targetB.nativeWorkspaceId);
       const beforeRevision = n.create.mock.calls.length;
       n.preset.mockImplementationOnce(async () => {

@@ -24,6 +24,7 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
     workspaceId: string;
     agentPreset: string;
     sessionId?: string;
+    recoverOnly?: true;
   }): Promise<{
     sessionId: string;
     agentPreset?: string;
@@ -102,6 +103,7 @@ export function createDEntryEmployeeSessionGate(
       assertCurrent: () => Promise<void>,
       onDispatch: () => void,
       sessionId?: string,
+      recoverOnly = false,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
       await native.ensurePreset(snapshot);
@@ -112,6 +114,7 @@ export function createDEntryEmployeeSessionGate(
         workspaceId: target.nativeWorkspaceId,
         agentPreset: snapshot.agentPreset,
         ...(sessionId && { sessionId }),
+        ...(recoverOnly && { recoverOnly: true as const }),
       });
       const preset = {
         agentPreset: snapshot.agentPreset,

@@ -170,11 +170,14 @@ export function createEmployeeSessionAuthority(
                   snapshot,
                 ),
                 fresh: true,
+                snapshot,
               };
           if (!claim?.operationId) return deny();
           return {
             kind: 'create',
-            snapshot,
+            currentPreset: snapshot,
+            snapshot: claim.snapshot,
+            recoverOnly: snapshot.agentPreset !== claim.snapshot.agentPreset,
             operationId: claim.operationId,
             fresh: claim.fresh,
           } as const;
@@ -195,7 +198,7 @@ export function createEmployeeSessionAuthority(
           },
         );
       }
-      const { snapshot, operationId, fresh } = plan;
+      const { snapshot, operationId, fresh, recoverOnly, currentPreset } = plan;
       let dispatched = false;
       const binding = await gate
         .create(
@@ -204,12 +207,13 @@ export function createEmployeeSessionAuthority(
           signal,
           () =>
             withAuthority(context, host, target, signal, async (_tx, current) =>
-              assertRevision(snapshot, current),
+              assertRevision(currentPreset, current),
             ),
           () => {
             dispatched = true;
           },
           delegatedOperationId,
+          recoverOnly,
         )
         .catch(async (error: unknown) => {
           if (!dispatched && fresh) {
@@ -238,7 +242,7 @@ export function createEmployeeSessionAuthority(
         target,
         signal,
         async (tx, current, active) => {
-          assertRevision(snapshot, current);
+          assertRevision(currentPreset, current);
           await gate.assertPreset(binding, active);
           return pinDEntryEmployeeSession(tx, binding);
         },

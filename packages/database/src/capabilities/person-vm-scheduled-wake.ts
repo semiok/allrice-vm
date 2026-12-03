@@ -264,7 +264,7 @@ export async function readCurrentPersonVmWakeEmployee(
   tx: TransactionSql,
   binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   employeeInstanceId: string,
-  lock = false,
+  lock: boolean | 'dispatch' = false,
 ) {
   const roster = await readWakeRosterEntries(
     tx,

@@ -799,7 +799,7 @@ export function createProductionStageAAccountControl(input: {
                 tx,
                 host,
                 id,
-                true,
+                'dispatch',
               );
               if (employee?.workspaceId === workspaceId)
                 colleagues.push({ id, name });
@@ -1058,7 +1058,7 @@ export function createProductionStageAAccountControl(input: {
     id: string,
     wanted: Readonly<{
       messageId: string;
-      source: 'prompt' | 'schedule' | 'recovery';
+      source: 'prompt' | 'schedule' | 'recovery' | 'delegation';
       requestId?: string;
     }>,
     signal: AbortSignal,

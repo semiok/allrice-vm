@@ -20,6 +20,7 @@ const labels = {
   cancelled: '已取消',
 } as const;
 const definiteRefusals = new Set([
+  'Error: tool call aborted before dispatch',
   'Error: D_ENTRY_DELEGATION_AUTHORITY_DENIED',
   'Error: D_ENTRY_DELEGATION_INVALID_ARGUMENTS',
   'Error: D_ENTRY_DELEGATION_SOURCE_DENIED',

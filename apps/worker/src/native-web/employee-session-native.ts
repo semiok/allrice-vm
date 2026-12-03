@@ -63,12 +63,15 @@ export function createNativeEmployeeSessionPort(
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     },
 
-    create({ workspaceId, agentPreset, sessionId }) {
+    create({ workspaceId, agentPreset, sessionId, recoverOnly }) {
       const placement = {
         workspaceId: workspaceId as WorkspaceId,
         agentPreset,
       };
-      if (!sessionId) return ctx.sessionController.create(placement);
+      if (!sessionId)
+        return recoverOnly
+          ? Promise.reject(Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED'))
+          : ctx.sessionController.create(placement);
       if (creating.has(sessionId))
         return Promise.reject(Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED'));
       const id = sessionId as SessionId;
@@ -95,6 +98,7 @@ export function createNativeEmployeeSessionPort(
           await workspace.attachSession(id);
           return { sessionId: id, agentPreset };
         }
+        if (recoverOnly) throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
         return ctx.sessionController.create({ ...placement, sessionId: id });
       })().finally(() => creating.delete(sessionId));
       creating.set(sessionId, creation);

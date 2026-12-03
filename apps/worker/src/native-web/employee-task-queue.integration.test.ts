@@ -3822,6 +3822,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         child.observed,
       ),
     ).toBe(true);
+    if (recovery === 'rejected-write-retry') {
+      f.send.mockImplementationOnce(async (task) => ({
+        ...witness(task),
+        kind: 'not-accepted',
+        retryable: false,
+      }));
+      const dispatcher = f.worker(
+        f.initial,
+        f.sessionAuthority.dispatch,
+        vi.fn(),
+        {
+          ...queue,
+          noteNoAcceptance: vi
+            .fn()
+            .mockRejectedValueOnce(
+              Object.assign(Error('Fixture PG refusal write disconnected'), {
+                code: 'CONNECTION_CLOSED',
+              }),
+            )
+            .mockImplementation(queue.noteNoAcceptance),
+        },
+      );
+      expect(await dispatcher.dispatchOne(signal)).toBe(true);
+      expect(await f.state(later.id)).toBe('uncertain');
+      expect(await dispatcher.dispatchOne(signal)).toBe(true);
+      expect(await f.state(later.id)).toBe('failed');
+      expect(f.send).toHaveBeenCalledTimes(1);
+      expect(await queue.reserve(f.initial)).toBeNull();
+      return;
+    }
+
     const next = await queue.reserve(f.initial);
     expect(next?.id).toBe(later.id);
     const armed = (await queue.arm(f.initial, next!, 'dispatch'))!;
@@ -3948,6 +3979,47 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await f.state(later.id)).toBe('uncertain');
       expect(await queue.reserve(replacement)).toBeNull();
     }
+    if (recovery === 'terminal') {
+      const authorized = deferred();
+      const disconnected = deferred();
+      const finish = deferred();
+      const resume = vi.fn();
+      let backendPid: number | undefined;
+      const operation = withDEntryBusinessAuthority(
+        { ...request, host: replacement },
+        signal,
+        async (_scope, _tx, active) => {
+          active.addEventListener('abort', disconnected.resolve, {
+            once: true,
+          });
+          authorized.resolve();
+          await finish.promise;
+          active.throwIfAborted();
+          resume();
+        },
+        (use) =>
+          f.hostStore.withWriter(replacement, async ({ tx }) => {
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            backendPid = backend!.pid;
+            return use(tx);
+          }),
+      );
+      const settled = operation.catch((error: unknown) => error);
+      try {
+        await Promise.race([authorized.promise, operation]);
+        const [stopped] = await db<{ stopped: boolean }[]>`
+          select pg_terminate_backend(${backendPid!}::int, 1000) as stopped`;
+        expect(stopped?.stopped).toBe(true);
+        await disconnected.promise;
+      } finally {
+        finish.resolve();
+        await settled;
+      }
+      expect(await settled).toBeInstanceOf(Error);
+      expect(resume).not.toHaveBeenCalled();
+    }
     await revokeSession(f.login.token);
     await expect(
       withDEntryBusinessAuthority(
@@ -3964,6 +4036,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'uncertain',
     'lost-resume',
     'read-retry',
+    'rejected-write-retry',
   ] as const)(
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
