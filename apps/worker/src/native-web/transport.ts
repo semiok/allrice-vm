@@ -522,6 +522,8 @@ export function nativeWebTransport(
       caller: AbortSignal,
     ) {
       if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      const acceptsStatus = (status: number | undefined) =>
+        status === 200 || status === 409 || status === 404;
       const { data } = await readOwned(
         new URL('api/allrice-account/control', origin),
         caller,
@@ -530,8 +532,20 @@ export function nativeWebTransport(
           credential: 'api',
           body,
           headers: { 'x-allrice-account-control': secret },
-          accepts: ({ statusCode }) =>
-            statusCode === 200 || statusCode === 409 || statusCode === 404,
+          accepts: ({ statusCode }) => acceptsStatus(statusCode),
+          transferFailure(error, status) {
+            const cause =
+              status === undefined || acceptsStatus(status)
+                ? error
+                : Object.assign(
+                    new Error('Native account control HTTP failure'),
+                    {
+                      name: 'NativeAccountControlHttpError',
+                      status,
+                    },
+                  );
+            return new PersonVmError('PROVIDER_FAILED', { cause });
+          },
         },
       );
       return data.length

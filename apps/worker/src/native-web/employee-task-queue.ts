@@ -62,9 +62,12 @@ type PromptAuthority = Pick<
   'employeeRevision' | 'employeeVersionId'
 > & {
   context: RequestContext;
+  withInboxAuthority?<T>(send: (active: AbortSignal) => Promise<T>): Promise<T>;
 };
 
 export interface DEntryTaskNativeInbox {
+  /** This inbox prepares its native scope before taking the final write fence. */
+  prepareOutsideDispatchFence?: true;
   send(
     task: DEntryTaskClaim,
     signal: AbortSignal,
@@ -141,7 +144,10 @@ export function createEmployeeTaskDispatcher(input: {
   sessionAuthority: Pick<
     ReturnType<typeof createEmployeeSessionAuthority>,
     'dispatch'
-  >;
+  > &
+    Partial<
+      Pick<ReturnType<typeof createEmployeeSessionAuthority>, 'prepareDispatch'>
+    >;
   sessionNative: DEntryEmployeeSessionNativePort;
   scheduleAuthority: DEntryTaskScheduleAuthority;
   recoveryAuthority: DEntryTaskRecoveryAuthority;
@@ -195,6 +201,18 @@ export function createEmployeeTaskDispatcher(input: {
         memberships: [],
         authenticatedAt: new Date().toISOString(),
       };
+      if (nativeInbox.prepareOutsideDispatchFence) {
+        if (!sessionAuthority.prepareDispatch)
+          throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+        const authority = await sessionAuthority.prepareDispatch(
+          context,
+          host,
+          binding,
+          task.nativeSessionId,
+          signal,
+        );
+        return send(signal, authority);
+      }
       return sessionAuthority.dispatch(
         context,
         host,

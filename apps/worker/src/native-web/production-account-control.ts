@@ -32,8 +32,10 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  databaseErrorCode,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
+  DEntryEmployeeVmUnavailableError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
@@ -96,6 +98,7 @@ import {
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
+import { accountControlDiagnostic } from './startup-diagnostic.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
@@ -1582,6 +1585,7 @@ export function createProductionStageAAccountControl(input: {
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
+      prepareOutsideDispatchFence: true,
       async send(task, signal, authority) {
         const { attempt } = task;
         if (task.source !== 'prompt' || !attempt) throw unavailable();
@@ -1594,8 +1598,13 @@ export function createProductionStageAAccountControl(input: {
         });
         let offered = false;
         let rejected = false;
+        let stage = 'authority';
+        const started = performance.now();
         try {
-          if (!owner.modelAdapterId || !authority) throw denied();
+          if (!owner.modelAdapterId || !authority?.withInboxAuthority)
+            throw denied();
+          const withInboxAuthority = authority.withInboxAuthority;
+          stage = 'session-origin';
           const binding = await taskOrigin(entry, task);
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
@@ -1605,6 +1614,7 @@ export function createProductionStageAAccountControl(input: {
             (part) => part.type === 'file',
           );
           if (files.length) {
+            stage = 'attachment-receipts';
             const receipts = [
               ...new Set(files.map(({ receiptId }) => receiptId)),
             ];
@@ -1638,15 +1648,9 @@ export function createProductionStageAAccountControl(input: {
             }
             if (!staged) return noAcceptance(retryable);
           }
+          stage = 'model-route';
           const selected = await modelForRoot(entry, binding);
-          if (selected)
-            await call(
-              entry,
-              'sync-model',
-              { id: binding.nativeSessionId, selected },
-              signal,
-              owner,
-            );
+          stage = 'prompt-scope';
           const scopeId = randomUUID();
           return await withAccountPromptScope(
             owner,
@@ -1676,21 +1680,38 @@ export function createProductionStageAAccountControl(input: {
             },
             signal,
             async (scope, observer) => {
-              offered = true;
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
                 args: prompt,
               } as const;
-              await scope.invoke(invocation, signal).catch((error: unknown) => {
-                rejected =
-                  !!error &&
-                  typeof error === 'object' &&
-                  'code' in error &&
-                  typeof error.code === 'string' &&
-                  isCertainNativePromptRejection(invocation, error.code);
-                throw error;
+              stage = 'inbox-authority';
+              await withInboxAuthority(async (active) => {
+                if (selected) {
+                  stage = 'sync-model';
+                  await call(
+                    entry,
+                    'sync-model',
+                    { id: binding.nativeSessionId, selected },
+                    active,
+                    owner,
+                  );
+                }
+                stage = 'inbox-offer';
+                offered = true;
+                await scope
+                  .invoke(invocation, active)
+                  .catch((error: unknown) => {
+                    rejected =
+                      !!error &&
+                      typeof error === 'object' &&
+                      'code' in error &&
+                      typeof error.code === 'string' &&
+                      isCertainNativePromptRejection(invocation, error.code);
+                    throw error;
+                  });
               });
+              stage = 'inbox-receipt';
               const messageId = await observer.readInsertedMessageId(signal);
               if (!messageId) throw unavailable();
               const fact = await readInbox(
@@ -1721,9 +1742,18 @@ export function createProductionStageAAccountControl(input: {
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
+          const diagnostic = accountControlDiagnostic(error, signal);
+          const authorityContended =
+            stage === 'inbox-authority' &&
+            (error instanceof DEntryEmployeeVmUnavailableError ||
+              error instanceof DEntryAccountHostFenceError ||
+              ['55P03', '57014', '40001', '40P01'].includes(
+                databaseErrorCode(error) ?? '',
+              ));
           const retryable =
             !offered &&
             (timedOut ||
+              authorityContended ||
               accountTaskDatabaseUnavailable(error) ||
               (error instanceof PersonVmError &&
                 [
@@ -1735,6 +1765,9 @@ export function createProductionStageAAccountControl(input: {
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
             executionId: task.id,
+            stage,
+            elapsedMs: Math.round(performance.now() - started),
+            ...diagnostic,
             code:
               error instanceof PersonVmError
                 ? error.code
@@ -1928,6 +1961,25 @@ export function createProductionStageAAccountControl(input: {
       if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
+      const sessionRead = body.command === 'read-session';
+      const received = performance.now();
+      function logSessionReadFailure(
+        stage:
+          | 'exact-host'
+          | 'root-origin'
+          | 'egress-admission'
+          | 'projection'
+          | 'delivery',
+        error: unknown,
+        active: AbortSignal,
+      ) {
+        if (!sessionRead) return;
+        console.warn('[person-vm] account Guest session read failed', {
+          stage,
+          elapsedMs: Math.round(performance.now() - received),
+          ...accountControlDiagnostic(error, active),
+        });
+      }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
         throw denied();
@@ -1950,6 +2002,7 @@ export function createProductionStageAAccountControl(input: {
         await verify(signal);
       } catch (error) {
         if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+        logSessionReadFailure('exact-host', error, signal);
         throw error;
       }
       const id =
@@ -1959,7 +2012,12 @@ export function createProductionStageAAccountControl(input: {
             ? body.args.parent
             : body.args.id;
       const { personId, organizationId } = entry.host;
-      const origin = finishing ? null : await currentOrigin(entry, id);
+      const origin = finishing
+        ? null
+        : await currentOrigin(entry, id).catch((error: unknown) => {
+            logSessionReadFailure('root-origin', error, signal);
+            throw error;
+          });
       if (!finishing && !origin) {
         if (brandRead) logBrandMediaReadFailure('root-origin');
         throw denied();
@@ -1976,9 +2034,10 @@ export function createProductionStageAAccountControl(input: {
       return {
         context,
         assertCurrent: verify,
-        ...(brandRead && {
-          onAuthorizationFailure(error: unknown) {
-            logBrandMediaReadFailure('egress-admission', error);
+        ...((brandRead || sessionRead) && {
+          onAuthorizationFailure(error: unknown, active: AbortSignal) {
+            if (brandRead) logBrandMediaReadFailure('egress-admission', error);
+            logSessionReadFailure('egress-admission', error, active);
           },
         }),
         async dispatch(response, active) {
@@ -2375,8 +2434,14 @@ export function createProductionStageAAccountControl(input: {
               adapter: entry.adapter,
               requestId: context.requestId,
               signal: active,
+            }).catch((error: unknown) => {
+              logSessionReadFailure('projection', error, active);
+              throw error;
             });
-            await verify(active);
+            await verify(active).catch((error: unknown) => {
+              logSessionReadFailure('delivery', error, active);
+              throw error;
+            });
             response.writeHead(200, { 'content-type': 'application/json' });
             response.end(JSON.stringify(projection));
             return;

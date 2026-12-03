@@ -40,6 +40,7 @@ export function accountTaskDatabaseUnavailable(error: unknown) {
       '57P01',
       '57P02',
       '57P03',
+      '53300',
       'CONNECT_TIMEOUT',
       'ECONNREFUSED',
       'ECONNRESET',

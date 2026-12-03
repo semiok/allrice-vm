@@ -481,7 +481,7 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountGuestSessionBinding, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
@@ -505,6 +505,23 @@ export async function setupNativeWebFixture(
                  data: request.body, signal: request.signal,
                });
                return Response.json({ok: true, value});
+             },
+           });
+         }
+         if (${isolated.accountVocationalControl === true}) {
+           const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
+           ctx.connection.fetch.register({
+             path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
+             async fetch(request) {
+               const body = await request.json();
+               if (request.headers.get('x-allrice-account-control') !== config.secret ||
+                   body.generation !== config.host.generation || body.command !== 'read-ant-collab')
+                 return new Response(null, {status: 404});
+               const value = await readAccountAntCollabStatus(body.args, request.signal, {
+                 restore: async () => {},
+                 read: () => ({ enabled: false, revision: 0 }),
+               }, () => true, z);
+               return Response.json({value});
              },
            });
          }

@@ -92,6 +92,12 @@ export function createProductionAccountIdle(input: {
         })
       )
         throw unavailable();
+      // An open A2 operation already disproves idle. Don't request native
+      // terminal or session inventories while a live page PTY owns a permit.
+      if (await hasUnfinishedDEntryA2Writes(host)) {
+        clock.delete(personId);
+        return operation(null);
+      }
       const sample = await readNative(host, signal);
       if (
         !sample.quiet ||

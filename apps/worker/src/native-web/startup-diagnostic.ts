@@ -86,6 +86,42 @@ export function nativeSetupError(error: unknown, status?: number): Failure {
       };
 }
 
+const postgresControlCodes = new Set([
+  '55P03', // lock_not_available
+  '57014', // query_canceled
+  '40P01', // deadlock_detected
+  '40001', // serialization_failure
+  '53300', // too_many_connections
+]);
+
+/** Diagnose the failed phase without exposing a native reply, SQL or payload. */
+export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
+  const cause =
+    error instanceof Error
+      ? Object.getOwnPropertyDescriptor(error, 'cause')?.value
+      : undefined;
+  const project = (reason: unknown) => {
+    if (
+      reason instanceof Error &&
+      reason.name === 'NativeAccountControlHttpError'
+    ) {
+      const status = Object.getOwnPropertyDescriptor(reason, 'status')?.value;
+      if (typeof status === 'number') return nativeSetupError(reason, status);
+    }
+    if (reason instanceof Error && reason.name === 'PostgresError') {
+      const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
+      if (typeof code === 'string' && postgresControlCodes.has(code))
+        return { errorType: 'PostgresError', errorCode: code };
+    }
+    return nativeSetupError(reason);
+  };
+  return {
+    ...project(error),
+    ...(cause !== undefined && { cause: project(cause) }),
+    ...(signal?.aborted && { cancellation: project(signal.reason) }),
+  };
+}
+
 export function nativeSetupTarget(origin: string): string | undefined {
   try {
     const url = new URL(origin);

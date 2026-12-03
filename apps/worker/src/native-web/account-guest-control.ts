@@ -653,6 +653,24 @@ export async function readAccountGuestVocationalTools(
   return session.tools;
 }
 
+export async function readAccountAntCollabStatus(
+  args: { id: string; grantEpoch: string },
+  signal: AbortSignal,
+  ant: Pick<ReturnType<typeof createAccountAntCollab>, 'read' | 'restore'>,
+  available: () => boolean,
+  z: typeof Zod,
+) {
+  if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+  const epoch = z.uuid().parse(args.grantEpoch);
+  // This authenticated Worker command already fences the exact root
+  // and grant before dispatch and again before delivering the status.
+  // A second reverse session lookup would re-enter physical admission.
+  await ant.restore(args.id, signal);
+  signal.throwIfAborted();
+  if (!available()) throw Error('ANT_COLLAB_UNAVAILABLE');
+  return ant.read(args.id, epoch);
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
@@ -1210,20 +1228,17 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
       return readAntBusy(args.lead);
     },
-    'read-ant-collab': async (
+    'read-ant-collab': (
       args: { id: string; grantEpoch: string },
       signal: AbortSignal,
-    ) => {
-      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
-      const epoch = z.uuid().parse(args.grantEpoch);
-      const target = await readSession(args.id, signal);
-      if (!target || target.binding.parentNativeSessionId !== null)
-        throw Error('ANT_COLLAB_UNAVAILABLE');
-      await ant.restore(args.id, signal);
-      signal.throwIfAborted();
-      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
-      return ant.read(args.id, epoch);
-    },
+    ) =>
+      readAccountAntCollabStatus(
+        args,
+        signal,
+        ant,
+        () => Boolean(preferences),
+        z,
+      ),
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
       signal: AbortSignal,
