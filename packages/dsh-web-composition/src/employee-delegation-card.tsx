@@ -19,6 +19,12 @@ const labels = {
   failed: '未完成',
   cancelled: '已取消',
 } as const;
+const definiteRefusals = new Set([
+  'Error: D_ENTRY_DELEGATION_AUTHORITY_DENIED',
+  'Error: D_ENTRY_DELEGATION_INVALID_ARGUMENTS',
+  'Error: D_ENTRY_DELEGATION_SOURCE_DENIED',
+  'Error: D_ENTRY_DELEGATION_ORIGIN_DENIED',
+]);
 
 export function bindEmployeeDelegationCard(
   ctx: Context,
@@ -132,12 +138,9 @@ export function bindEmployeeDelegationCard(
     if (
       block.isError &&
       block.args.text('operation') === 'delegate' &&
-      ![
-        'D_ENTRY_DELEGATION_AUTHORITY_DENIED',
-        'D_ENTRY_DELEGATION_INVALID_ARGUMENTS',
-        'D_ENTRY_DELEGATION_SOURCE_DENIED',
-        'D_ENTRY_DELEGATION_ORIGIN_DENIED',
-      ].includes(block.error?.message ?? '')
+      !block.content.some(
+        (part) => part.type === 'text' && definiteRefusals.has(part.text),
+      )
     )
       return <Tag>委派受理待核对</Tag>;
     return <Tag>{block.isError ? '委派未受理' : '已查询可委派的同事'}</Tag>;

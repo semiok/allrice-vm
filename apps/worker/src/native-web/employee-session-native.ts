@@ -17,6 +17,10 @@ export function createNativeEmployeeSessionPort(
     string,
     { instructions: string; registration: Promise<() => Promise<void>> }
   >();
+  const creating = new Map<
+    string,
+    Promise<{ sessionId: string; agentPreset?: string }>
+  >();
   let closing = false;
   ctx.effect(() => async () => {
     closing = true;
@@ -60,11 +64,41 @@ export function createNativeEmployeeSessionPort(
     },
 
     create({ workspaceId, agentPreset, sessionId }) {
-      return ctx.sessionController.create({
+      const placement = {
         workspaceId: workspaceId as WorkspaceId,
         agentPreset,
-        ...(sessionId && { sessionId: sessionId as SessionId }),
-      });
+      };
+      if (!sessionId) return ctx.sessionController.create(placement);
+      if (creating.has(sessionId))
+        return Promise.reject(Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED'));
+      const id = sessionId as SessionId;
+      const creation = (async () => {
+        // rc.2 may fork a new ID when the requested Session already exists
+        // but its original Workspace attachment failed. Restore that exact
+        // blank birth before allowing the regular creation entry point.
+        if (ctx.sessions.get(id) || (await ctx.sessionPersistence.stat(id))) {
+          const workspace = ctx.workspaceRegistry.get(placement.workspaceId);
+          const { meta, events } = await ctx.sessionController.inspect(id);
+          if (
+            !workspace ||
+            meta.cwd !== workspace.path ||
+            meta.origin ||
+            meta.parentSession ||
+            meta.isSeeded ||
+            meta.agentPreset !== agentPreset ||
+            ctx.workspaceRegistry.archivedSessionIds.includes(id) ||
+            events.some(
+              ({ type }) => type === 'user/message' || type === 'turn/start',
+            )
+          )
+            throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+          await workspace.attachSession(id);
+          return { sessionId: id, agentPreset };
+        }
+        return ctx.sessionController.create({ ...placement, sessionId: id });
+      })().finally(() => creating.delete(sessionId));
+      creating.set(sessionId, creation);
+      return creation;
     },
 
     async inspect(sessionId, workspaceId, signal) {
