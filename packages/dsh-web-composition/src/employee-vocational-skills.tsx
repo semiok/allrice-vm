@@ -279,12 +279,18 @@ function VocationalPage({
 
 type ShelfSkill = PersonalSkillItem | OfficialSkillView;
 
+const skillStateLabels = {
+  builtin: '内置',
+  installed: '已安装',
+  uninstalled: '未安装',
+} satisfies Record<ShelfSkill['state'], string>;
+
 type CardDetail = Readonly<{
   id: string;
   title: string;
   description: string;
   source: string;
-  status?: '内置' | '已安装' | '未安装';
+  state?: ShelfSkill['state'];
   category?: string;
   version?: string | number | null;
   installationId?: string;
@@ -505,9 +511,7 @@ function VocationalView({
   const skill = manageable.find(({ id }) => id === selection?.installationId);
   const busy = pending || readBusy;
   const installed = manageable.filter((item) => item.state === 'installed');
-  const skillStatus = (item: ShelfSkill): '已安装' | '未安装' =>
-    item.state === 'installed' ? '已安装' : '未安装';
-  const selectedStatus = skill ? skillStatus(skill) : selection?.status;
+  const selectedSkillState = skill?.state ?? selection?.state;
   const actionLabel = pending ? '正在保存…' : '保存';
   const makeWrite = (
     item: ShelfSkill,
@@ -699,7 +703,7 @@ function VocationalView({
     examples: item.card?.examples,
     category: item.card?.category,
     installationId: item.id,
-    status: skillStatus(item),
+    state: item.state,
   }));
   const officialSkills = officialCards('skills');
   const allSkills: CardDetail[] = [
@@ -709,7 +713,7 @@ function VocationalView({
       title: item.displayName,
       description: item.description,
       source: '平台技能',
-      status: '内置' as const,
+      state: 'builtin' as const,
       builtinName: item.name,
       version: item.version,
     })),
@@ -793,7 +797,11 @@ function VocationalView({
               >
                 {item.title}
               </Button>
-              {item.status && <span className={css.badge}>{item.status}</span>}
+              {item.state && (
+                <span className={css.badge}>
+                  {skillStateLabels[item.state]}
+                </span>
+              )}
             </div>
             {item.description && <p>{item.description}</p>}
             <div className={css.meta}>
@@ -837,7 +845,7 @@ function VocationalView({
       title: item.title,
       description: item.shortDescription,
       source: item.tier === 'preinstalled' ? '官方预装' : '官方技能',
-      status: item.state === 'builtin' ? '内置' : skillStatus(item),
+      state: item.state,
       category: item.category,
       ...(item.state === 'builtin'
         ? { builtinName: item.name }
@@ -952,7 +960,7 @@ function VocationalView({
       const filters = {
         all: allSkills,
         installed: allSkills.filter(
-          ({ status }) => status === '已安装' || status === '内置',
+          ({ state }) => state === 'installed' || state === 'builtin',
         ),
         mine: personalSkills,
       };
@@ -1270,7 +1278,8 @@ function VocationalView({
         ) : (
           <>
             <p className={css.muted}>
-              {selectedStatus && `${selectedStatus} · `}
+              {selectedSkillState &&
+                `${skillStateLabels[selectedSkillState]} · `}
               {selection.source}
               {selection.version ? ` · ${selection.version}` : ''}
             </p>
