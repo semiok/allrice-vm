@@ -34,5 +34,10 @@ export const AddEmployeeModuleInputSchema = z
     release: EmployeeModuleReleaseSchema,
   })
   .strict();
+export const SetEmployeeModuleEnabledInputSchema =
+  AddEmployeeModuleInputSchema.extend({
+    enabled: z.boolean(),
+    expectedRevision: z.number().int().positive(),
+  });
 export type EmployeeModuleRelease = z.infer<typeof EmployeeModuleReleaseSchema>;
 export type EmployeeModuleBinding = z.infer<typeof EmployeeModuleBindingSchema>;

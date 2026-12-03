@@ -15,6 +15,7 @@ export const inject = [
   'llm',
   'sessionController',
   'workspaceRegistry',
+  'skills',
   'tools',
 ];
 
@@ -25,6 +26,13 @@ async function publish(file, value) {
 }
 
 export function apply(ctx, { thirdEmployee = false } = {}) {
+  ctx.skills.register({
+    name: 'alphaear-stock',
+    description:
+      'Synthetic skill for the native catalog and draft interaction.',
+    content: 'Compare the supplied business filings.',
+    source: 'runtime',
+  });
   const employeeBySession = new Map();
   const requests = [];
   const toolName = 'delegate_to_colleague';

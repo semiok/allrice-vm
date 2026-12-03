@@ -11,8 +11,7 @@
   font: var(--ar-font-body);
 }
 
-.content,
-.meta {
+.content {
   overflow-wrap: anywhere;
 }
 

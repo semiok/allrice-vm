@@ -82,8 +82,7 @@ export async function requireEmployeeModuleBinding(
     throw new EmployeeModuleError('module_version_conflict');
   return binding;
 }
-/** Add is intentionally not update/reactivate. Future explicit enablement
- * policy belongs to MET-253; an old or revoked binding cannot silently expand. */
+/** Add does not reactivate or upgrade an existing binding. */
 export async function addEmployeeModuleBinding(
   tx: postgres.TransactionSql,
   scope: EmployeeModuleScope,
@@ -96,4 +95,32 @@ export async function addEmployeeModuleBinding(
       ${release.moduleId},${release.contractVersion},${release.contentVersion},${release.digest},${revision})
     on conflict (organization_id,workspace_id,owner_id,instance_id,module_id) do nothing`;
   return requireEmployeeModuleBinding(tx, scope, release);
+}
+
+/** Both directions use the exact binding revision and the existing authority feed. */
+export async function setEmployeeModuleBindingEnabled(
+  tx: postgres.TransactionSql,
+  scope: EmployeeModuleScope,
+  release: EmployeeModuleRelease,
+  expectedRevision: number,
+  enabled: boolean,
+) {
+  const [changed] = await tx`update allrice_employee_module_bindings
+    set revision=revision+1,
+      enabled_at=${enabled ? tx`clock_timestamp()` : tx`enabled_at`},
+      revoked_at=${enabled ? tx`null` : tx`clock_timestamp()`}
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+      and module_id=${release.moduleId} and contract_version=${release.contractVersion}
+      and content_version=${release.contentVersion} and digest=${release.digest}
+      and revision=${expectedRevision} and (revoked_at is not null)=${enabled}
+    returning revision,enabled_at,revoked_at`;
+  if (!changed) throw new EmployeeModuleError('module_version_conflict');
+  return EmployeeModuleBindingSchema.parse({
+    ...scope,
+    release,
+    revision: changed.revision,
+    enabledAt: changed.enabled_at.toISOString(),
+    revokedAt: changed.revoked_at?.toISOString() ?? null,
+  });
 }
