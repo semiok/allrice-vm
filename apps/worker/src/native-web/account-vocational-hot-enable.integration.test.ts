@@ -802,7 +802,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const issue: DEntryPrincipalIssue = {
           scopeId: randomUUID(),
           access: 'execute',
-          identity,
+          identity: await requireEmployeePanelsAccess(context, selection),
           root: {
             nativeSessionId: SessionId(sessionId),
             rootOriginDigest: 'fixture-native-create-proof',
@@ -1187,7 +1187,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           scopeId: randomUUID(),
           access: 'execute',
-          identity,
+          identity: await requireEmployeePanelsAccess(context, selection),
           root: {
             nativeSessionId: SessionId(sessionId),
             rootOriginDigest: 'fixture-native-create-proof',
