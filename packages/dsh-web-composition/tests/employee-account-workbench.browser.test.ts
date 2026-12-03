@@ -3615,6 +3615,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             ).toBe(true);
           }
+          async function expectDefaultGuideIcon(dialog: Locator) {
+            expect(
+              await dialog
+                .locator('header > [aria-hidden="true"]')
+                .evaluate((element) => {
+                  const probe = document.createElement('span');
+                  probe.style.color = 'var(--dsw-alias-label-primary)';
+                  probe.style.backgroundColor =
+                    'var(--dsw-alias-interactive-bg-hover)';
+                  document.body.append(probe);
+                  try {
+                    const expected = getComputedStyle(probe);
+                    const actual = getComputedStyle(element);
+                    return (
+                      actual.color === expected.color &&
+                      actual.backgroundColor === expected.backgroundColor
+                    );
+                  } finally {
+                    probe.remove();
+                  }
+                }),
+            ).toBe(true);
+          }
           await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
           await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
@@ -3892,6 +3915,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expectDefaultGuidePrimary(
               teamGuide.getByRole('button', { name: '开启并填入示例' }),
             );
+            await expectDefaultGuideIcon(teamGuide);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-off.png'),
@@ -5066,6 +5090,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await brandGuide
                       .getByText('数据分析', { exact: true })
                       .waitFor();
+                    await expectDefaultGuideIcon(brandGuide);
                     expect(
                       await brandGuide.evaluate(
                         (dialog) => dialog.scrollWidth <= dialog.clientWidth,
@@ -5085,6 +5110,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (await expandSidebar.isVisible())
                       await expandSidebar.click();
                     await openTeamGuide();
+                    await expectDefaultGuideIcon(teamGuide);
                     await expectDefaultGuidePrimary(
                       teamGuide.getByRole('button', {
                         name: /^(开启并填入示例|填入示例到对话)$/,
@@ -5132,6 +5158,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await selectDraftRange(draft, 0, 1);
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              await expectDefaultGuideIcon(brandGuide);
               await expectDefaultGuidePrimary(
                 brandGuide.getByRole('button', { name: '打开品牌自媒体' }),
               );
