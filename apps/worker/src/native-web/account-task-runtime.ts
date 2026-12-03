@@ -139,7 +139,6 @@ export function createAccountTaskRuntime(input: {
   const done = (async () => {
     let connectionBackoff = 200;
     let databaseUnavailable = false;
-    let nextTeamRead = 0;
     try {
       while (!lifetime.aborted) {
         try {
@@ -148,54 +147,6 @@ export function createAccountTaskRuntime(input: {
             !(await dispatcher.dispatchOne(lifetime))
           ) {
             await dispatcher.observeRunning(lifetime);
-            if (input.resolveTeamReturn && Date.now() >= nextTeamRead) {
-              nextTeamRead = Date.now() + 1_000;
-              const pending = await getDatabase().begin(
-                'read only',
-                async (tx) => {
-                  await tx`set local statement_timeout = '1500ms'`;
-                  return readDEntryTeamReturns(tx, input.host);
-                },
-              );
-              for (const delivery of pending) {
-                lifetime.throwIfAborted();
-                const reading = AbortSignal.any([
-                  lifetime,
-                  AbortSignal.timeout(10_000),
-                ]);
-                try {
-                  const result = await input.resolveTeamReturn(
-                    delivery,
-                    reading,
-                  );
-                  if (result) {
-                    await queue.enqueueTeamReturn(
-                      input.host,
-                      delivery,
-                      result.text,
-                      result.grantEpoch,
-                      result.disclosedMemberIds,
-                      reading,
-                    );
-                  }
-                } catch (error) {
-                  lifetime.throwIfAborted();
-                  if (
-                    retryableAccountQueueConnection(error) ||
-                    accountTaskDatabaseUnavailable(error) ||
-                    error instanceof DEntryAccountHostFenceError
-                  )
-                    throw error;
-                  console.warn('[person-vm] team return pending', {
-                    stage: 'resolve-or-enqueue',
-                    leadRunId: delivery.runId,
-                    code:
-                      databaseErrorCode(error) ??
-                      (reading.aborted ? 'TIMEOUT' : 'TEAM_RETURN_UNCONFIRMED'),
-                  });
-                }
-              }
-            }
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
           connectionBackoff = 200;
@@ -266,6 +217,59 @@ export function createAccountTaskRuntime(input: {
   })();
   void goalObservation.catch((error: unknown) => closing.abort(error));
 
+  // Native journal reads for completed team turns do not hold up the account
+  // dispatcher. Both the observer and its native reads belong to this Host.
+  const resolveTeamReturn = input.resolveTeamReturn;
+  const teamObservation = (async () => {
+    if (!resolveTeamReturn) return;
+    function pending(error: unknown, leadRunId?: string) {
+      if (!lifetime.aborted && !(error instanceof DEntryAccountHostFenceError))
+        console.warn('[person-vm] team return pending', {
+          stage: leadRunId ? 'resolve-or-enqueue' : 'read-ready',
+          leadRunId,
+          code: databaseErrorCode(error) ?? 'TEAM_RETURN_UNCONFIRMED',
+        });
+    }
+    try {
+      while (!lifetime.aborted) {
+        const ready = await getDatabase()
+          .begin('read only', async (tx) => {
+            await tx`set local statement_timeout = '1500ms'`;
+            return readDEntryTeamReturns(tx, input.host);
+          })
+          .catch((error: unknown) => {
+            pending(error);
+            return [];
+          });
+        for (const delivery of ready) {
+          lifetime.throwIfAborted();
+          try {
+            const signal = AbortSignal.any([
+              lifetime,
+              AbortSignal.timeout(10_000),
+            ]);
+            const result = await resolveTeamReturn(delivery, signal);
+            if (result)
+              await queue.enqueueTeamReturn(
+                input.host,
+                delivery,
+                result.text,
+                result.grantEpoch,
+                result.disclosedMemberIds,
+                signal,
+              );
+          } catch (error) {
+            pending(error, delivery.runId);
+          }
+        }
+        await delay(1_000, undefined, { signal: lifetime, ref: false });
+      }
+    } catch (error) {
+      if (!lifetime.aborted) throw error;
+    }
+  })();
+  void teamObservation.catch((error: unknown) => closing.abort(error));
+
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
@@ -296,11 +300,11 @@ export function createAccountTaskRuntime(input: {
     },
     async close(signal = AbortSignal.timeout(10_000)) {
       closing.abort();
-      // Join the revoked dispatcher and the Goal observer before disposal.
+      // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal] = await waitForPromptFact(
-          Promise.allSettled([joined, goalObservation]),
+        const [, goal, team] = await waitForPromptFact(
+          Promise.allSettled([joined, goalObservation, teamObservation]),
           signal,
         );
         signal.throwIfAborted();
@@ -309,6 +313,7 @@ export function createAccountTaskRuntime(input: {
           signal,
         );
         if (goal.status === 'rejected') throw goal.reason;
+        if (team.status === 'rejected') throw team.reason;
       } catch (cause) {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
       }

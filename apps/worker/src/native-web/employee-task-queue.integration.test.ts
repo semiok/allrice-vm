@@ -186,6 +186,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   async function setup({
     productionFence = false,
     historicalEmployee = false,
+    thirdEmployee,
+  }: {
+    productionFence?: boolean;
+    historicalEmployee?: boolean;
+    thirdEmployee?: string;
   } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
@@ -295,11 +300,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       historicalEmployee ? f.assignment : undefined,
     );
     const employeeB = await makeEmployee('Queue B');
+    const employeeC = thirdEmployee ? await makeEmployee(thirdEmployee) : null;
     await db`insert into person_virtual_machines
       (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
       values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
+    const c = await employeeC?.();
     const jobId = randomUUID();
     await db`insert into allrice_d_entry_account_hosts
       (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
@@ -425,9 +432,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       login,
       a,
       b,
+      c,
       historicalRunId: f.rootRunId,
       employeeA,
-      createColleague: async (name: string) => (await makeEmployee(name))(),
       prompt,
       submitScheduled,
       send,
@@ -3740,12 +3747,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   ] as const;
 
   it('joins two concurrent team deliveries and admits one return in the lead conversation', async () => {
-    const f = await setup();
+    const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate();
     const { db } = isolated;
     const host = f.initial;
     const queue = createDEntryTaskQueue(db, f.hostStore);
-    const colleagueC = await f.createColleague('Queue C');
+    const colleagueC = f.c!;
     const admit = async (id: string) => {
       const reserved = (await queue.reserve(host))!;
       expect(reserved.id).toBe(id);
