@@ -742,10 +742,8 @@ export function createProductionStageAAccountControl(input: {
     const invoke = (command: string, args: object, signal: AbortSignal) =>
       call(entry, command, args, signal, owner);
     const sessions: DEntryEmployeeSessionNativePort = {
-      async ensurePreset(preset) {
-        z.null().parse(
-          await invoke('ensure-preset', { preset }, owner.revoked),
-        );
+      async ensurePreset(preset, signal = owner.revoked) {
+        z.null().parse(await invoke('ensure-preset', { preset }, signal));
       },
       async create(args) {
         return z
@@ -778,9 +776,9 @@ export function createProductionStageAAccountControl(input: {
           liveAgentPreset: value.liveAgentPreset,
         };
       },
-      async selectBlankPreset(id, preset) {
+      async selectBlankPreset(id, preset, signal = owner.revoked) {
         z.null().parse(
-          await invoke('select-blank-preset', { id, preset }, owner.revoked),
+          await invoke('select-blank-preset', { id, preset }, signal),
         );
       },
     };
@@ -1606,12 +1604,19 @@ export function createProductionStageAAccountControl(input: {
         let rejected = false;
         let stage = 'authority';
         const started = performance.now();
+        const preparing = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(nativePromptPreparationMs),
+        ]);
         try {
           if (!owner.modelAdapterId || !authority?.withInboxAuthority)
             throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
           stage = 'session-origin';
-          const binding = await taskOrigin(entry, task);
+          const binding = await waitForPromptFact(
+            taskOrigin(entry, task),
+            preparing,
+          );
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
@@ -1640,7 +1645,7 @@ export function createProductionStageAAccountControl(input: {
                       binding,
                       receipts: receipts.slice(offset, offset + 32),
                     },
-                    signal,
+                    preparing,
                     owner,
                   ),
                 );
@@ -1772,10 +1777,7 @@ export function createProductionStageAAccountControl(input: {
                 cursor: fact.cursor,
               };
             },
-            AbortSignal.any([
-              signal,
-              AbortSignal.timeout(nativePromptPreparationMs),
-            ]),
+            preparing,
           );
         } catch (error) {
           if (offered && !rejected) {
