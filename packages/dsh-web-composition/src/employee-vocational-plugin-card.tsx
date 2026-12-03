@@ -46,6 +46,7 @@ export function EmployeeVocationalPluginCard({
               type="button"
               size="sm"
               variant="outline"
+              className={css.pluginAction}
               disabled={disabled}
               onClick={onClick}
             >

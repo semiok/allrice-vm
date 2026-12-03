@@ -30,6 +30,7 @@ import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
   accountWebSearchProof,
+  createAccountSubagentAuthority,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
@@ -345,6 +346,32 @@ export async function readNativeDelegationJournal(
   } finally {
     await stored.close();
   }
+}
+
+export async function readAccountNativeInbox(
+  ctx: Pick<Context, 'sessions' | 'sessionPersistence' | 'sessionController'>,
+  args: NativeInboxLookup & { id: string },
+  signal: AbortSignal,
+) {
+  const id = args.id as SessionId;
+  // A cold inspect fills interrupted turns for display. Only the original
+  // persisted events can establish a delegation terminal.
+  if (args.source === 'delegation')
+    return nativeInboxFacts(
+      await readNativeDelegationJournal(ctx, id, signal),
+      args,
+    );
+  const live = ctx.sessions.get(id);
+  const snapshot = await ctx.sessionController.inspect(id, signal);
+  const facts = nativeInboxFacts(snapshot, args);
+  if (!facts) return null;
+  if (
+    live &&
+    (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
+  )
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+  signal.throwIfAborted();
+  return facts;
 }
 
 export function nativeDelegationReceipt(
@@ -847,6 +874,30 @@ export async function readAccountGuestTeamGrant(
   return delegationActive ? undefined : epoch;
 }
 
+export async function readAccountGuestSubagentGrant(
+  config: AccountGuestReverse,
+  id: string,
+  caller: AbortSignal,
+  z: typeof Zod,
+) {
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
+  const response = await postAccountGuestControl(
+    config,
+    'read-subagent-grant',
+    { id },
+    signal,
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
+  }
+  const { epoch } = z
+    .strictObject({ epoch: z.uuid().nullable() })
+    .parse(await response.json());
+  signal.throwIfAborted();
+  return epoch;
+}
+
 /** Use the same authenticated account-control request as the rest of the
  * Guest. Native proof identifies the accepted input independently of tool args. */
 export function createAccountGuestBrandMedia(
@@ -1246,6 +1297,16 @@ export async function apply(ctx: Context, config: Configuration) {
     }
   }
 
+  const nativeRequire = createRequire(config.cliPath);
+  const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const subagentAuthority = createAccountSubagentAuthority(ctx, (id, signal) =>
+    readAccountGuestSubagentGrant(
+      config,
+      id,
+      AbortSignal.any([signal, closing.signal]),
+      z,
+    ),
+  );
   const guest = await createStageAAccountGuest(ctx, {
     binding: host,
     seal: config.seal,
@@ -1262,7 +1323,16 @@ export async function apply(ctx: Context, config: Configuration) {
       },
     },
     async registerChild(parent, id, signal) {
-      const response = await reverse('register-child', { parent, id }, signal);
+      const epoch = subagentAuthority.spawningEpoch(parent);
+      const response = await reverse(
+        'register-child',
+        {
+          parent,
+          id,
+          ...(epoch && { subagentGrantEpoch: epoch }),
+        },
+        signal,
+      );
       if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       const binding = (await response.json()) as DEntryEmployeeSessionBinding;
       signal.throwIfAborted();
@@ -1358,7 +1428,6 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
   });
-  const nativeRequire = createRequire(config.cliPath);
   const sdk = createRequire(
     nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
@@ -1368,7 +1437,6 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const { z } = nativeRequire('zod') as { z: typeof Zod };
   const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
   let preferences = await openPreferences().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
@@ -1476,6 +1544,7 @@ export async function apply(ctx: Context, config: Configuration) {
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
       vocational: vocational.registration,
+      subagents: subagentAuthority,
       modules: await loadAccountEmployeeToolModules(
         config.cliPath,
         config.webSearchEnabled,
@@ -1915,29 +1984,9 @@ export async function apply(ctx: Context, config: Configuration) {
         id,
       ),
     'read-inbox': async (
-      args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
+      args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
-    ) => {
-      const id = args.id as SessionId;
-      // A cold inspect fills interrupted turns for display. Only the original
-      // persisted events can establish a delegation terminal.
-      if (args.source === 'delegation')
-        return nativeInboxFacts(
-          await readNativeDelegationJournal(ctx, id, signal),
-          args,
-        );
-      const live = ctx.sessions.get(id);
-      const snapshot = await ctx.sessionController.inspect(id, signal);
-      const facts = nativeInboxFacts(snapshot, args);
-      if (!facts) return null;
-      if (
-        live &&
-        (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
-      )
-        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
-      signal.throwIfAborted();
-      return facts;
-    },
+    ) => readAccountNativeInbox(ctx, args, signal),
     'sync-model': async (
       args: { id: string; selected: AccountModel },
       signal: AbortSignal,
@@ -2282,6 +2331,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
     prepareTeamModelRequest,
+    subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (request: GenerateOptions) =>

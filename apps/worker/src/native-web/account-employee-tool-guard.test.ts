@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
@@ -342,6 +343,76 @@ async function managedFixture(
   };
 }
 
+it('rejects a late managed tool from a revoked subagent even after reinstall', async () => {
+  const { ctx, execute } = await createToolRuntime();
+  const lifetime = new AbortController();
+  const oldEpoch = randomUUID();
+  let grant: string | null = oldEpoch;
+  const name = 'synthetic_stock_tool';
+  const id = randomUUID();
+  const employeeInstanceId = randomUUID();
+  const agent = { id } as unknown as Agent;
+  const binding: DEntryEmployeeSessionBinding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId,
+    nativeWorkspaceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: id,
+    parentNativeSessionId: randomUUID(),
+    cwd: '/work/employees/' + employeeInstanceId,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-child',
+    },
+  };
+  try {
+    await ctx.plugin({
+      inject: ['tools', 'systemPrompt'],
+      apply(scope) {
+        installAccountEmployeeToolGuard(scope, {
+          admitted: () => new Map([[name, scope.tools.get(name)!]]),
+          delegationDepthOf: () => 1,
+          readCurrent: async () => ({
+            binding,
+            revoked: lifetime.signal,
+          }),
+          subagents: {
+            authority: {
+              readGrant: async () => grant,
+              childEpoch: () => oldEpoch,
+              spawningEpoch: () => undefined,
+              execute: (_agent, _epoch, run) => run(),
+            },
+            definitions: new Map(),
+          },
+          current: new AsyncLocalStorage(),
+          lifetime: lifetime.signal,
+        });
+      },
+    });
+    const call = () =>
+      ctx.tools.execute({
+        name,
+        agent,
+        arguments: {},
+        callId: randomUUID() as ToolExecutionInput['callId'],
+        signal: lifetime.signal,
+      });
+    expect(await call()).toMatchObject({ isError: false });
+    grant = null;
+    expect(await call()).toMatchObject({ isError: true });
+    grant = randomUUID();
+    expect(await call()).toMatchObject({ isError: true });
+    expect(execute).toHaveBeenCalledOnce();
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
 it('keeps native file references without mounting preset filesystem tools or their prompt sections', () => {
   const plugins = accountEmployeePresetTools([
     { name: '@deepseek-ai/dsh-file-reference-local' },
@@ -372,6 +443,7 @@ it.each([
   'account-employee-tool-prompt-v5',
   'account-employee-tool-prompt-v6',
   'account-employee-tool-prompt-v7',
+  'account-employee-tool-prompt-v8',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
@@ -384,7 +456,7 @@ it.each([
     );
     await expect(
       requireAccountGuestProviders(
-        { providers, toolPrompt: 'account-employee-tool-prompt-v8', webSearch },
+        { providers, toolPrompt: accountEmployeeToolPromptProof, webSearch },
         stop,
         signal,
         accountEmployeeToolPromptProof,

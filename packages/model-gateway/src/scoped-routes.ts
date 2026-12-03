@@ -20,7 +20,7 @@ export function selectScopedModel(
   rules: readonly ScopedModelRule[],
   native: Pick<
     ModelCallBinding['native'],
-    'sessionId' | 'parentSessionId' | 'attemptKind'
+    'sessionId' | 'parentSessionId' | 'attemptKind' | 'accountSubagent'
   >,
   fallback: ModelRouteKey,
 ): ModelRouteKey {
@@ -34,5 +34,17 @@ export function selectScopedModel(
           (native.parentSessionId === null ? 'root' : 'subagent')) &&
       (rule.attempt === undefined || rule.attempt === native.attemptKind),
   );
-  return rule ? { provider: rule.provider, model: rule.model } : fallback;
+  if (rule) return { provider: rule.provider, model: rule.model };
+  if (native.accountSubagent && native.parentSessionId !== null) {
+    return selectScopedModel(
+      rules,
+      {
+        sessionId: native.parentSessionId,
+        parentSessionId: null,
+        attemptKind: native.attemptKind,
+      },
+      fallback,
+    );
+  }
+  return fallback;
 }

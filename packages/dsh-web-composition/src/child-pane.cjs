@@ -56,6 +56,7 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           name,
           id: 'subagent-catalog',
           priority: -300,
+          order: 10,
           locale: native.locale,
           inject: (
             /** @type {import('@deepseek-ai/dsh-subagent/client').SubagentAddress['parentSessionId']} */ sessionId,

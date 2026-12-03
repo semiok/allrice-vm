@@ -1331,6 +1331,14 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             await route.fulfill({
               json: { revision: 0, installed: false, enabledEmployeeIds: [] },
             });
+          } else if (url.pathname.endsWith('/subagent-plugin')) {
+            await route.fulfill({
+              json: {
+                revision: 0,
+                installed: true,
+                enabledEmployeeIds: [target.employeeInstanceId, other],
+              },
+            });
           } else if (url.pathname.endsWith('/modules')) {
             await route.fulfill({
               json: { instanceId: target.employeeInstanceId, modules: [] },
@@ -1507,7 +1515,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         for (const label of [
           '通用技能 9',
           '工作流程 1',
-          '应用插件 2',
+          '应用插件 3',
           '行业解决方案 0',
           '员工启停 2',
         ])
@@ -1530,8 +1538,8 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         }
         await expect
           .poll(() => selectedEmployee.innerText())
-          .toContain('插件 0');
-        await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
+          .toContain('插件 1');
+        await expect.poll(() => shelf.getByRole('switch').count()).toBe(6);
         for (const title of ['周报核对', '文献笔记', '表格整理']) {
           await shelf
             .getByRole('listitem')
@@ -3714,7 +3722,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           async function expectNoTeamEntry() {
             const dialog = await openDetails('产品策划');
-            await dialog.getByText('该员工尚未启用应用插件。').waitFor();
+            await dialog.getByText('暂无可在此打开的应用插件。').waitFor();
             expect(await detailEntry('产品策划', '团队任务').count()).toBe(0);
             await closeDetails('产品策划');
           }
@@ -3922,6 +3930,180 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await composerTeam.count()).toBe(0);
             await noGlobalPlugins();
             await openTeamCatalog();
+            const subagent = vocational.locator('article').filter({
+              has: page.getByRole('button', { name: '子智能体', exact: true }),
+            });
+            const subagentEnabled = subagent.getByText('当前员工已启用', {
+              exact: true,
+            });
+            await subagentEnabled.waitFor();
+            await subagent.getByText('AllRice 官方', { exact: true }).waitFor();
+            expect(
+              await subagent.getByRole('button').allTextContents(),
+            ).toEqual(['子智能体', '启用到员工…', '打开']);
+            const pluginTab = vocational.getByRole('tab', {
+              name: '应用插件 3',
+              exact: true,
+            });
+            const employeeTab = vocational.getByRole('tab', {
+              name: /^员工启停 /u,
+            });
+            const employeeRow = (name: string) =>
+              vocational.getByRole('button', { name, exact: true });
+            const employeeGroup = vocational.getByRole('region', {
+              name: '应用插件',
+              exact: true,
+            });
+            const subagentSwitch = (name: string) =>
+              employeeGroup.getByRole('switch', {
+                name: `${name} · 子智能体`,
+                exact: true,
+              });
+            const subagentLabel = process.env.ALLRICE_RUN_SUBAGENT_ARTIFACTS;
+            const subagentArtifacts = subagentLabel
+              ? await createBrowserArtifacts(
+                  join(process.env.HOME!, '..', 'evidence', subagentLabel),
+                )
+              : undefined;
+            if (subagentArtifacts)
+              console.info(
+                'Native subagent plugin Chromium evidence:',
+                subagentArtifacts,
+                browser.version(),
+              );
+            const subagentDetails = page.getByRole('dialog', {
+              name: '子智能体',
+              exact: true,
+            });
+            const manage = page.getByRole('dialog', {
+              name: '启用到员工',
+              exact: true,
+            });
+            const employeeSwitch = (dialog: Locator) =>
+              dialog.getByRole('switch', { name: '产品策划', exact: true });
+            const configureSubagent = subagent.getByRole('button', {
+              name: '启用到员工…',
+              exact: true,
+            });
+            const closeSubagentDialog = (dialog: Locator) =>
+              dialog.getByRole('button', { name: '关闭', exact: true }).click();
+            for (const theme of ['light', 'dark'] as const) {
+              if (!subagentArtifacts) break;
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.emulateMedia({ colorScheme: theme });
+              await page.waitForFunction(
+                (dark) =>
+                  document.body.hasAttribute('data-ds-dark-theme') === dark,
+                theme === 'dark',
+              );
+              await subagent.scrollIntoViewIfNeeded();
+              await page.screenshot({
+                path: join(subagentArtifacts, 'plugin-' + theme + '.png'),
+                animations: 'disabled',
+              });
+              await subagent
+                .getByRole('button', { name: '子智能体', exact: true })
+                .click();
+              await subagentDetails
+                .getByRole('button', { name: '卸载', exact: true })
+                .waitFor();
+              await page.screenshot({
+                path: join(
+                  subagentArtifacts,
+                  'plugin-details-' + theme + '.png',
+                ),
+                animations: 'disabled',
+              });
+              await subagentDetails
+                .getByRole('button', { name: '启用到员工…', exact: true })
+                .click();
+              await employeeSwitch(manage)
+                .and(page.locator('[aria-checked="true"]'))
+                .waitFor();
+              await page.screenshot({
+                path: join(
+                  subagentArtifacts,
+                  'plugin-employees-' + theme + '.png',
+                ),
+                animations: 'disabled',
+              });
+              await closeSubagentDialog(manage);
+              await employeeTab.click();
+              await subagentSwitch('产品策划').waitFor();
+              await page.screenshot({
+                path: join(subagentArtifacts, `plugin-matrix-${theme}.png`),
+                animations: 'disabled',
+              });
+              await pluginTab.click();
+              await subagentEnabled.waitFor();
+            }
+            await page.emulateMedia({ colorScheme: null });
+            await employeeTab.click();
+            const currentSwitch = subagentSwitch('产品策划');
+            await currentSwitch.waitFor();
+            const [currentRow, peerRow] = await Promise.all(
+              ['产品策划', '数据分析'].map((name) =>
+                employeeRow(name).boundingBox(),
+              ),
+            );
+            expect(currentRow!.y).toBe(peerRow!.y);
+            expect(currentRow!.x).not.toBe(peerRow!.x);
+            expect(await currentSwitch.getAttribute('aria-checked')).toBe(
+              'true',
+            );
+            await currentSwitch.click();
+            await expect
+              .poll(() => currentSwitch.getAttribute('aria-checked'))
+              .toBe('false');
+            await employeeRow('数据分析').click();
+            expect(
+              await subagentSwitch('数据分析').getAttribute('aria-checked'),
+            ).toBe('true');
+            await pluginTab.click();
+            await subagent.getByText('未启用', { exact: true }).waitFor();
+            expect(
+              await subagent.getByRole('button').allTextContents(),
+            ).toEqual(['子智能体', '启用到员工…']);
+            await configureSubagent.click();
+            expect(
+              await employeeSwitch(manage).getAttribute('aria-checked'),
+            ).toBe('false');
+            await employeeSwitch(manage).click();
+            await manage
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await subagentDetails.waitFor();
+            await subagentEnabled.waitFor();
+            await subagentDetails
+              .getByRole('button', { name: '卸载', exact: true })
+              .click();
+            const removal = page.getByRole('dialog', {
+              name: '卸载子智能体？',
+              exact: true,
+            });
+            await removal
+              .getByRole('button', { name: '确认卸载', exact: true })
+              .click();
+            await subagent.getByText('未安装', { exact: true }).waitFor();
+            expect(
+              await subagent.getByRole('button').allTextContents(),
+            ).toEqual(['子智能体', '安装']);
+            await subagentDetails
+              .getByRole('button', { name: '安装…', exact: true })
+              .click();
+            const install = page.getByRole('dialog', {
+              name: '安装子智能体',
+              exact: true,
+            });
+            await employeeSwitch(install).click();
+            await install
+              .getByRole('switch', { name: '数据分析', exact: true })
+              .click();
+            await install
+              .getByRole('button', { name: '安装并启用', exact: true })
+              .click();
+            await subagentEnabled.waitFor();
+            await closeSubagentDialog(subagentDetails);
             await teamCard.getByText('未安装', { exact: true }).waitFor();
             await teamCard
               .getByRole('button', { name: '安装', exact: true })
@@ -5057,9 +5239,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           const pluginShelf = page.getByRole('region', { name: '职业技能' });
           await pluginShelf
-            .getByRole('tab', { name: '应用插件 2', exact: true })
+            .getByRole('tab', { name: '应用插件 3', exact: true })
             .click();
-          for (const plugin of ['团队任务', '品牌自媒体'])
+          for (const plugin of ['团队任务', '品牌自媒体', '子智能体'])
             await pluginShelf
               .getByRole('button', { name: plugin, exact: true })
               .waitFor();
@@ -5257,7 +5439,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               await editor(roots[0]!).waitFor();
               const aDetails = await openDetails('产品策划');
-              await aDetails.getByText('该员工尚未启用应用插件。').waitFor();
+              await aDetails.getByText('暂无可在此打开的应用插件。').waitFor();
               expect(await detailEntry('产品策划', '品牌自媒体').count()).toBe(
                 0,
               );
@@ -6542,13 +6724,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               await expect
                 .poll(() => employeeStatus.innerText())
-                .toMatch(/流程 1 · 插件 2/u);
+                .toMatch(/流程 1 · 插件 3/u);
               await captureVocationalCatalog('employee-controls');
               phase = 'team-plugin-revoked';
               await teamEnabled.click();
               await expect
                 .poll(() => employeeStatus.innerText())
-                .toMatch(/流程 1 · 插件 1/u);
+                .toMatch(/流程 1 · 插件 2/u);
               expect(
                 (await readTeamTaskPlugin(context, dockEmployee, db))
                   .enabledEmployeeIds,
@@ -6556,16 +6738,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await teamEnabled.click();
               await expect
                 .poll(() => employeeStatus.innerText())
-                .toMatch(/流程 1 · 插件 2/u);
+                .toMatch(/流程 1 · 插件 3/u);
               await employeeStatus.click();
               expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
                 'false',
               );
               expect(await groups('应用插件').count()).toBe(0);
               await typeTabs
-                .getByRole('tab', { name: '应用插件 2', exact: true })
+                .getByRole('tab', { name: '应用插件 3', exact: true })
                 .click();
-              await expectPluginCardLayout(catalog, ['打开', '打开']);
+              await expectPluginCardLayout(catalog, ['打开', '打开', '打开']);
               await captureVocationalCatalog('plugins-enabled');
 
               const teamAfter = await readTeamTaskPlugin(
@@ -6978,7 +7160,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await nativeTeam.waitFor({ state: 'hidden' });
           await openDetails('数据分析');
           await detailsFor('数据分析')
-            .getByText('该员工尚未启用应用插件。')
+            .getByText('暂无可在此打开的应用插件。')
             .waitFor();
           expect(await detailEntry('数据分析', '团队任务').count()).toBe(0);
           await closeDetails('数据分析');

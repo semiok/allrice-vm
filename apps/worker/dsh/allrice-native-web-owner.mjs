@@ -322,6 +322,7 @@ export function readPromptOrigins(
   ownFrom = 0,
   readDirect = () => null,
   isTeamRelay = () => false,
+  readSubagentEpoch = () => undefined,
 ) {
   const prompts = new Map();
   if (purpose === 'session-title') {
@@ -377,6 +378,7 @@ export function readPromptOrigins(
   let delegated = false;
   let unclassified = false;
   let onlyTeamRelays = true;
+  const subagentEpochs = new Set();
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
@@ -430,6 +432,7 @@ export function readPromptOrigins(
     const claims = readDelegated(event, turn);
     if (!claims?.length) return null;
     onlyTeamRelays &&= isTeamRelay(event, turn);
+    subagentEpochs.add(readSubagentEpoch(event, turn));
     if (!prompts.size) delegated = true;
     for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
@@ -445,6 +448,10 @@ export function readPromptOrigins(
     delegated,
     inherited: [...inherited.values()],
     ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
+    ...(subagentEpochs.size === 1 &&
+      !subagentEpochs.has(undefined) && {
+        subagentGrantEpoch: [...subagentEpochs][0],
+      }),
     ...(scheduled.length > 0 && { scheduled }),
     ...(goal && { goal }),
   };
@@ -494,6 +501,8 @@ async function observePromptOrigins(
         nativePromptOccurrence(live, event.data, sourceTurn),
       (event, sourceTurn) =>
         delegations.isTeamRelay(live, event.data, sourceTurn),
+      (event, sourceTurn) =>
+        delegations.claimedSubagentEpoch(live, event.data, sourceTurn),
     );
     if (
       purpose === 'compaction' &&
@@ -510,6 +519,17 @@ async function observePromptOrigins(
           delegated: true,
           teamRelay: true,
         };
+      else {
+        const ordinary = delegations.pendingSubagentPrompts(live, turn);
+        if (ordinary)
+          origin = {
+            ...origin,
+            prompts: ordinary.prompts,
+            inherited: ordinary.prompts,
+            delegated: true,
+            subagentGrantEpoch: ordinary.epoch,
+          };
+      }
     }
     return origin &&
       (origin.scheduled || origin.goal
@@ -1705,7 +1725,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return claimedRecord(session, message, turn)?.teamRelay === true;
   }
 
-  function pendingTeamPrompts(session, turn) {
+  function pendingRelays(session, turn) {
     const state = turns.get(original(session));
     if (
       state?.turn !== turn ||
@@ -1716,8 +1736,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     )
       return null;
     const claims = [...state.claimed.values()];
+    return claims.length ? claims : null;
+  }
+
+  function pendingTeamPrompts(session, turn) {
+    const claims = pendingRelays(session, turn);
     if (
-      !claims.length ||
+      !claims ||
       !claims.every(
         (record) =>
           record.teamRelay &&
@@ -1730,6 +1755,18 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       session,
       claims.map(({ origin }) => origin),
     )?.prompts;
+  }
+
+  function pendingSubagentPrompts(session, turn) {
+    const claims = pendingRelays(session, turn);
+    const epoch = claims?.[0]?.subagentEpoch;
+    if (!epoch || !claims.every((record) => record.subagentEpoch === epoch))
+      return null;
+    const origin = collect(
+      session,
+      claims.map(({ origin }) => origin),
+    );
+    return origin && { epoch, prompts: origin.prompts };
   }
 
   function rootWake(sessionId) {
@@ -1766,6 +1803,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const team = scope.get?.('agentTeams')?.tryMembership(child);
       const teamMember =
         team?.role === 'teammate' && original(team.root) === parent;
+      const subagentEpoch = teamMember
+        ? undefined
+        : scope.get?.('allriceAccountGuestReady')?.subagentChildEpoch?.(id);
       if (teamMember) antRevision++;
       activations.set(id, {
         runId,
@@ -1773,6 +1813,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         child,
         inputs: [],
         team: teamMember,
+        subagentEpoch,
         ...(teamMember && {
           teamLifetime: scope
             .get?.('allriceAccountGuestReady')
@@ -1803,6 +1844,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         notice.origin = collect(parent.session, activation.inputs);
         notice.teamRelay = activation.team;
         notice.teamLifetime = activation.teamLifetime;
+        notice.subagentEpoch = activation.subagentEpoch;
       }
       activations.delete(id);
       if (activation.team) {
@@ -1852,6 +1894,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         recipient.receivedInput = true;
         if (source?.kind === 'user' && source.rpcId === undefined) {
           record.teamLifetime = recipient.teamLifetime;
+          record.subagentEpoch = recipient.subagentEpoch;
           recipient.initial = record;
         }
       }
@@ -1870,8 +1913,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
             (recipient?.child === agent && recipient.parent === sender) ||
             (senderActivation?.child === sender &&
               senderActivation.parent === agent)
-          )
+          ) {
             record.origin = currentOrigin(sender.session);
+            if (!record.teamRelay)
+              record.subagentEpoch =
+                senderActivation?.subagentEpoch ?? recipient?.subagentEpoch;
+          }
         }
       } else if (
         source?.kind === 'subagent-settled' &&
@@ -2118,6 +2165,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     claimed,
     isTeamRelay,
     pendingTeamPrompts,
+    pendingSubagentPrompts,
+    claimedSubagentEpoch: (session, message, turn) =>
+      claimedRecord(session, message, turn)?.subagentEpoch,
     turn: (session) => turns.get(original(session))?.turn ?? null,
     isTeamChild: (id) => activations.get(id)?.team === true,
     rootWake,
@@ -2130,7 +2180,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   };
 }
 
-function managedModelRoute(select, rules, fallback, session) {
+function managedModelRoute(
+  select,
+  rules,
+  fallback,
+  session,
+  isManagedSubagent,
+) {
   return select(
     rules,
     {
@@ -2139,10 +2195,25 @@ function managedModelRoute(select, rules, fallback, session) {
         session.header.origin === 'subagent'
           ? (session.header.parentSession ?? null)
           : null,
+      ...(session.header.origin === 'subagent' &&
+        isManagedSubagent?.(session.id) && { accountSubagent: true }),
       attemptKind: 'assistant',
     },
     fallback,
   );
+}
+
+function accountModelOwner(select, rules, session, isManagedSubagent) {
+  if (session.header.origin !== 'subagent') return session.id;
+  if (!isManagedSubagent?.(session.id)) return undefined;
+  const pin = managedModelRoute(
+    select,
+    rules,
+    { provider: '', model: '' },
+    session,
+    isManagedSubagent,
+  );
+  return pin.provider ? undefined : session.header.parentSession;
 }
 
 export function managedModelRequest(
@@ -2151,17 +2222,28 @@ export function managedModelRequest(
   fallback,
   lifetime,
   readAccountModel,
+  isManagedSubagent,
 ) {
   return async ({ agent, signal }, next) => {
     const config = await next();
     signal.throwIfAborted();
     lifetime.throwIfAborted();
-    const selected =
-      agent.session.header.origin !== 'subagent'
-        ? await readAccountModel?.(agent.session.id, signal)
-        : undefined;
+    const owner = accountModelOwner(
+      select,
+      rules,
+      agent.session,
+      isManagedSubagent,
+    );
+    const selected = owner && (await readAccountModel?.(owner, signal));
     const route =
-      selected ?? managedModelRoute(select, rules, fallback, agent.session);
+      selected ??
+      managedModelRoute(
+        select,
+        rules,
+        fallback,
+        agent.session,
+        isManagedSubagent,
+      );
     // Controls chosen for an unrelated model are not portable.
     return config.provider === route.provider && config.model === route.model
       ? selected
@@ -2177,19 +2259,29 @@ export function managedModelPrompt(
   fallback,
   lifetime,
   readAccountModel,
+  isManagedSubagent,
 ) {
   return async (_assembly, context, next) => {
     const prompt = await next();
     context.signal?.throwIfAborted();
     lifetime.throwIfAborted();
     if (!context.agent) return prompt;
-    const selected =
-      context.agent.session.header.origin !== 'subagent'
-        ? await readAccountModel?.(context.agent.session.id, context.signal)
-        : undefined;
+    const owner = accountModelOwner(
+      select,
+      rules,
+      context.agent.session,
+      isManagedSubagent,
+    );
+    const selected = owner && (await readAccountModel?.(owner, context.signal));
     const route =
       selected ??
-      managedModelRoute(select, rules, fallback, context.agent.session);
+      managedModelRoute(
+        select,
+        rules,
+        fallback,
+        context.agent.session,
+        isManagedSubagent,
+      );
     return {
       ...prompt,
       variables: {
@@ -2724,6 +2816,9 @@ export function applyNativeWebOwner(
                     prompts: origin.prompts,
                     ...(origin.scheduled && { scheduled: origin.scheduled }),
                     ...(origin.goal && { goal: origin.goal }),
+                    ...(origin.subagentGrantEpoch && {
+                      subagentGrantEpoch: origin.subagentGrantEpoch,
+                    }),
                     delegated: origin.delegated,
                     ...(origin.teamRelay &&
                       origin.rootSessionId === found.session.id && {
@@ -2937,7 +3032,11 @@ export function applyNativeWebOwner(
               });
               if (!response.ok) {
                 await response.body?.cancel();
-                throw Error('Native managed model call was denied');
+                throw Error(
+                  selection.subagentGrantEpoch
+                    ? 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED'
+                    : 'Native managed model call was denied',
+                );
               }
               return {
                 reference: (await response.json()).reference,
@@ -3004,21 +3103,27 @@ export function applyNativeWebOwner(
                           request.tools?.some(({ name }) =>
                             isVocationalTool(name),
                           );
+                        const readSubagent =
+                          account.subagentChildEpoch &&
+                          !!session &&
+                          turn != null &&
+                          request.purpose !== 'session-title';
                         const adopted =
-                          eligible &&
+                          (eligible || readSubagent) &&
                           (await observePromptOrigins(
                             scope,
                             session,
                             session.seq - 1,
                             turn,
-                            'assistant',
+                            request.purpose ?? 'assistant',
                             delegations,
                             request.signal ?? signal,
                           ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
-                            !!adopted?.request?.human &&
+                            !!eligible &&
+                              !!adopted?.request?.human &&
                               !adopted.delegated &&
                               !adopted.scheduled?.length &&
                               !adopted.teamRelay,
@@ -3045,6 +3150,20 @@ export function applyNativeWebOwner(
                               );
                               return origin?.teamRelay === true;
                             },
+                            readSubagent
+                              ? {
+                                  epoch:
+                                    adopted?.subagentGrantEpoch ??
+                                    account.subagentChildEpoch(session.id),
+                                  tools:
+                                    !!adopted &&
+                                    !adopted.scheduled?.length &&
+                                    !adopted.goal &&
+                                    !adopted.teamRelay &&
+                                    (!adopted.delegated ||
+                                      !!adopted.subagentGrantEpoch),
+                                }
+                              : undefined,
                           )) ?? { request: projected }
                         );
                       }
@@ -3072,6 +3191,7 @@ export function applyNativeWebOwner(
                   { provider, model },
                   signal,
                   managed?.readAccountModel,
+                  account?.subagentChildEpoch,
                 ),
                 outer,
               ),
@@ -3083,6 +3203,7 @@ export function applyNativeWebOwner(
                   { provider, model },
                   signal,
                   managed?.readAccountModel,
+                  account?.subagentChildEpoch,
                 ),
                 outer,
               ),

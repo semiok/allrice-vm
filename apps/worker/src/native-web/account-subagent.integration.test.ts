@@ -1,0 +1,987 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { realpath, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import {
+  DEntryDelegationToolName,
+  dEntryEmployeeAgentPresetId,
+  employeeSkillAuthorTool,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
+import {
+  authenticateSession,
+  claimDEntryEmployeeSessionRoot,
+  closeDEntryAuthorityFeeds,
+  createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
+  createEmployeeInstance,
+  createSession,
+  dEntryReleasePolicyKey,
+  isDEntryNativeRunJournalCurrent,
+  listDEntryNativeRunCandidates,
+  publishDEntryNativeRunTerminal,
+  readPlatformModelSettings,
+  saveDEntryAccountModelSelection,
+  withDEntryAccountFirstModelDispatch,
+  withDEntryAccountModelPoolDispatch,
+  pinDEntryEmployeeSession,
+  requireEmployeePanelsAccess,
+  type DEntryTaskClaim,
+} from '@allrice/database';
+import {
+  changeSubagentPlugin,
+  readSubagentPlugin,
+  readSubagentPluginGrant,
+} from '@allrice/database/subagent-plugin';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import {
+  createModelGateway,
+  createOwnedModelTransport,
+  createPostgresModelGatewayStore,
+  selectScopedModel,
+  type GatewayModelInput,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import {
+  ReasoningEffortId,
+  ToolCallId,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { expect, it, vi } from 'vitest';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import {
+  closeServer,
+  FixtureAdmission,
+  deferred,
+  listen,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import type { ProductionAccountModelOwner } from '../person-vm/production-account-model.js';
+import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
+import { resolveAccountModelRoute } from './account-model-selection.js';
+import { withAccountPromptScope } from './account-prompt-scope.js';
+import { setupNativeWebFixture } from './owner.native.fixture.js';
+import { waitForPromptFact } from './prompt-observation.js';
+import {
+  AccountGuestReadSessionRequestSchema,
+  readAccountGuestSession,
+  readAccountGuestSubagentGrant,
+  readCurrentAccountGuestSessionOrigin,
+} from './production-account-control.js';
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'runs two concurrent native subagents under the account Host and revokes their tools live',
+  { timeout: 120_000 },
+  async () => {
+    const signal = AbortSignal.timeout(110_000);
+    const isolated = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+    });
+    const { db } = isolated;
+    const [namespace] = await db<{ schema: string }[]>`
+      select current_schema() schema`;
+    if (!namespace) throw Error('Missing fixture schema');
+    const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+    url.searchParams.set('options', '-csearch_path=' + namespace.schema);
+    vi.stubEnv('DATABASE_URL', url.toString());
+    vi.stubEnv('ALLRICE_STORAGE_ROOT', isolated.storageRoot);
+    vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const build = {
+      sourceSha: 'a'.repeat(40),
+      sourceTree: 'b'.repeat(40),
+      manifestDigest: 'sha256:' + 'c'.repeat(64),
+      webBuildId: 'native-subagent-fixture',
+    };
+    vi.spyOn(buildIdentity, 'readServiceBuildIdentity').mockResolvedValue({
+      ...build,
+      schemaVersion: 1,
+      environment: 'dev',
+      repository: 'semiok/allrice-vm',
+      repositoryId: 1469490636,
+      service: 'worker',
+      mode: 'production',
+      artifactDigest: 'sha256:' + 'd'.repeat(64),
+      runtimeGraphDigest: 'sha256:' + 'e'.repeat(64),
+      bootId: randomUUID(),
+      pid: 1,
+      startedAt: new Date().toISOString(),
+      nodeVersion: 'v22.23.2',
+      protocols: {
+        identity: 1,
+        ordinaryConsumer: 1,
+        releaseAdmission: 'disabled',
+      },
+    });
+    const roots: string[] = [];
+    const cleanup: (() => Promise<void>)[] = [];
+    const error = deferred<never>();
+    // A Host request may report a failure while the test is awaiting the native inbox.
+    void error.promise.catch(() => undefined);
+    try {
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41' as const,
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      const receipt = 'b'.repeat(64);
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, receipt, async () => receipt);
+      const { user, org, workspace } = await createRunAuthorityFixture(db, {
+        configure: false,
+      });
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system', ${dEntryReleasePolicyKey}, ${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: org, personId: user }],
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const login = await createSession(user);
+      const context = await authenticateSession(login.token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!context?.sessionId) throw Error('Missing fixture login');
+      const employee = await createEmployeeInstance(context, {
+        expectedOwnerId: user,
+        workspaceId: workspace,
+        requestId: randomUUID(),
+        profile: { name: 'Native subagent employee' },
+      });
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          title: 'Native subagent test',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const identity = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+      });
+      const capability = randomBytes(32).toString('base64url');
+      const controlSecret = '3'.repeat(64);
+      const provider = 'openai-codex' as const;
+      const model = 'gpt-6.2-sol';
+      const selected = { provider, model, reasoningEffort: 'high' as const };
+      const fallback = { provider, model: 'gpt-6.1-sol' };
+      const { connectionId } = (await readPlatformModelSettings(db))
+        .configuration;
+      const option = { connectionId, reasoningEffort: 'high' as const };
+      await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+      const modelInfo = (id: string) => ({
+        provider,
+        id,
+        name: id,
+        reasoning: {
+          efforts: [{ id: ReasoningEffortId('high'), name: '高' }],
+          defaultEffort: ReasoningEffortId('high'),
+        },
+      });
+      const billed = createServer((request, response) => {
+        request.resume();
+        request.once('end', () => {
+          const frame = {
+            choices: [{ index: 0, finish_reason: 'stop', delta: {} }],
+            usage: {
+              prompt_tokens: 19,
+              completion_tokens: 3,
+              total_tokens: 22,
+              prompt_tokens_details: { cached_tokens: 0 },
+            },
+          };
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.end(
+            'data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+          );
+        });
+      });
+      const upstream = (await listen(billed)) + '/model';
+      cleanup.push(() => closeServer(billed));
+      const transport = createOwnedModelTransport('native-subagent-fixture');
+      cleanup.push(() => transport.close());
+      const names = { first: '第一路报数', second: '第二路报数' };
+      const children = new Map<string, DEntryEmployeeSessionBinding>();
+      const bothCalling = deferred();
+      const result = deferred<number>();
+      const calls = new Map<string, ModelCallBinding>();
+      const childCalls: ModelCallBinding[] = [];
+      let peakChildSlots = 0;
+      const rootTools: string[][] = [];
+      const rootCursors: number[] = [];
+      let armed: DEntryTaskClaim | undefined;
+      let accepting: Promise<void> | undefined;
+      let startChildren = false;
+      let dispatchedChildren = false;
+      let summary = '';
+      const gatewayStore = createPostgresModelGatewayStore(db);
+      const server = createServer((request, response) => {
+        const lifetime = new AbortController();
+        response.once('close', () => lifetime.abort());
+        const active = AbortSignal.any([lifetime.signal, signal]);
+        void (async () => {
+          if (request.url === '/v1/reference') {
+            if (!armed) throw Error('Missing armed A4 task');
+            const task = armed;
+            accepting ??= (async () => {
+              const accepted = await readInbox(
+                task.requestId,
+                task.attempt!.attemptId,
+                signal,
+              );
+              if (!accepted) throw Error('Missing rc.2 acceptance receipt');
+              if (
+                !(await queue.accepted(host, task, {
+                  receiptId: accepted.messageId,
+                  ...accepted,
+                }))
+              )
+                throw Error('A4 did not accept the native receipt');
+              rootCursors.push(accepted.cursor);
+            })();
+            await accepting;
+            const resolved = await resolveReference(request, binding, active);
+            await resolved.dispatch(response, active);
+            return;
+          }
+          const json = (value: unknown, status = 200) =>
+            response
+              .writeHead(status, { 'content-type': 'application/json' })
+              .end(JSON.stringify(value));
+          if (request.url === '/v1/reference/session-title')
+            return json(null, 403);
+          if (request.url === '/v1/stream') {
+            const reference = String(
+              request.headers['x-allrice-model-call-reference'],
+            );
+            const call = calls.get(reference);
+            calls.delete(reference);
+            if (!call) throw Error('Missing one-use model reference');
+            attached.redeem!(call, active);
+            await gateway.handle(request, response, call, active);
+            return;
+          }
+          const buffers: Buffer[] = [];
+          for await (const chunk of request) buffers.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
+          if (request.url === '/v1/account-control') {
+            expect(request.headers.authorization).toBe('Bearer ' + capability);
+            expect(request.headers['x-allrice-account-control']).toBe(
+              controlSecret,
+            );
+            expect(body.generation).toBe(host.generation);
+            if (body.command === 'register-child') {
+              const { parent, id, subagentGrantEpoch } = body.args;
+              expect(parent).toBe(root.nativeSessionId);
+              const fact = await sessions.inspect(
+                id,
+                root.nativeWorkspaceId,
+                active,
+              );
+              expect(fact).toMatchObject({
+                nativeSessionId: id,
+                parentNativeSessionId: parent,
+                subagent: true,
+              });
+              const child = await hostStore.withWriter(host, async ({ tx }) => {
+                expect(subagentGrantEpoch).toEqual(expect.any(String));
+                expect(await readSubagentPluginGrant(tx, root, true)).toBe(
+                  subagentGrantEpoch,
+                );
+                return pinDEntryEmployeeSession(tx, {
+                  ...root,
+                  nativeSessionId: id,
+                  parentNativeSessionId: parent,
+                });
+              });
+              children.set(id, child);
+              return json(child);
+            }
+            const origin = await readCurrentAccountGuestSessionOrigin(
+              host,
+              body.args.id,
+            );
+            if (!origin) return json(null, 403);
+            if (body.command === 'read-model') {
+              expect(origin.binding.nativeSessionId).toBe(root.nativeSessionId);
+              const route = await resolveAccountModelRoute(
+                root,
+                option,
+                fallback,
+              );
+              return json(route?.selected ?? null);
+            }
+            if (body.command === 'read-subagent-grant')
+              return json(await readAccountGuestSubagentGrant(origin.binding));
+            if (body.command === 'read-session')
+              return json(
+                await readAccountGuestSession({
+                  request:
+                    AccountGuestReadSessionRequestSchema.parse(body).args,
+                  session: origin.binding,
+                  requestId: randomUUID(),
+                  signal: active,
+                }),
+              );
+            if (body.command === 'read-ant-collab-grant')
+              return json({ epoch: null });
+            throw Error('Unexpected native control command ' + body.command);
+          }
+          throw Error('Unexpected fixture request');
+        })().catch((cause: unknown) => {
+          error.reject(cause);
+          if (response.headersSent) response.destroy();
+          else response.writeHead(403).end();
+        });
+      });
+      const origin = await listen(server);
+      cleanup.push(() => closeServer(server));
+      const dsh = createRequire(
+        new URL(
+          '../../../../packages/dsh-web-composition/package.json',
+          import.meta.url,
+        ),
+      ).resolve('@deepseek-ai/dsh/package.json');
+      const fixture = await setupNativeWebFixture(
+        join(dirname(dsh), 'lib/bin.js'),
+        roots,
+        cleanup,
+        undefined,
+        {
+          accountHost: true,
+          accountVocationalControl: true,
+          accountSubagentControl: true,
+          accountControlSecret: controlSecret,
+          identity,
+          loginSessionId: context.sessionId,
+          startupTimeoutMs: 20_000,
+        },
+        {
+          origin,
+          ...fallback,
+          capability,
+          modelInfo: modelInfo(fallback.model),
+          accountModelSelection: option,
+          scoped: {
+            rules: [],
+            models: [{ provider, model, modelInfo: modelInfo(model) }],
+          },
+        },
+      );
+      const opened = await fixture.owner.createRootFor(context, {}, signal);
+      if (!opened.ok || !fixture.accountHost)
+        throw Error('Missing native root or account Host');
+      const id = opened.value.sessionId;
+      const host = fixture.accountHost;
+      const { binding } = fixture.scope;
+      const preset = {
+        employeeRevision: identity.employeeRevision,
+        employeeVersionId: identity.employeeVersionId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          identity.employeeRevision,
+          identity.employeeVersionId,
+        ),
+      };
+      const hostStore = createDEntryAccountHostStore(db);
+      const queue = createDEntryTaskQueue(db, hostStore);
+      const nativeWorkspaceId = await readControl(
+        'fixture-root-workspace',
+        {},
+        signal,
+      );
+      if (typeof nativeWorkspaceId !== 'string')
+        throw Error('Missing native workspace');
+      const root = await db.begin(async (tx) => {
+        await tx`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${user},${binding.vmId},${org},'running','warm',true,${binding.instanceId},${binding.leaseEpoch},'{}')`;
+        await tx`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${user},${org},${host.vmId},${host.instanceId},${host.leaseEpoch},
+            ${host.generation},'running',${fixture.owner.nativeInstanceId},clock_timestamp())`;
+        const address = {
+          vmId: binding.vmId,
+          personId: user,
+          organizationId: org,
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          threadId: thread.id,
+          nativeWorkspaceId,
+          cwd: '/work/employees/' + employee.id,
+        };
+        await claimDEntryEmployeeSessionRoot(tx, address, {
+          ...preset,
+          instructions: 'Native subagent fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...address,
+          nativeSessionId: id,
+          parentNativeSessionId: null,
+          preset,
+        });
+      });
+      await saveDEntryAccountModelSelection(
+        context,
+        host,
+        root,
+        connectionId,
+        selected,
+        signal,
+      );
+      async function readControl(
+        command: string,
+        args: object,
+        active: AbortSignal,
+      ) {
+        const reply = await fixture.owner.readAccountControl(
+          controlSecret,
+          JSON.stringify({ generation: host.generation, command, args }),
+          (checking) => fixture.current(context!, binding, checking),
+          active,
+        );
+        if (!reply || typeof reply !== 'object' || !('value' in reply))
+          throw Error('Missing native control result for ' + command);
+        return reply.value;
+      }
+      function readInbox(
+        requestId: string,
+        scopeId: string,
+        active: AbortSignal,
+      ) {
+        return readControl(
+          'read-inbox',
+          {
+            id,
+            requestId,
+            scopeId,
+            source: 'prompt',
+          },
+          active,
+        ) as Promise<{ messageId: string; cursor: number } | null>;
+      }
+      const workspaceCwd = await realpath(dirname(fixture.launch.auth.dshHome));
+      const sessions: DEntryEmployeeSessionNativePort = {
+        async inspect(nativeSessionId, workspaceId, active) {
+          const fact = (await readControl(
+            'inspect-session',
+            { id: nativeSessionId, workspaceId },
+            active,
+          )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>;
+          if (
+            !fact ||
+            fact.cwd !== workspaceCwd ||
+            fact.agentPreset !== 'standard' ||
+            fact.nativeWorkspaceId !== workspaceId
+          )
+            throw Error('Native session left the test workspace or preset');
+          return {
+            ...fact,
+            cwd: root.cwd,
+            agentPreset: preset.agentPreset,
+            liveAgentPreset:
+              fact.liveAgentPreset === 'standard'
+                ? preset.agentPreset
+                : fact.liveAgentPreset,
+          };
+        },
+        async ensurePreset() {
+          throw Error('Fixture root already pinned');
+        },
+        async create() {
+          throw Error('Fixture root already created');
+        },
+        async selectBlankPreset() {
+          throw Error('Fixture root already selected');
+        },
+      };
+      const life = fixture.lifetime.signal;
+      const modelExecution = createProductionNativeModelExecution(
+        undefined,
+        undefined,
+        {
+          workerId: randomUUID(),
+          storageRoot: isolated.storageRoot,
+        },
+      );
+      const account: ProductionAccountModelOwner = {
+        runJournalOwners: () => [],
+        async currentModel() {
+          return {
+            key: host,
+            guest: fixture.owner,
+            sessions,
+            async readAcceptedMessage() {
+              return null;
+            },
+            async readAcceptedPrompt(prompt, active) {
+              if (prompt.sessionId !== id)
+                throw Error('Expected the root inbox');
+              return readInbox(prompt.requestId, prompt.scopeId, active);
+            },
+          };
+        },
+      };
+      const gateway = createModelGateway({
+        ownerId: randomUUID(),
+        authority: {
+          ...modelExecution.authority,
+          async withAccountModelDispatch(
+            call,
+            active,
+            _transport,
+            effort,
+            send,
+            transaction,
+          ) {
+            expect(call.accountModelSelection).toEqual(option);
+            expect(effort).toBe('high');
+            return withDEntryAccountModelPoolDispatch(
+              root,
+              { connectionId, model, reasoningEffort: 'high' },
+              active,
+              (tx) =>
+                withDEntryAccountFirstModelDispatch(
+                  call.context,
+                  root,
+                  active,
+                  (assertLoginCurrent) =>
+                    send(tx as unknown as typeof db, assertLoginCurrent),
+                  tx,
+                  (locked) =>
+                    modelExecution.authority.lockAccountExecution!(
+                      call,
+                      active,
+                      locked,
+                    ),
+                ),
+              transaction,
+            );
+          },
+        },
+        admission: new FixtureAdmission().injection,
+        store: gatewayStore,
+        provider: {
+          classify(input) {
+            return String(input instanceof Request ? input.url : input) ===
+              upstream
+              ? { kind: 'model', protocol: 'openai-chat-completions' }
+              : null;
+          },
+          fetchOwned: transport.fetchOwned,
+          async *stream(call, input: GatewayModelInput, active) {
+            expect(call).toMatchObject({
+              provider,
+              model,
+              employeeInstanceId: employee.id,
+            });
+            const wire = await fetch(upstream, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: call.model }),
+              signal: active,
+            });
+            if (!wire.ok) throw Error('Unexpected isolated provider status');
+            const schemas = (input.tools ?? []).map(
+              ({ name }: { name: string }) => name,
+            );
+            const messages = JSON.stringify(input.messages);
+            let chunks: StreamChunk[];
+            if (call.native.parentSessionId) {
+              expect(schemas).not.toContain('subagent');
+              expect(schemas).not.toContain(DEntryDelegationToolName);
+              expect(schemas).not.toContain(employeeSkillAuthorTool);
+              expect(call.native.parentSessionId).toBe(root.nativeSessionId);
+              expect(children.has(call.native.sessionId)).toBe(true);
+              childCalls.push(call);
+              if (childCalls.length === 2) bothCalling.resolve();
+              await waitForPromptFact(
+                bothCalling.promise,
+                AbortSignal.any([active, AbortSignal.timeout(8_000)]),
+              );
+              const [slots] = await db<{ count: number }[]>`
+              select count(*)::int count from allrice_model_gateway_slots slot
+              join allrice_model_gateway_attempts a on a.id=slot.attempt_id
+              join allrice_model_gateway_calls c on c.id=a.call_id
+              where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
+              peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
+              const number = messages.includes(names.first) ? 17 : 25;
+              chunks = [
+                { type: 'text-delta', index: 0, text: '报数结果：' + number },
+              ];
+            } else {
+              rootTools.push(schemas);
+              if (startChildren && !dispatchedChildren) {
+                expect(schemas).toContain('subagent');
+                dispatchedChildren = true;
+                chunks = Object.values(names).map((name, index) => ({
+                  type: 'tool-call-delta',
+                  index,
+                  id: ToolCallId(randomUUID()),
+                  name: 'subagent',
+                  argumentsDelta: JSON.stringify({
+                    description: name,
+                    prompt: name + '，只回答 ' + (index === 0 ? 17 : 25),
+                  }),
+                }));
+              } else {
+                const numbers = ['报数结果：17', '报数结果：25']
+                  .filter((entry) => messages.includes(entry))
+                  .map((entry) => Number(entry.slice(-2)));
+                summary =
+                  numbers.length === 2
+                    ? '合计：' + numbers.reduce((sum, number) => sum + number)
+                    : '等待报数。';
+                chunks = [{ type: 'text-delta', index: 0, text: summary }];
+                if (numbers.length === 2)
+                  result.resolve(Number(summary.slice(-2)));
+              }
+            }
+            await wire.text();
+            yield* chunks;
+            yield {
+              type: 'usage',
+              usage: { inputTokens: 19, outputTokens: 3 },
+            };
+            yield {
+              type: 'finish',
+              reason: { kind: 'name' in chunks[0]! ? 'tool-calls' : 'stop' },
+            };
+          },
+        },
+      });
+      cleanup.push(() => gateway.close());
+      type Attach = typeof modelExecution.attach;
+      const attached = await modelExecution.attach(
+        {
+          account,
+          current: createProductionPersonVmAuthority(life),
+          lifetime: life,
+          providers: { applicationBuild: build },
+          nativeExecutionBuild: build,
+          issueReference: gateway.issueReference!.bind(gateway),
+          reserveNativeModelCall: gatewayStore.reserveNativeCall,
+        } as unknown as Parameters<Attach>[0],
+        {
+          route: { ...fallback, transport: 'sse', classify: () => null },
+          scoped: {
+            accountModelSelection: option,
+            allowsAccountSelection: (_vm, native) =>
+              native.parentSessionId === null ||
+              native.accountSubagent === true,
+            accountModelPin: () => undefined,
+            applies: () => false,
+            select: (_vm, native) => selectScopedModel([], native, fallback),
+            offersOpenAiSolHigh: () => false,
+            guestCatalog: async () => undefined,
+            assertCurrent: async () => life,
+          },
+          async readModelMetadata() {
+            throw Error('No external provider');
+          },
+          async confirmTransportStopped() {
+            throw Error('No external provider');
+          },
+          routeRevoked: life,
+          async assertRouteCurrent() {
+            return life;
+          },
+          bindReference() {},
+          async issueCall(call) {
+            const reference = randomBytes(32).toString('base64url');
+            calls.set(reference, call);
+            return reference;
+          },
+        },
+      );
+      cleanup.push(() => attached.close());
+      const resolve = attached.references?.find(
+        ({ path }) => path === '/v1/reference',
+      )?.resolve;
+      if (!resolve) throw Error('Missing production reference route');
+      const resolveReference = resolve;
+
+      async function prompt(text: string, withChildren = false) {
+        const rootRequests = rootTools.length;
+        const requestId = randomUUID();
+        const input = {
+          request: {
+            sessionId: id,
+            requestId,
+            mode: 'queue' as const,
+            content: [{ type: 'text' as const, text }],
+          },
+        };
+        await queue.enqueuePrompt(context!, root, { requestId, input }, signal);
+        const reserved = await queue.reserve(host);
+        if (!reserved) throw Error('Missing A4 reservation');
+        const task = await queue.arm(host, reserved, 'dispatch');
+        if (!task?.attempt) throw Error('Missing A4 dispatch');
+        armed = task;
+        accepting = undefined;
+        const issue = {
+          scopeId: task.attempt.attemptId,
+          access: 'execute' as const,
+          identity,
+          root: {
+            nativeSessionId: SessionId(id),
+            rootOriginDigest: 'native-root-fixture',
+            rootBindingRef: 'native-root-fixture',
+          },
+        };
+        const dispatch = new AbortController();
+        const ack = await withAccountPromptScope(
+          fixture.owner,
+          issue,
+          context!,
+          requestId,
+          { vocational: true, memory: false },
+          AbortSignal.any([signal, dispatch.signal]),
+          async (scope, observer) => {
+            await scope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId: issue.scopeId,
+                args: TYPERT_REMOTE.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse(input),
+              },
+              signal,
+            );
+            expect(await observer.readInsertedMessageId(signal)).toBeTruthy();
+            return { kind: 'accepted' as const, settled: observer.settled };
+          },
+        );
+        dispatch.abort();
+        if (ack.kind !== 'accepted')
+          throw Error('Native inbox denied the prompt');
+        await expect(
+          Promise.race([waitForPromptFact(ack.settled, signal), error.promise]),
+        ).resolves.toBe('ended');
+        if (withChildren)
+          await expect(
+            waitForPromptFact(
+              Promise.race([result.promise, error.promise]),
+              AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+            ),
+            `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
+          ).resolves.toBe(42);
+        expect(
+          rootTools.length,
+          JSON.stringify({
+            title: text,
+            diagnostics: fixture.nativeDiagnostics(),
+            accepted: await readInbox(requestId, issue.scopeId, signal),
+          }),
+        ).toBeGreaterThan(rootRequests);
+        const journalOwner = {
+          ...binding,
+          vmInstanceId: binding.instanceId,
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+          employeeRelease: identity.employeeVersionId,
+        };
+        const { candidates } =
+          await listDEntryNativeRunCandidates(journalOwner);
+        // Candidates arrive in Run/step-sequence order. Publish the last
+        // assistant step once for each Run, including the child and relay Runs.
+        const finalSteps = new Map(candidates.map((row) => [row.runId, row]));
+        expect(finalSteps.has(task.id)).toBe(true);
+        for (const candidate of finalSteps.values()) {
+          const readTerminal = () =>
+            fixture.owner.readPersistedRunTerminalFor(
+              dEntryNativeRunJournalSelection(candidate),
+              async (active) => {
+                if (
+                  !(await isDEntryNativeRunJournalCurrent(
+                    candidate,
+                    journalOwner,
+                    active,
+                  ))
+                )
+                  throw Error('Run journal owner changed');
+              },
+              signal,
+            );
+          try {
+            await expect
+              .poll(
+                async () => {
+                  const terminal = await readTerminal();
+                  return (
+                    !!terminal &&
+                    publishDEntryNativeRunTerminal(
+                      candidate,
+                      terminal,
+                      signal,
+                      { owner: journalOwner },
+                    )
+                  );
+                },
+                { timeout: 8_000 },
+              )
+              .toBe(true);
+          } catch (cause) {
+            const unsettled = await db`
+              select a.kind, (a.receipt->>'outcome') outcome, a.receipt->>'terminal' terminal,
+                a.receipt->>'dispatchObserved' dispatched, a.closed_at is not null closed,
+                slot.attempt_id is not null held
+              from allrice_model_gateway_attempts a
+              join allrice_model_gateway_calls c on c.id=a.call_id
+              left join allrice_model_gateway_slots slot on slot.attempt_id=a.id
+              where c.binding->'execution'->>'runId'=${candidate.runId}
+              order by a.intent_at`;
+            throw Error(
+              JSON.stringify({
+                session: candidate.attempt.accountDelegated ? 'child' : 'root',
+                attempt: candidate.attempt.kind,
+                terminal: await readTerminal(),
+                metering: unsettled,
+              }),
+              { cause },
+            );
+          }
+        }
+        expect(
+          await queue.terminal(host, task, 'succeeded', randomUUID()),
+        ).toBe(true);
+      }
+      const pluginScope = { ...identity, threadId: null };
+      const initialView = await readSubagentPlugin(context, pluginScope);
+      expect(initialView).toEqual({
+        installed: true,
+        revision: 0,
+        enabledEmployeeIds: [employee.id],
+      });
+      const initial = await db.begin((tx) =>
+        readSubagentPluginGrant(tx, root, true),
+      );
+      expect(initial).toEqual(expect.any(String));
+      await prompt('第一条热身');
+      await prompt('第二条热身');
+      startChildren = true;
+      await prompt('派两个子智能体各报一个数，然后你加总', true);
+      startChildren = false;
+      expect(summary).toBe('合计：42');
+      expect(
+        new Set(childCalls.map(({ native }) => native.sessionId)).size,
+      ).toBe(2);
+      expect(
+        childCalls.every(
+          ({ native }) => native.attemptCursor! < rootCursors.at(-1)!,
+        ),
+      ).toBe(true);
+      expect(peakChildSlots).toBe(2);
+      const bills = await db<{ receipt: unknown }[]>`
+        select a.receipt from allrice_model_gateway_attempts a
+        join allrice_model_gateway_calls c on c.id=a.call_id
+        where c.person_id=${user}
+          and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}
+        order by a.id`;
+      expect(bills).toHaveLength(2);
+      for (const { receipt } of bills)
+        expect(receipt).toMatchObject({
+          dispatchObserved: true,
+          terminal: 'completed',
+          outcome: 'closed',
+          usage: {
+            inputTokens: 19,
+            outputTokens: 3,
+            totalTokens: 22,
+            usageComplete: true,
+          },
+        });
+      const attributions = await db<{ kind: string; parent_run_id: string }[]>`
+        select origin->'source'->>'kind' kind, origin->'source'->>'parentRunId' parent_run_id
+        from allrice_d_entry_business_run_origins
+        where run_id in ${db(childCalls.map(({ execution }) => execution.runId))}`;
+      expect(attributions).toHaveLength(2);
+      expect(attributions).toEqual(
+        Array.from({ length: 2 }, () => ({
+          kind: 'child',
+          parent_run_id: armed!.id,
+        })),
+      );
+      const disabled = await changeSubagentPlugin(
+        context,
+        pluginScope,
+        {
+          revision: initialView.revision,
+          operation: 'configure',
+          employeeChanges: [{ employeeId: employee.id, enabled: false }],
+        },
+        signal,
+      );
+      await prompt('停用后的普通对话');
+      for (const tool of [
+        'subagent',
+        'send_message',
+        'interrupt_agent',
+        'list_agents',
+      ])
+        expect(rootTools.at(-1)).not.toContain(tool);
+      const removed = await changeSubagentPlugin(
+        context,
+        pluginScope,
+        {
+          revision: disabled.revision,
+          operation: 'uninstall',
+        },
+        signal,
+      );
+      await expect(
+        db.begin((tx) => readSubagentPluginGrant(tx, root, true)),
+      ).resolves.toBeNull();
+      await changeSubagentPlugin(
+        context,
+        pluginScope,
+        {
+          revision: removed.revision,
+          operation: 'install',
+          employeeIds: [employee.id],
+        },
+        signal,
+      );
+      const reinstalled = await db.begin((tx) =>
+        readSubagentPluginGrant(tx, root, true),
+      );
+      expect(reinstalled).toEqual(expect.any(String));
+      expect(reinstalled).not.toBe(initial);
+      await prompt('重新安装后的普通对话');
+      expect(rootTools.at(-1)).toEqual(
+        expect.arrayContaining([
+          'subagent',
+          'send_message',
+          'interrupt_agent',
+          'list_agents',
+        ]),
+      );
+      expect(children.size).toBe(2);
+    } finally {
+      try {
+        for (const close of cleanup.reverse()) await close();
+      } finally {
+        await closeDEntryAuthorityFeeds();
+        for (const root of roots)
+          await rm(root, { recursive: true, force: true });
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        await isolated.close();
+      }
+    }
+  },
+);

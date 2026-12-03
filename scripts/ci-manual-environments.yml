@@ -156,6 +156,7 @@ files:
     - apps/worker/src/native-web/employee-task-queue.integration.test.ts
     - apps/worker/src/native-web/account-personal-skill.integration.test.ts
     - apps/worker/src/native-web/account-vocational-hot-enable.integration.test.ts
+    - apps/worker/src/native-web/account-subagent.integration.test.ts
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/d-entry/business-attribution.integration.test.ts
     - apps/worker/src/person-vm/production-account-idle.integration.test.ts

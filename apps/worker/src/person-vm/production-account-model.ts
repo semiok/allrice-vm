@@ -30,6 +30,7 @@ import {
   lockTeamTaskSession,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
+import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -100,6 +101,15 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
       messageId: string,
       signal: AbortSignal,
     ): Promise<{ messageId: string; cursor: number } | null>;
+    readAcceptedPrompt?(
+      prompt: {
+        sessionId: string;
+        messageId: string;
+        requestId: string;
+        scopeId: string;
+      },
+      signal: AbortSignal,
+    ): Promise<{ messageId: string; cursor: number } | null>;
     readGoalAttempt?(
       nativeSessionId: string,
       fact: NativeGoalModelInput & {
@@ -160,6 +170,7 @@ export function createProductionAccountModel(
       adapterId: string;
       recipient: string;
       teamGrantEpoch?: string;
+      subagentGrantEpoch?: string;
       brandMediaGrant?: string;
     },
     kind: NativeModelAttemptKind,
@@ -174,6 +185,7 @@ export function createProductionAccountModel(
       readTeamReturnPreference,
       openAiSolHigh,
       readAcceptedMessage,
+      readAcceptedPrompt,
       readGoalAttempt,
     } = await owner.currentModel(binding, caller);
     if (
@@ -258,13 +270,23 @@ export function createProductionAccountModel(
       attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
     const teamChild =
       attempt && 'teamChild' in attempt && attempt.teamChild === true;
+    const subagentEpoch =
+      attempt && 'subagentGrantEpoch' in attempt
+        ? attempt.subagentGrantEpoch
+        : undefined;
+    const rootRelay = teamRelay || (!parent && !!subagentEpoch);
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
-      (attempt.delegated !== Boolean(parent) && !teamRelay) ||
+      (attempt.delegated !== Boolean(parent) && !rootRelay) ||
       ((teamRelay || teamChild) && !wanted.teamGrantEpoch) ||
+      (subagentEpoch && subagentEpoch !== wanted.subagentGrantEpoch) ||
+      (parent &&
+        !teamChild &&
+        (!subagentEpoch || parent !== root.binding.nativeSessionId)) ||
+      (wanted.subagentGrantEpoch && teamChild) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -280,7 +302,7 @@ export function createProductionAccountModel(
     // A root holds one A4 slot. The human anchor and every co-adopted
     // schedule must have current native receipts for this turn.
     if (
-      (teamRelay &&
+      (rootRelay &&
         (parent ||
           messages ||
           kind === 'session-title' ||
@@ -291,14 +313,14 @@ export function createProductionAccountModel(
       (!goalInput && !messages && attempt.prompts.length !== 1) ||
       (parent
         ? attempt.inheritedPromptIndexes[0] !== 0
-        : !teamRelay && attempt.inheritedPromptIndexes.length !== 0)
+        : !rootRelay && attempt.inheritedPromptIndexes.length !== 0)
     )
       return denied();
     const prompted = attempt.prompts[0];
     if (
       wanted.brandMediaGrant &&
       (parent ||
-        teamRelay ||
+        rootRelay ||
         teamChild ||
         goalInput ||
         messages ||
@@ -314,7 +336,7 @@ export function createProductionAccountModel(
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
           prompted.parentSessionId !== undefined ||
-          (!parent && !teamRelay && prompted.turn !== attempt.sourceTurn)))
+          (!parent && !rootRelay && prompted.turn !== attempt.sourceTurn)))
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -426,6 +448,21 @@ export function createProductionAccountModel(
       );
     }
     markStage?.('account_task');
+    let acceptedCursor: number = attempt.cursor;
+    if (parent && subagentEpoch) {
+      const accepted =
+        prompted && (await readAcceptedPrompt?.(prompted, active));
+      if (
+        !accepted ||
+        accepted.messageId !== messageId ||
+        !Number.isSafeInteger(accepted.cursor) ||
+        accepted.cursor < 0
+      )
+        return denied();
+      // A4 accepts the prompt in the root journal. The child cursor attests
+      // its own model attempt for A5 and cannot order that root receipt.
+      acceptedCursor = accepted.cursor;
+    }
     const readAdmission = async (tx?: BusinessTransaction) => {
       if (goal)
         return queue.readGoalModelAdmission(key, root.binding, goal, tx);
@@ -435,7 +472,7 @@ export function createProductionAccountModel(
           root.binding,
           sourceKind,
           messageId,
-          attempt.cursor,
+          acceptedCursor,
           tx,
           scheduleTurn,
         )) ??
@@ -445,7 +482,7 @@ export function createProductionAccountModel(
               root.binding,
               'delegation',
               messageId,
-              attempt.cursor,
+              acceptedCursor,
               tx,
               scheduleTurn,
             )
@@ -483,12 +520,14 @@ export function createProductionAccountModel(
     receiving.throwIfAborted();
     if (
       !task ||
+      (wanted.subagentGrantEpoch && task.source === 'delegation') ||
       (goal &&
         (task.id !== goal.scope.executionId ||
           task.attempt?.attemptId !== goal.scope.attemptId ||
           task.loginSessionId !== goal.scope.loginSessionId)) ||
       (prompted &&
-        (task.requestId !== prompted.requestId || !task.loginSessionId))
+        (task.requestId !== prompted.requestId || !task.loginSessionId)) ||
+      (parent && subagentEpoch && task.attempt?.cursor !== acceptedCursor)
     )
       return denied();
 
@@ -510,7 +549,7 @@ export function createProductionAccountModel(
         : { kind: 'human', context };
     let runId =
       goal?.runId ??
-      (teamRelay && attempt.delegated
+      (rootRelay && attempt.delegated
         ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
         : task.id);
     if (parent && prompted) {
@@ -590,6 +629,15 @@ export function createProductionAccountModel(
               readAccountBrandMediaGrant(read, teamEmployee),
             );
         if (grant !== wanted.brandMediaGrant) return denied();
+        signal.throwIfAborted();
+      }
+      if (wanted.subagentGrantEpoch) {
+        const grant = tx
+          ? await readSubagentPluginGrant(tx, teamEmployee, true)
+          : await getDatabase().begin((read) =>
+              readSubagentPluginGrant(read, teamEmployee),
+            );
+        if (grant !== wanted.subagentGrantEpoch) return denied();
         signal.throwIfAborted();
       }
       await assertTeamGrant(signal, tx);
@@ -750,6 +798,7 @@ export function createProductionAccountModel(
         : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
       session,
+      root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
       guest,
@@ -768,13 +817,18 @@ export function createProductionAccountModel(
           },
         }),
       ...(teamRelay && { teamRootRelay: true as const }),
+      ...(rootRelay && { rootRelay: true as const }),
+      subagentGrantEpoch: wanted.subagentGrantEpoch,
       address,
       assertHostCurrent,
       assertAdmission,
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
-        teamReturnTask || wanted.teamGrantEpoch || wanted.brandMediaGrant
+        teamReturnTask ||
+        wanted.teamGrantEpoch ||
+        wanted.brandMediaGrant ||
+        wanted.subagentGrantEpoch
           ? assertPluginGrants
           : undefined,
       withTeamReturnDelivery: teamReturnTask
@@ -785,7 +839,7 @@ export function createProductionAccountModel(
         kind === 'assistant' &&
         source.kind === 'human' &&
         !messages &&
-        !teamRelay &&
+        !rootRelay &&
         prompted &&
         attempt.observation?.proofState === 'adopted'
           ? await guest.accountMemoryPrompt?.(prompted, active)

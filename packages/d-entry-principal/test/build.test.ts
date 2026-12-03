@@ -87,6 +87,12 @@ describe('official generator inputs and same-release artifact closure', () => {
           '@allrice/contracts/team-task-plugin': [
             join(scratch, 'packages/contracts/src/team-task-plugin.ts'),
           ],
+          '@allrice/contracts/employee-application-plugin': [
+            join(
+              scratch,
+              'packages/contracts/src/employee-application-plugin.ts',
+            ),
+          ],
           '@allrice/d-entry-principal/types': [
             join(scratch, 'packages/d-entry-principal/src/types.ts'),
           ],

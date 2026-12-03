@@ -48,6 +48,21 @@ window.__ModuleLoader__.load({
             return () => listeners.delete(listener);
           },
         });
+        if (window.__allriceSubagentFixtureRoot) {
+          const panels = {
+            scopeKey: 'subagent-browser-fixture',
+            filesUnread: 0,
+            files: {},
+            materials: {},
+            experience: {},
+          };
+          product.bindEmployeePanels(ctx, {
+            getSnapshot: (id) =>
+              id === window.__allriceSubagentFixtureRoot ? panels : null,
+            subscribe: () => () => {},
+          });
+        }
+        let removeHeaderOrderProbe;
         const test = {
           officeUnavailable: () =>
             ctx.locale.bind('sidebarOffice')('unavailable'),
@@ -95,6 +110,20 @@ window.__ModuleLoader__.load({
           },
           openSession: (id) => ctx.uiWorkspace.openSession(id),
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          setHeaderOrderProbe(visible) {
+            removeHeaderOrderProbe?.();
+            removeHeaderOrderProbe = undefined;
+            if (!visible) return;
+            const React = require('react');
+            removeHeaderOrderProbe = ctx.slots.register(
+              {
+                name: 'conversation.session.header.actions',
+                id: 'fixture-header-order-probe',
+                order: 5,
+              },
+              () => React.createElement('span', null, '标题栏顺序测试'),
+            );
+          },
         };
         let opened = false;
         const open = () => {

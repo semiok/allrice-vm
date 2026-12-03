@@ -2,12 +2,14 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium, type WebSocketRoute } from 'playwright-core';
 import { expect, it } from 'vitest';
+import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 
 const rootId = 'session-00000000-0000-4000-8000-000000000086';
 export function registerSubagentPanelBrowserTest() {
   it('keeps the parent draft and follows both native child modes read-only across reconnect', async () => {
     const host = await startInstalledProfile(undefined, {
+      fixtureGlobals: { __allriceSubagentFixtureRoot: rootId },
       hostFixture: {
         source: new URL('./fixtures/subagent-host.js', import.meta.url),
         patch: [],
@@ -73,11 +75,91 @@ export function registerSubagentPanelBrowserTest() {
             name: '2 个子智能体',
             exact: true,
           });
+          await two.waitFor();
+          const entries = page
+            .getByLabel('工作台入口', { exact: true })
+            .filter({ visible: true });
+          await entries.waitFor();
+          const next = await entries.boundingBox();
+          const catalog = await two.boundingBox();
+          expect(catalog!.x + catalog!.width).toBeLessThanOrEqual(next!.x);
+          const label = process.env.ALLRICE_RUN_SUBAGENT_ARTIFACTS;
+          const artifacts = label
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', label),
+              )
+            : undefined;
+          if (artifacts)
+            console.info(
+              'Native subagent Chromium evidence:',
+              artifacts,
+              browser.version(),
+            );
+          const tree = page.getByRole('tree', { name: '子智能体会话' });
+          const first = tree.getByRole('treeitem', { name: /核对销售记录/ });
+          const second = tree.getByRole('treeitem', {
+            name: /持续整理会议纪要和行动清单/,
+          });
+          for (const mode of ['light', 'dark'] as const) {
+            await page.evaluate(
+              (theme) => window.__allriceCompositionTest!.setTheme(theme),
+              mode,
+            );
+            await page.waitForFunction(
+              (dark) =>
+                document.body.hasAttribute('data-ds-dark-theme') === dark,
+              mode === 'dark',
+            );
+            await two.press('Escape');
+            await tree.waitFor({ state: 'hidden' });
+            if (artifacts)
+              await page.screenshot({
+                path: join(artifacts, 'catalog-' + mode + '.png'),
+                animations: 'disabled',
+              });
+            await two.click();
+            await first.getByText('120 tok', { exact: true }).waitFor();
+            await second.getByText('120 tok', { exact: true }).waitFor();
+            expect(await first.getAttribute('aria-label')).toMatch(
+              /已完成.*1秒/,
+            );
+            expect(await second.getAttribute('aria-label')).toMatch(
+              /已完成.*1秒/,
+            );
+            if (artifacts)
+              await page.screenshot({
+                path: join(artifacts, 'catalog-expanded-' + mode + '.png'),
+                animations: 'disabled',
+              });
+          }
+          await two.press('Escape');
+          await tree.waitFor({ state: 'hidden' });
+          const setOrderProbe = (visible: boolean) =>
+            page.evaluate(
+              (value) =>
+                Reflect.get(
+                  window.__allriceCompositionTest!,
+                  'setHeaderOrderProbe',
+                )(value),
+              visible,
+            );
+          await setOrderProbe(true);
+          const orderFive = page.getByText('标题栏顺序测试', { exact: true });
+          await orderFive.waitFor();
+          const [left, middle, right] = await Promise.all(
+            [orderFive, two, entries].map((item) => item.boundingBox()),
+          );
+          expect(left!.x + left!.width).toBeLessThanOrEqual(middle!.x);
+          expect(middle!.x + middle!.width).toBeLessThanOrEqual(right!.x);
+          await setOrderProbe(false);
           const sidebar = page.locator('[data-sidebar-chat]:visible');
           const openChild = async (label: string, text: string) => {
             await two.click();
-            await page
-              .getByRole('treeitem', { name: new RegExp(label) })
+            await tree
+              .getByRole('button', {
+                name: '在侧边栏打开 ' + label,
+                exact: true,
+              })
               .click();
             await sidebar.getByText(text, { exact: true }).waitFor();
             await sidebar
@@ -155,10 +237,13 @@ export function registerSubagentPanelBrowserTest() {
               expect(
                 await page.evaluate(() => document.documentElement.scrollWidth),
               ).toBeLessThanOrEqual(width);
-              if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR) {
-                const target = resolve(
-                  process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR,
-                );
+              if (
+                artifacts ||
+                process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR
+              ) {
+                const target =
+                  artifacts ??
+                  resolve(process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR!);
                 await mkdir(target, { recursive: true });
                 await page.screenshot({
                   path: join(target, `subagent-${width}-${theme}.png`),

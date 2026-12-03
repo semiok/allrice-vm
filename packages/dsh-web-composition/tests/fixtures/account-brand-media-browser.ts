@@ -35,6 +35,10 @@ import {
   GET as readTeamTaskPlugin,
   POST as changeTeamTaskPlugin,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
+import {
+  GET as readSubagentPlugin,
+  POST as changeSubagentPlugin,
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
 
@@ -46,7 +50,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -99,6 +103,12 @@ export async function serveAccountBrandMedia(
             incoming.method === 'POST'
               ? manageVocationalSkill
               : readVocationalSkills
+          )(request, route);
+        case 'subagent-plugin':
+          return (
+            incoming.method === 'POST'
+              ? changeSubagentPlugin
+              : readSubagentPlugin
           )(request, route);
         case 'team-task-plugin':
           return (
@@ -183,12 +193,12 @@ type CaptureAccountBrandMedia = (
 
 export async function expectPluginCardLayout(
   shelf: Locator,
-  labels: readonly [string, string],
+  labels: readonly [string, string, string],
 ) {
   // Compare resting controls after the previous click leaves the pointer over
   // the newly rendered action.
   await shelf.page().mouse.move(0, 0);
-  const titles = ['品牌自媒体', '团队任务'] as const;
+  const titles = ['品牌自媒体', '团队任务', '子智能体'] as const;
   const cards = await Promise.all(
     titles.map(async (title, index) => {
       const card = shelf.getByRole('article').filter({ hasText: title });
@@ -200,7 +210,7 @@ export async function expectPluginCardLayout(
       await button.waitFor();
       const description = await card.locator(':scope > p').boundingBox();
       expect(description).not.toBeNull();
-      const appearance = await button.evaluate((node) => {
+      const measured = await button.evaluate((node) => {
         const style = getComputedStyle(node);
         const bounds = node.getBoundingClientRect();
         return {
@@ -208,20 +218,24 @@ export async function expectPluginCardLayout(
           height: bounds.height,
           border: Number.parseFloat(style.borderTopWidth),
           borderStyle: style.borderTopStyle,
+          borderColor: style.borderTopColor,
+          color: style.color,
           background: style.backgroundColor,
         };
       });
-      return { ...appearance, description: description!.height };
+      const { y, ...appearance } = measured;
+      return { y, appearance, description: description!.height };
     }),
   );
-  const [brand, team] = cards;
-  expect(brand).toMatchObject({
-    height: 28,
+  const [brand, team, subagent] = cards;
+  expect(brand!.appearance).toMatchObject({
+    height: 32,
     borderStyle: 'solid',
     background: 'rgba(0, 0, 0, 0)',
   });
-  expect(brand!.border).toBeGreaterThan(0);
+  expect(brand!.appearance.border).toBeGreaterThan(0);
   expect(team).toEqual(brand);
+  expect(subagent!.appearance).toEqual(brand!.appearance);
 }
 
 export async function exerciseAccountBrandMedia({
@@ -255,7 +269,7 @@ export async function exerciseAccountBrandMedia({
   });
   const shelf = page.getByRole('region', { name: '职业技能' });
   const applications = shelf.getByRole('tab', {
-    name: '应用插件 2',
+    name: '应用插件 3',
     exact: true,
   });
   const card = shelf.locator('article').filter({
@@ -288,7 +302,7 @@ export async function exerciseAccountBrandMedia({
     '团队任务',
     '安装',
   ]);
-  await expectPluginCardLayout(shelf, ['安装', '安装']);
+  await expectPluginCardLayout(shelf, ['安装', '安装', '打开']);
   await capture('empty');
   await teamCard.getByRole('button', { name: '团队任务', exact: true }).click();
   const teamDetails = page.getByRole('dialog', {
@@ -310,7 +324,7 @@ export async function exerciseAccountBrandMedia({
   const installedReply = await installed;
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
-  await expectPluginCardLayout(shelf, ['打开', '安装']);
+  await expectPluginCardLayout(shelf, ['打开', '安装', '打开']);
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();

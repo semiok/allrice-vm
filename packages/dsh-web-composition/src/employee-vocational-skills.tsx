@@ -52,12 +52,9 @@ import {
   type VocationalSkillWrite,
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
-import {
-  teamTaskPlugin,
-  type TeamTaskPluginChange,
-} from '@allrice/contracts/team-task-plugin';
+import type { EmployeeApplicationPluginChange } from '@allrice/contracts/employee-application-plugin';
 import { EmployeeBrandMediaShelf } from './employee-brand-media-shelf';
-import { EmployeeTeamTaskPlugin } from './employee-team-task-plugin';
+import { EmployeeManagedApplicationPlugins } from './employee-team-task-plugin';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import css from './employee-vocational-skills.module.css';
 
@@ -87,7 +84,10 @@ export function bindEmployeeVocationalSkills(
   selection: EmployeeAccountSelection,
 ) {
   const writes: EmployeeSkillWriteStore = new Map();
-  const pendingTeamChanges = new Map<string, TeamTaskPluginChange>();
+  const pendingPluginChanges = new Map<
+    string,
+    EmployeeApplicationPluginChange
+  >();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -188,7 +188,7 @@ export function bindEmployeeVocationalSkills(
         scopeSignal={owned?.signal ?? workbench.signal}
         employees={employees}
         writes={writes}
-        pendingTeamChanges={pendingTeamChanges}
+        pendingPluginChanges={pendingPluginChanges}
         back={back}
         openPlugin={async (moduleId, signal) => {
           const carrier = ctx.get('allriceEmployeePluginCarrier');
@@ -345,7 +345,7 @@ function VocationalView({
   scopeSignal,
   employees,
   writes,
-  pendingTeamChanges,
+  pendingPluginChanges,
   back,
   openPlugin,
   createSkillDraft,
@@ -356,7 +356,7 @@ function VocationalView({
   scopeSignal: AbortSignal;
   employees: readonly ShelfEmployee[];
   writes: EmployeeSkillWriteStore;
-  pendingTeamChanges: Map<string, TeamTaskPluginChange>;
+  pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
   back(): void;
   openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
   createSkillDraft?: () => boolean;
@@ -680,7 +680,7 @@ function VocationalView({
       catalog && (!scope.threadId || publishedWorkflows)
         ? workflows.length
         : undefined,
-    plugins: 2,
+    plugins: 3,
     solutions: 0,
     employees: employees.length,
   };
@@ -766,11 +766,11 @@ function VocationalView({
         canManage={catalog?.canManageModules === true}
         open={(signal) => openPlugin(brandMediaRelease.moduleId, signal)}
       />
-      <EmployeeTeamTaskPlugin
+      <EmployeeManagedApplicationPlugins
         scope={scope}
         scopeSignal={scopeSignal}
         employees={employees}
-        pendingChanges={pendingTeamChanges}
+        pendingChanges={pendingPluginChanges}
         back={back}
       />
     </div>
@@ -984,15 +984,21 @@ function VocationalView({
     }
 
     return (
-      <EmployeeTeamTaskPlugin
+      <EmployeeManagedApplicationPlugins
         scope={scope}
         scopeSignal={scopeSignal}
         employees={employees}
-        pendingChanges={pendingTeamChanges}
+        pendingChanges={pendingPluginChanges}
         back={back}
-        renderEmployees={({ view, saving, feedback, setEnabled }) => (
+        renderEmployees={(plugins) => (
           <div className={css.people}>
-            {feedback && <div className={css.peopleNotice}>{feedback}</div>}
+            {plugins.map(({ plugin, feedback }) =>
+              feedback ? (
+                <div key={plugin.id} className={css.peopleNotice}>
+                  {feedback}
+                </div>
+              ) : null,
+            )}
             {employees.map((employee) => {
               const open = expanded === employee.id;
               const detailsId = id + '-employee-' + employee.id;
@@ -1002,8 +1008,9 @@ function VocationalView({
               const workflowCount = workflowRows.filter(({ item }) =>
                 enabledEmployeesFor(item).includes(employee.id),
               ).length;
-              const teamEnabled =
-                view?.enabledEmployeeIds.includes(employee.id) === true;
+              const enabledPlugins = plugins.filter(({ view }) =>
+                view?.enabledEmployeeIds.includes(employee.id),
+              ).length;
               return (
                 <EmployeeBrandMediaShelf
                   key={employee.id}
@@ -1037,9 +1044,10 @@ function VocationalView({
                             >
                               已启用：技能 {skillCount} · 流程 {workflowCount} ·
                               插件{' '}
-                              {enabled === undefined || !view
+                              {enabled === undefined ||
+                              plugins.some(({ view }) => view === undefined)
                                 ? '—'
-                                : Number(enabled) + Number(teamEnabled)}
+                                : Number(enabled) + enabledPlugins}
                             </span>
                           </span>
                           {open ? (
@@ -1063,21 +1071,27 @@ function VocationalView({
                                   <li className={css.pluginBinding}>
                                     {content}
                                   </li>
-                                  {view?.installed && (
-                                    <li>
-                                      <span>{teamTaskPlugin.name}</span>
-                                      <Switch
-                                        className={css.pluginTheme}
-                                        label={`${employee.name} · ${teamTaskPlugin.name}`}
-                                        checked={teamEnabled}
-                                        disabled={
-                                          saving || !catalog.canManageModules
-                                        }
-                                        onChange={(next) =>
-                                          setEnabled(employee.id, next)
-                                        }
-                                      />
-                                    </li>
+                                  {plugins.map(
+                                    ({ plugin, view, saving, setEnabled }) =>
+                                      view?.installed ? (
+                                        <li key={plugin.id}>
+                                          <span>{plugin.name}</span>
+                                          <Switch
+                                            className={css.pluginTheme}
+                                            label={`${employee.name} · ${plugin.name}`}
+                                            checked={view.enabledEmployeeIds.includes(
+                                              employee.id,
+                                            )}
+                                            disabled={
+                                              saving ||
+                                              !catalog.canManageModules
+                                            }
+                                            onChange={(next) =>
+                                              setEnabled(employee.id, next)
+                                            }
+                                          />
+                                        </li>
+                                      ) : null,
                                   )}
                                 </ul>
                               </section>

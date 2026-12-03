@@ -2104,6 +2104,7 @@ export async function openNativeWebOwner(input: {
               inheritedPromptIndexes?: unknown;
               teamRootRelay?: unknown;
               teamChild?: unknown;
+              subagentGrantEpoch?: unknown;
               observation?: unknown;
             };
             const id = UuidSchema.safeParse(value?.id);
@@ -2125,6 +2126,7 @@ export async function openNativeWebOwner(input: {
                   (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
                   (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
                   (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
+                  (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
                   (Object.hasOwn(value, 'goal') ? 1 : 0) ||
               !Number.isSafeInteger(value.sourceTurn) ||
               (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
@@ -2161,6 +2163,14 @@ export async function openNativeWebOwner(input: {
                 (value.teamChild !== true ||
                   address.kind !== 'subagent' ||
                   !value.delegated)) ||
+              (value.subagentGrantEpoch !== undefined &&
+                (!UuidSchema.safeParse(value.subagentGrantEpoch).success ||
+                  value.teamChild !== undefined ||
+                  value.teamRootRelay !== undefined ||
+                  scheduled.data !== undefined ||
+                  goal.data !== undefined ||
+                  inherited.data.length === 0 ||
+                  kind === 'session-title')) ||
               (value.delegated &&
                 address.kind === 'session' &&
                 !inherited.data.length)
@@ -2203,6 +2213,9 @@ export async function openNativeWebOwner(input: {
               inheritedPromptIndexes: inherited.data,
               ...(value.teamRootRelay === true && { teamRootRelay: true }),
               ...(value.teamChild === true && { teamChild: true }),
+              ...(typeof value.subagentGrantEpoch === 'string' && {
+                subagentGrantEpoch: value.subagentGrantEpoch,
+              }),
               observation: observation.success ? observation.data : null,
               promptIds: prompts.data.map(({ requestId }) => requestId),
               prompts: prompts.data,

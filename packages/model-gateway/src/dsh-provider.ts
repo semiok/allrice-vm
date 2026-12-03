@@ -31,6 +31,7 @@ type ManagedGuestModelCall = {
     | {
         request: GenerateOptions;
         grantEpoch?: string;
+        subagentGrantEpoch?: string;
         revoked?: AbortSignal;
         assertCurrent?(signal: AbortSignal): Promise<void>;
       }
@@ -44,6 +45,7 @@ type ManagedGuestModelCall = {
       model: string;
       sessionId: NonNullable<GenerateOptions['sessionId']>;
       teamGrantEpoch?: string;
+      subagentGrantEpoch?: string;
       brandMediaGrant?: string;
     }>,
     signal: AbortSignal,
@@ -235,6 +237,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
           model,
           sessionId,
           ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(team?.subagentGrantEpoch && {
+            subagentGrantEpoch: team.subagentGrantEpoch,
+          }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
         };
         const issued = options.purpose
