@@ -101,6 +101,13 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
       ? Object.getOwnPropertyDescriptor(error, 'cause')?.value
       : undefined;
   const project = (reason: unknown) => {
+    if (
+      reason instanceof Error &&
+      reason.name === 'NativeAccountControlHttpError'
+    ) {
+      const status = Object.getOwnPropertyDescriptor(reason, 'status')?.value;
+      if (typeof status === 'number') return nativeSetupError(reason, status);
+    }
     if (reason instanceof Error && reason.name === 'PostgresError') {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
       if (typeof code === 'string' && postgresControlCodes.has(code))

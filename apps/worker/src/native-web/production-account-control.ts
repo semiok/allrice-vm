@@ -34,6 +34,7 @@ import {
   DataAccessError,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
+  DEntryEmployeeVmUnavailableError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
@@ -1648,16 +1649,6 @@ export function createProductionStageAAccountControl(input: {
           }
           stage = 'model-route';
           const selected = await modelForRoot(entry, binding);
-          if (selected) {
-            stage = 'sync-model';
-            await call(
-              entry,
-              'sync-model',
-              { id: binding.nativeSessionId, selected },
-              signal,
-              owner,
-            );
-          }
           stage = 'prompt-scope';
           const scopeId = randomUUID();
           return await withAccountPromptScope(
@@ -1695,6 +1686,16 @@ export function createProductionStageAAccountControl(input: {
               } as const;
               stage = 'inbox-authority';
               await withInboxAuthority(async (active) => {
+                if (selected) {
+                  stage = 'sync-model';
+                  await call(
+                    entry,
+                    'sync-model',
+                    { id: binding.nativeSessionId, selected },
+                    active,
+                    owner,
+                  );
+                }
                 stage = 'inbox-offer';
                 offered = true;
                 await scope
@@ -1740,9 +1741,18 @@ export function createProductionStageAAccountControl(input: {
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
+          const diagnostic = accountControlDiagnostic(error, signal);
+          const authorityContended =
+            stage === 'inbox-authority' &&
+            (error instanceof DEntryEmployeeVmUnavailableError ||
+              error instanceof DEntryAccountHostFenceError ||
+              ['55P03', '57014', '40001', '40P01'].includes(
+                diagnostic.errorCode ?? '',
+              ));
           const retryable =
             !offered &&
             (timedOut ||
+              authorityContended ||
               accountTaskDatabaseUnavailable(error) ||
               (error instanceof PersonVmError &&
                 [
@@ -1756,7 +1766,7 @@ export function createProductionStageAAccountControl(input: {
             executionId: task.id,
             stage,
             elapsedMs: Math.round(performance.now() - started),
-            ...accountControlDiagnostic(error, signal),
+            ...diagnostic,
             code:
               error instanceof PersonVmError
                 ? error.code

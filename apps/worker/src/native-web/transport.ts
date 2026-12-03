@@ -532,6 +532,19 @@ export function nativeWebTransport(
           headers: { 'x-allrice-account-control': secret },
           accepts: ({ statusCode }) =>
             statusCode === 200 || statusCode === 409 || statusCode === 404,
+          transferFailure(error, status) {
+            const cause =
+              status === undefined
+                ? error
+                : Object.assign(
+                    new Error('Native account control HTTP failure'),
+                    {
+                      name: 'NativeAccountControlHttpError',
+                      status,
+                    },
+                  );
+            return new PersonVmError('PROVIDER_FAILED', { cause });
+          },
         },
       );
       return data.length

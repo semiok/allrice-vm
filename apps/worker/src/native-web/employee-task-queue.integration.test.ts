@@ -1455,6 +1455,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(observeTerminal()).resolves.toMatchObject({ binding: f.a });
     }
     expect(acknowledged).toEqual(promptKinds);
+    const current = await f.sessionAuthority.prepareDispatch(
+      f.context,
+      f.initial,
+      f.a,
+      f.a.nativeSessionId,
+      signal,
+    );
+    await revokeSession(f.login.token);
+    const unfenced = vi.fn(async () => {});
+    await expect(current.withInboxAuthority(unfenced)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(unfenced).not.toHaveBeenCalled();
     await db.begin((tx) =>
       finishDEntryA2Write(
         tx,
