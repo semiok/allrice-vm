@@ -1,6 +1,6 @@
 .panel {
   position: fixed;
-  z-index: var(--ar-z-popover, 1050);
+  z-index: 100;
   inset-inline-end: var(--ar-space-4);
   margin-block-start: var(--ar-space-2);
   inline-size: min(416px, calc(100vw - 2 * var(--ar-space-4)));
