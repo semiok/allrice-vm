@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
   Modal,
@@ -66,7 +66,14 @@ export function EmployeeBrandMediaShelf({
 }: {
   scope: VocationalSkillScope;
   signal: AbortSignal;
-  employee?: { id: string; name: string };
+  employee?: {
+    id: string;
+    name: string;
+    render(state: {
+      enabled: boolean | undefined;
+      content: ReactNode;
+    }): ReactNode;
+  };
   canManage: boolean;
   open?: (signal: AbortSignal) => Promise<void>;
 }) {
@@ -286,13 +293,18 @@ export function EmployeeBrandMediaShelf({
     />
   );
   if (employee)
-    return (
-      <>
-        <span>{title}</span>
-        {toggle}
-        {feedback}
-      </>
-    );
+    return employee.render({
+      enabled: entry ? enabled : undefined,
+      content: (
+        <>
+          <div className={css.bindingLine}>
+            <span>{title}</span>
+            {toggle}
+          </div>
+          {feedback}
+        </>
+      ),
+    });
 
   const launch =
     enabled && open && scope.threadId ? (

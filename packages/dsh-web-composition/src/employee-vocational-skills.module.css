@@ -2,6 +2,7 @@
   min-block-size: 0;
   block-size: 100%;
   overflow: auto;
+  scrollbar-gutter: stable;
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1);
   font: var(--ar-font-body);
@@ -169,6 +170,77 @@
 .people {
   display: grid;
   gap: var(--ar-space-2);
+}
+
+.person {
+  padding: var(--ar-space-2);
+}
+
+.person .personHeader {
+  display: flex;
+  inline-size: 100%;
+  min-block-size: 56px;
+  block-size: auto;
+  justify-content: flex-start;
+  gap: var(--ar-space-2);
+  text-align: start;
+}
+
+.personAvatar {
+  display: grid;
+  flex: none;
+  inline-size: 36px;
+  block-size: 36px;
+  place-items: center;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-heading);
+}
+
+.personIdentity {
+  display: grid;
+  flex: 1;
+  min-inline-size: 0;
+  gap: var(--ar-space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.personHeader > svg {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.personCapabilities:not([hidden]) {
+  display: grid;
+  gap: var(--ar-space-3);
+  margin-block-start: var(--ar-space-2);
+  padding: var(--ar-space-3) var(--ar-space-2);
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}
+
+.personCapabilities h3 {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  font-weight: 600;
+}
+
+.personCapabilities :is(ul, p) {
+  margin-block: 0;
+}
+
+.personCapabilities .pluginBinding {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--ar-space-1);
+}
+
+.bindingLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
 }
 
 .bindings {

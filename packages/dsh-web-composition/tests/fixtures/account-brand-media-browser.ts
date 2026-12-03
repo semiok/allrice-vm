@@ -162,6 +162,7 @@ type CaptureAccountBrandMedia = (
     | 'general-skill-detail'
     | 'team-task-detail'
     | 'brand-media-detail'
+    | 'employee-controls'
     | 'brand-topic'
     | 'brand-topic-details',
 ) => Promise<void>;
@@ -242,7 +243,11 @@ export async function exerciseAccountBrandMedia({
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();
-  await shelf.getByRole('button', { name: '数据分析', exact: true }).click();
+  expect(
+    await shelf
+      .getByRole('button', { name: '数据分析', exact: true })
+      .getAttribute('aria-expanded'),
+  ).toBe('true');
   const employeeSwitch = shelf.getByRole('switch', {
     name: '数据分析 · 品牌自媒体',
     exact: true,

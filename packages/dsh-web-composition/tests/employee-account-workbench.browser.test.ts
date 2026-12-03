@@ -1317,6 +1317,10 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
                 },
               });
             }
+          } else if (url.pathname.endsWith('/team-task-plugin')) {
+            await route.fulfill({
+              json: { revision: 0, installed: false, enabledEmployeeIds: [] },
+            });
           } else if (url.pathname.endsWith('/modules')) {
             await route.fulfill({
               json: { instanceId: target.employeeInstanceId, modules: [] },
@@ -1501,9 +1505,22 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('tab', { name: label, exact: true })
             .waitFor();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        await shelf
-          .getByRole('button', { name: '产品策划', exact: true })
-          .click();
+        const selectedEmployee = shelf.getByRole('button', {
+          name: '产品策划',
+          exact: true,
+        });
+        expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+          'true',
+        );
+        expect(await selectedEmployee.locator('svg').count()).toBe(1);
+        for (const group of ['通用技能', '工作流程', '应用插件']) {
+          await shelf
+            .getByRole('region', { name: group, exact: true })
+            .waitFor();
+        }
+        await expect
+          .poll(() => selectedEmployee.innerText())
+          .toContain('插件 0');
         await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
         for (const title of ['周报核对', '文献笔记', '表格整理']) {
           await shelf
@@ -1722,9 +1739,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        await shelf
-          .getByRole('button', { name: '产品策划', exact: true })
-          .click();
+        expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+          'true',
+        );
         for (const label of [
           '周报核对 · @weekly-report-check（2）',
           '周报核对 · @literature-notes',
@@ -5346,6 +5363,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await filters
                 .getByRole('tab', { name: '已安装 9', exact: true })
                 .waitFor();
+              const shelfHeading = catalog.getByRole('heading', {
+                name: '职业技能',
+                exact: true,
+              });
+              const allHeadingX = (await shelfHeading.boundingBox())!.x;
+              expect(
+                await catalog.evaluate(
+                  (element) => getComputedStyle(element).scrollbarGutter,
+                ),
+              ).toBe('stable');
+              await filters
+                .getByRole('tab', { name: '已安装 9', exact: true })
+                .click();
+              expect((await shelfHeading.boundingBox())!.x).toBe(allHeadingX);
+              await filters
+                .getByRole('tab', { name: '全部 31', exact: true })
+                .click();
               const brandTitle = page.getByRole('button', {
                 name: '品牌选题',
                 exact: true,
@@ -5692,6 +5726,85 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '填入草稿', exact: true })
                 .waitFor();
               await captureVocationalCatalog('brand-topic-details');
+              await brandDetails
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+
+              const teamBefore = await readTeamTaskPlugin(
+                context,
+                dockEmployee,
+                db,
+              );
+              await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                {
+                  operation: 'install',
+                  revision: teamBefore.revision,
+                  employeeIds: [dockEmployee.employeeInstanceId],
+                },
+                active,
+                db,
+              );
+              await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
+              const employeeStatus = catalog.getByRole('button', {
+                name: '数据分析',
+                exact: true,
+              });
+              expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
+                'true',
+              );
+              const groups = (name: string) =>
+                catalog.getByRole('region', { name, exact: true });
+              await groups('工作流程')
+                .getByRole('switch', {
+                  name: '数据分析 · 品牌选题',
+                  exact: true,
+                })
+                .waitFor();
+              await groups('通用技能')
+                .getByText('文档共创', { exact: true })
+                .waitFor();
+              const teamEnabled = groups('应用插件').getByRole('switch', {
+                name: '数据分析 · 团队任务',
+                exact: true,
+              });
+              await expect
+                .poll(() => employeeStatus.innerText())
+                .toMatch(/流程 1 · 插件 2/u);
+              await captureVocationalCatalog('employee-controls');
+              await teamEnabled.click();
+              await expect
+                .poll(() => employeeStatus.innerText())
+                .toMatch(/流程 1 · 插件 1/u);
+              expect(
+                (await readTeamTaskPlugin(context, dockEmployee, db))
+                  .enabledEmployeeIds,
+              ).toEqual([]);
+              await teamEnabled.click();
+              await expect
+                .poll(() => employeeStatus.innerText())
+                .toMatch(/流程 1 · 插件 2/u);
+              await employeeStatus.click();
+              expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
+                'false',
+              );
+              expect(await groups('应用插件').count()).toBe(0);
+
+              const teamAfter = await readTeamTaskPlugin(
+                context,
+                dockEmployee,
+                db,
+              );
+              await changeTeamTaskPlugin(
+                context,
+                dockEmployee,
+                { operation: 'uninstall', revision: teamAfter.revision },
+                active,
+                db,
+              );
+              await workflowTab.click();
+              await brandTitle.click();
               await configureBrand.click();
               expect(await brandToggle.isChecked()).toBe(true);
               expect(await dataEmployee.isChecked()).toBe(true);

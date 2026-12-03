@@ -10,6 +10,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   notifyTeamTaskPluginChange,
@@ -27,18 +28,27 @@ type Dialog = 'details' | TeamTaskPluginChange['operation'];
 const responseTimeoutMs = 8_000;
 const loadError = '暂时无法读取团队任务状态。';
 
+type TeamTaskBindings = {
+  view: TeamTaskPluginView | undefined;
+  saving: boolean;
+  feedback: ReactNode;
+  setEnabled(employeeId: string, enabled: boolean): void;
+};
+
 export function EmployeeTeamTaskPlugin({
   scope,
   scopeSignal,
   employees,
   pendingChanges,
   back,
+  renderEmployees,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
   pendingChanges: Map<string, TeamTaskPluginChange>;
   back(): void;
+  renderEmployees?(bindings: TeamTaskBindings): ReactNode;
 }) {
   const [view, setView] = useState<TeamTaskPluginView>();
   const [dialog, setDialog] = useState<Dialog>();
@@ -120,10 +130,8 @@ export function EmployeeTeamTaskPlugin({
     return () => controller.abort();
   }, [scope, scopeSignal, loadAttempt, observe]);
 
-  async function submit(operation: TeamTaskPluginChange['operation']) {
+  function submit(operation: TeamTaskPluginChange['operation']) {
     if (!initial || saving) return;
-    setSaving(true);
-    setError('');
     const { revision, enabledEmployeeIds } = initial;
     let change: TeamTaskPluginChange;
     if (operation === 'install') {
@@ -143,6 +151,13 @@ export function EmployeeTeamTaskPlugin({
     } else {
       change = { operation, revision };
     }
+    void applyChange(change);
+  }
+
+  async function applyChange(change: TeamTaskPluginChange) {
+    if (saving) return;
+    setSaving(true);
+    setError('');
     try {
       const request = AbortSignal.any([
         scopeSignal,
@@ -151,10 +166,10 @@ export function EmployeeTeamTaskPlugin({
       const next = await requestTeamTaskPlugin(scope, request, change);
       if (scopeSignal.aborted) return;
       if (observe(next) === next) notifyTeamTaskPluginChange(scope, change);
-      setDialog('details');
+      if (!renderEmployees) setDialog('details');
     } catch (error) {
       if (scopeSignal.aborted) return;
-      setDialog('details');
+      if (!renderEmployees) setDialog('details');
       setError('暂时无法确认操作结果，请重新读取。');
       if (
         !(error instanceof VocationalSkillRequestError) ||
@@ -242,6 +257,21 @@ export function EmployeeTeamTaskPlugin({
       </Button>
     </>
   ) : undefined;
+
+  if (renderEmployees)
+    return renderEmployees({
+      view,
+      saving,
+      feedback: notice,
+      setEnabled(employeeId, enabled) {
+        if (!view?.installed) return;
+        void applyChange({
+          operation: 'configure',
+          revision: view.revision,
+          employeeChanges: [{ employeeId, enabled }],
+        });
+      },
+    });
 
   return (
     <article className={css.card}>

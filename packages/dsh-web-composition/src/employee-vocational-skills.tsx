@@ -5,6 +5,7 @@ import {
   Checkbox,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
+  IconChevronDownOutlineRegular,
   IconPlusOutlineRegular,
   Modal,
   SegmentedTabs,
@@ -51,7 +52,10 @@ import {
   type VocationalSkillWrite,
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
-import type { TeamTaskPluginChange } from '@allrice/contracts/team-task-plugin';
+import {
+  teamTaskPlugin,
+  type TeamTaskPluginChange,
+} from '@allrice/contracts/team-task-plugin';
 import { EmployeeBrandMediaShelf } from './employee-brand-media-shelf';
 import { EmployeeTeamTaskPlugin } from './employee-team-task-plugin';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
@@ -394,7 +398,9 @@ function VocationalView({
   }>();
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState<VocationalSkillWrite[]>();
-  const [expanded, setExpanded] = useState<string>();
+  const [expanded, setExpanded] = useState<string | undefined>(
+    scope.employeeInstanceId,
+  );
   const actionInFlight = useRef(false);
   const id = useId();
   const employeeName = employees.find(
@@ -590,6 +596,7 @@ function VocationalView({
       );
     return (
       <Switch
+        className={css.pluginTheme}
         label={`${employee.name} · ${skillLabel}`}
         checked={checked}
         disabled={disabled}
@@ -769,12 +776,14 @@ function VocationalView({
     </div>
   );
 
+  function isOfficialWorkflow(item: OfficialSkillView) {
+    // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
+    return item.category === '工作流程';
+  }
+
   function officialCards(tab: 'skills' | 'workflows'): CardDetail[] {
     return (catalog?.official ?? [])
-      .filter(
-        // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
-        ({ category }) => (category === '工作流程') === (tab === 'workflows'),
-      )
+      .filter((item) => isOfficialWorkflow(item) === (tab === 'workflows'))
       .map(officialCard);
   }
 
@@ -943,40 +952,147 @@ function VocationalView({
       usedLabels.add(label);
       return { item, label };
     });
-    return (
-      <div className={css.people}>
-        {employees.map((employee) => (
-          <section className={css.person} key={employee.id}>
-            <Button
-              type="button"
-              aria-expanded={expanded === employee.id}
-              onClick={() =>
-                setExpanded(expanded === employee.id ? undefined : employee.id)
-              }
-            >
-              {employee.name}
-            </Button>
-            {expanded === employee.id && (
-              <ul className={css.bindings}>
-                {employeeSkillRows.map(({ item, label }) => (
-                  <li key={item.id}>
-                    <span>{label}</span>
-                    {toggle(item, employee, label)}
-                  </li>
-                ))}
-                <li>
-                  <EmployeeBrandMediaShelf
-                    scope={scope}
-                    signal={scopeSignal}
-                    employee={employee}
-                    canManage={catalog.canManageModules}
-                  />
+    const workflowRows = employeeSkillRows.filter(
+      ({ item }) => 'tier' in item && isOfficialWorkflow(item),
+    );
+    const skillRows = employeeSkillRows.filter(
+      ({ item }) => !('tier' in item && isOfficialWorkflow(item)),
+    );
+
+    function renderSkills(
+      title: string,
+      rows: typeof employeeSkillRows,
+      employee: ShelfEmployee,
+    ) {
+      return (
+        <section aria-label={title}>
+          <h3>{title}</h3>
+          {rows.length ? (
+            <ul className={css.bindings}>
+              {rows.map(({ item, label }) => (
+                <li key={item.id}>
+                  <span>{label}</span>
+                  {toggle(item, employee, label)}
                 </li>
-              </ul>
-            )}
-          </section>
-        ))}
-      </div>
+              ))}
+            </ul>
+          ) : (
+            <p className={css.muted}>暂无已安装项目。</p>
+          )}
+        </section>
+      );
+    }
+
+    return (
+      <EmployeeTeamTaskPlugin
+        scope={scope}
+        scopeSignal={scopeSignal}
+        employees={employees}
+        pendingChanges={pendingTeamChanges}
+        back={back}
+        renderEmployees={({ view, saving, feedback, setEnabled }) => (
+          <div className={css.people}>
+            {feedback}
+            {employees.map((employee) => {
+              const open = expanded === employee.id;
+              const detailsId = id + '-employee-' + employee.id;
+              const skillCount = skillRows.filter(({ item }) =>
+                enabledEmployeesFor(item).includes(employee.id),
+              ).length;
+              const workflowCount = workflowRows.filter(({ item }) =>
+                enabledEmployeesFor(item).includes(employee.id),
+              ).length;
+              const teamEnabled =
+                view?.enabledEmployeeIds.includes(employee.id) === true;
+              return (
+                <EmployeeBrandMediaShelf
+                  key={employee.id}
+                  scope={scope}
+                  signal={scopeSignal}
+                  canManage={catalog.canManageModules}
+                  employee={{
+                    ...employee,
+                    render: ({ enabled, content }) => (
+                      <section className={css.person}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className={css.personHeader}
+                          aria-label={employee.name}
+                          aria-describedby={detailsId + '-summary'}
+                          aria-controls={detailsId}
+                          aria-expanded={open}
+                          onClick={() =>
+                            setExpanded(open ? undefined : employee.id)
+                          }
+                        >
+                          <span className={css.personAvatar} aria-hidden="true">
+                            {Array.from(employee.name)[0]}
+                          </span>
+                          <span className={css.personIdentity}>
+                            <strong>{employee.name}</strong>
+                            <span
+                              className={css.meta}
+                              id={detailsId + '-summary'}
+                            >
+                              已启用：技能 {skillCount} · 流程 {workflowCount} ·
+                              插件{' '}
+                              {enabled === undefined || !view
+                                ? '—'
+                                : Number(enabled) + Number(teamEnabled)}
+                            </span>
+                          </span>
+                          {open ? (
+                            <IconChevronDownOutlineRegular size={16} />
+                          ) : (
+                            <IconChevronRightOutlineRegular size={16} />
+                          )}
+                        </Button>
+                        <div
+                          id={detailsId}
+                          hidden={!open}
+                          className={css.personCapabilities}
+                        >
+                          {open && (
+                            <>
+                              {renderSkills('通用技能', skillRows, employee)}
+                              {renderSkills('工作流程', workflowRows, employee)}
+                              <section aria-label="应用插件">
+                                <h3>应用插件</h3>
+                                <ul className={css.bindings}>
+                                  <li className={css.pluginBinding}>
+                                    {content}
+                                  </li>
+                                  {view?.installed && (
+                                    <li>
+                                      <span>{teamTaskPlugin.name}</span>
+                                      <Switch
+                                        className={css.pluginTheme}
+                                        label={`${employee.name} · ${teamTaskPlugin.name}`}
+                                        checked={teamEnabled}
+                                        disabled={
+                                          saving || !catalog.canManageModules
+                                        }
+                                        onChange={(next) =>
+                                          setEnabled(employee.id, next)
+                                        }
+                                      />
+                                    </li>
+                                  )}
+                                </ul>
+                              </section>
+                            </>
+                          )}
+                        </div>
+                      </section>
+                    ),
+                  }}
+                />
+              );
+            })}
+          </div>
+        )}
+      />
     );
   }
 
@@ -1028,6 +1144,7 @@ function VocationalView({
             if (next === section) return;
             if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
+            if (next === 'employees') setExpanded(scope.employeeInstanceId);
             setSection(next);
           }}
           label="职业技能类型"

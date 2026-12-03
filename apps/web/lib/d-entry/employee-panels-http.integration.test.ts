@@ -4069,7 +4069,7 @@ suite(
             foreign.selection.employeeInstanceId,
           )
         ).status,
-      ).toBe(403);
+      ).toBe(404);
       expect(
         (
           await writeModule(undefined, {
