@@ -2032,7 +2032,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const employeeInstanceId = employee.id;
             const version = {
               id: employee.source.employeeVersionId,
-              manifest: { name },
+              manifest: { name, appearance: employee.profile.appearance },
             };
             directory.workspace.employees.push({
               id: employeeInstanceId,
@@ -3692,6 +3692,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             composerTeam.and(
               page.locator(`[aria-checked="${enabled}"]:enabled`),
             );
+          async function captureTeamComposer(enabled: boolean) {
+            if (!dockEvidence) return;
+            const viewport = page.viewportSize()!;
+            const dark = await page
+              .locator('body')
+              .evaluate((body) => body.hasAttribute('data-ds-dark-theme'));
+            const state = enabled ? 'on' : 'off';
+            try {
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.emulateMedia({ colorScheme: theme });
+                  await page.waitForFunction(
+                    (isDark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') ===
+                      isDark,
+                    theme === 'dark',
+                  );
+                  await composerTeamState(enabled).waitFor();
+                  await page.screenshot({
+                    path: join(
+                      dockEvidence,
+                      `team-composer-${state}-${width}-${theme}.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                }
+              }
+            } finally {
+              await page.setViewportSize(viewport);
+              await page.emulateMedia({ colorScheme: dark ? 'dark' : 'light' });
+            }
+          }
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.locator('article').filter({
             has: page.getByRole('button', { name: '团队任务', exact: true }),
@@ -3968,11 +4001,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               )
               .toBe(true);
-            if (dockEvidence)
-              await page.screenshot({
-                path: join(dockEvidence, 'team-composer-on.png'),
-                animations: 'disabled',
-              });
+            await captureTeamComposer(true);
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
@@ -4080,11 +4109,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             phase = 'first';
             await composerTeam.click();
             await composerTeamState(false).waitFor();
-            if (dockEvidence)
-              await page.screenshot({
-                path: join(dockEvidence, 'team-composer-off.png'),
-                animations: 'disabled',
-              });
+            await captureTeamComposer(false);
             await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await teamShortcut.getAttribute('data-active')).toBeNull();
