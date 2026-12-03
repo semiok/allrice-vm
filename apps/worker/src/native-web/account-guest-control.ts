@@ -1720,11 +1720,20 @@ export async function apply(ctx: Context, config: Configuration) {
       return { messageId, cursor: args.cursor };
     },
     'discard-team-return': async (
-      args: Resume & { checkpointId: string },
+      args: Resume & {
+        checkpointId: string;
+        preset: DEntryEmployeePresetSnapshot;
+      },
       signal: AbortSignal,
     ) => {
       const id = args.nativeSessionId as SessionId;
-      if (!matchesRecoveryRoot(args) || !/^[a-f0-9]{64}$/.test(args.requestId))
+      const { instructions, ...revision } = args.preset;
+      if (
+        !matchesRecoveryRoot(args) ||
+        !isDeepStrictEqual(revision, args.binding.preset) ||
+        typeof instructions !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(args.requestId)
+      )
         throw Error('D_ENTRY_TEAM_RETURN_DISCARD_DENIED');
       const inspect = async () =>
         readAccountRecoveryCut(
@@ -1739,7 +1748,7 @@ export async function apply(ctx: Context, config: Configuration) {
 
       // The original pinned preset may be absent from the current roster.
       // Restore it only to dispose of this exact, unclaimed Inbox item.
-      await guest.sessions.ensurePreset(args.binding.preset);
+      await guest.sessions.ensurePreset(args.preset);
       signal.throwIfAborted();
       const resolved = await ctx.sessionController.resolveAgent(id);
       if ('error' in resolved) throw resolved.error;

@@ -2188,16 +2188,16 @@ export function createProductionStageAAccountControl(input: {
           address(entry, task.nativeSessionId),
         )
       : await currentOrigin(entry, task.nativeSessionId);
-    const binding = origin?.binding;
+    if (!origin) throw denied();
+    const { binding } = origin;
     if (
-      !binding ||
       binding.threadId !== task.threadId ||
       binding.employeeInstanceId !== task.employeeInstanceId ||
       binding.workspaceId !== task.workspaceId ||
       binding.parentNativeSessionId
     )
       throw denied();
-    return binding;
+    return origin;
   }
 
   async function modelForRoot(
@@ -2275,7 +2275,7 @@ export function createProductionStageAAccountControl(input: {
         readInbox(entry, root, wanted, signal, owner),
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
-        const binding = await taskOrigin(
+        const { binding } = await taskOrigin(
           entry,
           task,
           task.input.teamReturnToLead === true,
@@ -2315,7 +2315,7 @@ export function createProductionStageAAccountControl(input: {
             return { kind: 'unknown' } as const;
           wanted = { requestId, scopeId: attempt.attemptId };
         }
-        const binding = await taskOrigin(entry, task, true);
+        const { binding } = await taskOrigin(entry, task, true);
         const recovered = inboxFacts
           .extend({
             claimed: z.boolean(),
@@ -2431,7 +2431,7 @@ export function createProductionStageAAccountControl(input: {
             throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
           stage = 'session-origin';
-          const binding = await waitForPromptFact(
+          const { binding } = await waitForPromptFact(
             taskOrigin(entry, task),
             preparing,
           );
@@ -2726,7 +2726,7 @@ export function createProductionStageAAccountControl(input: {
           cursor === null
         )
           throw denied();
-        const binding = await taskOrigin(entry, task, true);
+        const { binding, preset } = await taskOrigin(entry, task, true);
         const proof = z
           .strictObject({ messageId: nativeId, cursor: z.int().nonnegative() })
           .parse(
@@ -2735,6 +2735,7 @@ export function createProductionStageAAccountControl(input: {
               'discard-team-return',
               {
                 binding,
+                preset,
                 checkpointId: checkpoint.checkpointId,
                 nativeSessionId: binding.nativeSessionId,
                 requestId: task.requestId,
@@ -2765,7 +2766,7 @@ export function createProductionStageAAccountControl(input: {
           source.cursor === null
         )
           throw unavailable();
-        const binding = await taskOrigin(entry, task);
+        const { binding } = await taskOrigin(entry, task);
         const moved = z
           .strictObject({
             messageId: nativeId,
