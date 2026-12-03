@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
@@ -1420,4 +1420,51 @@ it('uses the current scoped model in the native prompt without mutating the reta
   await expect(prompt(null, context, next)).rejects.toMatchObject({
     name: 'AbortError',
   });
+});
+
+it('gives ordinary subagents the authenticated root route or an explicit child pin', async () => {
+  const signal = new globalThis.AbortController().signal;
+  const fallback = { provider: 'openai-codex', model: 'default' };
+  const root = { provider: 'deepseek', model: 'root-pinned' };
+  const child = { provider: 'openai', model: 'child-pinned' };
+  const account = {
+    provider: 'openai-codex',
+    model: 'account-selected',
+    reasoningEffort: 'high',
+  };
+  const read = vi.fn(async () => account);
+  const request = {
+    agent: {
+      session: {
+        id: 'child',
+        header: { origin: 'subagent', parentSession: 'root' },
+      },
+    },
+    signal,
+  };
+  const rules = [{ ...root, sessionId: 'root', scope: 'root' }];
+  const next = async () => fallback;
+  const withRules = (selectedRules, ordinary) =>
+    managedModelRequest(
+      selectScopedModel,
+      selectedRules,
+      fallback,
+      signal,
+      read,
+      () => ordinary,
+    );
+  await expect(withRules([], true)(request, next)).resolves.toEqual(account);
+  expect(read).toHaveBeenCalledExactlyOnceWith('root', signal);
+  read.mockClear();
+  await expect(withRules(rules, true)(request, next)).resolves.toEqual(root);
+  await expect(
+    withRules([...rules, { ...child, sessionId: 'child' }], true)(
+      request,
+      next,
+    ),
+  ).resolves.toEqual(child);
+  await expect(withRules(rules, false)(request, next)).resolves.toEqual(
+    fallback,
+  );
+  expect(read).not.toHaveBeenCalled();
 });

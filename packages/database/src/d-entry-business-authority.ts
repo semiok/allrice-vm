@@ -159,14 +159,19 @@ async function readRunOrigin(
   tx: TransactionSql,
   runId: string,
   session: DEntryEmployeeSessionBinding,
-  running: boolean,
+  requirement: 'running' | 'recorded' | 'parent',
 ) {
   const [row] = await tx<{ origin: RunOrigin }[]>`
     select b.origin from allrice_d_entry_business_run_origins b
     join allrice_runs r on r.id=b.run_id
     where r.id=${UuidSchema.parse(runId)} and r.organization_id=${session.organizationId}
       and r.workspace_id=${session.workspaceId} and r.owner_id=${session.personId}
-      and (${!running} or r.state='running') for share of r,b`;
+      and (${requirement !== 'running'} or r.state='running')
+      ${
+        requirement === 'parent'
+          ? tx`for key share of r for share of b`
+          : tx`for share of r,b`
+      }`;
   if (!row) return deny();
   return row.origin;
 }
@@ -556,7 +561,7 @@ export async function withDEntryBusinessAuthority<T>(
         return deny();
     }
     if (source.kind === 'resume') {
-      const old = await readRunOrigin(tx, source.runId, session, true);
+      const old = await readRunOrigin(tx, source.runId, session, 'running');
       if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
         return deny();
       await assertDelegatedLogin(old);
@@ -579,7 +584,14 @@ export async function withDEntryBusinessAuthority<T>(
         tx,
       );
       if (!parent) return deny();
-      const old = await readRunOrigin(tx, source.parentRunId, session, false);
+      // The immutable parent origin and accepted attempt prove child
+      // lineage. Its Run can append other steps while that proof stays locked.
+      const old = await readRunOrigin(
+        tx,
+        source.parentRunId,
+        session,
+        'parent',
+      );
       if (
         old.source.kind === 'goal' ||
         !sameOrigin({ ...origin, session: parent.binding }, old.employee)
@@ -991,7 +1003,7 @@ export async function assertDEntryBusinessRunOrigin(
     tx,
     runId,
     scope.origin.session,
-    !allowCompletedProjectService,
+    allowCompletedProjectService ? 'recorded' : 'running',
   );
   if (
     !sameOrigin(scope.origin, stored.employee) ||

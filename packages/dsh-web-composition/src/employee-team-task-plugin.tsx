@@ -1,8 +1,9 @@
 import {
-  teamTaskPlugin,
-  type TeamTaskPluginChange,
-  type TeamTaskPluginView,
-} from '@allrice/contracts/team-task-plugin';
+  subagentPlugin,
+  type EmployeeApplicationPluginChange,
+  type EmployeeApplicationPluginView,
+} from '@allrice/contracts/employee-application-plugin';
+import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useCallback,
@@ -13,9 +14,8 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  notifyTeamTaskPluginChange,
-  requestTeamTaskPlugin,
-  watchTeamTaskPluginChanges,
+  subagentPluginClient,
+  teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
 import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
 import {
@@ -25,52 +25,100 @@ import {
 import css from './employee-vocational-skills.module.css';
 import styles from './employee-team-task-plugin.module.css';
 
-type Dialog = 'details' | TeamTaskPluginChange['operation'];
+type Dialog = 'details' | EmployeeApplicationPluginChange['operation'];
 const responseTimeoutMs = 8_000;
-const loadError = '暂时无法读取团队任务状态。';
 
-type TeamTaskBindings = {
-  view: TeamTaskPluginView | undefined;
+type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
+type PluginBindings = {
+  plugin: PluginDefinition;
+  view: EmployeeApplicationPluginView | undefined;
   saving: boolean;
   feedback: ReactNode;
   setEnabled(employeeId: string, enabled: boolean): void;
 };
 
-export function EmployeeTeamTaskPlugin({
+type PluginProps = {
+  scope: VocationalSkillScope;
+  scopeSignal: AbortSignal;
+  employees: readonly { id: string; name: string }[];
+  pendingChanges: Map<string, EmployeeApplicationPluginChange>;
+  back(): void;
+};
+
+export function EmployeeManagedApplicationPlugins({
+  renderEmployees,
+  ...props
+}: PluginProps & {
+  renderEmployees?(bindings: readonly PluginBindings[]): ReactNode;
+}) {
+  if (renderEmployees)
+    return (
+      <EmployeeApplicationPlugin
+        {...props}
+        plugin={teamTaskPlugin}
+        client={teamTaskPluginClient}
+        renderEmployees={(team) => (
+          <EmployeeApplicationPlugin
+            {...props}
+            plugin={subagentPlugin}
+            client={subagentPluginClient}
+            renderEmployees={(subagent) => renderEmployees([team, subagent])}
+          />
+        )}
+      />
+    );
+  return (
+    <>
+      <EmployeeApplicationPlugin
+        {...props}
+        plugin={teamTaskPlugin}
+        client={teamTaskPluginClient}
+      />
+      <EmployeeApplicationPlugin
+        {...props}
+        plugin={subagentPlugin}
+        client={subagentPluginClient}
+      />
+    </>
+  );
+}
+
+function EmployeeApplicationPlugin({
   scope,
   scopeSignal,
   employees,
   pendingChanges,
   back,
   renderEmployees,
-}: {
-  scope: VocationalSkillScope;
-  scopeSignal: AbortSignal;
-  employees: readonly { id: string; name: string }[];
-  pendingChanges: Map<string, TeamTaskPluginChange>;
-  back(): void;
-  renderEmployees?(bindings: TeamTaskBindings): ReactNode;
+  plugin,
+  client,
+}: PluginProps & {
+  plugin: PluginDefinition;
+  client: typeof teamTaskPluginClient;
+  renderEmployees?(bindings: PluginBindings): ReactNode;
 }) {
-  const [view, setView] = useState<TeamTaskPluginView>();
+  const loadError = `暂时无法读取${plugin.name}状态。`;
+  const [view, setView] = useState<EmployeeApplicationPluginView>();
   const [dialog, setDialog] = useState<Dialog>();
   const [selected, setSelected] = useState<readonly string[]>([]);
-  const [initial, setInitial] = useState<TeamTaskPluginView>();
+  const [initial, setInitial] = useState<EmployeeApplicationPluginView>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
-  const latest = useRef<TeamTaskPluginView | undefined>(undefined);
+  const latest = useRef<EmployeeApplicationPluginView | undefined>(undefined);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
+  const pendingKey = plugin.id + ':' + workspaceId;
 
   const observe = useCallback(
-    (next: TeamTaskPluginView) => {
+    (next: EmployeeApplicationPluginView) => {
       if (latest.current && latest.current.revision > next.revision)
         return latest.current;
       latest.current = next;
       setView(next);
-      const change = pendingChanges.get(workspaceId);
+      const change = pendingChanges.get(pendingKey);
       if (change && next.revision > change.revision) {
-        pendingChanges.delete(workspaceId);
+        pendingChanges.delete(pendingKey);
         const applied =
           change.operation === 'configure'
             ? next.installed &&
@@ -80,18 +128,26 @@ export function EmployeeTeamTaskPlugin({
               )
             : next.installed === (change.operation === 'install');
         if (applied)
-          notifyTeamTaskPluginChange(
+          client.notify(
             { organizationId, personId, workspaceId, employeeInstanceId },
             change,
           );
       }
       return next;
     },
-    [pendingChanges, organizationId, personId, workspaceId, employeeInstanceId],
+    [
+      client,
+      pendingChanges,
+      pendingKey,
+      organizationId,
+      personId,
+      workspaceId,
+      employeeInstanceId,
+    ],
   );
 
   useLayoutEffect(() => {
-    const stop = watchTeamTaskPluginChanges(
+    const stop = client.watch(
       { organizationId, personId, workspaceId, employeeInstanceId },
       (affectsEmployee) => {
         if (affectsEmployee) opening.current?.abort();
@@ -105,7 +161,7 @@ export function EmployeeTeamTaskPlugin({
       opening.current = undefined;
       pending?.abort();
     };
-  }, [organizationId, personId, workspaceId, employeeInstanceId]);
+  }, [client, organizationId, personId, workspaceId, employeeInstanceId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -114,7 +170,7 @@ export function EmployeeTeamTaskPlugin({
       active,
       AbortSignal.timeout(responseTimeoutMs),
     ]);
-    void requestTeamTaskPlugin(scope, request).then(
+    void client.request(scope, request).then(
       (next) => {
         if (!active.aborted) {
           observe(next);
@@ -129,12 +185,12 @@ export function EmployeeTeamTaskPlugin({
       },
     );
     return () => controller.abort();
-  }, [scope, scopeSignal, loadAttempt, observe]);
+  }, [client, scope, scopeSignal, loadAttempt, loadError, observe]);
 
-  function submit(operation: TeamTaskPluginChange['operation']) {
+  function submit(operation: EmployeeApplicationPluginChange['operation']) {
     if (!initial || saving) return;
     const { revision, enabledEmployeeIds } = initial;
-    let change: TeamTaskPluginChange;
+    let change: EmployeeApplicationPluginChange;
     if (operation === 'install') {
       change = { operation, revision, employeeIds: [...selected] };
     } else if (operation === 'configure') {
@@ -155,7 +211,7 @@ export function EmployeeTeamTaskPlugin({
     void applyChange(change);
   }
 
-  async function applyChange(change: TeamTaskPluginChange) {
+  async function applyChange(change: EmployeeApplicationPluginChange) {
     if (saving) return;
     setSaving(true);
     setError('');
@@ -164,9 +220,9 @@ export function EmployeeTeamTaskPlugin({
         scopeSignal,
         AbortSignal.timeout(responseTimeoutMs),
       ]);
-      const next = await requestTeamTaskPlugin(scope, request, change);
+      const next = await client.request(scope, request, change);
       if (scopeSignal.aborted) return;
-      if (observe(next) === next) notifyTeamTaskPluginChange(scope, change);
+      if (observe(next) === next) client.notify(scope, change);
       if (!renderEmployees) setDialog('details');
     } catch (error) {
       if (scopeSignal.aborted) return;
@@ -176,7 +232,7 @@ export function EmployeeTeamTaskPlugin({
         !(error instanceof VocationalSkillRequestError) ||
         error.status >= 500
       )
-        pendingChanges.set(workspaceId, change);
+        pendingChanges.set(pendingKey, change);
       setLoadAttempt((attempt) => attempt + 1);
     } finally {
       if (!scopeSignal.aborted) setSaving(false);
@@ -202,7 +258,7 @@ export function EmployeeTeamTaskPlugin({
         active,
         AbortSignal.timeout(responseTimeoutMs),
       ]);
-      const next = await requestTeamTaskPlugin(scope, request);
+      const next = await client.request(scope, request);
       if (active.aborted) return;
       const current = observe(next);
       if (!current.installed) {
@@ -229,12 +285,12 @@ export function EmployeeTeamTaskPlugin({
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const title =
     dialog === 'install'
-      ? '安装团队任务'
+      ? `安装${plugin.name}`
       : dialog === 'configure'
         ? '启用到员工'
         : dialog === 'uninstall'
-          ? '卸载团队任务？'
-          : teamTaskPlugin.name;
+          ? `卸载${plugin.name}？`
+          : plugin.name;
   const notice = error ? (
     <>
       <p role="alert" className={css.muted}>
@@ -256,6 +312,7 @@ export function EmployeeTeamTaskPlugin({
 
   if (renderEmployees)
     return renderEmployees({
+      plugin,
       view,
       saving,
       feedback: notice,
@@ -289,8 +346,8 @@ export function EmployeeTeamTaskPlugin({
   return (
     <>
       <EmployeeVocationalPluginCard
-        title={teamTaskPlugin.name}
-        description={teamTaskPlugin.description}
+        title={plugin.name}
+        description={plugin.description}
         status={
           view &&
           (view.installed
@@ -385,32 +442,38 @@ export function EmployeeTeamTaskPlugin({
           }
         >
           {dialog === 'details' ? (
-            <>
+            plugin.id === 'subagent' ? (
               <p>
-                为员工启用后，在对话输入框下方开启「团队任务」。员工可以把工作交给账号内的同事。
+                启用后，可在对话中请员工派出子智能体并行处理子任务。在对话顶部打开子智能体列表，查看进度和过程。
               </p>
-              {currentEnabled && !scope.threadId && (
-                <p>请先从左侧打开该员工的主会话。</p>
-              )}
-              <dl className={styles.features}>
-                <dt>委派进度</dt>
-                <dd>在原对话里查看受理、排队、执行和结果。</dd>
-                <dt>同事各自工作</dt>
-                <dd>
-                  同事使用自己的人设、工作区、记忆和权限，按账号权限共享文件。
-                </dd>
-                <dt>打开同事会话</dt>
-                <dd>从进展卡打开同事的独立会话，查看具体过程。</dd>
-              </dl>
-            </>
+            ) : (
+              <>
+                <p>
+                  为员工启用后，在对话输入框下方开启「团队任务」。员工可以把工作交给账号内的同事。
+                </p>
+                {currentEnabled && !scope.threadId && (
+                  <p>请先从左侧打开该员工的主会话。</p>
+                )}
+                <dl className={styles.features}>
+                  <dt>委派进度</dt>
+                  <dd>在原对话里查看受理、排队、执行和结果。</dd>
+                  <dt>同事各自工作</dt>
+                  <dd>
+                    同事使用自己的人设、工作区、记忆和权限，按账号权限共享文件。
+                  </dd>
+                  <dt>打开同事会话</dt>
+                  <dd>从进展卡打开同事的独立会话，查看具体过程。</dd>
+                </dl>
+              </>
+            )
           ) : dialog === 'uninstall' ? (
-            <p>卸载后，账号下所有员工将停用团队任务。</p>
+            <p>卸载后，账号下所有员工将停用{plugin.name}。</p>
           ) : (
             <>
               <p>
                 {dialog === 'install'
                   ? '安装到当前账号。你可以现在选择员工，也可以稍后启用。'
-                  : '选择当前工作区中可以使用团队任务的员工。'}
+                  : `选择当前工作区中可以使用${plugin.name}的员工。`}
               </p>
               {view?.installed && !currentEnabled && (
                 <p className={css.muted}>当前员工尚未启用。</p>

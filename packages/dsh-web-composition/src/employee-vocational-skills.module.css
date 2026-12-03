@@ -163,6 +163,10 @@
   margin: 0;
 }
 
+.pluginCard .pluginAction {
+  block-size: var(--ar-space-8);
+}
+
 .meta,
 .muted,
 .empty {

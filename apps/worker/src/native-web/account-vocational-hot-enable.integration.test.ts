@@ -79,6 +79,7 @@ import {
   AccountGuestReadSessionRequestSchema,
   readAccountDelegationStatus,
   readAccountGuestSession,
+  readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
   resolveAccountTeamReturn,
@@ -453,6 +454,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               );
             }
+            if (body.command === 'read-subagent-grant') {
+              const origin = await readCurrentAccountGuestSessionOrigin(
+                host,
+                body.args.id,
+              );
+              if (!origin) return json(null, 403);
+              return json(await readAccountGuestSubagentGrant(origin.binding));
+            }
             const input = AccountGuestReadSessionRequestSchema.parse(body);
             const { id } = input.args;
             const turn = turns.get(id);
@@ -519,17 +528,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 and payload->>'kind'='memory-root'`;
             expect(memoryRoot?.sealed).toBe(turn.delegated ? 0 : 1);
             turn.frames++;
-            const teamDispatch =
+            const pluginDispatch =
               modelExecution.authority.teamModelDispatchGuard?.(
                 modelCall,
                 active,
               );
             const teamOnThisTurn = teamEnabled && !turn.delegated;
-            expect(Boolean(teamDispatch)).toBe(
-              teamOnThisTurn || turn.armed?.input.teamReturnToLead === true,
+            const names: string[] =
+              body.tools?.map(({ name }: { name: string }) => name) ?? [];
+            expect(names.includes('subagent')).toBe(!turn.delegated);
+            if (turn.delegated)
+              expect(
+                ['send_message', 'interrupt_agent', 'list_agents'].some(
+                  (tool) => names.includes(tool),
+                ),
+              ).toBe(false);
+            expect(Boolean(pluginDispatch)).toBe(
+              !turn.delegated || turn.armed?.input.teamReturnToLead === true,
             );
-            if (teamDispatch) {
-              const check = () => db.begin((tx) => teamDispatch(tx));
+            if (pluginDispatch) {
+              const check = () => db.begin((tx) => pluginDispatch(tx));
               if (turn.armed?.input.teamReturnToLead === true) {
                 // The local provider fixture stands in for the transport.
                 // Apply its predispatch retry policy to the real write guard.
@@ -798,6 +816,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           accountHost: true,
           accountVocationalControl: true,
+          accountSubagentControl: true,
           additionalAccountEmployees: [
             colleagueProfile,
             secondColleagueProfile,

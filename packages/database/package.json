@@ -12,6 +12,10 @@
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"
     },
+    "./subagent-plugin": {
+      "types": "./dist/subagent-plugin.d.ts",
+      "default": "./dist/subagent-plugin.js"
+    },
     "./technical-contracts": {
       "types": "./dist/platform-technical-contracts.d.ts",
       "default": "./dist/platform-technical-contracts.js"

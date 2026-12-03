@@ -35,7 +35,7 @@ export function apply(ctx) {
         'session-00000000-0000-4000-8000-000000000086',
         { meta: { cwd: cwd(), agentPreset: 'standard' } },
       );
-      function reply(session, turn, text) {
+      async function reply(session, turn, text) {
         session.append('turn/start', { turn });
         session.append(
           'user/message',
@@ -53,6 +53,7 @@ export function apply(ctx) {
             turn,
             step: 1,
             stream: [],
+            usage: { inputTokens: 103, outputTokens: 17 },
             message: createMessage({
               role: 'assistant',
               content: [{ type: 'text', text }],
@@ -62,6 +63,8 @@ export function apply(ctx) {
           { surfaceOp: 'append' },
         );
         session.append('step/end', { turn, step: 1 });
+        if (session !== root && turn === 1)
+          await delay(1050, undefined, { signal: abort.signal });
         session.append('turn/end', { turn, reason: { kind: 'completed' } });
       }
       root.append('session/title', {
@@ -69,10 +72,10 @@ export function apply(ctx) {
         messageSeqs: [],
         source: { kind: 'user' },
       });
-      reply(root, 1, '主对话历史仍在。');
+      await reply(root, 1, '主对话历史仍在。');
       await writeFile(new URL('root-ready', import.meta.url), '');
       await waitForBrowser('add-children', abort.signal);
-      const makeChild = (id, mode, label, text) => {
+      const makeChild = async (id, mode, label, text) => {
         const child = ctx.sessions.create(id, {
           meta: {
             cwd: cwd(),
@@ -88,7 +91,7 @@ export function apply(ctx) {
           provider: 'local',
           label,
         });
-        reply(child, 1, text);
+        await reply(child, 1, text);
         root.append('subagent/catalog', {
           version: 0,
           childId: child.id,
@@ -98,22 +101,22 @@ export function apply(ctx) {
         });
         return child;
       };
-      makeChild(
+      await makeChild(
         'session-00000000-0000-4000-8000-000000000087',
         'one-shot',
         '核对销售记录',
         '单次任务核对完成。',
       );
-      const child = makeChild(
+      const child = await makeChild(
         'session-00000000-0000-4000-8000-000000000088',
         'continuable',
         '持续整理会议纪要和行动清单',
         '持续任务已记录结论。',
       );
       await waitForBrowser('child-live', abort.signal);
-      reply(child, 2, '子任务实时补充已到达。');
+      await reply(child, 2, '子任务实时补充已到达。');
       await waitForBrowser('child-reconnect', abort.signal);
-      reply(child, 3, '子任务在重连后仍完整。');
+      await reply(child, 3, '子任务在重连后仍完整。');
       await writeFile(new URL('child-reconnect-ready', import.meta.url), '');
     };
     const task = fixture().catch(async (error) => {

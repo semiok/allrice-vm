@@ -762,7 +762,7 @@ export function bindEmployeeDetailPlugins(
           )}
           {!loading && !failed && !allowed.length && (
             <>
-              <p>该员工尚未启用应用插件。</p>
+              <p>暂无可在此打开的应用插件。</p>
               <Button
                 size="sm"
                 variant="outline"

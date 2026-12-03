@@ -92,6 +92,12 @@ export default defineConfig({
           import.meta.url,
         ),
       ),
+      '@allrice/contracts/employee-application-plugin': fileURLToPath(
+        new URL(
+          './packages/contracts/src/employee-application-plugin.ts',
+          import.meta.url,
+        ),
+      ),
       '@allrice/contracts': fileURLToPath(
         new URL('./packages/contracts/src/index.ts', import.meta.url),
       ),
@@ -106,6 +112,9 @@ export default defineConfig({
       ),
       '@allrice/database/team-task-plugin': fileURLToPath(
         new URL('./packages/database/src/team-task-plugin.ts', import.meta.url),
+      ),
+      '@allrice/database/subagent-plugin': fileURLToPath(
+        new URL('./packages/database/src/subagent-plugin.ts', import.meta.url),
       ),
       '@allrice/database': fileURLToPath(
         new URL('./packages/database/src/index.ts', import.meta.url),

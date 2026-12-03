@@ -140,6 +140,8 @@ function assertBinding(b: ModelCallBinding): void {
     b.context.organizationId !== b.vm.organizationId ||
     (b.native.sessionId === b.native.rootSessionId) !==
       (b.native.parentSessionId === null) ||
+    (b.native.accountSubagent &&
+      b.native.parentSessionId !== b.native.rootSessionId) ||
     (b.native.parentSessionId !== null &&
       (!b.native.parentSessionId.trim() ||
         b.native.parentSessionId === b.native.sessionId))

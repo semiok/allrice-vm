@@ -426,7 +426,13 @@ export async function createProductionModelRouting(
       binding: VmOwner,
       native: ModelCallBinding['native'],
     ) {
-      if (!accountModelSelection || native.parentSessionId !== null)
+      if (
+        !accountModelSelection ||
+        (native.parentSessionId !== null &&
+          (!native.accountSubagent ||
+            native.parentSessionId !== native.rootSessionId ||
+            native.attemptKind === 'session-title'))
+      )
         return false;
       const kind = native.attemptKind;
       const pin = accountModelPin(binding, native);

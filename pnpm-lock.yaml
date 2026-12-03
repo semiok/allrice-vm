@@ -927,6 +927,9 @@ importers:
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
     devDependencies:
+      '@allrice/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@allrice/ui':
         specifier: workspace:*
         version: link:../ui

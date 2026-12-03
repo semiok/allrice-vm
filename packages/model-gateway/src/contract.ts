@@ -38,6 +38,8 @@ export type ModelCallBinding = ModelRouteKey &
       sessionId: string;
       rootSessionId: string;
       parentSessionId: string | null;
+      /** The Host attested a managed subagent directly under the account root. */
+      accountSubagent?: true;
       callId: string;
       attemptId?: string;
       attemptKind?: 'assistant' | 'compaction' | 'session-title';

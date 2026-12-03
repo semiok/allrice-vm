@@ -3,6 +3,7 @@ import {
   TeamTaskPluginConflict,
   lockTeamTaskSession,
 } from '@allrice/database/team-task-plugin';
+import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
   createHash,
   createHmac,
@@ -737,6 +738,18 @@ export function readAccountGuestTeamGrant(
   });
 }
 
+export function readAccountGuestSubagentGrant(
+  session: DEntryEmployeeSessionBinding,
+) {
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    // An A4 Team delivery or return reserves a delegation Run. A native
+    // subagent can wake the root after that Run's turn has ended.
+    if (await hasActiveDelegation(tx, session)) return { epoch: null };
+    return { epoch: await readSubagentPluginGrant(tx, session) };
+  });
+}
+
 export async function readAccountGuestSession(input: {
   session: DEntryEmployeeSessionBinding;
   request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
@@ -927,6 +940,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ id: nativeId }),
   }),
   z.strictObject({
+    command: z.literal('read-subagent-grant'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('brand-media'),
     generation: z.uuid(),
     args: z.strictObject({
@@ -943,7 +961,11 @@ const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('register-child'),
     generation: z.uuid(),
-    args: z.strictObject({ parent: nativeId, id: nativeId }),
+    args: z.strictObject({
+      parent: nativeId,
+      id: nativeId,
+      subagentGrantEpoch: z.uuid().optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('begin-a2-write'),
@@ -1668,6 +1690,21 @@ export function createProductionStageAAccountControl(input: {
           entry,
           id,
           { messageId, source: 'schedule' },
+          signal,
+          owner,
+        );
+      },
+      async readAcceptedPrompt(prompt, signal) {
+        if (!(await currentOrigin(entry, prompt.sessionId))) throw denied();
+        return readInbox(
+          entry,
+          prompt.sessionId,
+          {
+            messageId: prompt.messageId,
+            requestId: prompt.requestId,
+            scopeId: prompt.scopeId,
+            source: 'prompt',
+          },
           signal,
           owner,
         );
@@ -3017,6 +3054,17 @@ export function createProductionStageAAccountControl(input: {
         }),
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'read-subagent-grant') {
+            if (!origin) throw denied();
+            const result = await readAccountGuestSubagentGrant(origin.binding);
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify(result));
+            return;
+          }
           if (body.command === 'read-brand-media-grant') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();
@@ -3441,16 +3489,24 @@ export function createProductionStageAAccountControl(input: {
               fact.agentPreset !== value.preset.agentPreset
             )
               throw denied();
-            value = await input.store.withWriter(entry.host, ({ tx }) =>
-              pinDEntryEmployeeSession(
+            const epoch = body.args.subagentGrantEpoch;
+            value = await input.store.withWriter(entry.host, async ({ tx }) => {
+              if (
+                epoch &&
+                (value.parentNativeSessionId !== null ||
+                  (await hasActiveDelegation(tx, value)) ||
+                  (await readSubagentPluginGrant(tx, value, true)) !== epoch)
+              )
+                throw denied();
+              return pinDEntryEmployeeSession(
                 tx,
                 DEntryEmployeeSessionBindingSchema.parse({
                   ...value,
                   nativeSessionId: fact.nativeSessionId,
                   parentNativeSessionId: fact.parentNativeSessionId,
                 }),
-              ),
-            );
+              );
+            });
           }
           await verify(active);
           response.writeHead(200, { 'content-type': 'application/json' });

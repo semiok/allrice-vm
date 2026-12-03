@@ -325,11 +325,13 @@ async function persistExecution(
       await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
       values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
       on conflict (id) do nothing`;
+    // Step sequence allocation needs exclusive writers. A child holding
+    // the parent identity for attribution can use a compatible key lock.
     const [run] =
       await tx`select id from allrice_runs where id=${execution.runId}
       and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
       and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
-      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for update`;
+      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for no key update`;
     if (!run) return reject();
     if (business?.recovering) {
       const [seen] = await tx`select id from allrice_run_events
@@ -500,6 +502,7 @@ const wireSelection = z
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     teamGrantEpoch: z.uuid().optional(),
+    subagentGrantEpoch: z.uuid().optional(),
     brandMediaGrant: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
@@ -2695,6 +2698,8 @@ export function createProductionNativeModelExecution(
             if (
               (wanted.teamGrantEpoch &&
                 (!authorizeAccount || kind === 'session-title')) ||
+              (wanted.subagentGrantEpoch &&
+                (!authorizeAccount || kind === 'session-title')) ||
               (wanted.brandMediaGrant &&
                 (!authorizeAccount || kind !== 'assistant'))
             )
@@ -2758,6 +2763,7 @@ export function createProductionNativeModelExecution(
               const {
                 context,
                 session,
+                root,
                 rootNativeSessionId,
                 requestId,
                 guest,
@@ -2776,6 +2782,10 @@ export function createProductionNativeModelExecution(
                 sessionId: session.nativeSessionId,
                 rootSessionId: rootNativeSessionId,
                 parentSessionId: session.parentNativeSessionId,
+                ...(session.parentNativeSessionId === rootNativeSessionId &&
+                  accountAdmission.subagentGrantEpoch && {
+                    accountSubagent: true as const,
+                  }),
                 callId: randomUUID(),
                 attemptKind: attempt.kind,
                 attemptId: attempt.id,
@@ -2800,10 +2810,13 @@ export function createProductionNativeModelExecution(
                 input.scoped?.select(binding, native) ?? input.route;
               const maintenance = native.attemptKind !== 'assistant';
               const canChoose =
-                option && input.scoped?.allowsAccountSelection(binding, native);
+                option &&
+                (native.parentSessionId === null ||
+                  accountAdmission.subagentGrantEpoch) &&
+                input.scoped?.allowsAccountSelection(binding, native);
               const preference = canChoose
                 ? await resolveAccountModelRoute(
-                    session,
+                    root,
                     {
                       ...option,
                       openAiSolHigh: accountAdmission.openAiSolHigh,
@@ -3315,7 +3328,8 @@ export function createProductionNativeModelExecution(
                             ...((accountChild ||
                               (accountAdmission &&
                                 delegated &&
-                                !accountAdmission.teamRootRelay)) && {
+                                accountAdmission.session
+                                  .parentNativeSessionId !== null)) && {
                               accountDelegated: true,
                             }),
                           },

@@ -16,6 +16,10 @@
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"
     },
+    "./employee-application-plugin": {
+      "types": "./dist/employee-application-plugin.d.ts",
+      "default": "./dist/employee-application-plugin.js"
+    },
     "./native-runtime": {
       "types": "./dist/native-runtime.d.ts",
       "default": "./dist/native-runtime.js"
