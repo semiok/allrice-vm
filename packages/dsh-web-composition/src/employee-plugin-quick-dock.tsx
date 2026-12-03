@@ -58,9 +58,9 @@ const team = {
   id: teamTaskPlugin.id,
   name: '团队任务',
   title: '团队任务',
-  description: '邀请同事分工，协作完成复杂任务。',
+  description: '把一项工作交给账号内的同事，回到当前对话查看进度。',
   example:
-    '请组建一个 3 人协作小组（竞品调研、内容主笔、视觉审查），分工完成 Q3 新品发布会方案并汇总成可审阅文档。',
+    '先看看有哪些同事，再请负责数据分析的同事核对这份发布计划里的关键数字。',
   color: 'blue',
   Icon: IconUsersOutlineRegular,
   kind: 'conversation',

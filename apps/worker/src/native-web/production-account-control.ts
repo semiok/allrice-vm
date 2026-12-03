@@ -1,4 +1,8 @@
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import {
+  readTeamTaskPluginGrant,
+  TeamTaskPluginConflict,
+  lockTeamTaskSession,
+} from '@allrice/database/team-task-plugin';
 import {
   createHash,
   createHmac,
@@ -14,6 +18,9 @@ import {
 import { setTimeout as delay } from 'node:timers/promises';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import {
+  DEntryDelegationOriginSchema,
+  DEntryDelegationStatusSchema,
+  DEntryDelegationToolInputSchema,
   BrandMediaToolReadSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalMutationReceiptSchema,
@@ -37,11 +44,14 @@ import {
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
+  dEntryDelegationDeliveryIds,
   finishDEntryA2Write,
   getDatabase,
+  getEmployeeInstance,
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
   lockDEntryAccountModelSelection,
+  openDEntryAccountThread,
   pinDEntryEmployeeSession,
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
@@ -51,11 +61,12 @@ import {
   readCurrentPersonVmWakeRoster,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
-  readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
+  readPersonAutomationRoster,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
+  requireDEntryDelegationIssuer,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
   withDEntryBusinessAuthority,
@@ -92,7 +103,10 @@ import type {
 } from './account-runtime.js';
 import type { DEntryAccountHostProcessPort } from './account-host-supervisor.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
-import type { NativeInboxLookup } from './account-guest-control.js';
+import type {
+  NativeDelegationInboxLookup,
+  NativeInboxLookup,
+} from './account-guest-control.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import {
@@ -205,6 +219,68 @@ function logBrandMediaReadSchemaFailure(error: z.ZodError) {
 }
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
 
+export function withAccountTeamDelegationAuthority<T>(
+  input: {
+    host: DEntryAccountHostKey;
+    id: string;
+    callId: string;
+    messageId: string;
+    grantEpoch: string;
+    preferenceRevision: number;
+  },
+  signal: AbortSignal,
+  readPreference: (signal: AbortSignal) => Promise<unknown>,
+  issue: (
+    issuer: Awaited<ReturnType<typeof requireDEntryDelegationIssuer>> & {
+      proof: z.infer<typeof DEntryDelegationOriginSchema>;
+    },
+    requireGrant: (
+      tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+      binding: DEntryEmployeeSessionBinding,
+    ) => Promise<void>,
+  ) => Promise<T>,
+) {
+  const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
+  const requireGrant = async (
+    tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+    binding: DEntryEmployeeSessionBinding,
+  ) => {
+    // The same transaction that writes A4 holds the shared session fence.
+    // A lost database connection rolls back both the fence and the write.
+    if (!(await lockTeamTaskSession(tx, host, id)))
+      throw new TeamTaskPluginConflict();
+    await assertDEntryAccountHostWriter(tx, host, true);
+    await assertDEntryA2WriteOpen(tx, binding);
+    if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
+      throw denied();
+    const preference = z
+      .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+      .parse(await readPreference(signal));
+    if (!preference.enabled || preference.revision !== preferenceRevision)
+      throw denied();
+    signal.throwIfAborted();
+  };
+  return getDatabase()
+    .begin(async (tx) => {
+      await tx`set local lock_timeout = '500ms'`;
+      await tx`set local statement_timeout = '1500ms'`;
+      await assertDEntryAccountHostWriter(tx, host, true);
+      const [running] = await tx<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and native_message_id=${messageId}
+          and state='running' and claim_generation=${host.generation}
+        for share`;
+      if (!running) throw denied();
+      const proof = { runId: running.id, nativeSessionId: id, callId };
+      const current = await requireDEntryDelegationIssuer(tx, host, proof);
+      await requireGrant(tx, current.binding);
+      return { ...current, proof };
+    })
+    .then((issuer) => issue(issuer, requireGrant));
+}
+
 export async function readCurrentAccountGuestSessionOrigin(
   host: DEntryAccountHostKey,
   nativeSessionId: string,
@@ -259,6 +335,14 @@ export async function readAccountGuestSession(input: {
       session.parentNativeSessionId !== null
     )
       return { binding, peerEmployeeIds, vocational: [] };
+    // These managed tools require a directly adopted human prompt. A queued
+    // colleague turn uses its own narrower authority and must not advertise them.
+    const [delegated] = await tx`select id from allrice_d_entry_task_queue
+      where person_id=${session.personId} and organization_id=${session.organizationId}
+        and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
+        and source='delegation' and state in ('dispatching','running','recovering','uncertain')
+      limit 1`;
+    if (delegated) return { binding, peerEmployeeIds, vocational: [] };
     const { skills } = await readActiveOfficialSkills(
       // The authenticated Host already proved the native session. Project
       // the owner's enabled tools without fabricating a browser login.
@@ -357,6 +441,18 @@ const nativeBrandMediaReadInput = z.preprocess((value) => {
 }, BrandMediaToolReadSchema);
 const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
+    command: z.literal('delegate'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      id: nativeId,
+      callId: nativeId,
+      messageId: nativeId,
+      grantEpoch: z.uuid(),
+      preferenceRevision: z.int().nonnegative(),
+      request: DEntryDelegationToolInputSchema,
+    }),
+  }),
+  z.strictObject({
     command: z.literal('authorize-goal'),
     generation: z.uuid(),
     args: z.strictObject({
@@ -405,17 +501,6 @@ const reverseRequest = z.discriminatedUnion('command', [
         grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
         input: nativeBrandMediaReadInput,
       }),
-    }),
-  }),
-  z.strictObject({
-    command: z.literal('admit-ant-collab'),
-    generation: z.uuid(),
-    args: reverseWriteArgs.extend({
-      lead: nativeId,
-      grantEpoch: z.uuid(),
-      requestId: nativeId,
-      messageId: nativeId,
-      cursor: z.int().nonnegative(),
     }),
   }),
   z.strictObject({
@@ -490,6 +575,8 @@ type Entry = {
     pending: Map<string, Promise<void>>;
     discarded: Map<string, number>;
   };
+  delegationResults?: Map<string, { messageId: string; result: string | null }>;
+  openingDelegationRoots?: Set<string>;
 };
 
 export function createProductionStageAAccountControl(input: {
@@ -655,6 +742,282 @@ export function createProductionStageAAccountControl(input: {
     return readCurrentAccountGuestSessionOrigin(entry.host, nativeSessionId);
   }
 
+  async function delegate(
+    entry: Entry,
+    id: string,
+    callId: string,
+    messageId: string,
+    grantEpoch: string,
+    preferenceRevision: number,
+    request: z.infer<typeof DEntryDelegationToolInputSchema>,
+    signal: AbortSignal,
+  ) {
+    const { host, guest, owner } = entry;
+    if (!guest || !owner) throw unavailable();
+    return withAccountTeamDelegationAuthority(
+      {
+        host,
+        id,
+        callId,
+        messageId,
+        grantEpoch,
+        preferenceRevision,
+      },
+      signal,
+      (active) =>
+        call(
+          entry,
+          'read-ant-collab-preference',
+          { id, grantEpoch },
+          active,
+          owner,
+          async (checking) => {
+            checking.throwIfAborted();
+            if (
+              entries.get(host.personId) !== entry ||
+              entry.owner !== owner ||
+              entry.stop.signal.aborted
+            )
+              throw denied();
+          },
+        ),
+      async (issuer, requireGrant) => {
+        if (request.operation === 'list') {
+          const roster = await readPersonAutomationRoster(
+            issuer.context,
+            signal,
+          );
+          return getDatabase().begin(async (tx) => {
+            const current = await requireDEntryDelegationIssuer(
+              tx,
+              host,
+              issuer.proof,
+            );
+            await requireGrant(tx, current.binding);
+            const workspaces = new Set<string>();
+            for (const workspaceId of new Set(
+              roster.map(({ workspaceId }) => workspaceId),
+            )) {
+              if (
+                (
+                  await readContentPrincipal(
+                    { ...current.context, workspaceId },
+                    tx,
+                    true,
+                  )
+                )?.writable
+              )
+                workspaces.add(workspaceId);
+            }
+            const colleagues = [];
+            for (const { id, name, workspaceId } of roster) {
+              if (
+                id === current.binding.employeeInstanceId ||
+                !workspaces.has(workspaceId)
+              )
+                continue;
+              const employee = await readCurrentPersonVmWakeEmployee(
+                tx,
+                host,
+                id,
+                'dispatch',
+              );
+              if (employee?.workspaceId === workspaceId)
+                colleagues.push({ id, name });
+            }
+            signal.throwIfAborted();
+            return { colleagues };
+          });
+        }
+        if (!guest.enrollEmployee) throw unavailable();
+        const target = await getDatabase().begin((tx) =>
+          readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
+        );
+        if (
+          !target ||
+          target.employeeInstanceId === issuer.binding.employeeInstanceId
+        )
+          throw denied();
+        const context = { ...issuer.context, workspaceId: target.workspaceId };
+        const { requestId, operationId } = dEntryDelegationDeliveryIds(
+          issuer.proof.runId,
+          target.employeeInstanceId,
+          request.instructions,
+        );
+        const selection = await openDEntryAccountThread(
+          context,
+          {
+            workspaceId: target.workspaceId,
+            employeeInstanceId: target.employeeInstanceId,
+          },
+          operationId,
+          signal,
+          async (tx) => {
+            const current = await requireDEntryDelegationIssuer(
+              tx,
+              host,
+              issuer.proof,
+            );
+            await requireGrant(tx, current.binding);
+          },
+        );
+        const identity = await requireDEntryNativeIdentity(context, selection);
+        const nativeWorkspaceId = await guest.enrollEmployee(
+          context,
+          identity,
+          signal,
+        );
+        const opening = (entry.openingDelegationRoots ??= new Set());
+        if (opening.has(operationId)) throw unavailable();
+        opening.add(operationId);
+        const root = await createEmployeeSessionAuthority(
+          guest.sessions,
+          host,
+          true,
+        )
+          .open(
+            context,
+            host,
+            {
+              ...selection,
+              personId: host.personId,
+              organizationId: host.organizationId,
+              vmId: host.vmId,
+              nativeWorkspaceId,
+              cwd: '/work/employees/' + selection.employeeInstanceId,
+            },
+            signal,
+            undefined,
+            operationId,
+          )
+          .finally(() => opening.delete(operationId));
+        const task = await taskRuntime(entry, guest, owner).enqueueDelegation(
+          root.nativeSessionId,
+          {
+            requestId,
+            input: {
+              delegation: issuer.proof,
+              request: {
+                sessionId: root.nativeSessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: request.instructions }],
+              },
+            },
+          },
+          signal,
+          requireGrant,
+        );
+        return { delegationId: task.id, state: task.state };
+      },
+    );
+  }
+
+  async function delegationStatus(
+    entry: Entry,
+    owner: NativeWebOwner,
+    context: RequestContext,
+    id: string,
+    signal: AbortSignal,
+  ) {
+    const { host } = entry;
+    async function read() {
+      return getDatabase().begin(async (tx) => {
+        await assertDEntryAccountHostWriter(tx, host, true);
+        const [row] = await tx<
+          {
+            id: string;
+            state: string;
+            native_session_id: string;
+            workspace_id: string;
+            employee_instance_id: string;
+            thread_id: string;
+            request_id: string;
+            native_message_id: string | null;
+            input: { delegation: unknown };
+          }[]
+        >`
+          select q.id,q.state,q.native_session_id,q.workspace_id,q.employee_instance_id,
+            q.thread_id,q.request_id,q.native_message_id,q.input
+          from allrice_d_entry_task_queue q
+          where q.id=${id} and q.source='delegation' and q.vm_id=${host.vmId}
+            and q.organization_id=${host.organizationId} and q.person_id=${host.personId}
+          for share`;
+        if (!row) throw denied();
+        const proof = DEntryDelegationOriginSchema.parse(row.input.delegation);
+        const issuer = await readDEntryEmployeeSessionOrigin(
+          address(entry, proof.nativeSessionId),
+          tx,
+        );
+        if (!issuer || issuer.binding.workspaceId !== context.workspaceId)
+          throw denied();
+        const recipient = await readDEntryEmployeeSessionOrigin(
+          address(entry, row.native_session_id),
+          tx,
+        );
+        if (
+          !recipient ||
+          recipient.binding.workspaceId !== row.workspace_id ||
+          recipient.binding.employeeInstanceId !== row.employee_instance_id ||
+          recipient.binding.threadId !== row.thread_id ||
+          recipient.binding.parentNativeSessionId !== null
+        )
+          throw denied();
+        for (const target of [issuer.binding, recipient.binding]) {
+          await assertDEntryA2WriteOpen(tx, target);
+          const current = { ...context, workspaceId: target.workspaceId };
+          if (!(await readContentPrincipal(current, tx, true))?.writable)
+            throw denied();
+          await getEmployeeInstance(current, target.employeeInstanceId, tx);
+          const [thread] = await tx`select id from allrice_chat_sessions
+            where id=${target.threadId} and organization_id=${host.organizationId}
+              and workspace_id=${target.workspaceId} and owner_id=${host.personId}
+              and employee_instance_id=${target.employeeInstanceId}
+              and visibility='private' and archived_at is null for share`;
+          if (!thread) throw denied();
+        }
+        return row;
+      });
+    }
+    const row = await read();
+    let result: string | null = null;
+    if (row.state === 'succeeded' && row.native_message_id) {
+      const results = (entry.delegationResults ??= new Map());
+      const cached = results.get(id);
+      if (cached?.messageId === row.native_message_id) result = cached.result;
+      else {
+        result = z
+          .string()
+          .max(2048)
+          .nullable()
+          .parse(
+            await call(
+              entry,
+              'read-delegation-result',
+              {
+                id: row.native_session_id,
+                messageId: row.native_message_id,
+                requestId: row.request_id,
+              },
+              signal,
+              owner,
+            ),
+          );
+        await read();
+        if (results.size >= 128) results.delete(results.keys().next().value!);
+        results.set(id, { messageId: row.native_message_id, result });
+      }
+    }
+    return DEntryDelegationStatusSchema.parse({
+      id: row.id,
+      state: row.state,
+      workspaceId: row.workspace_id,
+      employeeInstanceId: row.employee_instance_id,
+      threadId: row.thread_id,
+      ...(result !== null && { result }),
+    });
+  }
+
   function withAccountSessionAuthority<T>(
     entry: Entry,
     context: RequestContext,
@@ -681,12 +1044,14 @@ export function createProductionStageAAccountControl(input: {
     signal: AbortSignal,
     owner: NativeWebOwner,
     assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
+    beforeSend?: () => void,
   ): Promise<unknown> {
     const raw = await owner.readAccountControl(
       entry.secret,
       JSON.stringify({ generation: entry.host.generation, command, args }),
       assertCurrent,
       AbortSignal.any([signal, owner.revoked]),
+      beforeSend,
     );
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
@@ -1062,6 +1427,15 @@ export function createProductionStageAAccountControl(input: {
     };
   }
 
+  function closeAccountTasks(entry: Entry, signal: AbortSignal) {
+    return entry.tasks?.close(
+      AbortSignal.any([
+        signal,
+        AbortSignal.timeout(input.configuration.cleanupTimeoutMs),
+      ]),
+    );
+  }
+
   function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
     if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
     const oldOwner = entry.owner;
@@ -1075,14 +1449,18 @@ export function createProductionStageAAccountControl(input: {
       entry.stop.signal,
       AbortSignal.timeout(input.configuration.startupTimeoutMs),
     ]);
+    let stage = 'verify-host';
     const attempt = Promise.resolve().then(async () => {
       await assertExact(entry, active, true);
       if (oldOwner) {
-        await entry.tasks?.close();
+        stage = 'close-account-tasks';
+        await closeAccountTasks(entry, active);
+        stage = 'release-old-carrier';
         await oldOwner.releaseLostAccountCarrier(entry.host);
         await assertExact(entry, active, true);
         entry.tasks = undefined;
       }
+      stage = 'open-account-carrier';
       await openControl(entry, job, active);
     });
     entry.reattaching = attempt;
@@ -1090,13 +1468,15 @@ export function createProductionStageAAccountControl(input: {
       .catch((error: unknown) => {
         if (
           error instanceof AccountGuestIdentityMismatch ||
-          (error instanceof PersonVmError &&
+          (stage !== 'close-account-tasks' &&
+            error instanceof PersonVmError &&
             error.code === 'CLEANUP_INCOMPLETE')
         )
           entry.failure = error;
         entry.nextAttachAt = Date.now() + 1_000;
         console.warn(
           '[person-vm] account Host carrier reattachment unconfirmed',
+          { stage, ...accountControlDiagnostic(error, active) },
         );
       })
       .finally(() => {
@@ -1120,7 +1500,7 @@ export function createProductionStageAAccountControl(input: {
         await Promise.allSettled([entry.reattaching]);
         const owner = entry.owner;
         const settled = await Promise.allSettled([
-          entry.tasks?.close(),
+          closeAccountTasks(entry, signal),
           (async () => {
             if (!owner) {
               if (reason === 'shutdown' && entry.job)
@@ -1550,8 +1930,17 @@ export function createProductionStageAAccountControl(input: {
     },
   };
 
-  async function taskOrigin(entry: Entry, task: DEntryTaskClaim) {
-    const binding = (await currentOrigin(entry, task.nativeSessionId))?.binding;
+  async function taskOrigin(
+    entry: Entry,
+    task: DEntryTaskClaim,
+    receiptOnly = false,
+  ) {
+    const origin = receiptOnly
+      ? await readDEntryEmployeeSessionOrigin(
+          address(entry, task.nativeSessionId),
+        )
+      : await currentOrigin(entry, task.nativeSessionId);
+    const binding = origin?.binding;
     if (
       !binding ||
       binding.threadId !== task.threadId ||
@@ -1606,11 +1995,121 @@ export function createProductionStageAAccountControl(input: {
       true,
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
+    async function readCheckpoint(
+      binding: DEntryEmployeeSessionBinding,
+      requestId: string,
+      acceptance: { messageId: string; cursor: number },
+      signal: AbortSignal,
+    ) {
+      const proof = z
+        .object({ checkpointId: z.hex().length(64) })
+        .nullable()
+        .parse(
+          await call(
+            entry,
+            'read-resume',
+            {
+              binding,
+              nativeSessionId: binding.nativeSessionId,
+              requestId,
+              messageId: acceptance.messageId,
+              cursor: acceptance.cursor,
+            },
+            signal,
+            owner,
+          ),
+        );
+      return proof?.checkpointId ?? null;
+    }
+    const observeCurrentTask = createAccountTaskObserver({
+      host: entry.host,
+      readInbox: (root, wanted, signal) =>
+        readInbox(entry, root, wanted, signal, owner),
+      async readCheckpoint(task, acceptance, signal) {
+        if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
+        const binding = await taskOrigin(entry, task);
+        return readCheckpoint(binding, task.requestId, acceptance, signal);
+      },
+      readTeam: (root, signal) => antActivity(entry, owner, signal, root),
+      readActivity: (root, signal, purpose) =>
+        owner.readNativeActivity(verify, signal, root, purpose),
+    });
+    async function observeTask(task: DEntryTaskClaim, signal: AbortSignal) {
+      const attempt = task.attempt;
+      if (
+        task.source === 'delegation' &&
+        (task.state === 'uncertain' ||
+          task.state === 'dispatching' ||
+          task.state === 'recovering') &&
+        attempt &&
+        !attempt.messageId
+      ) {
+        const resumed = task.checkpoint?.source;
+        const requestId = task.requestId;
+        let wanted: NativeDelegationInboxLookup;
+        if (attempt.operation === 'resume') {
+          if (!resumed?.messageId || resumed.cursor === null)
+            return { kind: 'unknown' } as const;
+          wanted = {
+            requestId,
+            messageId: resumed.messageId,
+            cursor: resumed.cursor,
+          };
+        } else if (task.input.nativeDispatchScopeId === undefined) {
+          // Earlier Workers used a random scope independent of the A4 attempt.
+          wanted = { requestId, legacy: true };
+        } else {
+          if (task.input.nativeDispatchScopeId !== attempt.attemptId)
+            return { kind: 'unknown' } as const;
+          wanted = { requestId, scopeId: attempt.attemptId };
+        }
+        const binding = await taskOrigin(entry, task, true);
+        const recovered = inboxFacts
+          .extend({ claimed: z.boolean() })
+          .nullable()
+          .parse(
+            await call(
+              entry,
+              'recover-delegation-inbox',
+              { id: task.nativeSessionId, ...wanted },
+              signal,
+              owner,
+            ),
+          );
+        if (
+          recovered &&
+          (attempt.operation === 'dispatch' ||
+            (recovered.claimed &&
+              resumed?.messageId === recovered.messageId &&
+              resumed.cursor === recovered.cursor))
+        ) {
+          const checkpointId =
+            attempt.operation === 'dispatch' &&
+            !recovered.claimed &&
+            attempt.generation !== entry.host.generation
+              ? await readCheckpoint(binding, task.requestId, recovered, signal)
+              : null;
+          return {
+            kind: 'delegation-receipt' as const,
+            executionId: task.id,
+            attemptId: attempt.attemptId,
+            receiptId: recovered.messageId,
+            messageId: recovered.messageId,
+            cursor: recovered.cursor,
+            terminal: recovered.terminal !== null,
+            claimed: recovered.claimed,
+            ...(checkpointId && { checkpointId }),
+          };
+        }
+      }
+      return observeCurrentTask(task, signal);
+    }
     const nativeInbox: DEntryTaskNativeInbox = {
       prepareOutsideDispatchFence: true,
       async send(task, signal, authority) {
-        const { attempt } = task;
-        if (task.source !== 'prompt' || !attempt) throw unavailable();
+        const { attempt, source } = task;
+        if ((source !== 'prompt' && source !== 'delegation') || !attempt)
+          throw unavailable();
         const noAcceptance = (retryable: boolean) => ({
           kind: 'not-accepted' as const,
           executionId: task.id,
@@ -1629,6 +2128,11 @@ export function createProductionStageAAccountControl(input: {
         try {
           if (!owner.modelAdapterId || !authority?.withInboxAuthority)
             throw denied();
+          if (
+            source === 'delegation' &&
+            task.input.nativeDispatchScopeId !== attempt.attemptId
+          )
+            throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
           stage = 'session-origin';
           const binding = await waitForPromptFact(
@@ -1638,7 +2142,11 @@ export function createProductionStageAAccountControl(input: {
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
-            .parse(task.input);
+            .parse(
+              source === 'delegation'
+                ? { request: task.input.request }
+                : task.input,
+            );
           const files = prompt.request.content.filter(
             (part) => part.type === 'file',
           );
@@ -1820,7 +2328,7 @@ export function createProductionStageAAccountControl(input: {
                 {
                   requestId: task.requestId,
                   messageId,
-                  source: 'prompt',
+                  source,
                   scopeId,
                 },
                 signal,
@@ -1879,39 +2387,8 @@ export function createProductionStageAAccountControl(input: {
           return noAcceptance(retryable);
         }
       },
-      observe: createAccountTaskObserver({
-        host: entry.host,
-        readInbox: (root, wanted, signal) =>
-          readInbox(entry, root, wanted, signal, owner),
-        async readCheckpoint(task, acceptance, signal) {
-          if (!(await readAccountRecoveryDecision(entry.host, task)))
-            return null;
-          const binding = await taskOrigin(entry, task);
-          const proof = z
-            .object({ checkpointId: z.hex().length(64) })
-            .nullable()
-            .parse(
-              await call(
-                entry,
-                'read-resume',
-                {
-                  binding,
-                  nativeSessionId: binding.nativeSessionId,
-                  requestId: task.requestId,
-                  messageId: acceptance.messageId,
-                  cursor: acceptance.cursor,
-                },
-                signal,
-                owner,
-              ),
-            );
-          return proof?.checkpointId ?? null;
-        },
-        readTeam: (root, signal) => antActivity(entry, owner, signal, root),
-        readActivity: (root, signal, purpose) =>
-          owner.readNativeActivity(verify, signal, root, purpose),
-      }),
-      async resume(task, checkpointId, signal) {
+      observe: observeTask,
+      async resume(task, checkpointId, signal, markOffered) {
         const source = task.checkpoint?.source;
         if (
           !task.attempt ||
@@ -1941,6 +2418,8 @@ export function createProductionStageAAccountControl(input: {
               },
               signal,
               owner,
+              undefined,
+              markOffered,
             ),
           );
         if (
@@ -2172,14 +2651,18 @@ export function createProductionStageAAccountControl(input: {
                 await assertDEntryAccountHostWriter(tx, entry.host, true);
                 active.throwIfAborted();
                 stage = 'accepted-prompt';
-                const task = await readLockedDEntryTaskModelAdmission(
-                  tx,
-                  entry.host,
-                  origin.binding,
-                  'prompt',
-                  wanted.messageId,
-                  wanted.cursor,
-                );
+                const readAdmission = (source: 'prompt' | 'delegation') =>
+                  readLockedDEntryTaskModelAdmission(
+                    tx,
+                    entry.host,
+                    origin.binding,
+                    source,
+                    wanted.messageId,
+                    wanted.cursor,
+                  );
+                const task =
+                  (await readAdmission('prompt')) ??
+                  (await readAdmission('delegation'));
                 if (
                   !task?.login_session_id ||
                   task.request_id !== wanted.requestId
@@ -2199,7 +2682,17 @@ export function createProductionStageAAccountControl(input: {
                   {
                     address: origin.binding,
                     host: entry.host,
-                    source: { kind: 'human', context },
+                    source:
+                      task.source === 'delegation'
+                        ? {
+                            kind: 'delegation',
+                            issuer: DEntryDelegationOriginSchema.parse(
+                              task.input.delegation,
+                            ),
+                            loginSessionId: task.login_session_id,
+                            executionId: task.id,
+                          }
+                        : { kind: 'human', context },
                   },
                   active,
                   async (scope, locked, checked) => {
@@ -2273,69 +2766,6 @@ export function createProductionStageAAccountControl(input: {
                 body.args.receipt,
                 active,
               );
-            await verify(active);
-            response.writeHead(204).end();
-            return;
-          }
-          if (body.command === 'admit-ant-collab') {
-            if (!origin) throw denied();
-            const wanted = body.args;
-            await input.store.withWriter(entry.host, async ({ tx }) => {
-              await lockDEntryA2AttachmentOperation(tx, wanted.operationId);
-              active.throwIfAborted();
-              const root = await readDEntryEmployeeSessionRoot(
-                tx,
-                origin.binding,
-              );
-              if (!root || root.binding.nativeSessionId !== wanted.lead)
-                throw denied();
-              const task = await readLockedDEntryTaskModelAdmission(
-                tx,
-                entry.host,
-                root.binding,
-                'prompt',
-                wanted.messageId,
-                wanted.cursor,
-              );
-              if (
-                !task?.login_session_id ||
-                task.request_id !== wanted.requestId
-              )
-                throw denied();
-              const context: RequestContext = {
-                requestId: randomUUID(),
-                sessionId: task.login_session_id,
-                actor: { type: 'user', id: entry.host.personId },
-                organizationId: entry.host.organizationId,
-                workspaceId: root.binding.workspaceId,
-                memberships: [],
-                authenticatedAt: new Date().toISOString(),
-              };
-              await withDEntryBusinessAuthority(
-                {
-                  address: root.binding,
-                  host: entry.host,
-                  source: { kind: 'human', context },
-                },
-                active,
-                async (_scope, _tx, checked) => {
-                  if (
-                    (await readTeamTaskPluginGrant(tx, root.binding, true)) !==
-                    wanted.grantEpoch
-                  )
-                    throw denied();
-                  checked.throwIfAborted();
-                  await recordDEntryA2Write(
-                    tx,
-                    entry.host,
-                    job.jobId,
-                    origin.binding,
-                    wanted.operationId,
-                  );
-                },
-                (use) => use(tx),
-              );
-            });
             await verify(active);
             response.writeHead(204).end();
             return;
@@ -2468,6 +2898,47 @@ export function createProductionStageAAccountControl(input: {
           const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'delegate') {
+            const {
+              callId,
+              messageId,
+              grantEpoch,
+              preferenceRevision,
+              request,
+            } = body.args;
+            try {
+              const receipt = await delegate(
+                entry,
+                id,
+                callId,
+                messageId,
+                grantEpoch,
+                preferenceRevision,
+                request,
+                active,
+              );
+              if (request.operation === 'list') await verify(active);
+              response.writeHead(200, { 'content-type': 'application/json' });
+              response.end(JSON.stringify(receipt));
+            } catch (error) {
+              console.warn('[person-vm] delegation control refused', {
+                stage: request.operation === 'list' ? 'roster' : 'admission',
+                reason:
+                  error instanceof TeamTaskPluginConflict
+                    ? 'SESSION_CHANGING'
+                    : error instanceof DataAccessError
+                      ? 'AUTHORITY_DENIED'
+                      : error instanceof PersonVmError
+                        ? error.code
+                        : active.aborted
+                          ? 'ABORTED'
+                          : 'DEPENDENCY_UNAVAILABLE',
+              });
+              if (error instanceof TeamTaskPluginConflict) throw denied();
+              throw error;
+            }
+            return;
+          }
           if (body.command === 'read-model') {
             const selected = await modelForRoot(entry, value);
             await verify(active);
@@ -3124,6 +3595,22 @@ export function createProductionStageAAccountControl(input: {
             if (grant.begin) await Promise.allSettled([grant.begin]);
             else uploads.delete(operationId);
           }
+        },
+        async delegationStatus(
+          context: RequestContext,
+          id: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const status = await delegationStatus(
+            entry,
+            owner,
+            context,
+            id,
+            signal,
+          );
+          await assertCurrent(context, signal);
+          return status;
         },
         task: taskRuntime(entry, guest, owner),
         assertCurrent,

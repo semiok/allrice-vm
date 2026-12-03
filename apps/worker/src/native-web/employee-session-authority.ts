@@ -12,7 +12,9 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
+  getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
@@ -123,8 +125,12 @@ export function createEmployeeSessionAuthority(
       target: DEntryEmployeeSessionTarget,
       signal: AbortSignal,
       reuseNativeSessionId?: string,
+      delegatedOperationId?: string,
     ) {
-      if (target.cwd !== '/work/employees/' + target.employeeInstanceId)
+      if (
+        target.cwd !== '/work/employees/' + target.employeeInstanceId ||
+        (delegatedOperationId && delegatedOperationId !== target.threadId)
+      )
         return deny();
       const plan = await withAuthority(
         context,
@@ -138,6 +144,11 @@ export function createEmployeeSessionAuthority(
             if (
               reuseNativeSessionId !== undefined &&
               existing.binding.nativeSessionId !== reuseNativeSessionId
+            )
+              return deny();
+            if (
+              delegatedOperationId &&
+              existing.binding.nativeSessionId !== delegatedOperationId
             )
               return deny();
             return { kind: 'existing', existing } as const;
@@ -156,13 +167,30 @@ export function createEmployeeSessionAuthority(
             ),
             instructions: renderEmployeeInstructions(profile),
           };
-          const operationId = await claimDEntryEmployeeSessionRoot(
-            tx,
-            target,
-            snapshot,
-          );
-          if (!operationId) return deny();
-          return { kind: 'create', snapshot, operationId } as const;
+          const claim = delegatedOperationId
+            ? await claimDEntryDelegatedEmployeeSessionRoot(
+                tx,
+                target,
+                snapshot,
+                delegatedOperationId,
+              )
+            : {
+                operationId: await claimDEntryEmployeeSessionRoot(
+                  tx,
+                  target,
+                  snapshot,
+                ),
+                fresh: true,
+                snapshot,
+              };
+          if (!claim?.operationId) return deny();
+          return {
+            kind: 'create',
+            currentPreset: snapshot,
+            snapshot: claim.snapshot,
+            operationId: claim.operationId,
+            fresh: claim.fresh,
+          } as const;
         },
       );
 
@@ -180,7 +208,10 @@ export function createEmployeeSessionAuthority(
           },
         );
       }
-      const { snapshot, operationId } = plan;
+      // A previously authorized delivery keeps its birth preset and fixed
+      // native ID even if the original create's outcome was unconfirmed.
+      // Dispatch and pin still require the current employee and login.
+      const { snapshot, operationId, fresh, currentPreset } = plan;
       let dispatched = false;
       const binding = await gate
         .create(
@@ -189,15 +220,32 @@ export function createEmployeeSessionAuthority(
           signal,
           () =>
             withAuthority(context, host, target, signal, async (_tx, current) =>
-              assertRevision(snapshot, current),
+              assertRevision(currentPreset, current),
             ),
           () => {
             dispatched = true;
           },
+          delegatedOperationId,
         )
         .catch(async (error: unknown) => {
-          if (!dispatched)
-            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+          if (!dispatched && fresh) {
+            if (delegatedOperationId && accountHost) {
+              await getDatabase().begin(async (tx) => {
+                await assertDEntryAccountHostWriter(
+                  tx,
+                  accountHost,
+                  requireCutover,
+                );
+                await releaseUnsentDEntryEmployeeSessionRoot(
+                  target,
+                  operationId,
+                  tx,
+                );
+              });
+            } else {
+              await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+            }
+          }
           throw error;
         });
       return withAuthority(
@@ -206,7 +254,7 @@ export function createEmployeeSessionAuthority(
         target,
         signal,
         async (tx, current, active) => {
-          assertRevision(snapshot, current);
+          assertRevision(currentPreset, current);
           await gate.assertPreset(binding, active);
           return pinDEntryEmployeeSession(tx, binding);
         },

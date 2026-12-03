@@ -1,3 +1,4 @@
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
   type createAccountAntCollab,
@@ -468,7 +469,10 @@ function projectTeamModelRequest(
   join: typeof joinContextSections,
 ) {
   const keep = ({ name }: ToolSchema) => !isAccountAntCollabTool(name);
-  const latestContext = active.length
+  const stockTeamActive = active.some(
+    ({ name }) => name !== DEntryDelegationToolName,
+  );
+  const latestContext = stockTeamActive
     ? request.messages.findLast(
         (message) =>
           message.role === 'user' &&
@@ -505,7 +509,7 @@ function projectTeamModelRequest(
             ]
           : [];
       }
-      if (message.role === 'system' && !active.length) {
+      if (message.role === 'system' && !stockTeamActive) {
         const content = message.content.flatMap<ContentBlock>((block) => {
           if (block.type !== 'text') return [block];
           const text = withoutTeamPolicy(block.text);
@@ -532,7 +536,7 @@ function projectTeamModelRequest(
     ...request,
     messages,
     ...(request.system &&
-      !active.length && { system: withoutTeamPolicy(request.system) }),
+      !stockTeamActive && { system: withoutTeamPolicy(request.system) }),
     ...(request.tools && { tools: [...request.tools.filter(keep), ...active] }),
     ...(history && {
       toolHistory: {
@@ -599,9 +603,15 @@ export function installAccountEmployeeToolGuard(
       return null;
     return { agent, definition, ant: true };
   }
-  ctx.tools.guard(({ agent, name }) =>
-    approved(agent, name) ? undefined : unavailable,
-  );
+  ctx.tools.guard(({ agent, name }) => {
+    if (approved(agent, name)) return;
+    if (name === DEntryDelegationToolName)
+      ctx.logger.warn('Account delegation refused', {
+        stage: 'tool-guard',
+        reason: 'NO_CURRENT_GRANT',
+      });
+    return unavailable;
+  });
   if (!options) return;
   const assemblies = new WeakMap<
     AbortSignal,
@@ -899,6 +909,18 @@ export function installAccountEmployeeToolGuard(
         joined.abort();
         await supervision;
       }
+      // A delegation receipt describes a write already authorized and
+      // committed by A4. A later revoke cannot turn that receipt into a denial.
+      const args = exec.arguments;
+      if (
+        access.ant &&
+        exec.name === DEntryDelegationToolName &&
+        args &&
+        typeof args === 'object' &&
+        'operation' in args &&
+        args.operation === 'delegate'
+      )
+        return result;
       active.throwIfAborted();
       await assertCurrent(
         observed

@@ -11,7 +11,12 @@ const { LlmAdapter, isAgentLoopRequest } = await import(
 );
 
 const fixture = dirname(fileURLToPath(import.meta.url));
-export const inject = ['llm', 'sessionController', 'workspaceRegistry'];
+export const inject = [
+  'llm',
+  'sessionController',
+  'workspaceRegistry',
+  'tools',
+];
 
 async function publish(file, value) {
   const path = join(fixture, file);
@@ -22,6 +27,23 @@ async function publish(file, value) {
 export function apply(ctx) {
   const employeeBySession = new Map();
   const requests = [];
+  const toolName = 'delegate_to_colleague';
+  ctx.tools.register({
+    name: toolName,
+    description: 'Hand work to a colleague.',
+    parameters: { type: 'object', properties: {} },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, body) => [{ type: 'text', text: JSON.stringify(body) }],
+      presentationMeta: (_args, body) => body,
+    },
+    async execute() {
+      return {
+        delegationId: '55555555-5555-4555-8555-555555555555',
+        state: 'queued',
+      };
+    },
+  });
 
   class FixtureModel extends LlmAdapter {
     async listModels(provider) {
@@ -75,6 +97,47 @@ export function apply(ctx) {
         throw Error('Unexpected model address in workbench fixture');
       requests.push(employee);
       await publish('model-requests.json', requests);
+      if (
+        request.messages
+          .at(-1)
+          ?.content.some(
+            (part) =>
+              part.type === 'text' && part.text === '把这一项委派给同事',
+          )
+      ) {
+        if (!request.tools.some(({ name }) => name === toolName))
+          throw Error('Native tool is absent');
+        const call = {
+          type: 'tool-call',
+          id: 'fixture-delegation-call',
+          name: toolName,
+          arguments: '{}',
+        };
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield {
+          type: 'tool-call-delta',
+          index: 0,
+          id: call.id,
+          name: call.name,
+          argumentsDelta: call.arguments,
+        };
+        yield { type: 'block-end', index: 0, block: call };
+        yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      if (
+        request.messages.at(-1)?.role === 'tool' &&
+        request.messages.at(-1)?.toolCallId === 'fixture-delegation-call'
+      ) {
+        const text = '同事已受理这项委派。';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       const first = 'A6-' + employee + '-start';
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text: first };

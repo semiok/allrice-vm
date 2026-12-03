@@ -18,6 +18,7 @@ import {
 import { readNativeWebEmployeeIds } from './employees/native-web-roster.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
+import { accountDelegationPublished } from './d-entry-delegation.ts';
 import {
   readDEntryEmployeeDirectory,
   requireDEntryNativeIdentity,
@@ -159,11 +160,15 @@ function readExistingAccountThread(
   operationId?: string,
 ) {
   return tx<{ id: string }[]>`
-    select id from allrice_chat_sessions where organization_id=${identity.organizationId}
+    select id from allrice_chat_sessions s where organization_id=${identity.organizationId}
       and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
       and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0'
       and archived_at is null and visibility='private'
-      and (${operationId ?? null}::uuid is null or id=${operationId ?? null}::uuid)
+      ${
+        operationId
+          ? tx`and id=${operationId}`
+          : tx`and ${accountDelegationPublished(tx)}`
+      }
     order by pinned_at desc nulls last,updated_at desc,id desc limit 1`;
 }
 
@@ -186,6 +191,7 @@ export async function openDEntryAccountThread(
   selection: DEntrySelectionInput,
   operationId: string | undefined,
   signal: AbortSignal,
+  authorizeDelegation?: (tx: TransactionSql) => Promise<void>,
 ) {
   if (
     context.actor.type !== 'user' ||
@@ -206,6 +212,7 @@ export async function openDEntryAccountThread(
       !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), identity)
     )
       throw denied();
+    await authorizeDelegation?.(tx);
     const employee = await getEmployeeInstance(
       scope,
       identity.employeeInstanceId,
@@ -233,6 +240,11 @@ export async function openDEntryAccountThread(
         { executionGeneration: '4.0', sessionId: operationId },
         tx,
       ));
+    if (authorizeDelegation && !existing)
+      await tx`insert into allrice_audit_events
+        (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
+        values (${identity.organizationId},${identity.workspaceId},${identity.personId},
+          'session.delegation.prepare','chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
     signal.throwIfAborted();
     return { threadId: thread.id };
   });

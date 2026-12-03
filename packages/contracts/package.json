@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./d-entry-delegation-tool": {
+      "types": "./dist/d-entry-delegation-tool.d.ts",
+      "default": "./dist/d-entry-delegation-tool.js"
+    },
     "./team-task-plugin": {
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"

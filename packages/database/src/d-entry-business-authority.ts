@@ -12,6 +12,7 @@ import {
   type DEntryGoalModelReceipt,
   type DEntryGoalRoundReceipt,
   type DEntryIdentity,
+  type DEntryDelegationOrigin,
   type EmployeeFileMentionPin,
   type StorageObject,
   type RequestContext,
@@ -65,6 +66,12 @@ export type DEntryExecutionSubject =
 export type DEntryBusinessSource =
   | Readonly<{ kind: 'human'; context: RequestContext }>
   | Readonly<{ kind: 'resume'; runId: string }>
+  | Readonly<{
+      kind: 'delegation';
+      loginSessionId: string;
+      executionId: string;
+      issuer: DEntryDelegationOrigin;
+    }>
   | Readonly<{
       kind: 'child';
       parentSessionId: string;
@@ -137,6 +144,7 @@ type RunOrigin = {
   employee: DEntryEmployeeBusinessOrigin;
   source:
     | { kind: 'human'; loginSessionId: string }
+    | Extract<DEntryBusinessSource, { kind: 'delegation' }>
     | {
         kind: 'child';
         parentRunId: string;
@@ -394,8 +402,13 @@ export async function withDEntryBusinessAuthority<T>(
       }));
       return receipt.value;
     });
-  return transaction(async (tx) => {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  const disconnected = new AbortController();
+  async function authorize(tx: TransactionSql) {
+    const active = AbortSignal.any([
+      signal,
+      disconnected.signal,
+      AbortSignal.timeout(3_000),
+    ]);
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     const selected = await readDEntryEmployeeSessionOrigin(address, tx);
@@ -449,11 +462,30 @@ export async function withDEntryBusinessAuthority<T>(
       )
         return deny();
     }
+    const loginSessionId =
+      source.kind === 'human'
+        ? source.context.sessionId
+        : source.kind === 'delegation'
+          ? source.loginSessionId
+          : undefined;
+    if (source.kind === 'delegation') {
+      if (session.parentNativeSessionId !== null) return deny();
+      const [delivery] = await tx`
+        select id from allrice_d_entry_task_queue
+        where id=${source.executionId} and source='delegation'
+          and person_id=${session.personId} and organization_id=${session.organizationId}
+          and workspace_id=${session.workspaceId} and employee_instance_id=${session.employeeInstanceId}
+          and vm_id=${session.vmId} and thread_id=${session.threadId}
+          and native_session_id=${session.nativeSessionId}
+          and login_session_id=${source.loginSessionId}
+          and input->'delegation'=${tx.json(source.issuer)}`;
+      if (!delivery) return deny();
+    }
     const principal: ContentIdentity = {
       actor: { type: 'user', id: session.personId },
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
-      ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
+      ...(loginSessionId && { sessionId: loginSessionId }),
       ...(source.kind === 'goal' && {
         sessionId: source.receipt.scope.loginSessionId,
       }),
@@ -507,10 +539,27 @@ export async function withDEntryBusinessAuthority<T>(
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
     };
+    async function assertDelegatedLogin(old: RunOrigin) {
+      if (
+        old.source.kind === 'delegation' &&
+        !(
+          await readContentPrincipal(
+            {
+              ...principal,
+              sessionId: old.source.loginSessionId,
+            },
+            tx,
+            true,
+          )
+        )?.writable
+      )
+        return deny();
+    }
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
       if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
         return deny();
+      await assertDelegatedLogin(old);
       const [ledger] = await tx<{ unsettled: boolean }[]>`
         select ${unsettledDEntryModelAttempts(
           tx,
@@ -536,6 +585,7 @@ export async function withDEntryBusinessAuthority<T>(
         !sameOrigin({ ...origin, session: parent.binding }, old.employee)
       )
         return deny();
+      await assertDelegatedLogin(old);
       if (!source.inheritedRequestIds.length) return deny();
       const [accepted] = await tx`
         select id from allrice_run_events
@@ -566,7 +616,19 @@ export async function withDEntryBusinessAuthority<T>(
     );
     active.throwIfAborted();
     return value;
-  });
+  }
+  if (source.kind !== 'delegation') return transaction(authorize);
+
+  // A disconnected transaction releases its authority locks even while its
+  // callback is still joining a native control request.
+  let joined: ReturnType<typeof authorize> | undefined;
+  const pending = transaction((tx) => (joined = authorize(tx))).catch(
+    (error: unknown) => {
+      disconnected.abort(error);
+      throw error;
+    },
+  );
+  return joinCallerSave(pending, () => joined);
 }
 
 /** Attach provenance only to the billing Run that already exists. An existing
@@ -628,12 +690,13 @@ export async function readDEntryBusinessMemory(
   tx: TransactionSql,
   scope: DEntryBusinessScope,
   memoryId?: string,
+  includeDetails?: true,
 ) {
   await lockEmployeeMemoryOrder(tx, scope.memoryScope);
   return tx<
     { id: string; summary: string; details: string | null; revision: number }[]
   >`
-    select m.id,m.summary,${memoryId ? tx`m.details` : tx`null::text as details`},m.revision
+    select m.id,m.summary,${memoryId || includeDetails ? tx`m.details` : tx`null::text as details`},m.revision
     from allrice_memories m where ${personalMemoryIndexReadPredicate(tx, scope.memoryScope)}
       and m.summary is not null and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
     order by m.updated_at desc,m.id limit 100 for share of m`;
@@ -938,6 +1001,15 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'human' &&
       (stored.source.kind !== 'human' ||
         source.context.sessionId !== stored.source.loginSessionId)) ||
+    (source.kind === 'delegation' &&
+      (stored.source.kind !== 'delegation' ||
+        source.executionId !== runId ||
+        source.executionId !== stored.source.executionId ||
+        source.loginSessionId !== stored.source.loginSessionId ||
+        source.issuer.runId !== stored.source.issuer.runId ||
+        source.issuer.nativeSessionId !==
+          stored.source.issuer.nativeSessionId ||
+        source.issuer.callId !== stored.source.issuer.callId)) ||
     (source.kind === 'child' &&
       (stored.source.kind !== 'child' ||
         source.parentRunId !== stored.source.parentRunId ||

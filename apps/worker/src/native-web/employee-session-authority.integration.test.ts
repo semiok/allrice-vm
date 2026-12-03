@@ -9,14 +9,47 @@ import {
   revokeSession,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import type { Context } from '@deepseek-ai/cordis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import { createNativeEmployeeSessionPort } from './employee-session-native.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+it('reattaches a verified blank native birth instead of creating a second Session', async () => {
+  const sessionId = randomUUID();
+  const workspaceId = randomUUID();
+  const agentPreset = 'recipient-revision-one';
+  const path = '/work/employees/' + randomUUID();
+  const attachSession = vi.fn(async () => {});
+  const create = vi.fn();
+  const context = {
+    effect() {},
+    sessions: { get: () => undefined },
+    sessionPersistence: { stat: async () => ({ header: { id: sessionId } }) },
+    sessionController: {
+      create,
+      inspect: async () => ({ meta: { cwd: path, agentPreset }, events: [] }),
+    },
+    workspaceRegistry: {
+      get: () => ({ path, attachSession }),
+      archivedSessionIds: [],
+    },
+  } as unknown as Context;
+  const port = createNativeEmployeeSessionPort(context, []);
+  await expect(
+    port.create({ sessionId, workspaceId, agentPreset }),
+  ).resolves.toEqual({ sessionId, agentPreset });
+  await expect(
+    port.create({ sessionId, workspaceId, agentPreset: 'another-preset' }),
+  ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+  expect(attachSession).toHaveBeenCalledExactlyOnceWith(sessionId);
+  expect(create).not.toHaveBeenCalled();
+});
 
 function gate() {
   let resolve!: () => void;
@@ -36,8 +69,12 @@ function nativeFixture() {
     async () => {},
   );
   const create = vi.fn<DEntryEmployeeSessionNativePort['create']>(
-    async ({ workspaceId, agentPreset }) => {
-      const sessionId = randomUUID();
+    async ({ workspaceId, agentPreset, sessionId = randomUUID() }) => {
+      if (sessions.has(sessionId)) {
+        if (sessions.get(sessionId)?.agentPreset !== agentPreset)
+          throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+        return { sessionId, agentPreset };
+      }
       sessions.set(sessionId, {
         nativeSessionId: sessionId,
         parentNativeSessionId: null,
@@ -356,6 +393,86 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         n.authority.open(context, host, targetA, signal),
       ).resolves.toEqual(a);
       expect(n.create).toHaveBeenCalledTimes(afterLoss);
+      const delegated = await thread(employeeB, targetB.nativeWorkspaceId);
+      const beforeDelegation = n.sessions.size;
+      const operationId = delegated.threadId;
+      n.create.mockImplementationOnce(async (request) => {
+        await allocate(request);
+        throw Error('native delegation create ACK lost');
+      });
+      const openDelegation = () =>
+        n.authority.open(
+          context,
+          host,
+          delegated,
+          signal,
+          undefined,
+          operationId,
+        );
+      await expect(openDelegation()).rejects.toThrow(
+        'native delegation create ACK lost',
+      );
+      await db`update allrice_employee_instances set revision=revision+1
+        where id=${employeeB.id}`;
+      await expect(openDelegation()).resolves.toMatchObject({
+        employeeInstanceId: employeeB.id,
+        nativeSessionId: operationId,
+      });
+      expect(n.sessions.size).toBe(beforeDelegation + 1);
+      expect(n.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          agentPreset: b.preset.agentPreset,
+          sessionId: operationId,
+        }),
+      );
+      const unopened = await thread(employeeB, targetB.nativeWorkspaceId);
+      n.create.mockRejectedValueOnce(
+        Error('native request lost before create'),
+      );
+      const openUnopened = () =>
+        n.authority.open(
+          context,
+          host,
+          unopened,
+          signal,
+          undefined,
+          unopened.threadId,
+        );
+      await expect(openUnopened()).rejects.toThrow(
+        'native request lost before create',
+      );
+      expect(n.sessions.has(unopened.threadId)).toBe(false);
+      await db`update allrice_employee_instances set revision=revision+1 where id=${employeeB.id}`;
+      await expect(openUnopened()).resolves.toMatchObject({
+        nativeSessionId: unopened.threadId,
+        employeeInstanceId: employeeB.id,
+      });
+
+      const revised = await thread(employeeB, targetB.nativeWorkspaceId);
+      const beforeRevision = n.create.mock.calls.length;
+      n.preset.mockImplementationOnce(async () => {
+        await db`update allrice_employee_instances set revision=revision+1,
+          profile=profile || '{"name":"Updated delegation recipient"}'::jsonb
+          where id=${employeeB.id}`;
+      });
+      const openRevised = () =>
+        n.authority.open(
+          context,
+          host,
+          revised,
+          signal,
+          undefined,
+          revised.threadId,
+        );
+      await expect(openRevised()).rejects.toThrow(
+        'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+      );
+      expect(n.create).toHaveBeenCalledTimes(beforeRevision);
+      const newBirth = await openRevised();
+      expect(newBirth.nativeSessionId).toBe(revised.threadId);
+      expect(
+        (await readDEntryEmployeeSessionOrigin(newBirth))?.preset.instructions,
+      ).toContain('Updated delegation recipient');
       await revokeSession(login.token);
       await expect(
         n.authority.dispatch(

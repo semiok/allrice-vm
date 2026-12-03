@@ -27,6 +27,7 @@ import {
   accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
 } from './employee-task-queue.js';
+import { waitForPromptFact } from './prompt-observation.js';
 
 const denied = () => new DataAccessError('authorization_denied');
 const prompt = z.object({
@@ -38,6 +39,34 @@ type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
   'host' | 'queue' | 'lifetime' | 'scheduleAuthority' | 'onUncertainDispatch'
 >;
+
+export function retryableAccountQueueConnection(error: unknown): boolean {
+  if (
+    error instanceof AggregateError &&
+    error.message === 'D_ENTRY_TASK_SETTLEMENT_FAILED'
+  )
+    return retryableAccountQueueConnection(error.errors[1]);
+  if (
+    !(error instanceof Error) ||
+    !('code' in error) ||
+    typeof error.code !== 'string'
+  )
+    return false;
+  return (
+    error.code.startsWith('08') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      'CONNECTION_CLOSED',
+      'CONNECT_TIMEOUT',
+      'ECONNRESET',
+      'ECONNREFUSED',
+      'EPIPE',
+      'ETIMEDOUT',
+    ].includes(error.code)
+  );
+}
 
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
  * evidence and inbox operations. A5 uses the same writer for Run attribution. */
@@ -97,6 +126,7 @@ export function createAccountTaskRuntime(input: {
     },
   });
   const done = (async () => {
+    let connectionBackoff = 200;
     let databaseUnavailable = false;
     try {
       while (!lifetime.aborted) {
@@ -108,8 +138,19 @@ export function createAccountTaskRuntime(input: {
             await dispatcher.observeRunning(lifetime);
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
+          connectionBackoff = 200;
           databaseUnavailable = false;
         } catch (error) {
+          // The A3/A4 attempt survives a connection failure. Keep this
+          // generation's observer available to read the durable native ACK.
+          if (retryableAccountQueueConnection(error)) {
+            await delay(connectionBackoff, undefined, {
+              signal: lifetime,
+              ref: false,
+            });
+            connectionBackoff = Math.min(connectionBackoff * 2, 5_000);
+            continue;
+          }
           // An idle inspection owns the physical lease before dispatch. It
           // can withdraw without retiring this native generation.
           if (error instanceof DEntryAccountHostFenceError) {
@@ -175,10 +216,42 @@ export function createAccountTaskRuntime(input: {
     revoked: lifetime,
     business,
     finish: dispatcher.finish,
-    async close() {
+    enqueueDelegation(
+      sessionId: string,
+      command: DEntryTaskEnqueue,
+      signal: AbortSignal,
+      authorizeIssuer: NonNullable<
+        Parameters<
+          ReturnType<typeof createDEntryTaskQueue>['enqueueDelegation']
+        >[4]
+      >,
+    ) {
+      return queue.enqueueDelegation(
+        input.host,
+        address(sessionId),
+        command,
+        AbortSignal.any([signal, lifetime]),
+        authorizeIssuer,
+      );
+    },
+    async close(signal = AbortSignal.timeout(10_000)) {
       closing.abort();
       // Join the revoked dispatcher and the Goal observer before disposal.
-      await Promise.all([joined, goalObservation]);
+      try {
+        signal.throwIfAborted();
+        const [, goal] = await waitForPromptFact(
+          Promise.allSettled([joined, goalObservation]),
+          signal,
+        );
+        signal.throwIfAborted();
+        await waitForPromptFact(
+          dispatcher.flushDelegationEvidence(signal),
+          signal,
+        );
+        if (goal.status === 'rejected') throw goal.reason;
+      } catch (cause) {
+        throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
+      }
     },
     enqueueSchedule(
       sessionId: string,

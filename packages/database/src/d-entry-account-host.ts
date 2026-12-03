@@ -374,20 +374,34 @@ function executionWriter(
           else await insert(ref, 'dispatching', null, null);
         } else {
           const source = change.checkpoint?.source;
-          if (
-            !source ||
-            !prior ||
-            !prior.message_id ||
-            prior.cursor === null ||
-            source.messageId !== prior.message_id ||
-            source.cursor === null ||
-            source.cursor < Number(prior.cursor)
-          )
+          if (!source || !prior || !source.messageId || source.cursor === null)
             return denied();
+          const previousAttempt = change.previousAttempt;
+          // A joined predecessor may have lost the A4 receipt after accepting
+          // the original delegation. A pending inbox checkpoint is stored only
+          // when arming the continuation, in the same transaction as this fence.
+          const recoveredDelegation =
+            change.source === 'delegation' &&
+            prior.stage === 'effect-unknown' &&
+            prior.message_id === null &&
+            previousAttempt?.operation === 'dispatch' &&
+            previousAttempt.generation !== key.generation &&
+            previousAttempt.messageId === null &&
+            source.operation === 'dispatch' &&
+            source.attemptId === previousAttempt.attemptId &&
+            source.generation === previousAttempt.generation &&
+            source.instanceId === previousAttempt.instanceId &&
+            source.leaseEpoch === previousAttempt.leaseEpoch &&
+            source.receiptId === source.messageId &&
+            change.checkpoint?.evidenceId === source.receiptId;
           if (
-            prior.stage !== 'accepted' &&
-            !change.priorNoAcceptance &&
-            !change.notAcceptedReceiptId
+            !recoveredDelegation &&
+            (source.messageId !== prior.message_id ||
+              prior.cursor === null ||
+              source.cursor < Number(prior.cursor) ||
+              (prior.stage !== 'accepted' &&
+                !change.priorNoAcceptance &&
+                !change.notAcceptedReceiptId))
           )
             return denied();
           // A continuation keeps the original accepted message. This receipt
@@ -678,11 +692,21 @@ export function createDEntryAccountHostStore(
     async withEvidenceWriter<T>(
       key: DEntryAccountHostKey,
       operation: (tx: TransactionSql) => Promise<T>,
+      signal?: AbortSignal,
     ): Promise<T> {
+      signal?.throwIfAborted();
       const { value } = await sql.begin(async (tx) => {
+        if (signal) {
+          signal.throwIfAborted();
+          await tx`select set_config('lock_timeout', '500ms', true),
+            set_config('statement_timeout', '1500ms', true)`;
+        }
         await lockCurrentVm(tx, key, null, true);
         await exact(tx, key, ['running']);
-        return { value: await operation(tx) };
+        signal?.throwIfAborted();
+        const value = await operation(tx);
+        signal?.throwIfAborted();
+        return { value };
       });
       return value;
     },

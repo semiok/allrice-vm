@@ -23,7 +23,11 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
     snapshot: DEntryEmployeePresetSnapshot,
     signal?: AbortSignal,
   ): Promise<void>;
-  create(input: { workspaceId: string; agentPreset: string }): Promise<{
+  create(input: {
+    workspaceId: string;
+    agentPreset: string;
+    sessionId?: string;
+  }): Promise<{
     sessionId: string;
     agentPreset?: string;
   }>;
@@ -104,6 +108,7 @@ export function createDEntryEmployeeSessionGate(
       signal: AbortSignal,
       assertCurrent: () => Promise<void>,
       onDispatch: () => void,
+      sessionId?: string,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
       await native.ensurePreset(snapshot, signal);
@@ -113,6 +118,7 @@ export function createDEntryEmployeeSessionGate(
       const reply = await native.create({
         workspaceId: target.nativeWorkspaceId,
         agentPreset: snapshot.agentPreset,
+        ...(sessionId && { sessionId }),
       });
       const preset = {
         agentPreset: snapshot.agentPreset,
@@ -127,6 +133,7 @@ export function createDEntryEmployeeSessionGate(
       };
       if (
         !reply.sessionId ||
+        (sessionId !== undefined && reply.sessionId !== sessionId) ||
         reply.agentPreset !== preset.agentPreset ||
         !presetMatches(binding, await inspect(binding, signal))
       )

@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
@@ -395,18 +396,32 @@ export function createProductionAccountModel(
         active,
       );
     }
-    const readAdmission = (tx?: BusinessTransaction) =>
-      goal
-        ? queue.readGoalModelAdmission(key, root.binding, goal, tx)
-        : queue.readModelAdmission(
-            key,
-            root.binding,
-            sourceKind,
-            messageId,
-            attempt.cursor,
-            tx,
-            scheduleTurn,
-          );
+    const readAdmission = async (tx?: BusinessTransaction) => {
+      if (goal)
+        return queue.readGoalModelAdmission(key, root.binding, goal, tx);
+      return (
+        (await queue.readModelAdmission(
+          key,
+          root.binding,
+          sourceKind,
+          messageId,
+          attempt.cursor,
+          tx,
+          scheduleTurn,
+        )) ??
+        (sourceKind === 'prompt'
+          ? await queue.readModelAdmission(
+              key,
+              root.binding,
+              'delegation',
+              messageId,
+              attempt.cursor,
+              tx,
+              scheduleTurn,
+            )
+          : null)
+      );
+    };
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
@@ -453,7 +468,15 @@ export function createProductionAccountModel(
           session.workspaceId,
         )
       : selector;
-    source ??= { kind: 'human', context };
+    source ??=
+      task.source === 'delegation'
+        ? {
+            kind: 'delegation',
+            issuer: DEntryDelegationOriginSchema.parse(task.input.delegation),
+            loginSessionId: context.sessionId,
+            executionId: task.id,
+          }
+        : { kind: 'human', context };
     let runId =
       goal?.runId ??
       (teamRelay && attempt.delegated
@@ -498,7 +521,9 @@ export function createProductionAccountModel(
         actor: selector.actor,
         organizationId: selector.organizationId,
         workspaceId: selector.workspaceId,
-        ...((source.kind === 'human' || source.kind === 'goal') && {
+        ...((source.kind === 'human' ||
+          source.kind === 'goal' ||
+          source.kind === 'delegation') && {
           sessionId: context.sessionId,
         }),
       },
@@ -654,6 +679,7 @@ export function createProductionAccountModel(
       scheduleTurn,
       goal,
       scheduledOnly: Boolean(scheduledOnly),
+      toolDelegation: task.source === 'delegation',
       ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,

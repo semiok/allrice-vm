@@ -1,4 +1,5 @@
 import {
+  DEntryDelegationStatusSchema,
   accountAntCollabStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
@@ -96,7 +97,7 @@ export function createAccountWorkbenchBrowser(
   }
 
   async function request(
-    path: 'select' | 'rpc' | 'bundle' | 'status',
+    path: 'select' | 'rpc' | 'bundle' | 'status' | 'delegation',
     fields: Record<string, unknown>,
     caller?: AbortSignal | null,
   ) {
@@ -354,6 +355,11 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
+    async readDelegation(id, caller) {
+      const reply = await request('delegation', { id, workspaceId }, caller);
+      if (!reply.ok) throw Error('Delegation unavailable');
+      return DEntryDelegationStatusSchema.parse(await reply.json());
+    },
     onSelectionStarted,
     async antCollab(root, state, caller, beforeDispatch) {
       const admission = beforeDispatch

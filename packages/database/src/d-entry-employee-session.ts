@@ -206,6 +206,25 @@ export async function claimDEntryEmployeeSessionRoot(
   target: DEntryEmployeeSessionTarget,
   snapshot: DEntryEmployeePresetSnapshot,
 ) {
+  const claim = await claimEmployeeSessionRoot(tx, target, snapshot);
+  return claim?.operationId ?? null;
+}
+
+export function claimDEntryDelegatedEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
+  operationId: string,
+) {
+  return claimEmployeeSessionRoot(tx, target, snapshot, operationId);
+}
+
+async function claimEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
+  delegatedOperationId?: string,
+) {
   const { agentPreset, employeeRevision, employeeVersionId, instructions } =
     snapshot;
   if (
@@ -227,12 +246,40 @@ export async function claimDEntryEmployeeSessionRoot(
       and workspace_id=${target.workspaceId} and person_id=${target.personId}
       and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
   if (!material) return deny();
-  const operationId = randomUUID();
+  const operationId = delegatedOperationId ?? randomUUID();
   const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
     (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
     values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
     on conflict (thread_id) do nothing returning thread_id`;
-  return claim ? operationId : null;
+  if (claim) return { operationId, fresh: true, snapshot };
+  if (!delegatedOperationId) return null;
+  const [original] = await tx<
+    {
+      id: string;
+      employee_revision: number;
+      employee_version_id: string;
+      instructions: string;
+    }[]
+  >`
+    select p.id, p.employee_revision, p.employee_version_id, p.instructions
+    from allrice_d_entry_employee_root_claims c
+    join allrice_d_entry_employee_presets p on p.id=c.preset_id
+    where c.thread_id=${target.threadId} and c.operation_id=${operationId}
+      and c.vm_id=${target.vmId} and c.native_workspace_id=${target.nativeWorkspaceId}
+      and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
+      and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+    for share of c,p`;
+  if (!original) return null;
+  return {
+    operationId,
+    fresh: false,
+    snapshot: {
+      agentPreset: original.id,
+      employeeRevision: original.employee_revision,
+      employeeVersionId: original.employee_version_id,
+      instructions: original.instructions,
+    },
+  };
 }
 
 /** The dispatch owner calls this only if its actual native create was never
@@ -240,8 +287,9 @@ export async function claimDEntryEmployeeSessionRoot(
 export async function releaseUnsentDEntryEmployeeSessionRoot(
   target: DEntryEmployeeSessionTarget,
   operationId: string,
+  tx?: TransactionSql,
 ) {
-  const sql = getDatabase();
+  const sql = tx ?? getDatabase();
   await sql`delete from allrice_d_entry_employee_root_claims c
     where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
       and c.native_workspace_id=${target.nativeWorkspaceId} and c.operation_id=${operationId}

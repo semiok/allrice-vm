@@ -1,18 +1,5 @@
-import {
-  useLayoutEffect,
-  useMemo,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import type { ConversationHeaderActionOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
-import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
-import type { TeamProjection } from '@deepseek-ai/dsh-experimental-agent-team/client';
-import type {
-  TeamActionProps,
-  TeamActionInjected,
-} from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
 import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
 import {
@@ -32,10 +19,6 @@ const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
 
-type NativeSessionId = TeamActionProps['sessionId'];
-
-export const antHeaderSlot = 'allrice.ant-collab.header';
-
 export interface EmployeeTeamTaskDock {
   getSnapshot(): {
     root: EmployeeAccountActiveRoot | null;
@@ -53,21 +36,10 @@ export interface EmployeeTeamTaskDock {
   retry(owns: EmployeeAccountActiveRoot): void;
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface SlotMap {
-    [antHeaderSlot]: {
-      kind: 'single';
-      scope: 'session';
-      owner: ConversationHeaderActionOwnerProps;
-    };
-  }
-}
-
 export function bindEmployeeAntCollab(
   ctx: Context,
   readOrWrite: NonNullable<EmployeeAccountWorkbenchPort['antCollab']>,
   selection: EmployeeAccountSelection,
-  employeeName: (employeeId: string) => string | undefined,
 ): EmployeeTeamTaskDock & NonNullable<NewSessionGuideSources['teamTasks']> {
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
@@ -79,7 +51,6 @@ export function bindEmployeeAntCollab(
   let retryEntitlement = false;
   let read: AbortController | undefined;
   let stopPluginChanges: (() => void) | undefined;
-  let updateTeam: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {
     listeners.add(listener);
@@ -94,7 +65,6 @@ export function bindEmployeeAntCollab(
   });
   let snapshot = snapshotOf();
   function publish() {
-    updateTeam?.();
     snapshot = snapshotOf();
     listeners.forEach((listener) => listener());
   }
@@ -248,154 +218,14 @@ export function bindEmployeeAntCollab(
       state?.enabled === enabled
     );
   }
-  const stopHeader = ctx.slots.inject(header, () => {
-    // Own the placement of the native Team contribution. The actions row
-    // mounts beside the native subagent action, and blank sessions use the corner.
-    const unmask = ctx.slots.register(
+  // The stock team action only represents same-persona children. Delegated
+  // colleagues report through their native tool result cards.
+  const stopHeader = ctx.slots.inject(header, () =>
+    ctx.slots.register(
       { name: header, id: 'agent-team', priority: -100 },
       () => null,
-    );
-    const stopTeam = ctx.slots.inject(antHeaderSlot, () => {
-      let original: StoredEntry | undefined;
-      let remove: (() => void) | undefined;
-      function synchronize() {
-        const entry =
-          granted && state?.enabled && !current?.signal.aborted
-            ? ctx.slots
-                .entries(header)
-                .find(
-                  (item) =>
-                    item.options.id === 'agent-team' &&
-                    item.locale === 'agent-team',
-                )
-            : undefined;
-        if (entry === original) return;
-        original = entry;
-        remove?.();
-        remove = undefined;
-        if (!entry?.inject) return;
-        const Native = entry.component as (props: TeamActionProps) => ReactNode;
-        const mounted = new Map<NativeSessionId, number>();
-        const placementListeners = new Set<() => void>();
-        const subscribePlacement = (listener: () => void) => {
-          placementListeners.add(listener);
-          return () => placementListeners.delete(listener);
-        };
-        const notifyPlacement = () =>
-          placementListeners.forEach((listener) => listener());
-        const common = {
-          locale: 'agent-team' as const,
-          inject: entry.inject as unknown as () => TeamActionInjected,
-        };
-        function EmployeeTeam(props: TeamActionProps) {
-          const lead = useSyncExternalStore(
-            selection.subscribe,
-            selection.getSnapshot,
-          );
-          const name = useSyncExternalStore(selection.subscribe, () =>
-            lead
-              ? employeeName(lead.root.target.employeeInstanceId)
-              : undefined,
-          );
-          const projections = useMemo(
-            () => new WeakMap<TeamProjection, TeamProjection>(),
-            [lead, name],
-          );
-          const leadId = lead?.root.target.nativeSessionId as
-            NativeSessionId | undefined;
-          const useSessions: TeamActionProps['useSessions'] = (
-            select,
-            equals,
-          ) =>
-            props.useSessions((directory) => {
-              if (!leadId || !name) return select(directory);
-              const projection = directory.projectionsBySession[leadId];
-              const team = projection?.values.agentTeam;
-              const leadMember = team?.members.find(
-                (member) => member.id === leadId && member.role === 'lead',
-              );
-              if (!team || !leadMember || leadMember.name === name)
-                return select(directory);
-              let named = projections.get(team);
-              if (!named) {
-                named = {
-                  ...team,
-                  members: team.members.map((member) =>
-                    member === leadMember ? { ...member, name } : member,
-                  ),
-                  tasks: team.tasks.map((task) =>
-                    task.ownerName === leadMember.name
-                      ? { ...task, ownerName: name }
-                      : task,
-                  ),
-                };
-                projections.set(team, named);
-              }
-              return select({
-                ...directory,
-                projectionsBySession: {
-                  ...directory.projectionsBySession,
-                  [leadId]: {
-                    ...projection,
-                    values: { ...projection.values, agentTeam: named },
-                  },
-                },
-              });
-            }, equals);
-          return <Native {...props} useSessions={useSessions} />;
-        }
-        const removeAction = ctx.slots.register(
-          {
-            ...common,
-            name: header,
-            id: 'allrice-team-tasks',
-            order: entry.options.order,
-          },
-          function TeamAction(props: TeamActionProps) {
-            const id = props.sessionId;
-            useLayoutEffect(() => {
-              mounted.set(id, (mounted.get(id) ?? 0) + 1);
-              notifyPlacement();
-              return () => {
-                const count = mounted.get(id) ?? 0;
-                if (count > 1) mounted.set(id, count - 1);
-                else mounted.delete(id);
-                notifyPlacement();
-              };
-            }, [id]);
-            return <EmployeeTeam {...props} />;
-          },
-        );
-        const removeCorner = ctx.slots.register(
-          { ...common, name: antHeaderSlot },
-          function TeamCorner(props: TeamActionProps) {
-            const hasAction = useSyncExternalStore(subscribePlacement, () =>
-              mounted.has(props.sessionId),
-            );
-            return hasAction ? null : <EmployeeTeam {...props} />;
-          },
-        );
-        remove = () => {
-          removeCorner();
-          removeAction();
-        };
-      }
-      updateTeam = synchronize;
-      const off = ctx.on('slots/changed', (key) => {
-        if (key === header) synchronize();
-      });
-      synchronize();
-      return () => {
-        updateTeam = undefined;
-        off();
-        remove?.();
-      };
-    });
-    return () => {
-      stopTeam();
-      unmask();
-    };
-  });
+    ),
+  );
   const stopInput = ctx.slots.inject(composer, () =>
     ctx.slots.register(
       { name: composer, id: 'allrice-ant-collab' },

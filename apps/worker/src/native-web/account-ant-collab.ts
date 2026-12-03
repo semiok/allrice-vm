@@ -3,6 +3,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type { createScope } from '@deepseek-ai/dsh-scope';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -39,7 +42,7 @@ export function openAccountAntCollabPreferences(
 type ToolAuthority = Readonly<{
   readGrant(rootId: string, signal: AbortSignal): Promise<string | null>;
   waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
-  assertExecution(
+  assertExecution?(
     member: Agent,
     lead: Agent,
     signal: AbortSignal,
@@ -82,7 +85,9 @@ function unavailable() {
 }
 
 export function isAccountAntCollabTool(name: string) {
-  return toolNames.some((tool) => tool === name);
+  return (
+    name === DEntryDelegationToolName || toolNames.some((tool) => tool === name)
+  );
 }
 
 export type AntCollabStore = {
@@ -269,6 +274,7 @@ function attachAntTools(
       const { root } = requireMember(agent);
       const verified = AbortSignal.any([scopeSignal, signal]);
       return dispatch(async () => {
+        if (!authority.assertExecution) throw unavailable();
         const lease = await authority.assertExecution(
           agent,
           root,
@@ -300,9 +306,105 @@ function attachAntTools(
   };
 }
 
+type DelegationToolScope = {
+  createScope: typeof createScope;
+  delegationTool(epoch: string, revision: number): ToolDefinition;
+};
+
+function attachDelegationTool(
+  ctx: Context,
+  mode: DelegationToolScope,
+  rootId: string,
+  epoch: string,
+  revision: number,
+  caller: AbortSignal,
+  isEnabled: () => boolean,
+) {
+  const closing = new AbortController();
+  const signal = AbortSignal.any([closing.signal, caller]);
+  const definition = mode.delegationTool(epoch, revision);
+  const definitions = new Map([[definition.name, definition]]);
+  let registration:
+    { agent: Agent; remove(): void; dispose(): Promise<void> } | undefined;
+  const disposals = new Set<Promise<void>>();
+  function unmount() {
+    const current = registration;
+    registration = undefined;
+    if (!current) return;
+    current.remove();
+    const joined = current.dispose();
+    disposals.add(joined);
+    void joined.then(
+      () => disposals.delete(joined),
+      () => {},
+    );
+  }
+  function register(agent: Agent) {
+    if (
+      agent.id !== rootId ||
+      agent.session.header.parentSession !== undefined ||
+      signal.aborted ||
+      registration?.agent === agent
+    )
+      return;
+    unmount();
+    const scope = mode.createScope(ctx, agent);
+    registration = {
+      agent,
+      remove: scope.ctx.tools.register(definition),
+      dispose: () => scope.dispose(),
+    };
+  }
+  const stopCreate = ctx.on('agent/created', async ({ agent }) => {
+    register(agent);
+    return undefined;
+  });
+  const stopDispose = ctx.on('agent/disposed', ({ agent }) => {
+    if (registration?.agent === agent) unmount();
+  });
+  const agent = ctx.agents.get(rootId as SessionId);
+  if (agent) register(agent);
+  function available(agent: Agent) {
+    return !signal.aborted && isEnabled() && registration?.agent === agent;
+  }
+  const work = new Set<Promise<unknown>>();
+  return {
+    ready: Promise.resolve(),
+    signal,
+    definitions: (agent: Agent) => (available(agent) ? definitions : undefined),
+    async execute<T>(
+      agent: Agent,
+      _name: string,
+      caller: AbortSignal,
+      run: (active: AbortSignal) => Promise<T>,
+    ) {
+      if (!available(agent)) throw unavailable();
+      const active = AbortSignal.any([signal, caller]);
+      active.throwIfAborted();
+      const task = run(active);
+      work.add(task);
+      try {
+        return await task;
+      } finally {
+        work.delete(task);
+      }
+    },
+    close() {
+      closing.abort();
+      stopCreate();
+      stopDispose();
+      unmount();
+      return {
+        removed: Promise.resolve(),
+        joined: Promise.allSettled([...work, ...disposals]).then(() => {}),
+      };
+    },
+  };
+}
+
 export function createAccountAntCollab(
   ctx: Context,
-  plugin: CordisPlugin,
+  plugin: CordisPlugin | DelegationToolScope,
   store: AntCollabStore,
   authority: ToolAuthority,
 ) {
@@ -312,7 +414,22 @@ export function createAccountAntCollab(
     signal: AbortSignal.any([authority.signal, closing.signal]),
   };
   const relay = new AsyncLocalStorage<TeamRelay>();
-  type Mount = { epoch: string; scope: ReturnType<typeof attachAntTools> };
+  const delegation =
+    plugin && typeof plugin === 'object' && 'delegationTool' in plugin
+      ? plugin
+      : undefined;
+  const rootOf = (agent: Agent) =>
+    delegation
+      ? agent.session.header.parentSession === undefined
+        ? agent
+        : undefined
+      : ctx.agentTeams.tryMembership(agent)?.root;
+  type Mount = {
+    epoch: string;
+    scope:
+      | ReturnType<typeof attachAntTools>
+      | ReturnType<typeof attachDelegationTool>;
+  };
   const mounted = new Map<string, Mount>();
   const draining = new Map<string, ReturnType<Mount['scope']['close']>>();
   const pending = new Map<string, Promise<unknown>>();
@@ -370,15 +487,26 @@ export function createAccountAntCollab(
     signal.throwIfAborted();
     if ((await active.readGrant(rootId, signal)) !== epoch) throw unavailable();
     signal.throwIfAborted();
-    const scope = attachAntTools(
-      ctx,
-      plugin,
-      rootId,
-      epoch,
-      active,
-      relay,
-      () => !unknown.has(rootId) && read(rootId).enabled,
-    );
+    const isEnabled = () => !unknown.has(rootId) && read(rootId).enabled;
+    const scope = delegation
+      ? attachDelegationTool(
+          ctx,
+          delegation,
+          rootId,
+          epoch,
+          preference(rootId).revision,
+          active.signal,
+          isEnabled,
+        )
+      : attachAntTools(
+          ctx,
+          plugin as CordisPlugin,
+          rootId,
+          epoch,
+          active,
+          relay,
+          isEnabled,
+        );
     try {
       await scope.ready;
       signal.throwIfAborted();
@@ -484,7 +612,7 @@ export function createAccountAntCollab(
 
   function mountedFor(agent: Agent) {
     if (!mounted.size) return;
-    const root = ctx.agentTeams.tryMembership(agent)?.root;
+    const root = rootOf(agent);
     return root && mounted.get(root.id);
   }
 
@@ -501,7 +629,7 @@ export function createAccountAntCollab(
 
   async function liveGrant(agent: Agent, caller: AbortSignal) {
     if (!mounted.size && !draining.size) return;
-    const root = ctx.agentTeams.tryMembership(agent)?.root;
+    const root = rootOf(agent);
     if (!root) return;
     const owner = mounted.get(root.id);
     if (owner) {
@@ -526,7 +654,7 @@ export function createAccountAntCollab(
     liveGrant,
     async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
       if (!retries.size) return false;
-      const root = ctx.agentTeams.tryMembership(agent)?.root;
+      const root = rootOf(agent);
       if (!root || !retries.has(root.id)) return false;
       if (mounted.has(root.id)) {
         retries.delete(root.id);
@@ -568,7 +696,7 @@ export function createAccountAntCollab(
       signal: AbortSignal,
       run: (active: AbortSignal) => Promise<T>,
     ) {
-      const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
+      const rootId = rootOf(agent)?.id;
       const scope = rootId ? mounted.get(rootId)?.scope : undefined;
       const definition = scope?.definitions(agent)?.get(name);
       if (!scope || !definition || ctx.tools.get(name, agent) !== definition)

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  DEntryDelegationOriginSchema,
   DEntryGoalCloseReceiptSchema,
   DEntryGoalModelReceiptSchema,
   DEntryGoalMutationReceiptSchema,
@@ -14,6 +15,7 @@ import {
   DEntryTaskQueueCursorSchema,
   DEntryTaskQueueViewSchema,
   UuidSchema,
+  type DEntryAccountHostKey,
   sameDEntryAccountHost,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
@@ -25,6 +27,7 @@ import {
   type DEntryGoalScope,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
+  type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
@@ -60,6 +63,7 @@ import {
   type GoalEvidence,
 } from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
+import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
 export {
@@ -68,7 +72,7 @@ export {
   type DEntryGoalPauseIntent,
 } from './d-entry-goal-evidence.ts';
 
-type Source = 'prompt' | 'schedule' | 'goal';
+type Source = DEntryTaskSource;
 type Row = {
   id: string;
   position: string;
@@ -130,6 +134,7 @@ export type DEntryTaskCheckpoint = Readonly<{
 export type DEntryTaskHost = PersonVmBinding & Readonly<{ generation: string }>;
 
 export type DEntryTaskExecutionTransition = Readonly<{
+  source: Source;
   executionId: string;
   nativeSessionId: string;
   previousGeneration: string;
@@ -155,6 +160,7 @@ export interface DEntryTaskHostAuthority {
   withEvidenceWriter<T>(
     host: DEntryTaskHost,
     operation: (tx: TransactionSql) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T>;
   withWriter<T>(
     host: DEntryTaskHost,
@@ -212,12 +218,12 @@ export type DEntryTaskClaim = Ticket &
 
 /** Only an ordinary dispatch still owned by its original Host can settle
  * independently of a browser PTY. Adoption changes the claim, not the attempt. */
-export function isCurrentDEntryPromptDispatch(
+export function isCurrentDEntryInboxDispatch(
   host: DEntryTaskHost,
   task: DEntryTaskClaim,
 ): boolean {
   return (
-    task.source === 'prompt' &&
+    (task.source === 'prompt' || task.source === 'delegation') &&
     task.state === 'running' &&
     task.generation === host.generation &&
     task.attempt?.operation === 'dispatch' &&
@@ -251,6 +257,7 @@ function advance(
   acceptance: DEntryTaskNativeAcceptance | null = null,
 ) {
   return writer.advance({
+    source: row.source,
     executionId: row.id,
     nativeSessionId: row.native_session_id,
     previousGeneration: previous.claim_generation!,
@@ -864,6 +871,17 @@ export function createDEntryTaskQueue(
       >`update allrice_d_entry_task_quotas
         set next_position=next_position+1 where person_id=${binding.personId} returning next_position`;
       if (!quota) return deny();
+      if (source === 'delegation') {
+        const issuer = DEntryDelegationOriginSchema.parse(
+          input.input.delegation,
+        );
+        const [conflict] = await tx`select id from allrice_d_entry_task_queue
+          where person_id=${binding.personId} and organization_id=${binding.organizationId}
+            and source='delegation' and input->'delegation'->>'runId'=${issuer.runId}
+            and input->'delegation'->>'callId'=${issuer.callId} and request_id<>${input.requestId}`;
+        if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
+      }
+
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -881,7 +899,12 @@ export function createDEntryTaskQueue(
         select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
           and organization_id=${binding.organizationId} and source=${source} and request_id=${input.requestId}
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
-          and input=${tx.json(input.input)}`;
+          and ${
+            source === 'delegation'
+              ? tx`((input - 'nativeDispatchScopeId') #- '{delegation,callId}') =
+                (${tx.json(input.input)}::jsonb #- '{delegation,callId}')`
+              : tx`input=${tx.json(input.input)}`
+          }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       return prior;
     });
@@ -898,6 +921,8 @@ export function createDEntryTaskQueue(
       receiptId?: string;
       checkpoint?: DEntryTaskCheckpoint;
       acceptance?: DEntryTaskNativeAcceptance;
+      missingAcceptance?: true;
+      delegationAcceptance?: true;
       notAcceptedReceiptId?: string;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
@@ -917,11 +942,21 @@ export function createDEntryTaskQueue(
           and source<>'goal'
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
+          ${options.missingAcceptance ? tx`and native_message_id is null` : tx``}
         for update`;
       if (!previous) return null;
+      // Delegation recovers its original receipt under its own witness checks.
+      // The ordinary prompt path still requires a current dispatch attempt.
+      if (
+        options.delegationAcceptance &&
+        (previous.source !== 'delegation' ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
       if (
         previous.state === 'uncertain' &&
         to === 'running' &&
+        !options.delegationAcceptance &&
         (previous.source !== 'prompt' ||
           previous.native_operation !== 'dispatch' ||
           previous.native_generation !== host.generation ||
@@ -947,7 +982,8 @@ export function createDEntryTaskQueue(
             tx,
             current,
             to === 'succeeded' &&
-              previous.source === 'prompt' &&
+              (previous.source === 'prompt' ||
+                previous.source === 'delegation') &&
               previous.state === 'running',
           )) ||
           (!rejectedBeforeAcceptance &&
@@ -955,7 +991,7 @@ export function createDEntryTaskQueue(
               tx,
               host,
               current,
-              isCurrentDEntryPromptDispatch(host, current),
+              isCurrentDEntryInboxDispatch(host, current),
             )))
         )
           return null;
@@ -988,6 +1024,11 @@ export function createDEntryTaskQueue(
           ${
             options.acceptance
               ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
+              : tx``
+          }
+          ${
+            options.arm === 'dispatch' && previous.source === 'delegation'
+              ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
               : tx``
           }
           ${
@@ -1652,6 +1693,45 @@ export function createDEntryTaskQueue(
       );
     },
 
+    enqueueDelegation(
+      host: DEntryAccountHostKey,
+      address: DEntryEmployeeSessionAddress,
+      input: DEntryTaskEnqueue,
+      signal: AbortSignal,
+      authorizeIssuer?: (
+        tx: TransactionSql,
+        issuer: DEntryEmployeeSessionBinding,
+      ) => Promise<void>,
+    ) {
+      const origin = DEntryDelegationOriginSchema.parse(input.input.delegation);
+      return enqueue(
+        address,
+        input,
+        'delegation',
+        async (tx, binding) => {
+          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
+          await authorizeIssuer?.(tx, issuer.binding);
+          if (
+            binding.vmId !== host.vmId ||
+            binding.organizationId !== host.organizationId ||
+            binding.personId !== host.personId ||
+            binding.employeeInstanceId === issuer.binding.employeeInstanceId
+          )
+            return deny();
+          const context = {
+            ...issuer.context,
+            workspaceId: binding.workspaceId,
+          };
+          if (!(await readContentPrincipal(context, tx, true))?.writable)
+            return deny();
+          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
+          return context.sessionId;
+        },
+        signal,
+      );
+    },
+
     /** Return only acknowledgement state for the original current login.
      * An A4 ticket by itself is not an rc.2 inbox acknowledgement. */
     readPromptAcceptance(
@@ -1768,6 +1848,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       proof: DEntryTaskNoAcceptance,
+      signal?: AbortSignal,
     ) {
       if (
         typeof proof.retryable !== 'boolean' ||
@@ -1781,9 +1862,12 @@ export function createDEntryTaskQueue(
       const attempt = ticket.attempt.attemptId;
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       try {
-        return await authority.withEvidenceWriter(host, async (tx) => {
-          if ((await lockQuota(tx, host.personId)) === null) return false;
-          const [result] = await tx`update allrice_d_entry_task_queue
+        return await authority.withEvidenceWriter(
+          host,
+          async (tx) => {
+            if ((await lockQuota(tx, host.personId)) === null) return false;
+            signal?.throwIfAborted();
+            const [result] = await tx`update allrice_d_entry_task_queue
           set no_acceptance_retryable=${proof.retryable},no_acceptance_receipt=${proof.receiptId},
             updated_at=clock_timestamp()
           where id=${ticket.id} and person_id=${host.personId}
@@ -1792,8 +1876,10 @@ export function createDEntryTaskQueue(
             and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
-          return Boolean(result);
-        });
+            return Boolean(result);
+          },
+          signal,
+        );
       } catch (error) {
         if (
           error instanceof Error &&
@@ -1824,11 +1910,20 @@ export function createDEntryTaskQueue(
     ) {
       if ((operation === 'resume') !== Boolean(checkpoint))
         throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
-      const from = operation === 'dispatch' ? 'reserved' : 'recovering';
-      const row = await change(host, ticket, [from], 'dispatching', {
+      const recoveredDelegation =
+        operation === 'resume' &&
+        ticket.source === 'delegation' &&
+        ticket.attempt?.operation === 'dispatch' &&
+        ticket.attempt.generation !== host.generation &&
+        ticket.attempt.messageId === null;
+      const from: readonly Active[] = recoveredDelegation
+        ? ['recovering', 'uncertain']
+        : [operation === 'dispatch' ? 'reserved' : 'recovering'];
+      const row = await change(host, ticket, from, 'dispatching', {
         arm: operation,
         checkpoint,
         notAcceptedReceiptId,
+        ...(recoveredDelegation && { missingAcceptance: true }),
       });
       return row ? claim(row) : null;
     },
@@ -1852,6 +1947,48 @@ export function createDEntryTaskQueue(
           },
         ),
       );
+    },
+
+    async recoverDelegationAcceptance(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      acceptance: DEntryTaskNativeAcceptance,
+      proof: { terminal: boolean; claimed?: boolean },
+    ) {
+      assertDEntryTaskNativeAcceptance(acceptance);
+      const attempt = ticket.attempt;
+      const resumed = ticket.checkpoint?.source;
+      if (
+        ticket.source !== 'delegation' ||
+        (ticket.state !== 'uncertain' &&
+          ticket.state !== 'dispatching' &&
+          ticket.state !== 'recovering') ||
+        !attempt ||
+        attempt.messageId ||
+        (attempt.operation === 'resume' &&
+          (!proof.claimed ||
+            resumed?.messageId !== acceptance.messageId ||
+            resumed.cursor !== acceptance.cursor))
+      )
+        return null;
+      const state =
+        attempt.generation !== host.generation && !proof.terminal
+          ? 'uncertain'
+          : 'running';
+      const row = await change(
+        host,
+        ticket,
+        ['uncertain', 'dispatching', 'recovering'],
+        state,
+        {
+          acceptance,
+          receiptId: acceptance.receiptId,
+          missingAcceptance: true,
+          delegationAcceptance: true,
+          clearCheckpoint: true,
+        },
+      );
+      return row ? claim(row) : null;
     },
 
     async uncertain(
@@ -1947,16 +2084,22 @@ export function createDEntryTaskQueue(
 
     /** Supervisors can rebuild observers after joining the previous Worker.
      * Listing an attempt only identifies it. It grants no replay permission. */
-    async readActiveAttempts(host: DEntryTaskHost) {
+    async readActiveAttempts(
+      host: DEntryTaskHost,
+      evidenceSignal?: AbortSignal,
+    ) {
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-      return authority.withWriter(host, async ({ tx }) => {
+      async function read(tx: TransactionSql) {
         const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
             and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
           order by position`;
         return rows.map(claim);
-      });
+      }
+      return evidenceSignal
+        ? authority.withEvidenceWriter(host, read, evidenceSignal)
+        : authority.withWriter(host, ({ tx }) => read(tx));
     },
 
     reconcileUncertain(

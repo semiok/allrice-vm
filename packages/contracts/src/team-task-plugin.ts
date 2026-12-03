@@ -4,7 +4,7 @@ import { UuidSchema } from './common.ts';
 export const teamTaskPlugin = {
   id: 'agent-team',
   name: '团队任务',
-  description: '让员工把一项任务拆开并行处理，并在智能体团队里查看分工和进度。',
+  description: '让当前员工把任务交给账号内的同事。对话里可以查看进度和结果。',
 } as const;
 
 const revision = z.number().int().nonnegative();

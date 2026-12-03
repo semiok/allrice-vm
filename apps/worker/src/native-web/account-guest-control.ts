@@ -1,7 +1,11 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import {
+  createDEntryDelegationToolInput,
+  DEntryDelegationToolName,
+} from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 import { createRequire } from 'node:module';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type {
@@ -17,7 +21,7 @@ import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { NativeWebModelAdapter } from './launch.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -67,7 +71,6 @@ import {
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
-  | 'finish-ant-collab'
   | 'begin-terminal-a2-write'
   | 'discard-terminal-a2-write'
   | 'begin-attachment'
@@ -139,17 +142,53 @@ type Facts = Readonly<{
 
 export type NativeInboxLookup =
   | Readonly<{
-      source: 'prompt';
+      source: 'prompt' | 'delegation';
       requestId: string;
       scopeId: string;
       messageId?: string;
     }>
   | Readonly<{
-      source: 'prompt' | 'schedule' | 'recovery';
+      source: 'prompt' | 'schedule' | 'recovery' | 'delegation';
       requestId?: string;
       messageId: string;
       scopeId?: string;
     }>;
+
+export type NativeDelegationInboxLookup = Readonly<
+  | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
+  | { requestId: string; scopeId?: never; messageId?: never; legacy: true }
+  | {
+      requestId: string;
+      scopeId?: never;
+      messageId: string;
+      cursor: number;
+      legacy?: never;
+    }
+>;
+
+function nativeRequestScope(source: UserMessage['source']) {
+  return source?.kind === 'user' &&
+    'rpcId' in source &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    'scopeId' in source.principal &&
+    typeof source.principal.scopeId === 'string'
+    ? source.principal.scopeId
+    : undefined;
+}
+
+function matchesNativeRequest(
+  source: UserMessage['source'],
+  wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId'>,
+) {
+  return (
+    source?.kind === 'user' &&
+    'rpcId' in source &&
+    typeof source.rpcId === 'string' &&
+    (wanted.requestId === undefined || source.rpcId === wanted.requestId) &&
+    (wanted.scopeId === undefined ||
+      nativeRequestScope(source) === wanted.scopeId)
+  );
+}
 
 export function nativeInboxFacts(
   inspection: Pick<
@@ -170,19 +209,14 @@ export function nativeInboxFacts(
     const kind: string = String(source?.kind);
     if (wanted.source === 'schedule') return kind === 'schedule';
     if (wanted.source === 'recovery' && kind === 'schedule') return true;
-    return (
-      source?.kind === 'user' &&
-      'rpcId' in source &&
-      typeof source.rpcId === 'string' &&
-      (wanted.requestId === undefined || source.rpcId === wanted.requestId) &&
-      (wanted.scopeId === undefined ||
-        (source.principal?.kind === 'allrice-d-entry' &&
-          'scopeId' in source.principal &&
-          source.principal.scopeId === wanted.scopeId))
-    );
+    return matchesNativeRequest(source, wanted);
   }
   if (messageId === undefined) {
-    if (wanted.source !== 'prompt' || !wanted.requestId || !wanted.scopeId)
+    if (
+      (wanted.source !== 'prompt' && wanted.source !== 'delegation') ||
+      !wanted.requestId ||
+      !wanted.scopeId
+    )
       return null;
     const matches = new Set<string>();
     for (const event of events) {
@@ -220,7 +254,9 @@ export function nativeInboxFacts(
     if (
       start?.type === 'turn/start' &&
       ended?.type === 'turn/end' &&
-      ended.data.turn === start.data.turn
+      ended.data.turn === start.data.turn &&
+      (wanted.source !== 'delegation' ||
+        ended.data.reason.kind !== 'interrupted')
     )
       terminal =
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
@@ -231,6 +267,133 @@ export function nativeInboxFacts(
     observedCursor: events.at(-1)!.seq,
     terminal,
   };
+}
+
+export function nativeDelegationReceipt(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  wanted: NativeDelegationInboxLookup,
+) {
+  if (
+    !/^[a-f0-9]{64}$/.test(wanted.requestId) ||
+    (wanted.messageId === undefined &&
+      !wanted.scopeId &&
+      wanted.legacy !== true)
+  )
+    return null;
+  const messages = new Set<string>();
+  let claimed = false;
+  for (const event of inspection.events.slice(inspection.inheritedEventCount)) {
+    const inputs =
+      event.type === 'agent/inbox/spliced'
+        ? event.data.inserted
+        : event.type === 'user/message'
+          ? [event.data]
+          : [];
+    for (const { id, source } of inputs) {
+      if (
+        (wanted.messageId === undefined || id === wanted.messageId) &&
+        (wanted.legacy !== true || nativeRequestScope(source)) &&
+        matchesNativeRequest(source, wanted)
+      ) {
+        messages.add(id);
+        if (event.type === 'user/message') claimed = true;
+      }
+    }
+  }
+  if (messages.size !== 1) return null;
+  const facts = nativeInboxFacts(inspection, {
+    messageId: [...messages][0]!,
+    source: 'delegation',
+    requestId: wanted.requestId,
+    scopeId: wanted.scopeId,
+  });
+  if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
+    return null;
+  return facts && { ...facts, claimed };
+}
+
+export function nativeDelegationIssuer(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  callId: string,
+) {
+  const events = inspection.events.slice(inspection.inheritedEventCount);
+  const call = events.findLastIndex(
+    (event) =>
+      event.type === 'tool/call' &&
+      event.data.callId === callId &&
+      event.data.name === 'delegate_to_colleague',
+  );
+  if (
+    call < 0 ||
+    events
+      .slice(call + 1)
+      .some(
+        (event) =>
+          event.type === 'turn/end' ||
+          event.type === 'turn/start' ||
+          (event.type === 'tool/result' &&
+            event.data.message.toolCallId === callId),
+      )
+  )
+    return null;
+  for (let index = call - 1; index >= 0; index--) {
+    const event = events[index]!;
+    if (event.type === 'turn/start' || event.type === 'turn/end') return null;
+    if (event.type === 'user/message') {
+      const { source, id } = event.data;
+      // These rc.2 projections can follow the actual inbox message in the
+      // same step. A direct message or a subagent input still ends this scan.
+      if (
+        ['runtime-context', 'skill-catalog', 'skill-invocation'].includes(
+          source.kind,
+        )
+      )
+        continue;
+      return source?.kind === 'user' &&
+        'rpcId' in source &&
+        typeof source.rpcId === 'string'
+        ? id
+        : null;
+    }
+  }
+  return null;
+}
+
+/** Only the completed native turn containing this queue message contributes
+ * result text. Later turns, inherited history, reasoning and tool output do not. */
+export function nativeDelegationResult(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  messageId: string,
+  requestId: string,
+) {
+  if (
+    nativeInboxFacts(inspection, { messageId, requestId, source: 'prompt' })
+      ?.terminal !== 'succeeded'
+  )
+    return null;
+  const events = inspection.events.slice(inspection.inheritedEventCount);
+  const input = events.findIndex(
+    (event) => event.type === 'user/message' && event.data.id === messageId,
+  );
+  if (input < 0) return null;
+  for (
+    let index = input + 1, result: string | null = null;
+    index < events.length;
+    index++
+  ) {
+    const event = events[index]!;
+    if (event.type === 'turn/end') return result;
+    if (event.type === 'turn/start') return null;
+    if (event.type === 'assistant/message' && !event.data.interrupted) {
+      const text = event.data.message.content
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join('\n')
+        .trim();
+      if (text) result = text.slice(0, 2048);
+    }
+  }
+  return null;
 }
 
 function matches(expected: string, supplied: string | null) {
@@ -721,8 +884,8 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'authorize-goal'
       | 'authorize-goal-round'
       | 'record-goal-mutation'
-      | 'admit-ant-collab'
       | 'read-ant-collab-grant'
+      | 'delegate'
       | WriteCommand,
     args: object,
     signal: AbortSignal,
@@ -730,7 +893,6 @@ export async function apply(ctx: Context, config: Configuration) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
       command === 'finish-a2-write' ||
-      command === 'finish-ant-collab' ||
       command === 'finish-attachment' ||
       command === 'discard-terminal-a2-write' ||
       command === 'record-goal-mutation'
@@ -901,14 +1063,14 @@ export async function apply(ctx: Context, config: Configuration) {
     },
   });
   const nativeRequire = createRequire(config.cliPath);
-  const teamToolEntry = nativeRequire.resolve(
-    '@deepseek-ai/dsh-experimental-tool-agent-team',
+  const sdk = createRequire(
+    nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
-  const teamTools = await import(pathToFileURL(teamToolEntry).href);
+  const { createScope } = (await import(
+    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-scope')).href
+  )) as Pick<typeof NativeScope, 'createScope'>;
   const { joinContextSections } = (await import(
-    pathToFileURL(
-      createRequire(teamToolEntry).resolve('@deepseek-ai/dsh-system-prompt'),
-    ).href
+    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   async function readAntGrant(id: string, caller: AbortSignal) {
@@ -942,92 +1104,117 @@ export async function apply(ctx: Context, config: Configuration) {
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
-  let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
-  let drainAntChildren:
-    | ((
-        lead: string,
-        drain: (ids: readonly SessionId[]) => Promise<void>,
-      ) => Promise<void>)
-    | undefined;
-  type TeamFamily = {
-    lead: Agent;
-    epoch: string;
-    receipts: Set<() => Promise<void>>;
-    joined?: Promise<void>;
-  };
-  const families = new Map<string, TeamFamily>();
-  const pendingFamilyJoins = new Set<Promise<void>>();
-
-  function joinFamily(family: TeamFamily) {
-    if (family.joined) return family.joined;
-    const { lead, epoch, receipts } = family;
-    const join = (async () => {
-      let withdrawing = false;
-      for (;;) {
-        if (!readAntChildren || !readAntBusy || !drainAntChildren)
-          throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-        const children = readAntChildren(lead.id);
-        if (!children.length) {
-          if (readAntBusy(lead.id).busy)
-            throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+  const delegationInput = createDEntryDelegationToolInput(z);
+  const delegationRoster = z.strictObject({
+    colleagues: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
+  });
+  const delegationReceipt = z.strictObject({
+    delegationId: z.uuid(),
+    state: z.string().min(1).max(16),
+  });
+  const delegationTool = (
+    grantEpoch: string,
+    preferenceRevision: number,
+  ): ToolDefinition => ({
+    name: DEntryDelegationToolName,
+    description:
+      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
+    parameters: {
+      type: 'object',
+      required: ['operation'],
+      additionalProperties: false,
+      properties: {
+        operation: { enum: ['list', 'delegate'] },
+        employeeInstanceId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+        instructions: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      presentationMeta: (_args, value) => value,
+    },
+    async execute(args, { agent, callId, parent, signal }) {
+      const refuse = (reason: string) => {
+        ctx.logger.warn('Account delegation refused', {
+          stage: 'guest-tool',
+          reason,
+        });
+        return Error('D_ENTRY_DELEGATION_' + reason);
+      };
+      const parsed = delegationInput.safeParse(args);
+      if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
+      const request = parsed.data;
+      const origin = agent && (await readSession(agent.id, signal));
+      if (
+        parent ||
+        !agent ||
+        !origin ||
+        origin.binding.parentNativeSessionId !== null
+      )
+        throw refuse('SOURCE_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, origin.binding);
+      const active = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+      const messageId = nativeDelegationIssuer(
+        await ctx.sessionController.inspect(agent.id, active),
+        callId,
+      );
+      const proof = readAntOrigin?.(agent.id);
+      if (
+        !messageId ||
+        proof?.messageId !== messageId ||
+        proof.rootSessionId !== agent.id
+      )
+        throw refuse('ORIGIN_DENIED');
+      const result =
+        request.operation === 'list' ? delegationRoster : delegationReceipt;
+      for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
+        // Leave budget for the same idempotency key if a fetch or its body stalls.
+        const attemptSignal = AbortSignal.any([
+          active,
+          AbortSignal.timeout(5_000),
+        ]);
+        const response = await reverse(
+          'delegate',
+          {
+            id: agent.id,
+            callId,
+            messageId,
+            grantEpoch,
+            preferenceRevision,
+            request,
+          },
+          attemptSignal,
+        ).catch(() => undefined);
+        if (response?.ok) {
+          try {
+            return result.parse(await response.json());
+          } catch {
+            continue;
+          }
+        }
+        await response?.body?.cancel().catch(() => {});
+        if (response && response.status < 500) {
+          if (attempt === 0) throw refuse('AUTHORITY_DENIED');
           break;
         }
-        if (!withdrawing) {
-          const allowed =
-            !closing.signal.aborted &&
-            (await readAntGrant(lead.id, AbortSignal.timeout(700)).catch(
-              () => null,
-            )) === epoch;
-          withdrawing = !allowed;
-        }
-        if (withdrawing) {
-          // Keep the original receipts pending on an inconclusive drain.
-          await drainAntChildren(lead.id, (ids) =>
-            ctx.subagents.drainChildren(lead, ids),
-          );
-        }
-        await delay(250, undefined, { ref: false });
       }
-      families.delete(lead.id);
-      await Promise.allSettled([...receipts].map((complete) => complete()));
-    })();
-    family.joined = join;
-    pendingFamilyJoins.add(join);
-    void join
-      .catch(() => {
-        family.joined = undefined;
-        ctx.logger.warn('Native Team activation join unconfirmed');
-      })
-      .finally(() => pendingFamilyJoins.delete(join));
-    return join;
-  }
-
-  async function finishFamily(
-    lead: Agent,
-    grantEpoch: string,
-    finish: () => Promise<void>,
-  ) {
-    const owned = families.get(lead.id);
-    if (owned) {
-      if (owned.epoch !== grantEpoch || owned.lead !== lead)
-        throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-      owned.receipts.add(finish);
-      void joinFamily(owned);
-      return;
-    }
-    if (!readAntChildren || !readAntBusy)
-      throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-    if (!readAntChildren(lead.id).length) {
-      if (readAntBusy(lead.id).busy) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-      return finish();
-    }
-    const family = { lead, epoch: grantEpoch, receipts: new Set([finish]) };
-    families.set(lead.id, family);
-    void joinFamily(family);
-  }
+      ctx.logger.warn('Account delegation unconfirmed', {
+        stage: 'guest-tool',
+        reason: 'RECEIPT_UNAVAILABLE',
+      });
+      if (request.operation === 'list')
+        throw Error('D_ENTRY_DELEGATION_ROSTER_UNAVAILABLE');
+      return {
+        state: 'uncertain',
+        message:
+          'Could not confirm acceptance. The same task may already be queued. Do not change or resend the task to force another delivery.',
+      };
+    },
+  });
   const ant = createAccountAntCollab(
     ctx,
-    teamTools,
+    { createScope, delegationTool },
     {
       get: (id) => (preferences ? confirmed.get(id) : undefined),
       compareAndSet: (id, expected, state) =>
@@ -1056,57 +1243,6 @@ export async function apply(ctx: Context, config: Configuration) {
     {
       signal: closing.signal,
       readGrant: readAntGrant,
-      async waitForPreviousGrant(rootId, epoch) {
-        const previous = families.get(rootId);
-        if (previous && previous.epoch !== epoch) await joinFamily(previous);
-      },
-      async assertExecution(member, lead, signal, name, grantEpoch) {
-        const proof = readAntOrigin?.(member.id);
-        if (!proof || proof.rootSessionId !== lead.id)
-          throw Error('ANT_COLLAB_ADMISSION_REFUSED');
-        const active = AbortSignal.any([signal, proof.signal]);
-        active.throwIfAborted();
-        const operationId = randomUUID();
-        const finish = () =>
-          submitAccountWriteReceipt(
-            (receiptSignal) =>
-              observeWrite(
-                'finish-ant-collab',
-                member.id,
-                operationId,
-                receiptSignal,
-              ),
-            closing.signal,
-          );
-        try {
-          const response = await reverse(
-            'admit-ant-collab',
-            {
-              id: member.id,
-              lead: lead.id,
-              grantEpoch,
-              operationId,
-              requestId: proof.requestId,
-              messageId: proof.messageId,
-              cursor: proof.cursor,
-            },
-            active,
-          );
-          await response.body?.cancel();
-          active.throwIfAborted();
-          if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
-          return {
-            signal: active,
-            finish:
-              name === 'spawn_teammate' || name === 'send_message'
-                ? () => finishFamily(lead, grantEpoch, finish)
-                : finish,
-          };
-        } catch (error) {
-          await finish();
-          throw error;
-        }
-      },
     },
   );
   ctx.on('agent/created', async ({ agent }) => {
@@ -1116,7 +1252,6 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.effect(() => async () => {
     closing.abort();
     await ant.close();
-    await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
   const vocational = createAccountVocationalTools(
@@ -1221,6 +1356,22 @@ export async function apply(ctx: Context, config: Configuration) {
     return proof;
   }
 
+  async function readDelegationJournal(id: SessionId, signal: AbortSignal) {
+    const live = ctx.sessions.get(id);
+    if (live && !(await ctx.sessions.flush(live)))
+      throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+    const stored = await ctx.sessionPersistence.open(id, 'read', { signal });
+    try {
+      const { events } = await stored.read(0, undefined, { signal });
+      if (stored.header.id !== id || live !== ctx.sessions.get(id))
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+      signal.throwIfAborted();
+      return { events, inheritedEventCount: stored.inheritedEventCount };
+    } finally {
+      await stored.close();
+    }
+  }
+
   const commands = {
     prove: async () => ({
       host,
@@ -1268,6 +1419,19 @@ export async function apply(ctx: Context, config: Configuration) {
         () => Boolean(preferences),
         z,
       ),
+    'read-ant-collab-preference': (
+      args: { id: string; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
+      const { id, grantEpoch } = z
+        .strictObject({ id: z.string().min(1).max(256), grantEpoch: z.uuid() })
+        .parse(args);
+      signal.throwIfAborted();
+      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+      // The Worker already holds the authorization transaction. This local
+      // read must not call back into its PostgreSQL pool or restore a tool.
+      return ant.read(id, grantEpoch);
+    },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
       signal: AbortSignal,
@@ -1418,6 +1582,23 @@ export async function apply(ctx: Context, config: Configuration) {
         throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
       return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
     },
+    'read-delegation-result': async (
+      {
+        id,
+        messageId,
+        requestId,
+      }: { id: string; messageId: string; requestId: string },
+      signal: AbortSignal,
+    ) => {
+      const origin = await readSession(id, signal);
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_DELEGATION_DENIED');
+      return nativeDelegationResult(
+        await ctx.sessionController.inspect(id as SessionId, signal),
+        messageId,
+        requestId,
+      );
+    },
     'has-attachment-receipts': async (
       {
         binding,
@@ -1455,11 +1636,23 @@ export async function apply(ctx: Context, config: Configuration) {
         ),
       );
     },
+    'recover-delegation-inbox': async (
+      { id, ...wanted }: NativeDelegationInboxLookup & { id: string },
+      signal: AbortSignal,
+    ) =>
+      nativeDelegationReceipt(
+        await readDelegationJournal(id as SessionId, signal),
+        wanted,
+      ),
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
       signal: AbortSignal,
     ) => {
       const id = args.id as SessionId;
+      // A cold inspect fills interrupted turns for display. Only the original
+      // persisted events can establish a delegation terminal.
+      if (args.source === 'delegation')
+        return nativeInboxFacts(await readDelegationJournal(id, signal), args);
       const live = ctx.sessions.get(id);
       const snapshot = await ctx.sessionController.inspect(id, signal);
       const facts = nativeInboxFacts(snapshot, args);
@@ -1822,26 +2015,20 @@ export async function apply(ctx: Context, config: Configuration) {
         brandMedia.prepare(request, joinContextSections),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),
-    isAntRelay: ant.isRelay,
-    teamMountSignal: ant.mountSignal,
     setAntProof(
       read: NonNullable<typeof readAntOrigin>,
       busy: NonNullable<typeof readAntBusy>,
-      children: NonNullable<typeof readAntChildren>,
-      drain: NonNullable<typeof drainAntChildren>,
+      _children: unknown,
+      _drain: unknown,
       brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
-      readAntChildren = children;
-      drainAntChildren = drain;
       readBrandMediaOrigin = brandMediaOrigin;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
-          readAntChildren = undefined;
-          drainAntChildren = undefined;
           readBrandMediaOrigin = undefined;
         }
       };

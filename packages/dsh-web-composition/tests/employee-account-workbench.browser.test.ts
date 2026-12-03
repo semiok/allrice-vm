@@ -160,6 +160,8 @@ declare global {
   interface Window {
     __a6Sockets: WebSocket[];
     __a6Admission: EmployeeAccountWorkbenchPort;
+    __a6AdvanceDelegation(): void;
+    __a6PrepareDelegationTarget(): void;
     __a6Revoke(): void;
     __a6RevokeEmployee(employee: 'a' | 'b'): void;
     __a6RevokeReference(employee: 'a' | 'b'): void;
@@ -422,6 +424,25 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               ),
             };
             window.__a6Revoke = () => controller.abort();
+            let delegationStage = 0;
+            let currentDirectory = directory;
+            const listeners = new Set<() => void>();
+            window.__a6AdvanceDelegation = () => delegationStage++;
+            window.__a6PrepareDelegationTarget = () => {
+              currentDirectory = {
+                ...directory,
+                roots: directory.roots.filter(
+                  ({ target }) => target.threadId !== 'reference-b',
+                ),
+                workspace: {
+                  ...directory.workspace,
+                  sessions: directory.workspace.sessions.filter(
+                    ({ id }) => id !== 'reference-b',
+                  ),
+                },
+              };
+              for (const listener of listeners) listener();
+            };
             window.__a6Admission = {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
@@ -431,9 +452,46 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 threadId: 'thread-a',
               },
               sidebar: { createEmployee() {}, openEmployeeSettings() {} },
-              getDirectory: () => directory,
-              subscribeDirectory: () => () => {},
-              async openThread(_selection, { create }) {
+              getDirectory: () => currentDirectory,
+              subscribeDirectory(listener) {
+                listeners.add(listener);
+                return () => listeners.delete(listener);
+              },
+              async readDelegation(id) {
+                if (id !== '55555555-5555-4555-8555-555555555555')
+                  throw Error('Unexpected native delegation receipt');
+                if (delegationStage === 3)
+                  throw Error('Recipient authority withdrawn');
+                return {
+                  id,
+                  workspaceId,
+                  employeeInstanceId: 'b',
+                  threadId: 'reference-b',
+                  state:
+                    delegationStage === 0
+                      ? 'queued'
+                      : delegationStage === 1
+                        ? 'running'
+                        : 'succeeded',
+                  ...(delegationStage >= 2 && {
+                    result: '同事完成了独立会话中的任务',
+                  }),
+                };
+              },
+              async openThread(selection, { create }) {
+                if (!create && selection.threadId === 'reference-b') {
+                  if (
+                    Object.keys(selection).length !== 3 ||
+                    selection.workspaceId !== workspaceId ||
+                    selection.employeeInstanceId !== 'b'
+                  )
+                    throw Error(
+                      'Delegation supplied fields outside the selection contract',
+                    );
+                  currentDirectory = directory;
+                  for (const listener of listeners) listener();
+                  return 'reference-b';
+                }
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
                   return window.__a6Creation.receipt.promise;
@@ -782,6 +840,49 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .first()
             .waitFor();
           expect(await modelRequests()).toEqual(['a', 'b', 'b']);
+          await page.evaluate(() => window.__a6PrepareDelegationTarget());
+          await send(a.nativeSessionId, '把这一项委派给同事');
+          const pendingDelegation = page.getByText('已受理，排队中', {
+            exact: true,
+          });
+          await pendingDelegation.waitFor({ state: 'attached' });
+          await page
+            .getByText('同事已受理这项委派。', { exact: true })
+            .waitFor();
+          const turnId = await pendingDelegation.evaluate((node) =>
+            node.closest('[data-chat-turn]')?.getAttribute('data-chat-turn'),
+          );
+          if (!turnId) throw Error('Native tool card was outside its turn');
+          const turn = page.locator(`button[data-turn-process="${turnId}"]`);
+          await turn.waitFor();
+          if ((await turn.getAttribute('aria-expanded')) === 'false')
+            await turn.click();
+          const step = page
+            .locator('[data-step-process]')
+            .filter({ has: pendingDelegation });
+          if ((await step.count()) && !(await pendingDelegation.isVisible())) {
+            const group = step.getByRole('button').first();
+            if ((await group.getAttribute('aria-expanded')) === 'false')
+              await group.click();
+          }
+          await pendingDelegation.waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByText('同事处理中', { exact: true }).waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page
+            .getByText('同事完成了独立会话中的任务', { exact: true })
+            .waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
+          await page
+            .getByText('同事完成了独立会话中的任务', { exact: true })
+            .waitFor({ state: 'hidden' });
+          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByRole('button', { name: '打开同事的会话' }).click();
+          await editor(b.referenceNativeSessionId).waitFor();
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await button('a').click();
+          await editor(a.nativeSessionId).waitFor();
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
           await page
             .getByRole('status')
@@ -2500,6 +2601,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async function toggleTeamFromGuide() {
             await openTeamGuide();
             await antToggle.and(page.locator(':enabled')).click();
+            await antToggle
+              .and(page.locator('[aria-checked="true"]:enabled'))
+              .waitFor();
             await teamGuide
               .getByRole('button', { name: '关闭', exact: true })
               .click();
@@ -2579,9 +2683,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
-          const cornerTeam = page
-            .locator('[data-conversation-header-corner]')
-            .getByRole('button', { name: /智能体团队|Agent Team/ });
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.locator('article').filter({
             has: page.getByRole('button', { name: '团队任务', exact: true }),
@@ -2610,7 +2711,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamDialog
               .getByRole('button', { name: '仅安装', exact: true })
               .click();
-            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
             expect(antPreferences.size).toBe(0);
             await teamDialog
               .getByRole('button', { name: '打开', exact: true })
@@ -2634,7 +2735,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('switch', { name: '产品策划', exact: true })
               .click();
             await saveTeamEmployees.click();
-            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
             await page.setViewportSize({ width: 1440, height: 900 });
             const teamArtifacts =
               process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
@@ -2700,15 +2801,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '团队任务',
               exact: true,
             });
-            await newSessionTeam
-              .getByText(/在左侧「应用插件」打开团队任务/)
-              .waitFor();
+            await newSessionTeam.getByText(/开启当前会话的团队任务/).waitFor();
             await newSessionTeam
               .getByRole('button', { name: '用这个示例' })
               .click();
             await expect
               .poll(() => editor(roots[0]!).innerText())
-              .toContain('请让团队分工');
+              .toContain('先看看有哪些同事');
             expect(
               calls.filter(({ method }) => method === 'session/prompt'),
             ).toEqual([]);
@@ -2834,7 +2933,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               )
               .toBe(true);
-            await cornerTeam.waitFor();
+            expect(await nativeTeam.count()).toBe(0);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-composer-on.png'),
@@ -2844,15 +2943,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: true,
               revision: 1,
             });
-            await nativeTeam.click();
-            const panel = page.getByRole('dialog', {
-              name: /智能体团队|Agent Team/,
-            });
-            await panel.waitFor();
-            await panel.getByRole('button', { name: /产品策划/ }).waitFor();
-            expect(
-              await panel.getByText(/^(当前会话|Current chat)$/).count(),
-            ).toBe(1);
             const other = await requireEmployeePanelsAccess(
               context,
               {
@@ -2902,7 +2992,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             );
             expect(rereadForOtherEmployee).toBe(false);
-            expect(await panel.isVisible()).toBe(true);
+            expect(await composerTeam.isVisible()).toBe(true);
 
             try {
               await page.evaluate((topic) => {
@@ -2929,7 +3019,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page
                 .locator('body[data-team-check-pending="true"]')
                 .waitFor();
-              await panel.waitFor({ state: 'hidden', timeout: 2_000 });
+              await composerTeam.waitFor({ state: 'hidden', timeout: 2_000 });
               expect(await antToggle.count()).toBe(0);
             } finally {
               await page.evaluate(() => {
@@ -2941,11 +3031,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 delete document.body.dataset.teamCheckPending;
               });
             }
-            await nativeTeam.waitFor();
-            await nativeTeam.click();
-            await panel.waitFor();
-            await page.keyboard.press('Escape');
-            await panel.waitFor({ state: 'hidden' });
+            await composerTeam.waitFor();
+            expect(await nativeTeam.count()).toBe(0);
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
             phase = 'team-composer-write-failed';
             failTeamWrite = true;
@@ -2959,7 +3046,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             failTeamWrite = false;
             phase = 'first';
             await composerTeam.click();
-            await nativeTeam.waitFor({ state: 'hidden' });
             await composerTeam.waitFor({ state: 'hidden' });
             if (dockEvidence)
               await page.screenshot({
@@ -3044,7 +3130,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamGuide.waitFor({ state: 'hidden' });
             await expect
               .poll(() => draft.innerText())
-              .toMatch(/^前\s*请组建一个 3 人协作小组[\s\S]*后$/);
+              .toMatch(/^前\s*先看看有哪些同事[\s\S]*后$/);
             expect(
               calls.filter(({ method }) => method === 'session/prompt'),
             ).toHaveLength(sends);
@@ -3054,7 +3140,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
               .toBe(true);
             await draft.fill('');
-            await nativeTeam.waitFor();
+            await composerTeam.waitFor();
+            expect(await nativeTeam.count()).toBe(0);
             await openTeamCatalog();
             await teamCard.getByRole('button', { name: '启用到员工…' }).click();
             await teamDialog
@@ -3063,7 +3150,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamDialog
               .getByRole('button', { name: '保存', exact: true })
               .click();
-            await teamDialog.getByText('任务看板', { exact: true }).waitFor();
+            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
             await teamDialog
               .getByRole('button', { name: '关闭', exact: true })
               .click();
@@ -3100,7 +3187,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamGuide
               .getByRole('button', { name: '关闭', exact: true })
               .click();
-            await nativeTeam.waitFor();
+            await composerTeam.waitFor();
+            expect(await nativeTeam.count()).toBe(0);
             await openTeamCatalog();
             await teamCard
               .getByRole('button', { name: '团队任务', exact: true })
@@ -4597,27 +4685,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '打开', exact: true })
             .click();
           await toggleTeamFromGuide();
-          await nativeTeam.waitFor();
-          expect(await cornerTeam.count()).toBe(0);
-          await nativeTeam.click();
-          const teamPanel = page.getByRole('dialog', {
-            name: /智能体团队|Agent Team/,
-          });
-          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          await composerTeam.waitFor();
+          expect(await nativeTeam.count()).toBe(0);
           const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
           antPreferences.set(pendingB.nativeSessionId, {
             enabled: false,
             revision: beforeClose.revision + 1,
           });
-          await nativeTeam.waitFor({ state: 'hidden' });
-          await teamPanel.waitFor({ state: 'hidden' });
+          await composerTeam.waitFor({ state: 'hidden' });
           antPreferences.set(pendingB.nativeSessionId, {
             enabled: true,
             revision: beforeClose.revision + 2,
           });
-          await nativeTeam.waitFor();
-          await nativeTeam.click();
-          await teamPanel.getByRole('button', { name: /数据分析/ }).waitFor();
+          await composerTeam.waitFor();
+          expect(await nativeTeam.count()).toBe(0);
           phase = 'team-plugin-revoked';
           // Another client changes the grant without a local DOM event or
           // BroadcastChannel notification.
@@ -4645,8 +4726,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await teamShortcut.waitFor({ state: 'hidden', timeout: 20_000 });
           expect(await composerTeam.count()).toBe(0);
-          await nativeTeam.waitFor({ state: 'hidden' });
-          await teamPanel.waitFor({ state: 'hidden' });
+          await composerTeam.waitFor({ state: 'hidden' });
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);

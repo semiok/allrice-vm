@@ -8,6 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
+  type DEntryDelegationStatus,
   type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import {
@@ -33,6 +34,7 @@ import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
+import { bindEmployeeDelegationCard } from './employee-delegation-card';
 import {
   bindEmployeeVocationalSkills,
   vocationalSkillsPanel,
@@ -66,6 +68,10 @@ export interface EmployeeAccountWorkbenchPort {
     selection: DEntrySelectionInput,
     options: { readonly create: boolean; readonly signal: AbortSignal },
   ): Promise<string>;
+  readDelegation?(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<DEntryDelegationStatus>;
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
     wanted:
@@ -469,6 +475,36 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      if (port.readDelegation) {
+        const seenDelegationThreads = new Set<string>();
+        bindEmployeeDelegationCard(
+          native,
+          port.readDelegation,
+          ({ workspaceId, employeeInstanceId, threadId }) => {
+            const target = { workspaceId, employeeInstanceId, threadId };
+            if (port.getDirectory()?.workspace.workspaceId === workspaceId)
+              select(target, false);
+            else
+              location.assign('/chatflow/4.0?' + new URLSearchParams(target));
+          },
+          active,
+          {
+            subscribe: port.subscribeDirectory,
+            getSnapshot: port.getDirectory,
+            canShow(target) {
+              const workspace = port.getDirectory()?.workspace;
+              if (workspace?.workspaceId !== target.workspaceId) return true;
+              if (!employeeChoice(workspace, target.employeeInstanceId))
+                return false;
+              if (workspace.sessions.some(({ id }) => id === target.threadId)) {
+                seenDelegationThreads.add(target.threadId);
+                return true;
+              }
+              return !seenDelegationThreads.has(target.threadId);
+            },
+          },
+        );
+      }
       const employeeFor = (id: string) => {
         const workspace = port.getDirectory()?.workspace;
         return workspace ? employeeChoice(workspace, id) : undefined;
@@ -476,26 +512,21 @@ export function bindEmployeeAccountWorkbench(
       const employeeName = (id: string) =>
         employeeFor(id)?.currentVersion.manifest.name;
       const teamDock = port.antCollab
-        ? bindEmployeeAntCollab(
-            native,
-            port.antCollab,
-            {
-              subscribe,
-              getSnapshot() {
-                const root = activeRoot();
-                const id = nativeSelection.selected();
-                if (!root || !id) return null;
-                if (id === root.target.nativeSessionId) return selected;
-                const child = native.sessions.binding(id)?.session.getSnapshot()
-                  .subagent?.address;
-                return child?.parentSessionId === root.target.nativeSessionId &&
-                  child.childSessionId === id
-                  ? selected
-                  : null;
-              },
+        ? bindEmployeeAntCollab(native, port.antCollab, {
+            subscribe,
+            getSnapshot() {
+              const root = activeRoot();
+              const id = nativeSelection.selected();
+              if (!root || !id) return null;
+              if (id === root.target.nativeSessionId) return selected;
+              const child = native.sessions.binding(id)?.session.getSnapshot()
+                .subagent?.address;
+              return child?.parentSessionId === root.target.nativeSessionId &&
+                child.childSessionId === id
+                ? selected
+                : null;
             },
-            employeeName,
-          )
+          })
         : undefined;
       bindEmployeeSidebar(native, {
         ...port.sidebar,

@@ -1,8 +1,9 @@
-import type {
-  DEntryAccountExecutionFence,
-  DEntryAccountHostKey,
-  DEntryEmployeeSessionBinding,
-  RequestContext,
+import {
+  DEntryDelegationOriginSchema,
+  type DEntryAccountExecutionFence,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -54,7 +55,7 @@ export async function readAccountRecoveryPrompt(
       and q.organization_id=${binding.organizationId} and q.vm_id=${binding.vmId}
       and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
       and q.employee_instance_id=${binding.employeeInstanceId}
-      and q.native_session_id=${binding.nativeSessionId} and q.source='prompt'
+      and q.native_session_id=${binding.nativeSessionId} and q.source in ('prompt','delegation')
       and q.state='running' and q.claim_generation=${prior.generation}
       and q.native_generation=${prior.generation} and q.native_operation='dispatch'
       and q.native_message_id=${prior.messageId} and q.native_cursor=${prior.cursor}
@@ -87,7 +88,7 @@ export async function readAccountRecoveryDecision(
   const attempt = task.attempt;
   if (
     task.state !== 'recovering' ||
-    task.source !== 'prompt' ||
+    task.source === 'schedule' ||
     !attempt ||
     attempt.operation !== 'dispatch' ||
     attempt.generation === host.generation ||
@@ -115,7 +116,7 @@ export function createAccountRecoveryAuthority(
       const source = checkpoint.source;
       if (
         task.state !== 'dispatching' ||
-        task.source !== 'prompt' ||
+        task.source === 'schedule' ||
         !task.loginSessionId ||
         !task.attempt ||
         task.attempt.operation !== 'resume' ||
@@ -132,10 +133,20 @@ export function createAccountRecoveryAuthority(
         {
           address: binding,
           host,
-          source: {
-            kind: 'human',
-            context: login(binding, task.id, task.loginSessionId),
-          },
+          source:
+            task.source === 'delegation'
+              ? {
+                  kind: 'delegation',
+                  issuer: DEntryDelegationOriginSchema.parse(
+                    task.input.delegation,
+                  ),
+                  loginSessionId: task.loginSessionId,
+                  executionId: task.id,
+                }
+              : {
+                  kind: 'human',
+                  context: login(binding, task.id, task.loginSessionId),
+                },
         },
         signal,
         async (_scope, tx, active) => {

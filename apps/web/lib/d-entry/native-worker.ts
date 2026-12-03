@@ -124,6 +124,7 @@ export function requestAccountWorkbench(
     | 'rpc'
     | 'bundle'
     | 'status'
+    | 'delegation'
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,

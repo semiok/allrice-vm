@@ -1,5 +1,5 @@
 import {
-  isCurrentDEntryPromptDispatch,
+  isCurrentDEntryInboxDispatch,
   type DEntryTaskClaim,
   type DEntryTaskHost,
   type DEntryTaskNativeAcceptance,
@@ -79,7 +79,7 @@ export function createAccountTaskObserver(input: {
       {
         messageId: attempt.messageId,
         source: task.source,
-        ...(task.source === 'prompt' && { requestId: task.requestId }),
+        ...(task.source !== 'schedule' && { requestId: task.requestId }),
       },
       signal,
     );
@@ -114,7 +114,7 @@ export function createAccountTaskObserver(input: {
     const activity = await input.readActivity(
       root,
       signal,
-      isCurrentDEntryPromptDispatch(input.host, task)
+      isCurrentDEntryInboxDispatch(input.host, task)
         ? 'task-settlement'
         : undefined,
     );

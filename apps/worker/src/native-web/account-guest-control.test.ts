@@ -1,12 +1,26 @@
 import { getEventListeners } from 'node:events';
-import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  DEntryDelegationToolInputSchema,
+} from '@allrice/contracts';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import {
+  nativeDelegationIssuer,
+  nativeDelegationReceipt,
+  nativeDelegationResult,
   nativeInboxFacts,
   readAccountGuestSessionBinding,
   submitAccountWriteReceipt,
@@ -14,6 +28,57 @@ import {
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+
+it('loads the sealed account Guest with the staged files and no Worker packages', async () => {
+  const directory = await mkdtemp(
+    join(tmpdir(), 'allrice-account-guest-seal-'),
+  );
+  try {
+    const files = await readStageAAccountGuestFiles(directory);
+    await Promise.all(
+      files.map(({ path, contents, mode }) =>
+        writeFile(path, contents, { mode }),
+      ),
+    );
+    execFileSync(process.execPath, [
+      '--input-type=module',
+      '--eval',
+      'await import(process.argv[1])',
+      pathToFileURL(join(directory, 'account-guest-control.js')).href,
+    ]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('allows explicit null list options and requires both actual delegation inputs', () => {
+  expect(
+    DEntryDelegationToolInputSchema.parse({
+      operation: 'list',
+      employeeInstanceId: null,
+      instructions: null,
+    }),
+  ).toEqual({
+    operation: 'list',
+    employeeInstanceId: undefined,
+    instructions: undefined,
+  });
+  expect(
+    DEntryDelegationToolInputSchema.safeParse({
+      operation: 'delegate',
+      employeeInstanceId: null,
+      instructions: null,
+    }).success,
+  ).toBe(false);
+  expect(
+    DEntryDelegationToolInputSchema.safeParse({
+      operation: 'delegate',
+      employeeInstanceId: 'ced408fb-4451-4c4f-91d2-99b4d69e26e4',
+      instructions: '   ',
+    }).success,
+  ).toBe(false);
+});
 
 it.each([
   'account-attachment-a2-terminal-v2',
@@ -25,6 +90,9 @@ it.each([
   'account-attachment-a2-terminal-team-follow-goal-profile-v6',
   'account-attachment-a2-terminal-team-follow-goal-profile-v7',
   'account-attachment-a2-terminal-team-follow-goal-profile-v8',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v9',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v10',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v11',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -38,7 +106,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v9',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v12',
         },
         stop,
         active.signal,
@@ -259,51 +327,297 @@ it('rejects another request, a mislabeled schedule and inherited events', () => 
   expect(nativeInboxFacts(log(events, events.length), original)).toBeNull();
 });
 
-it('recovers a lost inbox reply only from one exact local request origin', () => {
-  const request = {
-    source: 'prompt',
-    requestId: original.requestId,
-    scopeId: 'fixture-scope',
-  } as const;
-  const matching = [insertion, start, used, completed];
-  const ambiguous = createUserMessage({
-    content: [{ type: 'text', text: 'different native message' }],
-    source: prompt.source,
-  });
-  expect(nativeInboxFacts(log(matching), request)).toMatchObject({
-    messageId: prompt.id,
-    cursor: 0,
-    terminal: 'succeeded',
-  });
-  expect(nativeInboxFacts(log(matching, matching.length), request)).toBeNull();
-  expect(
-    nativeInboxFacts(log(matching), { ...request, scopeId: 'other-scope' }),
-  ).toBeNull();
-  expect(nativeInboxFacts(log([used]), request)).toBeNull();
-  expect(
-    nativeInboxFacts(log(matching), {
-      ...request,
-      requestId: 'different-request',
-    }),
-  ).toBeNull();
-  expect(
-    nativeInboxFacts(
-      log([
-        {
-          ...insertion,
-          data: { ...insertion.data, inserted: [prompt, ambiguous] },
-        },
-      ]),
-      request,
-    ),
-  ).toBeNull();
-});
+it.each(['prompt', 'delegation'] as const)(
+  'recovers a lost %s inbox reply only from one exact local request origin',
+  (source) => {
+    const request = {
+      source,
+      requestId: original.requestId,
+      scopeId: 'fixture-scope',
+    } as const;
+    const matching = [insertion, start, used, completed];
+    const ambiguous = createUserMessage({
+      content: [{ type: 'text', text: 'different native message' }],
+      source: prompt.source,
+    });
+    expect(nativeInboxFacts(log(matching), request)).toMatchObject({
+      messageId: prompt.id,
+      cursor: 0,
+      terminal: 'succeeded',
+    });
+    expect(
+      nativeInboxFacts(log(matching, matching.length), request),
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(log(matching), { ...request, scopeId: 'other-scope' }),
+    ).toBeNull();
+    expect(nativeInboxFacts(log([used]), request)).toBeNull();
+    expect(
+      nativeInboxFacts(log(matching), {
+        ...request,
+        requestId: 'different-request',
+      }),
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(
+        log([
+          {
+            ...insertion,
+            data: { ...insertion.data, inserted: [prompt, ambiguous] },
+          },
+        ]),
+        request,
+      ),
+    ).toBeNull();
+  },
+);
 
 it('does not attach another turn terminal to the accepted message', () => {
   const other = { ...completed, data: { ...completed.data, turn: 2 } };
   expect(
     nativeInboxFacts(log([insertion, start, used, other]), original),
   ).toMatchObject({ cursor: 0, observedCursor: 3, terminal: null });
+});
+
+it('accepts only the direct native tool call in the current human turn', () => {
+  const callId = 'exact-delegation-call' as Extract<
+    SessionEvent,
+    { type: 'tool/call' }
+  >['data']['callId'];
+  const call: SessionEvent = {
+    type: 'tool/call',
+    seq: SessionSeq(3),
+    time: 3,
+    data: {
+      turn: 1,
+      step: 1,
+      callId,
+      name: 'delegate_to_colleague',
+      arguments: '{}',
+    },
+  };
+  const events = [insertion, start, used, call];
+  expect(nativeDelegationIssuer(log(events), callId)).toBe(prompt.id);
+  const snapshot: SessionEvent = {
+    type: 'user/message',
+    surfaceOp: 'append',
+    seq: SessionSeq(3),
+    time: 3,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Current employee context' }],
+      source: { kind: 'runtime-context' },
+    }),
+  };
+  const nextCall = { ...call, seq: SessionSeq(4) };
+  expect(
+    nativeDelegationIssuer(
+      log([insertion, start, used, snapshot, nextCall]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(log([start, snapshot, nextCall]), callId),
+  ).toBeNull();
+  const catalog: SessionEvent = {
+    ...snapshot,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Available skills' }],
+      source: { kind: 'skill-catalog', form: 'catalog', entries: [] },
+    }),
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([
+        insertion,
+        start,
+        used,
+        catalog,
+        { ...snapshot, seq: SessionSeq(4) },
+        { ...call, seq: SessionSeq(5) },
+      ]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(nativeDelegationIssuer(log(events), 'forged')).toBeNull();
+  expect(nativeDelegationIssuer(log(events, 4), callId)).toBeNull();
+  expect(nativeDelegationIssuer(log([start, call]), callId)).toBeNull();
+  expect(
+    nativeDelegationIssuer(
+      log([...events, { ...completed, seq: SessionSeq(4) }]),
+      callId,
+    ),
+  ).toBeNull();
+});
+
+it('finds one durable native input by its original delegation request without replay', async () => {
+  const requestId = 'c'.repeat(64) as SessionRequestId;
+  const source = {
+    kind: 'user',
+    rpcId: requestId,
+    principal: { kind: 'allrice-d-entry', scopeId: 'dispatch-attempt' },
+  } as const;
+  const input = createUserMessage({ content: prompt.content, source });
+  const other = createUserMessage({
+    content: prompt.content,
+    source,
+  });
+  const wanted = { requestId, scopeId: source.principal.scopeId };
+  const inserted: SessionEvent = {
+    ...insertion,
+    data: { ...insertion.data, inserted: [input] },
+  };
+  expect(nativeDelegationReceipt(log([inserted]), wanted)).toMatchObject({
+    messageId: input.id,
+    cursor: 0,
+    claimed: false,
+  });
+  expect(
+    nativeDelegationReceipt(
+      log([inserted, start, { ...used, data: input }]),
+      wanted,
+    ),
+  ).toMatchObject({
+    messageId: input.id,
+    cursor: 0,
+    claimed: true,
+    terminal: null,
+  });
+  expect(
+    nativeDelegationReceipt(log([inserted, start, used]), wanted),
+  ).toMatchObject({ messageId: input.id, claimed: false });
+  const repaired = {
+    ...completed,
+    data: { turn: 1, reason: { kind: 'interrupted' as const } },
+  };
+  expect(
+    nativeDelegationReceipt(
+      log([inserted, start, { ...used, data: input }, repaired]),
+      wanted,
+    ),
+  ).toMatchObject({ claimed: true, terminal: null });
+  expect(nativeDelegationReceipt(log([inserted], 1), wanted)).toBeNull();
+  expect(
+    nativeDelegationReceipt(log([inserted]), {
+      ...wanted,
+      requestId: 'a'.repeat(64),
+    }),
+  ).toBeNull();
+  expect(
+    nativeDelegationReceipt(log([inserted]), {
+      ...wanted,
+      scopeId: 'unrelated-attempt',
+    }),
+  ).toBeNull();
+  const legacy = { requestId, legacy: true } as const;
+  const joinOldGuest = vi.fn(async () => {});
+  await expect(
+    requireAccountGuestProviders(
+      {
+        providers:
+          'account-attachment-a2-terminal-team-follow-goal-profile-v11',
+      },
+      joinOldGuest,
+      new AbortController().signal,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(joinOldGuest).toHaveBeenCalledOnce();
+  expect(nativeDelegationReceipt(log([inserted]), legacy)).toMatchObject({
+    messageId: input.id,
+    claimed: false,
+  });
+  const unscoped = createUserMessage({
+    content: prompt.content,
+    source: { kind: 'user', rpcId: requestId },
+  });
+  expect(
+    nativeDelegationReceipt(
+      log([{ ...inserted, data: { ...inserted.data, inserted: [unscoped] } }]),
+      legacy,
+    ),
+  ).toBeNull();
+  const resumed = { requestId, messageId: input.id, cursor: 0 };
+  const claimed = log([inserted, start, { ...used, data: input }]);
+  expect(nativeDelegationReceipt(claimed, resumed)).toMatchObject({
+    messageId: input.id,
+    claimed: true,
+  });
+  expect(
+    nativeDelegationReceipt(claimed, { ...resumed, cursor: 1 }),
+  ).toBeNull();
+  expect(
+    nativeDelegationReceipt(claimed, {
+      ...resumed,
+      messageId: other.id,
+    }),
+  ).toBeNull();
+  expect(
+    nativeDelegationReceipt(
+      log([
+        {
+          ...inserted,
+          data: {
+            ...inserted.data,
+            inserted: [input, other],
+          },
+        },
+      ]),
+      wanted,
+    ),
+  ).toBeNull();
+});
+
+it('projects only completed text from the accepted delegation turn', () => {
+  const assistant: SessionEvent = {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    seq: SessionSeq(3),
+    time: 3,
+    data: {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'I completed the delegated task.' }],
+        source: { provider: 'fixture', model: 'fixture' },
+      }),
+      stream: [],
+    },
+  };
+  const events = [
+    insertion,
+    start,
+    used,
+    assistant,
+    { ...completed, seq: SessionSeq(4) },
+    { ...start, seq: SessionSeq(5), data: { turn: 2 } },
+    {
+      ...assistant,
+      seq: SessionSeq(6),
+      data: {
+        ...assistant.data,
+        turn: 2,
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: 'A later unrelated reply' }],
+          source: { provider: 'fixture', model: 'fixture' },
+        }),
+      },
+    },
+  ];
+  expect(
+    nativeDelegationResult(log(events), prompt.id, original.requestId),
+  ).toBe('I completed the delegated task.');
+  expect(
+    nativeDelegationResult(log(events), prompt.id, 'other-request'),
+  ).toBeNull();
+  expect(
+    nativeDelegationResult(
+      log(events.slice(0, 4)),
+      prompt.id,
+      original.requestId,
+    ),
+  ).toBeNull();
+  expect(
+    nativeDelegationResult(log(events, 5), prompt.id, original.requestId),
+  ).toBeNull();
 });
 
 it('delivers the original namespace receipt after transient response loss', async () => {

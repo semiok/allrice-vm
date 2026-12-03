@@ -975,6 +975,16 @@ export function createProductionAccountCarrier(
       },
       task: native.task,
       assertCurrent: native.assertCurrent,
+      ...(native.delegationStatus && {
+        delegationStatus: (context, id, signal) =>
+          own(
+            native.delegationStatus(
+              context,
+              id,
+              AbortSignal.any([signal, revoked]),
+            ),
+          ),
+      }),
       setSelection(next) {
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection &&

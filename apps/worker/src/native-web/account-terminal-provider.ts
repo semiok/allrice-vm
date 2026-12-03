@@ -24,9 +24,9 @@ const providers = new WeakSet<Context>();
 const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
 
 export const name = 'allrice-account-subprocess';
-// Retained Guests need the bounded PTY authority retry before publishing a carrier.
+// Retained Guests must have the current delegation tool and PTY retry.
 export const accountGuestProviderProof =
-  'account-attachment-a2-terminal-team-follow-goal-profile-v9';
+  'account-attachment-a2-terminal-team-follow-goal-profile-v12';
 
 export function hasAccountTerminalProvider(ctx: Context) {
   return providers.has(ctx.root);

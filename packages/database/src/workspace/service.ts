@@ -1,3 +1,4 @@
+import { accountDelegationPublished } from '../d-entry-delegation.ts';
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
@@ -845,6 +846,7 @@ async function readChatSessionPage(
     ? UuidSchema.parse(options.employeeInstanceId)
     : null;
   const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
+  const publishedSession = sql`and (s.execution_generation <> '4.0' or ${accountDelegationPublished(sql)})`;
   const dEntryFilter = dEntry
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'
@@ -884,6 +886,7 @@ async function readChatSessionPage(
         (select v.name from allrice_employee_versions v where v.id=s.employee_version_id)) as employee_name from allrice_chat_sessions s
     where organization_id = ${context.organizationId}
       and workspace_id = ${workspaceId}
+      ${publishedSession}
       and (${employeeAssignmentId}::uuid is null or employee_assignment_id = ${employeeAssignmentId}::uuid)
       and (${employeeInstanceId}::uuid is null or coalesce(employee_instance_id,employee_assignment_id)=${employeeInstanceId}::uuid)
       and (${options.includeArchived ?? false} or ${options.archivedOnly ?? false} or archived_at is null)
@@ -958,6 +961,7 @@ async function readChatSessionPage(
           and (not ${options.archivedOnly ?? false} or s.archived_at is not null)
           and (${options.query ?? ''} = '' or position(lower(${options.query ?? ''}) in lower(s.title)) > 0)
           and (s.owner_id = ${requireUser(context)} or s.visibility <> 'private')
+          ${publishedSession}
           ${dEntryFilter}
         group by s.employee_assignment_id,coalesce(s.employee_instance_id,s.employee_assignment_id)
       `

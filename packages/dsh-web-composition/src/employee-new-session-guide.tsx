@@ -119,9 +119,8 @@ const brandExample: Example = {
 const teamExample: Example = {
   kind: 'team',
   title: '团队任务',
-  description: '在左侧「应用插件」打开团队任务，开启开关后再把工作交给团队。',
-  example:
-    '请让团队分工整理我提供的资料，一位梳理证据，一位核对关键结论，最后汇总分歧。',
+  description: '开启当前会话的团队任务后，可以把一项工作交给账号内的同事。',
+  example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };
 
 export function bindEmployeeNewSessionGuide(
