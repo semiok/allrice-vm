@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
 import { createLinuxAccountGuest } from './linux-account-guest.ts';
@@ -71,7 +72,9 @@ function writeFixture(peers: string[] = []) {
       agentPreset: 'fixture',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const readSession = vi.fn(async () => ({
+  const readSession = vi.fn<
+    Parameters<typeof createLinuxAccountGuest>[0]['authority']['readSession']
+  >(async () => ({
     binding,
     revoked: lifetime,
     peerEmployeeIds: [...peers],
@@ -196,3 +199,194 @@ it('retires the actual namespace when a mounted peer leaves current authority', 
     await f.guest.close();
   }
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
+function mockNamespace(host: ReturnType<typeof writeFixture>['host']) {
+  type Exit = Awaited<LinuxEmployeeExecution['done']>;
+  const { promise: done, resolve: complete } = deferred<Exit>();
+  const stdin = new PassThrough();
+  const close = vi.fn(async () => {
+    await done;
+  });
+  vi.mocked(createLinuxEmployeeIsolation).mockImplementationOnce(
+    (authority) => ({
+      binding: host,
+      close,
+      async start(operation, signal) {
+        signal.addEventListener(
+          'abort',
+          () => complete({ code: null, signal: 'SIGKILL', revoked: true }),
+          { once: true },
+        );
+        return {
+          stdin,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          done,
+          assertCurrent: () => authority.assertCurrent(operation, signal),
+          async cancelAndWait() {
+            await done;
+          },
+        };
+      },
+    }),
+  );
+  return { complete, close };
+}
+
+async function writeToTerminal(terminal: LinuxEmployeeExecution) {
+  await terminal.assertCurrent();
+  await new Promise<void>((resolve, reject) => {
+    terminal.stdin.write('pwd\n', (error) =>
+      error ? reject(error) : resolve(),
+    );
+  });
+}
+
+it(
+  'keeps the same PTY writable through over 60 seconds of tool rounds and slow authority reads',
+  { timeout: 90_000 },
+  async () => {
+    const f = writeFixture();
+    const terminalNamespace = mockNamespace(f.host);
+    const read = f.readSession.getMockImplementation()!;
+    try {
+      const terminal = await f.guest.run(f.session, { entry: 'pty' }, f.signal);
+      await writeToTerminal(terminal);
+      const start = performance.now();
+      let timedOutReads = 0;
+      for (let turn = 0; turn < 3; turn++) {
+        const { promise: reading, resolve: started } = deferred<void>();
+        const { promise: observed, resolve: settled } = deferred<void>();
+        f.readSession.mockImplementationOnce(async (id, signal) => {
+          started();
+          try {
+            await delay(1_350, undefined, { signal });
+            return await read(id, signal);
+          } catch (error) {
+            expect(signal.reason).toMatchObject({ name: 'TimeoutError' });
+            timedOutReads++;
+            throw error;
+          } finally {
+            settled();
+          }
+        });
+        await reading;
+        const toolNamespace = mockNamespace(f.host);
+        const tool = await f.guest.run(f.session, f.request, f.signal);
+        await observed;
+        await writeToTerminal(terminal);
+        await delay(20_000);
+        toolNamespace.complete({ code: 0, signal: null, revoked: false });
+        await expect(tool.done).resolves.toMatchObject({ code: 0 });
+        await writeToTerminal(terminal);
+        expect(terminalNamespace.close).not.toHaveBeenCalled();
+      }
+      expect(performance.now() - start).toBeGreaterThan(60_000);
+      expect(timedOutReads).toBe(3);
+      await f.guest.close();
+      await expect(terminal.done).resolves.toMatchObject({ revoked: true });
+      expect(terminalNamespace.close).toHaveBeenCalled();
+    } finally {
+      await f.guest.close();
+    }
+  },
+);
+
+it.each([
+  { failure: 'a definitive refusal', afterDeadline: false },
+  {
+    failure: 'an unrelated cancellation after the first deadline',
+    afterDeadline: true,
+  },
+])(
+  'retires the PTY without retry after $failure',
+  { timeout: 10_000 },
+  async ({ afterDeadline }) => {
+    const f = writeFixture();
+    mockNamespace(f.host);
+    const denied = Error('ACCOUNT_GUEST_SESSION_DENIED');
+    try {
+      const terminal = await f.guest.run(f.session, { entry: 'pty' }, f.signal);
+      const before = f.readSession.mock.calls.length;
+      f.readSession.mockImplementation(async (...[, signal]) => {
+        if (afterDeadline) {
+          await delay(10_000, undefined, { signal }).catch(() => {
+            throw Object.assign(
+              new Error('Unrelated abort', { cause: denied }),
+              {
+                name: 'AbortError',
+              },
+            );
+          });
+        }
+        throw denied;
+      });
+      await expect(terminal.done).resolves.toMatchObject({ revoked: true });
+      expect(f.readSession).toHaveBeenCalledTimes(before + 1);
+      await expect(writeToTerminal(terminal)).rejects.toThrow();
+    } finally {
+      await f.guest.close();
+    }
+  },
+);
+
+it(
+  'cancels the second read at the original authority deadline and retires the PTY',
+  { timeout: 10_000 },
+  async () => {
+    const f = writeFixture();
+    mockNamespace(f.host);
+    const firstDeadline = new AbortController();
+    const totalDeadline = new AbortController();
+    const deadline = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(totalDeadline.signal)
+      .mockReturnValueOnce(firstDeadline.signal);
+    const firstRead = deferred<AbortSignal>();
+    const finalRead = deferred<AbortSignal>();
+    const waitForDeadline =
+      ({ resolve }: typeof firstRead) =>
+      async (...[, signal]: Parameters<typeof f.readSession>) => {
+        resolve(signal);
+        await delay(10_000, undefined, { signal });
+        throw Error('Expected an authority deadline');
+      };
+    try {
+      const terminal = await f.guest.run(f.session, { entry: 'pty' }, f.signal);
+      const before = f.readSession.mock.calls.length;
+      f.readSession
+        .mockImplementationOnce(waitForDeadline(firstRead))
+        .mockImplementationOnce(waitForDeadline(finalRead));
+      const first = await firstRead.promise;
+      const singleReadTimeout = new DOMException(
+        'First read expired',
+        'TimeoutError',
+      );
+      firstDeadline.abort(singleReadTimeout);
+      expect(first.reason).toBe(singleReadTimeout);
+      const retry = await finalRead.promise;
+      expect(retry.aborted).toBe(false);
+      const totalTimeout = new DOMException(
+        'Observation expired',
+        'TimeoutError',
+      );
+      totalDeadline.abort(totalTimeout);
+      expect(retry.reason).toBe(totalTimeout);
+      await expect(terminal.done).resolves.toMatchObject({ revoked: true });
+      expect(f.readSession).toHaveBeenCalledTimes(before + 2);
+      expect(deadline.mock.calls).toEqual([[3_000], [1_000]]);
+      await expect(writeToTerminal(terminal)).rejects.toThrow();
+    } finally {
+      deadline.mockRestore();
+      await f.guest.close();
+    }
+  },
+);
