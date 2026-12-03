@@ -266,9 +266,14 @@ export function nativeDelegationIssuer(
     if (event.type === 'turn/start' || event.type === 'turn/end') return null;
     if (event.type === 'user/message') {
       const { source, id } = event.data;
-      // rc.2 can append its scoped context snapshot after the actual inbox
-      // message in the same step. It does not establish a different issuer.
-      if (source?.kind === 'runtime-context') continue;
+      // These rc.2 projections can follow the actual inbox message in the
+      // same step. A direct message or a subagent input still ends this scan.
+      if (
+        ['runtime-context', 'skill-catalog', 'skill-invocation'].includes(
+          source.kind,
+        )
+      )
+        continue;
       return source?.kind === 'user' &&
         'rpcId' in source &&
         typeof source.rpcId === 'string'
@@ -1302,6 +1307,19 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
       return ant.read(args.id, epoch);
+    },
+    'read-ant-collab-preference': (
+      args: { id: string; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
+      const { id, grantEpoch } = z
+        .strictObject({ id: z.string().min(1).max(256), grantEpoch: z.uuid() })
+        .parse(args);
+      signal.throwIfAborted();
+      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+      // The Worker already holds the authorization transaction. This local
+      // read must not call back into its PostgreSQL pool or restore a tool.
+      return ant.read(id, grantEpoch);
     },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },

@@ -235,6 +235,7 @@ export function withAccountTeamDelegationAuthority<T>(
     // A lost database connection rolls back both the fence and the write.
     if (!(await lockTeamTaskSession(tx, host, id)))
       throw new TeamTaskPluginConflict();
+    await assertDEntryAccountHostWriter(tx, host, true);
     await assertDEntryA2WriteOpen(tx, binding);
     if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
       throw denied();
@@ -742,7 +743,22 @@ export function createProductionStageAAccountControl(input: {
       },
       signal,
       (active) =>
-        call(entry, 'read-ant-collab', { id, grantEpoch }, active, owner),
+        call(
+          entry,
+          'read-ant-collab-preference',
+          { id, grantEpoch },
+          active,
+          owner,
+          async (checking) => {
+            checking.throwIfAborted();
+            if (
+              entries.get(host.personId) !== entry ||
+              entry.owner !== owner ||
+              entry.stop.signal.aborted
+            )
+              throw denied();
+          },
+        ),
       async (issuer, requireGrant) => {
         if (request.operation === 'list') {
           const roster = await readPersonAutomationRoster(
@@ -771,16 +787,24 @@ export function createProductionStageAAccountControl(input: {
               )
                 workspaces.add(workspaceId);
             }
+            const colleagues = [];
+            for (const { id, name, workspaceId } of roster) {
+              if (
+                id === current.binding.employeeInstanceId ||
+                !workspaces.has(workspaceId)
+              )
+                continue;
+              const employee = await readCurrentPersonVmWakeEmployee(
+                tx,
+                host,
+                id,
+                true,
+              );
+              if (employee?.workspaceId === workspaceId)
+                colleagues.push({ id, name });
+            }
             signal.throwIfAborted();
-            return {
-              colleagues: roster
-                .filter(
-                  ({ id, workspaceId }) =>
-                    id !== current.binding.employeeInstanceId &&
-                    workspaces.has(workspaceId),
-                )
-                .map(({ id, name }) => ({ id, name })),
-            };
+            return { colleagues };
           });
         }
         if (!guest.enrollEmployee) throw unavailable();
@@ -900,14 +924,20 @@ export function createProductionStageAAccountControl(input: {
         );
         if (!issuer || issuer.binding.workspaceId !== context.workspaceId)
           throw denied();
-        for (const target of [
-          issuer.binding,
-          {
-            workspaceId: row.workspace_id,
-            employeeInstanceId: row.employee_instance_id,
-            threadId: row.thread_id,
-          },
-        ]) {
+        const recipient = await readDEntryEmployeeSessionOrigin(
+          address(entry, row.native_session_id),
+          tx,
+        );
+        if (
+          !recipient ||
+          recipient.binding.workspaceId !== row.workspace_id ||
+          recipient.binding.employeeInstanceId !== row.employee_instance_id ||
+          recipient.binding.threadId !== row.thread_id ||
+          recipient.binding.parentNativeSessionId !== null
+        )
+          throw denied();
+        for (const target of [issuer.binding, recipient.binding]) {
+          await assertDEntryA2WriteOpen(tx, target);
           const current = { ...context, workspaceId: target.workspaceId };
           if (!(await readContentPrincipal(current, tx, true))?.writable)
             throw denied();

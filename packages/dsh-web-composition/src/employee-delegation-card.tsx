@@ -129,6 +129,17 @@ export function bindEmployeeDelegationCard(
       return <Tag>委派受理待核对</Tag>;
     if (block.isError && block.args.text('operation') === 'list')
       return <Tag>暂时无法查询同事名单</Tag>;
+    if (
+      block.isError &&
+      block.args.text('operation') === 'delegate' &&
+      ![
+        'D_ENTRY_DELEGATION_AUTHORITY_DENIED',
+        'D_ENTRY_DELEGATION_INVALID_ARGUMENTS',
+        'D_ENTRY_DELEGATION_SOURCE_DENIED',
+        'D_ENTRY_DELEGATION_ORIGIN_DENIED',
+      ].includes(block.error?.message ?? '')
+    )
+      return <Tag>委派受理待核对</Tag>;
     return <Tag>{block.isError ? '委派未受理' : '已查询可委派的同事'}</Tag>;
   }
 

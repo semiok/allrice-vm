@@ -369,6 +369,26 @@ it('accepts only the direct native tool call in the current human turn', () => {
   expect(
     nativeDelegationIssuer(log([start, snapshot, nextCall]), callId),
   ).toBeNull();
+  const catalog: SessionEvent = {
+    ...snapshot,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Available skills' }],
+      source: { kind: 'skill-catalog', form: 'catalog', entries: [] },
+    }),
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([
+        insertion,
+        start,
+        used,
+        catalog,
+        { ...snapshot, seq: SessionSeq(4) },
+        { ...call, seq: SessionSeq(5) },
+      ]),
+      callId,
+    ),
+  ).toBe(prompt.id);
   expect(nativeDelegationIssuer(log(events), 'forged')).toBeNull();
   expect(nativeDelegationIssuer(log(events, 4), callId)).toBeNull();
   expect(nativeDelegationIssuer(log([start, call]), callId)).toBeNull();

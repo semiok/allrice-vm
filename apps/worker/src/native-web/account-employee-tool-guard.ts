@@ -909,6 +909,18 @@ export function installAccountEmployeeToolGuard(
         joined.abort();
         await supervision;
       }
+      // A delegation receipt describes a write already authorized and
+      // committed by A4. A later revoke cannot turn that receipt into a denial.
+      const args = exec.arguments;
+      if (
+        access.ant &&
+        exec.name === DEntryDelegationToolName &&
+        args &&
+        typeof args === 'object' &&
+        'operation' in args &&
+        args.operation === 'delegate'
+      )
+        return result;
       active.throwIfAborted();
       await assertCurrent(
         observed
