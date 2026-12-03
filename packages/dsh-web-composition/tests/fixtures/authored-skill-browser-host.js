@@ -1,9 +1,10 @@
 import { createRequire } from 'node:module';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { argv } from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const require = createRequire(process.argv[1]);
+const require = createRequire(argv[1]);
 const { LlmAdapter, isAgentLoopRequest } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
