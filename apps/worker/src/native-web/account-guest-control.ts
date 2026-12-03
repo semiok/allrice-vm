@@ -266,7 +266,14 @@ export function nativeDelegationIssuer(
     if (event.type === 'turn/start' || event.type === 'turn/end') return null;
     if (event.type === 'user/message') {
       const { source, id } = event.data;
-      return source?.kind === 'user' && 'rpcId' in source ? id : null;
+      // rc.2 can append its scoped context snapshot after the actual inbox
+      // message in the same step. It does not establish a different issuer.
+      if (source?.kind === 'runtime-context') continue;
+      return source?.kind === 'user' &&
+        'rpcId' in source &&
+        typeof source.rpcId === 'string'
+        ? id
+        : null;
     }
   }
   return null;
