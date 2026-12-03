@@ -10,7 +10,7 @@ import type {
 } from './account-workbench-wire';
 
 type LiveRoot = AccountWorkbenchRoot & { controller: AbortController };
-const sameRoot = (
+export const sameAccountWorkbenchRoot = (
   a: AccountWorkbenchRoot['target'],
   b: AccountWorkbenchRoot['target'],
 ) =>
@@ -65,7 +65,9 @@ export function createAccountDirectory(
       sessionModels: [],
     };
     const next = directory.roots.map((target) => {
-      const existing = roots.find((prior) => sameRoot(prior.target, target));
+      const existing = roots.find((prior) =>
+        sameAccountWorkbenchRoot(prior.target, target),
+      );
       if (existing) return existing;
       const controller = new AbortController();
       return { target, controller, signal: controller.signal };

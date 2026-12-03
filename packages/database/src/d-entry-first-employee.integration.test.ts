@@ -101,8 +101,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`select id, profile from allrice_employee_instances where owner_id=${user.id}`;
       expect(employee?.id).toBe(result.employeeInstanceId);
       expect(employee?.profile).toMatchObject({
-        name: 'AI 员工',
-        appearance: { accentColor: 'blue', avatarValue: 'A' },
+        name: '小 A',
+        appearance: { accentColor: 'blue', avatarValue: '小' },
       });
       const sessions =
         await db`select id, execution_generation from allrice_chat_sessions where owner_id=${user.id}`;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type {
   EmployeeDetailsProfile,
   EmployeeInstance,
@@ -65,11 +65,30 @@ export function OpenEmployeeArchive({
 export function useEmployeeSidebarManagement(
   workspace: Workspace | null,
   management?: EmployeeSidebarManagement,
+  renderPlugins?: (employeeInstanceId: string, close: () => void) => ReactNode,
 ) {
   const [showArchive, setShowArchive] = useState(false);
-  const [details, setDetails] = useState<string>();
+  const [details, setDetails] = useState<{
+    instanceId: string;
+    returnFocus?: HTMLButtonElement;
+  }>();
   const [confirmation, setConfirmation] = useState<EmployeeDetailsProfile>();
   const headers = management?.headers ?? noHeaders;
+  const dismissDetails = () => setDetails(undefined);
+  const closeDetails = () => {
+    dismissDetails();
+    const button = details?.returnFocus;
+    if (!button) return;
+    requestAnimationFrame(() => {
+      if (
+        !management?.lifetime?.aborted &&
+        button.isConnected &&
+        button.getClientRects().length &&
+        !document.activeElement?.closest('[aria-modal="true"]')
+      )
+        button.focus({ preventScroll: true });
+    });
+  };
   const archive = useSessionArchive({
     workspace: management ? workspace : null,
     headers,
@@ -94,7 +113,8 @@ export function useEmployeeSidebarManagement(
     dialogOpen:
       showArchive || !!details || !!confirmation || archive.dialogOpen,
     openArchive: () => setShowArchive(true),
-    openDetails: setDetails,
+    openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) =>
+      setDetails({ instanceId, returnFocus }),
     overlays: (
       <>
         {archive.overlays}
@@ -111,12 +131,15 @@ export function useEmployeeSidebarManagement(
             personaOnly
             scopeId={management.scopeId}
             workspaceId={workspace.workspaceId}
-            instanceId={details}
+            instanceId={details.instanceId}
             headers={headers}
             onAuthenticationRequired={management.onAuthenticationRequired}
             onProfileUpdated={management.onEmployeeChanged}
             onArchive={setConfirmation}
-            onClose={() => setDetails(undefined)}
+            renderPlugins={
+              renderPlugins && ((id) => renderPlugins(id, dismissDetails))
+            }
+            onClose={closeDetails}
           />
         )}
         {confirmation && (

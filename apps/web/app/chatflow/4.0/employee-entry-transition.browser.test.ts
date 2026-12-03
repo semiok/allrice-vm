@@ -246,9 +246,9 @@ suite('4.1 single-document workbench entry', () => {
           await page.goto('http://entry.test/creating');
           const creating = page.getByRole('status');
           await creating
-            .getByRole('heading', { name: 'AI 员工创建中' })
+            .getByRole('heading', { name: '正在创建小 A' })
             .waitFor();
-          expect(await creating.getByText('A', { exact: true }).count()).toBe(
+          expect(await creating.getByText('小', { exact: true }).count()).toBe(
             1,
           );
           expect(await page.getByRole('button').count()).toBe(0);
@@ -300,13 +300,10 @@ suite('4.1 single-document workbench entry', () => {
           expect(requests).toBe(1);
           phase = 'retrying the real initial setup control';
           await page.goto('http://entry.test/onboarding');
-          await page
-            .getByRole('alert')
-            .getByText('暂时无法创建 AI 员工')
-            .waitFor();
+          await page.getByRole('alert').getByText('暂时无法创建小 A').waitFor();
           expect(attempts).toEqual(['prepare']);
           await page.getByRole('button', { name: '重试', exact: true }).click();
-          await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
+          await page.getByRole('heading', { name: '正在创建小 A' }).waitFor();
           releaseCreation!();
           await page
             .getByRole('heading', { name: '员工工作台' })

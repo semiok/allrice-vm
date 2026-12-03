@@ -32,13 +32,10 @@ const messages = {
   warming: ['正在打开对话', '马上就好。'],
   'account-preparing': ['云端环境准备中', '准备好后会自动继续。'],
   'first-employee-creating': [
-    'AI 员工创建中',
+    '正在创建小 A',
     '正在创建第一段对话，完成后会自动打开。',
   ],
-  'first-employee-failed': [
-    '暂时无法创建 AI 员工',
-    '点重试，继续完成首次设置。',
-  ],
+  'first-employee-failed': ['暂时无法创建小 A', '点重试，继续完成首次设置。'],
   accepted: ['正在准备你的工作台', '准备好会自动打开对话。'],
   starting: ['正在启动工作台', '第一次启动需要一两分钟，留在这页就行。'],
   'waiting-for-capacity': [
@@ -137,9 +134,9 @@ export function EntryStatus({
             <div className={styles.setupIndicator} aria-hidden="true">
               <span
                 className={`${profileStyles.avatar} ${styles.setupAvatar}`}
-                style={employeeAccentStyle('AI 员工', 'blue')}
+                style={employeeAccentStyle('小 A', 'blue')}
               >
-                A
+                小
               </span>
             </div>
           )}

@@ -124,11 +124,11 @@ export function createDEntryFirstEmployee(
         workspaceId,
         expectedOwnerId: scope.actor.id,
         profile: {
-          name: 'AI 员工',
+          name: '小 A',
           appearance: {
             accentColor: 'blue',
             avatarType: 'initials',
-            avatarValue: 'A',
+            avatarValue: '小',
           },
         },
       },

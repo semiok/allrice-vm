@@ -9,6 +9,11 @@ import {
   POST as addModule,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import {
+  GET as readInstance,
+  PATCH as updateInstance,
+} from '../../../../apps/web/app/api/v1/employee-instances/[id]/route';
+import { GET as readEmployeeContent } from '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route';
 import { GET as readCatalog } from '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route';
 import {
   GET as readWorkspace,
@@ -44,14 +49,15 @@ export async function serveAccountBrandMedia(
     /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
       url.pathname,
     );
-  const catalog = /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
-    url.pathname,
-  );
+  const employee =
+    /^\/api\/v1\/employee-instances\/([^/]+)(?:\/(modules|content))?$/.exec(
+      url.pathname,
+    );
   const file =
     /^\/api\/v1\/workbench\/files\/([^/]+)(?:\/(preview|download))?$/.exec(
       url.pathname,
     );
-  if (!panel && !catalog && !file) return false;
+  if (!panel && !employee && !file) return false;
 
   const active = new AbortController();
   outgoing.once('close', () => active.abort());
@@ -60,7 +66,7 @@ export async function serveAccountBrandMedia(
     if (value)
       headers.set(name, Array.isArray(value) ? value.join(', ') : value);
   const chunks: Buffer[] = [];
-  if (incoming.method === 'POST')
+  if (incoming.method === 'POST' || incoming.method === 'PATCH')
     for await (const chunk of incoming) chunks.push(chunk);
 
   const request = new Request(url, {
@@ -115,8 +121,15 @@ export async function serveAccountBrandMedia(
           );
       }
     }
-    const route = { params: Promise.resolve({ id: (catalog ?? file)![1]! }) };
-    if (catalog) return readCatalog(request, route);
+    const route = { params: Promise.resolve({ id: (employee ?? file)![1]! }) };
+    if (employee) {
+      if (employee[2] === 'content') return readEmployeeContent(request, route);
+      if (employee[2] === 'modules') return readCatalog(request, route);
+      return (request.method === 'PATCH' ? updateInstance : readInstance)(
+        request,
+        route,
+      );
+    }
     switch (file![2]) {
       case 'preview':
         return preview(request, route);
@@ -222,6 +235,7 @@ export async function exerciseAccountBrandMedia({
   promptCount,
   verifyTopic,
   cancelNavigation,
+  openDetailsDialog,
 }: {
   page: Page;
   editor: Locator;
@@ -233,6 +247,7 @@ export async function exerciseAccountBrandMedia({
   promptCount: () => number;
   verifyTopic: () => Promise<void>;
   cancelNavigation: () => Promise<void>;
+  openDetailsDialog: () => Promise<Locator>;
 }) {
   const navigation = page.getByRole('button', {
     name: '职业技能',
@@ -424,18 +439,13 @@ export async function exerciseAccountBrandMedia({
     });
   }
   await expectAbandonedDraft(cancelNavigation);
-  const guide = page.getByRole('dialog', {
-    name: '品牌自媒体（BrandMedia）',
-    exact: true,
-  });
   await expectAbandonedDraft(async () => {
-    await page.getByRole('button', { name: '品牌自媒体', exact: true }).click();
-    await guide.waitFor();
+    const details = await openDetailsDialog();
+    await expect
+      .poll(() => details.evaluate((el) => el.contains(document.activeElement)))
+      .toBe(true);
   });
-  expect(
-    await guide.evaluate((el) => el.contains(document.activeElement)),
-  ).toBe(true);
-  await guide.getByRole('button', { name: '关闭', exact: true }).click();
+  await page.keyboard.press('Escape');
 
   await duringDraftVerification(
     async (release) => {

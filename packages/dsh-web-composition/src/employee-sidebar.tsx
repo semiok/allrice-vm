@@ -58,8 +58,10 @@ export interface EmployeeSidebarPort {
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
   vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
-  PluginShortcuts?: ComponentType<{
-    closeMobile: () => void;
+  EmployeePlugins?: ComponentType<{
+    workspaceId: string;
+    employeeInstanceId: string;
+    onOpened: () => void;
     openManagement: () => void;
   }>;
   management?: EmployeeSidebarManagement;
@@ -107,13 +109,6 @@ export function EmployeeSidebar({
     close();
     return () => observer.disconnect();
   }, [created]);
-  const management = useEmployeeSidebarManagement(
-    snapshot?.tree.workspace ?? null,
-    port.management,
-  );
-  if (!snapshot) return null;
-  const archive = management?.archive ?? snapshot.archive;
-  const creation = port.createEmployee;
   // Close the native panel even when the owner keeps the current session.
   const closePanel = () => {
     if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
@@ -128,7 +123,31 @@ export function EmployeeSidebar({
         closeMobile();
       }
     : undefined;
-  const PluginShortcuts = port.PluginShortcuts;
+  const EmployeePlugins = port.EmployeePlugins;
+  const workspace = snapshot?.tree.workspace;
+  const management = useEmployeeSidebarManagement(
+    workspace ?? null,
+    port.management,
+    workspace && EmployeePlugins && openManagement
+      ? (employeeInstanceId, close) => (
+          <EmployeePlugins
+            workspaceId={workspace.workspaceId}
+            employeeInstanceId={employeeInstanceId}
+            onOpened={() => {
+              close();
+              closeMobile();
+            }}
+            openManagement={() => {
+              close();
+              openManagement();
+            }}
+          />
+        )
+      : undefined,
+  );
+  if (!snapshot) return null;
+  const archive = management?.archive ?? snapshot.archive;
+  const creation = port.createEmployee;
   return (
     <>
       <ChatSidebarFrame
@@ -157,14 +176,6 @@ export function EmployeeSidebar({
         }}
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}
-        pluginShortcuts={
-          PluginShortcuts && openManagement ? (
-            <PluginShortcuts
-              closeMobile={closeMobile}
-              openManagement={openManagement}
-            />
-          ) : undefined
-        }
         vocationalSkillsActive={
           panel.activePanelId === port.vocationalSkillsPanel
         }

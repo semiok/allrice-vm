@@ -4,8 +4,10 @@ import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from 'react';
 import {
@@ -17,7 +19,13 @@ import {
   type EmployeeInstance,
   type ReferenceSelection,
 } from '@allrice/contracts';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconChevronLeftOutlineRegular,
+  IconCloseOutlineRegular,
+  Modal,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import createCss from './employee-create.module.css';
 import { DshDialog } from './dsh-upstream/Dialog';
 import { EmployeeMemoryEntry } from './employee-memory-entry';
 import { EmployeeSceneList } from './employee-scene-dialog';
@@ -81,6 +89,7 @@ interface EmployeeDetailsDialogProps {
   capabilitiesLayer?: EmployeeSkillLayer | null;
   capabilitiesOwner?: boolean;
   personaOnly?: boolean;
+  renderPlugins?: (employeeInstanceId: string) => ReactNode;
 }
 
 export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
@@ -96,6 +105,68 @@ export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
       {...props}
       fileWrites={fileWrites.current}
     />
+  );
+}
+
+function EmployeePersonaDetailsDialog({
+  ariaLabel,
+  title,
+  onClose,
+  onBack,
+  backLabel,
+  closeDisabled,
+  initialFocusSelector,
+  children,
+}: ComponentProps<typeof DshDialog>) {
+  const body = useRef<HTMLDivElement>(null);
+  const dismiss = useRef<HTMLButtonElement>(null);
+  const editing = !!onBack;
+  useLayoutEffect(() => {
+    const field =
+      initialFocusSelector &&
+      body.current?.querySelector<HTMLElement>(initialFocusSelector);
+    (field || dismiss.current)?.focus({ preventScroll: true });
+  }, [editing, initialFocusSelector]);
+  return (
+    <Modal
+      open
+      headless
+      title={ariaLabel}
+      className={
+        editing ? `${createCss.dialog} ${formCss.editDialog}` : createCss.dialog
+      }
+      onClose={onClose}
+    >
+      <header>
+        {editing && (
+          <Button
+            ref={dismiss}
+            variant="ghost"
+            size="sm"
+            aria-label={backLabel}
+            disabled={closeDisabled}
+            onClick={onBack}
+          >
+            <IconChevronLeftOutlineRegular size={18} />
+          </Button>
+        )}
+        <h2>{title}</h2>
+        {!editing && (
+          <Button
+            ref={dismiss}
+            variant="ghost"
+            size="sm"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <IconCloseOutlineRegular size={18} />
+          </Button>
+        )}
+      </header>
+      <div ref={body} className={editing ? formCss.editBody : css.personaBody}>
+        {children}
+      </div>
+    </Modal>
   );
 }
 
@@ -483,10 +554,21 @@ function EmployeeDetailsReader(
   const capabilitiesLayer = props.capabilitiesOwner
     ? skills?.layer
     : props.capabilitiesLayer;
+  const archiveAction =
+    !props.organizationView &&
+    data?.profile.canArchive === true &&
+    props.onArchive ? (
+      <EmployeeCapabilityDanger
+        onRemove={() => props.onArchive?.(data.profile)}
+      >
+        归档这个员工
+      </EmployeeCapabilityDanger>
+    ) : null;
+  const Dialog = props.personaOnly ? EmployeePersonaDetailsDialog : DshDialog;
   return capabilitiesLayer ? (
     <EmployeeSkillLayerDialog layer={capabilitiesLayer} />
   ) : (
-    <DshDialog
+    <Dialog
       ariaLabel={
         editor
           ? '编辑人设'
@@ -499,12 +581,12 @@ function EmployeeDetailsReader(
       bodyClassName={
         editor
           ? formCss.editBody
-          : `${css.body} ${sceneCatalog ? css.unifiedBody : ''} ${props.personaOnly ? css.personaBody : ''}`
+          : `${css.body} ${sceneCatalog ? css.unifiedBody : ''}`
       }
       className={
         editor
           ? formCss.editDialog
-          : `${css.dialog} ${!reference ? css.profileDialog : ''} ${sceneCatalog ? css.unifiedDialog : ''} ${props.personaOnly ? css.personaDialog : ''}`
+          : `${css.dialog} ${!reference ? css.profileDialog : ''} ${sceneCatalog ? css.unifiedDialog : ''}`
       }
       onClose={editor ? cancelEdit : props.onClose}
       onBack={editor ? cancelEdit : undefined}
@@ -623,18 +705,16 @@ function EmployeeDetailsReader(
               )
             }
           />
-          {!props.organizationView &&
-            data.profile.canArchive === true &&
-            props.onArchive && (
-              <EmployeeCapabilityDanger
-                onRemove={() => props.onArchive?.(data.profile)}
-              >
-                归档这个员工
-              </EmployeeCapabilityDanger>
-            )}
+          {props.personaOnly && props.renderPlugins?.(data.profile.instanceId)}
+          {archiveAction &&
+            (props.personaOnly ? (
+              <div className={css.personaArchive}>{archiveAction}</div>
+            ) : (
+              archiveAction
+            ))}
         </>
       )}
-    </DshDialog>
+    </Dialog>
   );
 }
 

@@ -44,13 +44,24 @@
 .body {
   padding: 16px;
 }
-.personaDialog.personaDialog {
-  height: auto;
-}
-.personaBody.personaBody {
+.personaBody {
+  display: grid;
+  gap: var(--ar-space-4);
   min-block-size: 0;
   overflow-y: auto;
-  padding-block-end: var(--ar-space-6, 24px);
+  padding: var(--ar-space-2) var(--ar-space-6) var(--ar-space-6);
+}
+.personaArchive > div {
+  margin-block-start: 0;
+  padding-block-start: var(--ar-space-3);
+}
+.personaBody dl :is(dt, dd) {
+  font: var(--ar-font-body);
+}
+@media (max-width: 700px) {
+  .personaBody {
+    padding-inline: var(--ar-space-5);
+  }
 }
 .unifiedDialog.unifiedDialog[role='dialog'] {
   width: min(848px, 100%);

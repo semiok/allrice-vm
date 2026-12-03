@@ -66,7 +66,7 @@ export function EmployeeSidebarView({
   onSelectSession: (id: string) => void;
   onEmployeeNavigate?: (instanceId: string) => void;
   onPrepareSession?: (id: string) => void;
-  onDetails?: (assignmentId: string) => void;
+  onDetails?: (assignmentId: string, returnFocus?: HTMLButtonElement) => void;
   excludedEmployeeInstanceIds?: ReadonlySet<string>;
   onlyEmployeeInstanceId?: string;
 }) {
@@ -283,7 +283,12 @@ export function EmployeeSidebarView({
                     <Button
                       size="sm"
                       type="button"
-                      onClick={() => onDetails(group.key)}
+                      onClick={(event) => {
+                        const avatar = event.currentTarget
+                          .closest(`.${css.railItem}`)
+                          ?.querySelector<HTMLButtonElement>(`.${css.avatar}`);
+                        onDetails(group.key, avatar ?? undefined);
+                      }}
                     >
                       查看员工详情
                     </Button>
