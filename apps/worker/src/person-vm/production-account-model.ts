@@ -618,18 +618,19 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       write: () => Promise<void>,
     ) {
-      let offered = false;
+      let written: Promise<void> | undefined;
       await awaitAccountAuthorityRead(signal, async () => {
-        // Keep the disclosure rows shared through this write. A failure
-        // after offering the chunk cannot replay it on the same stream.
-        if (offered) return denied();
+        if (written) return denied();
         await getDatabase().begin(async (tx) => {
           await assertPluginGrants(signal, tx);
           signal.throwIfAborted();
-          offered = true;
-          await write();
+          // The gateway calls response.write synchronously. Join any
+          // downstream drain after releasing the disclosure row locks.
+          written = write();
+          void written.catch(() => {});
         });
       });
+      await written;
     }
     async function assertTeamGrant(
       signal: AbortSignal,

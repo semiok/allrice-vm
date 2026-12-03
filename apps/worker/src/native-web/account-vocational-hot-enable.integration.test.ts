@@ -573,10 +573,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 current();
                 disclose();
               }
-              const grant = (enabled: boolean) => db`
-                update allrice_employee_assignments set active=${enabled} where id=(
+              const grant = (enabled: boolean) =>
+                db.begin(async (tx) => {
+                  await tx`set local lock_timeout = '500ms'`;
+                  await tx`update allrice_employee_assignments set active=${enabled} where id=(
                   select assignment_id from allrice_employee_instances where id=${receiver.root.employeeInstanceId}
                 )`;
+                });
               await grant(false);
               try {
                 await expect(
@@ -593,7 +596,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 await grant(true);
               }
-              await delivery.deliver(active, offer);
+              const offered = deferred();
+              const drain = deferred();
+              const writing = delivery.deliver(active, async (current) => {
+                await offer(current);
+                offered.resolve();
+                await drain.promise;
+              });
+              try {
+                await Promise.race([offered.promise, writing]);
+                // A stalled browser must not keep a member grant locked.
+                await grant(false);
+              } finally {
+                drain.resolve();
+                await writing;
+                await grant(true);
+              }
               expect(disclose).toHaveBeenCalledOnce();
             }
             expect(
