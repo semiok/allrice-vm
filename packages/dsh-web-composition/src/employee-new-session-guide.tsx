@@ -20,6 +20,8 @@ import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
 } from './employee-account-workbench';
+import type { EmployeeTeamTaskDock } from './employee-ant-collab';
+import { observeBrandMediaGrant } from './employee-brand-media';
 import {
   AppsArt,
   GuideArt,
@@ -29,11 +31,22 @@ import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-ar
 import {
   canShowNewSessionGuide,
   newSessionGuidePages,
-  watchGuideBrandMedia,
   type IndustryPackGuide,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
+import {
+  sameEmployeePluginGrant,
+  type EmployeePluginScope,
+} from './employee-plugin-carrier-authority';
+import {
+  employeePluginGrantChanged,
+  readEmployeePluginDirectory,
+} from './employee-plugin-carrier-http';
+import {
+  requestTeamTaskPlugin,
+  watchTeamTaskPluginChanges,
+} from './employee-team-task-plugin-http';
 import {
   assertEmployeePanelSession,
   employeePanelKinds,
@@ -99,7 +112,7 @@ const guide = [
 ] as const;
 
 type GuideItem = (typeof guide)[number];
-type GuideButton = NewSessionGuidePage | 'brand' | 'team';
+type GuideButton = NewSessionGuidePage | GuideItem['id'] | 'brand' | 'team';
 type InputDock = PropsRuntime<'conversation.input.dock'>;
 type Insertion = ReturnType<InputDock['inputActions']['captureInsertion']>;
 type Example = {
@@ -108,6 +121,84 @@ type Example = {
   example: string;
   kind: GuideItem['id'] | 'brand' | 'team';
 };
+type GuideSources = NewSessionGuideSources & {
+  readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
+};
+type GuideLayouts = Map<string, readonly NewSessionGuidePage[]>;
+const noTeam = () => null;
+const subscribeNoTeam = () => () => {};
+
+function observeGuideBrandMedia(
+  scope: EmployeePluginScope,
+  signal: AbortSignal,
+  publish: (available: boolean | undefined) => void,
+) {
+  let reading: AbortController | undefined;
+  let available = false;
+
+  function report(next: boolean | undefined) {
+    available = next === true;
+    publish(next);
+  }
+
+  async function refresh() {
+    if (signal.aborted) return;
+    reading?.abort();
+    const controller = new AbortController();
+    reading = controller;
+    const attempt = AbortSignal.any([signal, controller.signal]);
+    report(undefined);
+    try {
+      const directory = await readEmployeePluginDirectory(scope, attempt);
+      if (attempt.aborted || directory === null) return;
+      const grant = directory.find(
+        ({ release }) => release.moduleId === brandMediaRelease.moduleId,
+      );
+      if (
+        !grant?.employee ||
+        !sameEmployeePluginGrant(grant, {
+          ...grant,
+          release: brandMediaRelease,
+        })
+      ) {
+        report(false);
+        return;
+      }
+      // A failed handshake leaves visibility unknown. A ready stream can revoke it.
+      let ready = false;
+      let revoked = false;
+      await observeBrandMediaGrant(
+        { scope, grant, signal: attempt },
+        attempt,
+        () => {
+          if (attempt.aborted) return;
+          revoked = true;
+          if (ready) report(false);
+        },
+      );
+      if (!attempt.aborted) {
+        ready = true;
+        report(!revoked);
+      }
+    } catch {
+      // A failed read leaves the layout pending until a foreground retry.
+    }
+  }
+
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (!document.hidden && !available) void refresh();
+    },
+    { signal },
+  );
+  window.addEventListener(
+    employeePluginGrantChanged(scope),
+    () => void refresh(),
+    { signal },
+  );
+  void refresh();
+}
 
 const brandExample: Example = {
   kind: 'brand',
@@ -127,8 +218,10 @@ export function bindEmployeeNewSessionGuide(
   ctx: Context,
   selection: EmployeeAccountSelection,
   employeeName: (employeeId: string) => string | undefined,
-  sources: NewSessionGuideSources = {},
+  sources: GuideSources = {},
 ) {
+  // Owned by this signed-in workbench. Only generic card IDs are retained.
+  const layouts: GuideLayouts = new Map();
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
   const hero = 'conversation.hero.brand.mark';
@@ -169,6 +262,7 @@ export function bindEmployeeNewSessionGuide(
             selection={selection}
             employeeName={employeeName}
             sources={sources}
+            layouts={layouts}
             {...props}
           />
         );
@@ -187,6 +281,7 @@ function NewSessionGuide({
   selection,
   employeeName,
   sources,
+  layouts,
   sessionId,
   inputActions,
 }: InputDock & {
@@ -194,22 +289,36 @@ function NewSessionGuide({
   root: EmployeeAccountActiveRoot;
   selection: EmployeeAccountSelection;
   employeeName: (employeeId: string) => string | undefined;
-  sources: NewSessionGuideSources;
+  sources: GuideSources;
+  layouts: GuideLayouts;
 }) {
   const name = useSyncExternalStore(selection.subscribe, () =>
     employeeName(root.root.target.employeeInstanceId),
   );
-  const [industry, setIndustry] = useState<readonly IndustryPackGuide[]>([]);
-  const [brandMedia, setBrandMedia] = useState(false);
-  const [teamTasks, setTeamTasks] = useState(false);
+  const [industry, setIndustry] = useState<
+    readonly IndustryPackGuide[] | undefined
+  >(sources.watchIndustry ? undefined : []);
+  const [brandMedia, setBrandMedia] = useState<boolean>();
+  const [teamDirectory, setTeamDirectory] = useState<boolean>();
+  const team = useSyncExternalStore(
+    sources.teamTasks?.subscribe ?? subscribeNoTeam,
+    sources.teamTasks?.getSnapshot ?? noTeam,
+  );
+  const teamTasks = team?.root === root && team.granted;
   const [page, setPage] = useState<NewSessionGuidePage>();
   const [detail, setDetail] = useState<Example>();
   const [opening, setOpening] = useState(false);
   const [notice, setNotice] = useState('');
   const draftSpan = useRef<Insertion>(undefined);
-  const returnTo = useRef<NewSessionGuidePage>(undefined);
+  const returnTo = useRef<{ page: NewSessionGuidePage; top: number }>(
+    undefined,
+  );
+  const returnToGuideItem = useRef<{ item: GuideItem['id']; top: number }>(
+    undefined,
+  );
   const buttons = useRef(new Map<GuideButton, HTMLButtonElement>());
   const backButton = useRef<HTMLButtonElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
   const detailRequest = useRef<AbortController>(undefined);
 
@@ -242,35 +351,105 @@ function NewSessionGuide({
     const controller = new AbortController();
     const signal = AbortSignal.any([root.signal, controller.signal]);
     const scope = root.root.target;
-    setIndustry([]);
-    setBrandMedia(false);
-    setTeamTasks(false);
-    watchGuideBrandMedia(scope, signal, setBrandMedia);
+    observeGuideBrandMedia(scope, signal, setBrandMedia);
     sources.watchIndustry?.(scope, signal, (packs) => {
       if (!signal.aborted) setIndustry(packs);
-    });
-    sources.teamTasks?.watch(root, signal, (enabled) => {
-      if (!signal.aborted) setTeamTasks(enabled);
     });
     return () => controller.abort();
   }, [root, sources]);
 
-  const pages = newSessionGuidePages(industry, brandMedia, teamTasks);
-  const shownPage = page && pages.includes(page) ? page : undefined;
+  useEffect(() => {
+    setTeamDirectory(undefined);
+    if (!sources.teamTasks || teamTasks) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([root.signal, controller.signal]);
+    const scope = root.root.target;
+    let reading: AbortController | undefined;
+
+    // The dock closes actions while checking its grant. Only a directory
+    // response can distinguish this from an employee without Team Tasks.
+    async function readDirectory() {
+      if (signal.aborted) return;
+      reading?.abort();
+      const read = new AbortController();
+      reading = read;
+      const attempt = AbortSignal.any([signal, read.signal]);
+      setTeamDirectory(undefined);
+      try {
+        const plugin = await requestTeamTaskPlugin(scope, attempt);
+        if (attempt.aborted) return;
+        setTeamDirectory(
+          plugin.installed &&
+            plugin.enabledEmployeeIds.includes(scope.employeeInstanceId),
+        );
+      } catch {
+        // Preserve a known layout while the directory is unavailable.
+      } finally {
+        if (reading === read) reading = undefined;
+      }
+    }
+    const stopChanges = watchTeamTaskPluginChanges(
+      scope,
+      () => void readDirectory(),
+    );
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (!document.hidden && !reading) void readDirectory();
+      },
+      { signal },
+    );
+    void readDirectory();
+    return () => {
+      controller.abort();
+      stopChanges();
+    };
+  }, [root, sources.teamTasks, teamTasks]);
+
+  const layoutKey = employeePluginGrantChanged(root.root.target);
+  const teamVisible = sources.teamTasks ? teamTasks || teamDirectory : false;
+  const catalogReady =
+    industry !== undefined &&
+    brandMedia !== undefined &&
+    teamVisible !== undefined;
+  const pages = catalogReady
+    ? newSessionGuidePages(industry, brandMedia, teamVisible)
+    : layouts.get(layoutKey);
+  useLayoutEffect(() => {
+    if (catalogReady && pages && !root.signal.aborted)
+      layouts.set(layoutKey, pages);
+  }, [catalogReady, layoutKey, layouts, pages, root]);
+  const shownPage = page && pages?.includes(page) ? page : undefined;
   const shownDetail =
     shownPage &&
     (detail?.kind !== 'brand' || brandMedia) &&
     (detail?.kind !== 'team' || teamTasks)
       ? detail
       : undefined;
+  const inlineDetail = shownPage === 'guide' ? shownDetail : undefined;
 
   useLayoutEffect(() => {
-    if (shownPage) backButton.current?.focus();
-    else if (returnTo.current && document.activeElement === document.body)
-      (
-        buttons.current.get(returnTo.current) ?? buttons.current.get('guide')
-      )?.focus();
-  }, [shownPage]);
+    const body = scroll.current;
+    const previous = returnToGuideItem.current;
+    if (shownPage === 'guide' && !inlineDetail && body && previous) {
+      body.scrollTop = previous.top;
+      buttons.current.get(previous.item)?.focus({ preventScroll: true });
+      returnToGuideItem.current = undefined;
+      return;
+    }
+    const home = returnTo.current;
+    if (body) body.scrollTop = shownPage ? 0 : (home?.top ?? 0);
+    if (shownPage) backButton.current?.focus({ preventScroll: true });
+    else {
+      returnTo.current = undefined;
+      if (home && document.activeElement === document.body)
+        (buttons.current.get(home.page) ?? buttons.current.get('guide'))?.focus(
+          {
+            preventScroll: true,
+          },
+        );
+    }
+  }, [inlineDetail, shownPage]);
 
   useLayoutEffect(() => {
     if (detail && !shownDetail && shownPage) backButton.current?.focus();
@@ -324,7 +503,7 @@ function NewSessionGuide({
     if (!current()) return;
     draftSpan.current ??= inputActions.captureInsertion();
     setNotice('');
-    returnTo.current = next;
+    returnTo.current = { page: next, top: scroll.current?.scrollTop ?? 0 };
     setPage(next);
   }
 
@@ -333,8 +512,22 @@ function NewSessionGuide({
     const span = inputActions.captureInsertion();
     if (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
       draftSpan.current = span;
+    if (
+      shownPage === 'guide' &&
+      example.kind !== 'brand' &&
+      example.kind !== 'team'
+    )
+      returnToGuideItem.current = {
+        item: example.kind,
+        top: scroll.current?.scrollTop ?? 0,
+      };
     setNotice('');
     setDetail(example);
+  }
+
+  function closeDetail() {
+    detailRequest.current?.abort();
+    setDetail(undefined);
   }
 
   async function insertExample(example: Example) {
@@ -431,6 +624,21 @@ function NewSessionGuide({
   }
 
   const actionItem = guide.find(({ id }) => id === shownDetail?.kind);
+  const exampleCopy = shownDetail && (
+    <div className={css.example}>
+      <p>{shownDetail.description}</p>
+      <blockquote>{shownDetail.example}</blockquote>
+    </div>
+  );
+  const insertButton = shownDetail && (
+    <Button
+      variant="primary"
+      disabled={opening}
+      onClick={() => void insertExample(shownDetail)}
+    >
+      用这个示例
+    </Button>
+  );
   return (
     <section
       className={css.shell}
@@ -440,181 +648,207 @@ function NewSessionGuide({
           event.key !== 'Escape' ||
           event.defaultPrevented ||
           event.nativeEvent.isComposing ||
-          shownDetail ||
+          (shownDetail && !inlineDetail) ||
           !shownPage
         )
           return;
         event.preventDefault();
         event.stopPropagation();
-        setPage(undefined);
+        if (inlineDetail) closeDetail();
+        else setPage(undefined);
       }}
     >
-      {notice && (
-        <p className={css.notice} role="alert">
-          {notice}
-        </p>
-      )}
-      {shownPage ? (
-        <div className={css.details} data-guide-detail={shownPage}>
-          <Button
-            ref={backButton}
-            size="sm"
-            variant="ghost"
-            icon={<IconChevronLeftOutlineRegular />}
-            onClick={() => setPage(undefined)}
-          >
-            返回新会话
-          </Button>
-          <h2>{cards[shownPage].title}</h2>
-          {shownPage === 'guide' && (
-            <p className={css.intro}>
-              看看工作台的每个入口在哪里、能帮你做什么。
-            </p>
-          )}
-          {shownPage === 'guide' && (
-            <div className={css.list}>
-              {guide.map(({ id, title, description, example }) => (
-                <Button
-                  key={id}
-                  className={css.row}
-                  variant="outline"
-                  onClick={() =>
-                    showExample({ kind: id, title, description, example })
-                  }
-                >
-                  <NewSessionGuideDetailArt kind={id} />
-                  <span className={css.rowCopy}>
-                    <span className={css.rowTitle}>
-                      <strong>{title}</strong>
-                      <IconChevronRightOutlineRegular size={14} />
-                    </span>
-                    <span>{description}</span>
-                  </span>
-                </Button>
-              ))}
-            </div>
-          )}
-          {shownPage === 'apps' && (
-            <>
-              <p className={css.intro}>打开已启用的插件，或把示例带入对话。</p>
-              <div className={css.list}>
-                {(
-                  [
-                    {
-                      key: 'brand',
-                      available: brandMedia,
-                      example: brandExample,
-                    },
-                    {
-                      key: 'team',
-                      available: teamTasks,
-                      example: teamExample,
-                    },
-                  ] as const
-                ).map(
-                  ({ key, available, example }) =>
-                    available && (
-                      <Button
-                        key={key}
-                        ref={(node) => rememberButton(key, node)}
-                        className={css.row}
-                        variant="outline"
-                        onClick={() => showExample(example)}
-                      >
-                        <NewSessionGuideDetailArt kind={key} />
-                        <span className={css.rowCopy}>
-                          <span className={css.rowTitle}>
-                            <strong>{example.title}</strong>
-                            <IconChevronRightOutlineRegular size={14} />
-                          </span>
-                          <span>{example.description}</span>
-                        </span>
-                      </Button>
-                    ),
-                )}
-              </div>
-            </>
-          )}
-          {shownPage === 'industry' && (
-            <div className={css.list}>
-              {industry.map((pack) => (
-                <Button
-                  key={pack.id}
-                  className={css.row}
-                  variant="outline"
-                  onClick={() => {
-                    if (current()) pack.open(root.signal);
-                  }}
-                >
-                  <span className={css.rowCopy}>
-                    <strong>{pack.title}</strong>
-                    <span>{pack.description}</span>
-                  </span>
-                  <IconChevronRightOutlineRegular size={16} />
-                </Button>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          <header className={css.welcome}>
-            <h1>{name ? `你好，我是${name}` : '你好'}</h1>
-            <p>
-              {pages.length === 1
-                ? '可以直接写下任务，或先了解工作台的入口。'
-                : '看一个接近手头工作的例子，或直接写下任务。'}
-            </p>
-          </header>
-          <div className={css.grid} data-guide-pages={pages.length}>
-            {pages.map((item) => {
-              const { title, description, Art } = cards[item];
-              return (
-                <Button
-                  key={item}
-                  ref={(node) => rememberButton(item, node)}
-                  className={css.card}
-                  variant="outline"
-                  data-guide-page={item}
-                  onPointerDown={capture}
-                  onClick={() => showPage(item)}
-                >
-                  <span className={css.visualField}>
-                    <Art />
-                  </span>
-                  <span className={css.copy}>
-                    <span className={css.title}>
-                      <strong>{title}</strong>
-                      <IconChevronRightOutlineRegular size={14} />
-                    </span>
-                    <span className={css.description}>{description}</span>
-                  </span>
-                </Button>
-              );
-            })}
+      {(shownPage || notice) && (
+        <header className={css.header}>
+          <div className={css.column}>
+            {shownPage && (
+              <Button
+                ref={backButton}
+                size="sm"
+                variant="ghost"
+                icon={<IconChevronLeftOutlineRegular />}
+                onClick={inlineDetail ? closeDetail : () => setPage(undefined)}
+              >
+                {inlineDetail ? '返回使用指南' : '返回新会话'}
+              </Button>
+            )}
+            {notice && (
+              <p className={css.notice} role="alert">
+                {notice}
+              </p>
+            )}
           </div>
-        </>
+        </header>
       )}
-      {shownDetail && (
-        <Modal
-          open
-          title={shownDetail.title}
-          closeLabel="关闭示例"
-          className={css.dialog}
-          onClose={() => {
-            detailRequest.current?.abort();
-            setDetail(undefined);
-          }}
-          footer={
-            <>
-              {actionItem && (
+      <div className={css.scroll} ref={scroll} data-allrice-guide-scroll>
+        <div className={css.column}>
+          {inlineDetail && actionItem ? (
+            <section
+              className={css.guideExample}
+              aria-label={inlineDetail.title}
+            >
+              <h2>{inlineDetail.title}</h2>
+              {exampleCopy}
+              <div className={css.exampleActions}>
                 <Button
                   variant="outline"
                   onClick={() => openGuideItem(actionItem.id)}
                 >
                   {actionItem.action}
                 </Button>
+                {insertButton}
+              </div>
+            </section>
+          ) : shownPage ? (
+            <div className={css.details} data-guide-detail={shownPage}>
+              <h2>{cards[shownPage].title}</h2>
+              {shownPage === 'guide' && (
+                <p className={css.intro}>
+                  看看工作台的每个入口在哪里、能帮你做什么。
+                </p>
               )}
+              {shownPage === 'guide' && (
+                <div className={css.list}>
+                  {guide.map(({ id, title, description, example }) => (
+                    <Button
+                      key={id}
+                      ref={(node) => rememberButton(id, node)}
+                      className={css.row}
+                      variant="outline"
+                      onClick={() =>
+                        showExample({ kind: id, title, description, example })
+                      }
+                    >
+                      <NewSessionGuideDetailArt kind={id} />
+                      <span className={css.rowCopy}>
+                        <span className={css.rowTitle}>
+                          <strong>{title}</strong>
+                          <IconChevronRightOutlineRegular size={14} />
+                        </span>
+                        <span>{description}</span>
+                      </span>
+                    </Button>
+                  ))}
+                </div>
+              )}
+              {shownPage === 'apps' && (
+                <>
+                  <p className={css.intro}>
+                    打开已启用的插件，或把示例带入对话。
+                  </p>
+                  <div className={css.list}>
+                    {(
+                      [
+                        {
+                          key: 'brand',
+                          available: brandMedia,
+                          example: brandExample,
+                        },
+                        {
+                          key: 'team',
+                          available: teamTasks,
+                          example: teamExample,
+                        },
+                      ] as const
+                    ).map(
+                      ({ key, available, example }) =>
+                        available && (
+                          <Button
+                            key={key}
+                            ref={(node) => rememberButton(key, node)}
+                            className={css.row}
+                            variant="outline"
+                            onClick={() => showExample(example)}
+                          >
+                            <NewSessionGuideDetailArt kind={key} />
+                            <span className={css.rowCopy}>
+                              <span className={css.rowTitle}>
+                                <strong>{example.title}</strong>
+                                <IconChevronRightOutlineRegular size={14} />
+                              </span>
+                              <span>{example.description}</span>
+                            </span>
+                          </Button>
+                        ),
+                    )}
+                  </div>
+                </>
+              )}
+              {shownPage === 'industry' && (
+                <div className={css.list}>
+                  {industry?.map((pack) => (
+                    <Button
+                      key={pack.id}
+                      className={css.row}
+                      variant="outline"
+                      onClick={() => {
+                        if (current()) pack.open(root.signal);
+                      }}
+                    >
+                      <span className={css.rowCopy}>
+                        <strong>{pack.title}</strong>
+                        <span>{pack.description}</span>
+                      </span>
+                      <IconChevronRightOutlineRegular size={16} />
+                    </Button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <header className={css.welcome} aria-busy={!pages}>
+                <h1>{name ? `你好，我是${name}` : '你好'}</h1>
+                {pages && (
+                  <p>
+                    {pages.length === 1
+                      ? '可以直接写下任务，或先了解工作台的入口。'
+                      : '看一个接近手头工作的例子，或直接写下任务。'}
+                  </p>
+                )}
+              </header>
+              {pages && (
+                <div className={css.grid} data-guide-pages={pages.length}>
+                  {pages.map((item) => {
+                    const { title, description, Art } = cards[item];
+                    return (
+                      <Button
+                        key={item}
+                        ref={(node) => rememberButton(item, node)}
+                        className={css.card}
+                        variant="outline"
+                        data-guide-page={item}
+                        onPointerDown={capture}
+                        onClick={() => showPage(item)}
+                      >
+                        <span className={css.visualField}>
+                          <Art />
+                        </span>
+                        <span className={css.copy}>
+                          <span className={css.title}>
+                            <strong>{title}</strong>
+                            <IconChevronRightOutlineRegular size={14} />
+                          </span>
+                          <span className={css.description}>{description}</span>
+                        </span>
+                      </Button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      {shownDetail && !inlineDetail && (
+        <Modal
+          open
+          title={shownDetail.title}
+          closeLabel="关闭示例"
+          className={css.dialog}
+          onClose={closeDetail}
+          footer={
+            <>
               {shownDetail.kind === 'brand' && (
                 <Button
                   variant="outline"
@@ -624,20 +858,11 @@ function NewSessionGuide({
                   打开品牌自媒体
                 </Button>
               )}
-              <Button
-                variant="primary"
-                disabled={opening}
-                onClick={() => void insertExample(shownDetail)}
-              >
-                用这个示例
-              </Button>
+              {insertButton}
             </>
           }
         >
-          <div className={css.example}>
-            <p>{shownDetail.description}</p>
-            <blockquote>{shownDetail.example}</blockquote>
-          </div>
+          {exampleCopy}
         </Modal>
       )}
     </section>
