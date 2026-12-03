@@ -1021,6 +1021,18 @@ function VocationalView({
     const titleCounts = new Map<string, number>();
     for (const { title } of installedRows)
       titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+    const usedLabels = new Set(titleCounts.keys());
+    const employeeSkillRows = installedRows.map(({ item, title }) => {
+      if ('title' in item || titleCounts.get(title) === 1)
+        return { item, label: title };
+      const slugLabel = `${title} · @${item.name}`;
+      let label = slugLabel;
+      // Another title can already contain the exact slug suffix.
+      for (let suffix = 2; usedLabels.has(label); suffix++)
+        label = `${slugLabel}（${suffix}）`;
+      usedLabels.add(label);
+      return { item, label };
+    });
     return (
       <div className={css.people}>
         {employees.map((employee) => (
@@ -1037,18 +1049,12 @@ function VocationalView({
             {expanded === employee.id &&
               (installed.length ? (
                 <ul className={css.bindings}>
-                  {installedRows.map(({ item, title }) => {
-                    const label =
-                      !('title' in item) && (titleCounts.get(title) ?? 0) > 1
-                        ? `${title} · @${item.name}`
-                        : title;
-                    return (
-                      <li key={item.id}>
-                        <span>{label}</span>
-                        {toggle(item, employee, label)}
-                      </li>
-                    );
-                  })}
+                  {employeeSkillRows.map(({ item, label }) => (
+                    <li key={item.id}>
+                      <span>{label}</span>
+                      {toggle(item, employee, label)}
+                    </li>
+                  ))}
                 </ul>
               ) : (
                 <p className={css.muted}>账号暂无已安装的个人技能。</p>

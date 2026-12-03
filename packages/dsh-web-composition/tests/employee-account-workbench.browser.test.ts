@@ -1673,6 +1673,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         skillCatalogAvailable = true;
         personalWorkflowVisible = true;
         github.card.title = fresh.card.title;
+        zip.card.title = '周报核对 · @weekly-report-check';
         await page
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
@@ -1680,8 +1681,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await shelf
           .getByRole('button', { name: '产品策划', exact: true })
           .click();
-        for (const name of ['weekly-report-check', 'literature-notes']) {
-          const label = `周报核对 · @${name}`;
+        for (const label of [
+          '周报核对 · @weekly-report-check（2）',
+          '周报核对 · @literature-notes',
+          '周报核对 · @weekly-report-check',
+        ]) {
           const row = shelf.getByRole('listitem').filter({ hasText: label });
           await row.getByText(label, { exact: true }).waitFor();
           await row
