@@ -69,13 +69,8 @@ function nativeFixture() {
     async () => {},
   );
   const create = vi.fn<DEntryEmployeeSessionNativePort['create']>(
-    async ({
-      workspaceId,
-      agentPreset,
-      sessionId = randomUUID(),
-      recoverOnly,
-    }) => {
-      if (recoverOnly) {
+    async ({ workspaceId, agentPreset, sessionId = randomUUID() }) => {
+      if (sessions.has(sessionId)) {
         if (sessions.get(sessionId)?.agentPreset !== agentPreset)
           throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
         return { sessionId, agentPreset };
@@ -425,11 +420,33 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(n.sessions.size).toBe(beforeDelegation + 1);
       expect(n.create).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          recoverOnly: true,
           agentPreset: b.preset.agentPreset,
           sessionId: operationId,
         }),
       );
+      const unopened = await thread(employeeB, targetB.nativeWorkspaceId);
+      n.create.mockRejectedValueOnce(
+        Error('native request lost before create'),
+      );
+      const openUnopened = () =>
+        n.authority.open(
+          context,
+          host,
+          unopened,
+          signal,
+          undefined,
+          unopened.threadId,
+        );
+      await expect(openUnopened()).rejects.toThrow(
+        'native request lost before create',
+      );
+      expect(n.sessions.has(unopened.threadId)).toBe(false);
+      await db`update allrice_employee_instances set revision=revision+1 where id=${employeeB.id}`;
+      await expect(openUnopened()).resolves.toMatchObject({
+        nativeSessionId: unopened.threadId,
+        employeeInstanceId: employeeB.id,
+      });
+
       const revised = await thread(employeeB, targetB.nativeWorkspaceId);
       const beforeRevision = n.create.mock.calls.length;
       n.preset.mockImplementationOnce(async () => {

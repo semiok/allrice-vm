@@ -431,6 +431,9 @@ it('finds one durable native input by its original delegation request without re
     claimed: true,
     terminal: null,
   });
+  expect(
+    nativeDelegationReceipt(log([inserted, start, used]), requestId),
+  ).toMatchObject({ messageId: input.id, claimed: false });
   const repaired = {
     ...completed,
     data: { turn: 1, reason: { kind: 'interrupted' as const } },

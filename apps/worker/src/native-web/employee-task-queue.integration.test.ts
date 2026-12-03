@@ -338,7 +338,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       >[0]['onUncertainDispatch'],
       prepareOutsideDispatchFence?: true,
       taskQueue = queue,
-      useProductionRecovery = false,
+      productionRecovery?: ReturnType<typeof createAccountRecoveryAuthority>,
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -351,25 +351,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
         nativeInbox: { send, observe, resume, prepareOutsideDispatchFence },
         onUncertainDispatch,
-        recoveryAuthority: useProductionRecovery
-          ? createAccountRecoveryAuthority(hostStore)
-          : {
-              async withCurrent(
-                _host,
-                binding,
-                task,
-                checkpoint,
-                active,
-                operation,
-              ) {
-                if (
-                  binding.nativeSessionId !== task.nativeSessionId ||
-                  checkpoint.source.receiptId === null
-                )
-                  throw new DataAccessError('authorization_denied');
-                return operation(active);
-              },
-            },
+        recoveryAuthority: productionRecovery ?? {
+          async withCurrent(
+            _host,
+            binding,
+            task,
+            checkpoint,
+            active,
+            operation,
+          ) {
+            if (
+              binding.nativeSessionId !== task.nativeSessionId ||
+              checkpoint.source.receiptId === null
+            )
+              throw new DataAccessError('authorization_denied');
+            return operation(active);
+          },
+        },
         scheduleAuthority: {
           async withCurrent(_host, binding, occurrence, active, operation) {
             if (scheduled.get(occurrence) !== binding.nativeSessionId)
@@ -3523,6 +3521,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'lost-resume',
     'read-retry',
     'rejected-write-retry',
+    'rejected-commit-retry',
+    'preflight-retry',
   ] as const;
 
   async function verifyDelegationRecovery(
@@ -3531,7 +3531,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const pending =
       recovery === 'pending' ||
       recovery === 'lost-resume' ||
-      recovery === 'read-retry';
+      recovery === 'read-retry' ||
+      recovery === 'preflight-retry';
     const f = await setup();
     await openModelGate();
     const { db } = isolated;
@@ -3993,28 +3994,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         child.observed,
       ),
     ).toBe(true);
-    if (recovery === 'rejected-write-retry') {
+    if (
+      recovery === 'rejected-write-retry' ||
+      recovery === 'rejected-commit-retry'
+    ) {
       f.send.mockImplementationOnce(async (task) => ({
         ...witness(task),
         kind: 'not-accepted',
         retryable: false,
       }));
+      const error = Object.assign(
+        Error('Fixture PG refusal write disconnected'),
+        {
+          code: 'CONNECTION_CLOSED',
+        },
+      );
+      const dispatch: typeof f.sessionAuthority.dispatch =
+        recovery === 'rejected-commit-retry'
+          ? async (...parameters) => {
+              await f.sessionAuthority.dispatch(...parameters);
+              throw error;
+            }
+          : f.sessionAuthority.dispatch;
       const dispatcher = f.worker(
         f.initial,
-        f.sessionAuthority.dispatch,
+        dispatch,
         vi.fn(),
         undefined,
-        {
-          ...queue,
-          noteNoAcceptance: vi
-            .fn()
-            .mockRejectedValueOnce(
-              Object.assign(Error('Fixture PG refusal write disconnected'), {
-                code: 'CONNECTION_CLOSED',
-              }),
-            )
-            .mockImplementation(queue.noteNoAcceptance),
-        },
+        recovery === 'rejected-write-retry'
+          ? {
+              ...queue,
+              noteNoAcceptance: vi
+                .fn()
+                .mockRejectedValueOnce(error)
+                .mockImplementation(queue.noteNoAcceptance),
+            }
+          : queue,
       );
       expect(await dispatcher.dispatchOne(signal)).toBe(true);
       expect(await f.state(later.id)).toBe('uncertain');
@@ -4082,15 +4097,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: originalReceipt.cursor,
       };
     });
+    const productionRecovery = createAccountRecoveryAuthority(f.hostStore);
+    if (recovery === 'preflight-retry') {
+      productionRecovery.withCurrent = vi
+        .fn(productionRecovery.withCurrent)
+        .mockRejectedValueOnce(
+          Object.assign(Error('Fixture PG resume preflight disconnected'), {
+            code: 'CONNECTION_CLOSED',
+          }),
+        ) as typeof productionRecovery.withCurrent;
+    }
     const successor = f.worker(
       replacement,
       f.sessionAuthority.dispatch,
       recovery === 'lost-resume' ? vi.fn() : undefined,
       undefined,
       queue,
-      true,
+      productionRecovery,
     );
     expect(await successor.recoverOne(signal)).toBe(true);
+    if (recovery === 'preflight-retry') {
+      expect(await f.state(later.id)).toBe('uncertain');
+      expect(f.resume).not.toHaveBeenCalled();
+      await successor.observeRunning(signal);
+    }
     if (recovery === 'read-retry') {
       expect(await f.state(later.id)).toBe('recovering');
       await successor.observeRunning(signal);

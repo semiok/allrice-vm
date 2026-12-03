@@ -180,7 +180,6 @@ export function createEmployeeSessionAuthority(
             kind: 'create',
             currentPreset: snapshot,
             snapshot: claim.snapshot,
-            recoverOnly: snapshot.agentPreset !== claim.snapshot.agentPreset,
             operationId: claim.operationId,
             fresh: claim.fresh,
           } as const;
@@ -201,7 +200,10 @@ export function createEmployeeSessionAuthority(
           },
         );
       }
-      const { snapshot, operationId, fresh, recoverOnly, currentPreset } = plan;
+      // A previously authorized delivery keeps its birth preset and fixed
+      // native ID even if the original create's outcome was unconfirmed.
+      // Dispatch and pin still require the current employee and login.
+      const { snapshot, operationId, fresh, currentPreset } = plan;
       let dispatched = false;
       const binding = await gate
         .create(
@@ -216,7 +218,6 @@ export function createEmployeeSessionAuthority(
             dispatched = true;
           },
           delegatedOperationId,
-          recoverOnly,
         )
         .catch(async (error: unknown) => {
           if (!dispatched && fresh) {

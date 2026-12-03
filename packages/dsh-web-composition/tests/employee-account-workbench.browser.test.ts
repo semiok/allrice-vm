@@ -2601,6 +2601,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async function toggleTeamFromGuide() {
             await openTeamGuide();
             await antToggle.and(page.locator(':enabled')).click();
+            await antToggle
+              .and(page.locator('[aria-checked="true"]:enabled'))
+              .waitFor();
             await teamGuide
               .getByRole('button', { name: '关闭', exact: true })
               .click();

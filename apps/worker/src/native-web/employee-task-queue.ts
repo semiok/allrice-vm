@@ -354,25 +354,26 @@ export function createEmployeeTaskDispatcher(input: {
       const receipt = await guardedSend(
         armed,
         signal,
-        (active, authority) => {
+        async (active, authority) => {
           active.throwIfAborted();
           invoked = true;
-          return checkpoint
+          const result = await (checkpoint
             ? nativeInbox.resume(armed, checkpoint.checkpointId, active)
-            : nativeInbox.send(armed, active, authority);
+            : nativeInbox.send(armed, active, authority));
+          assertWitness(armed, result);
+          // Retain positive no-intake evidence before an outer authority
+          // transaction can lose its completion acknowledgement.
+          if (armed.source === 'delegation' && result.kind === 'not-accepted')
+            rejectedDelegations.set(armed.id, { task: armed, receipt: result });
+          return result;
         },
         checkpoint,
       );
-      assertWitness(armed, receipt);
       switch (receipt.kind) {
         case 'accepted':
           await queue.accepted(host, armed, receipt);
           break;
         case 'not-accepted':
-          // Keep the positive no-intake proof if PG disconnects before the
-          // first settlement write. Only the original claim can consume it.
-          if (armed.source === 'delegation')
-            rejectedDelegations.set(armed.id, { task: armed, receipt });
           await disposeRejection(armed, receipt);
           rejectedDelegations.delete(armed.id);
           break;
@@ -384,6 +385,27 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
+        if (
+          !invoked &&
+          checkpoint &&
+          armed.source === 'delegation' &&
+          armed.attempt &&
+          !isDenied(error) &&
+          !signal.aborted
+        ) {
+          const receipt = {
+            kind: 'not-accepted' as const,
+            executionId: armed.id,
+            attemptId: armed.attempt.attemptId,
+            receiptId: checkpoint.checkpointId,
+            retryable: true,
+          };
+          rejectedDelegations.set(armed.id, { task: armed, receipt });
+          await disposeRejection(armed, receipt);
+          rejectedDelegations.delete(armed.id);
+          input.onUncertainDispatch?.(armed, error);
+          return true;
+        }
         if (invoked || checkpoint) {
           const recorded = await queue.uncertain(host, armed);
           if (recorded && input.onUncertainDispatch && !signal.aborted) {
@@ -602,6 +624,19 @@ export function createEmployeeTaskDispatcher(input: {
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
       const observations = observedAttempts.map(async (task) => {
+        if (
+          task.source === 'delegation' &&
+          task.attempt?.operation === 'resume' &&
+          task.noAcceptance?.retryable &&
+          task.checkpoint
+        ) {
+          const retry =
+            task.state === 'recovering'
+              ? task
+              : await queue.reconcileUncertain(host, task.id);
+          if (retry) await reconcile(retry, active);
+          return;
+        }
         const observed = await observeInbox(task, active);
         if (!observed) return;
         if (

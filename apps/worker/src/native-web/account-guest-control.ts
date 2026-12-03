@@ -228,9 +228,10 @@ export function nativeDelegationReceipt(
         source?.kind === 'user' &&
         'rpcId' in source &&
         source.rpcId === requestId
-      )
+      ) {
         messages.add(id);
-      if (event.type === 'user/message') claimed = true;
+        if (event.type === 'user/message') claimed = true;
+      }
     }
   }
   if (messages.size !== 1) return null;
