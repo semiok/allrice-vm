@@ -23,31 +23,17 @@ import {
   createProductionDEntryBusiness,
   type AccountBusinessProof,
 } from '../person-vm/production-dentry-business.js';
-import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
+import {
+  accountTaskDatabaseUnavailable,
+  createEmployeeTaskDispatcher,
+} from './employee-task-queue.js';
+import { waitForPromptFact } from './prompt-observation.js';
 
 const denied = () => new DataAccessError('authorization_denied');
 const prompt = z.object({
   requestId: z.string().min(1),
   sessionId: z.string().min(1),
 });
-
-export function accountTaskDatabaseUnavailable(error: unknown) {
-  const code = databaseErrorCode(error);
-  return (
-    code?.startsWith('08') ||
-    code?.startsWith('CONNECTION_') ||
-    [
-      '57P01',
-      '57P02',
-      '57P03',
-      '53300',
-      'CONNECT_TIMEOUT',
-      'ECONNREFUSED',
-      'ECONNRESET',
-      'EPIPE',
-    ].includes(code ?? '')
-  );
-}
 
 type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
@@ -248,10 +234,24 @@ export function createAccountTaskRuntime(input: {
         authorizeIssuer,
       );
     },
-    async close() {
+    async close(signal = AbortSignal.timeout(10_000)) {
       closing.abort();
       // Join the revoked dispatcher and the Goal observer before disposal.
-      await Promise.all([joined, goalObservation]);
+      try {
+        signal.throwIfAborted();
+        const [, goal] = await waitForPromptFact(
+          Promise.allSettled([joined, goalObservation]),
+          signal,
+        );
+        signal.throwIfAborted();
+        await waitForPromptFact(
+          dispatcher.flushDelegationEvidence(signal),
+          signal,
+        );
+        if (goal.status === 'rejected') throw goal.reason;
+      } catch (cause) {
+        throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
+      }
     },
     enqueueSchedule(
       sessionId: string,

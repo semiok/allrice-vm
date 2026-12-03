@@ -19,7 +19,10 @@ export type DEntryNativeEmployeeSessionObservation = Readonly<{
 }>;
 
 export type DEntryEmployeeSessionNativePort = Readonly<{
-  ensurePreset(snapshot: DEntryEmployeePresetSnapshot): Promise<void>;
+  ensurePreset(
+    snapshot: DEntryEmployeePresetSnapshot,
+    signal?: AbortSignal,
+  ): Promise<void>;
   create(input: {
     workspaceId: string;
     agentPreset: string;
@@ -33,7 +36,11 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
     workspaceId: string,
     signal: AbortSignal,
   ): Promise<DEntryNativeEmployeeSessionObservation>;
-  selectBlankPreset(sessionId: string, agentPreset: string): Promise<void>;
+  selectBlankPreset(
+    sessionId: string,
+    agentPreset: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
 }>;
 
 function deny(): never {
@@ -104,7 +111,7 @@ export function createDEntryEmployeeSessionGate(
       sessionId?: string,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
-      await native.ensurePreset(snapshot);
+      await native.ensurePreset(snapshot, signal);
       await assertCurrent();
       signal.throwIfAborted();
       onDispatch();
@@ -172,7 +179,7 @@ export function createDEntryEmployeeSessionGate(
       signal.throwIfAborted();
       // Restore this exact revision after an account Host restart. New
       // sessions register a different id and cannot recompose this revision.
-      await native.ensurePreset(snapshot);
+      await native.ensurePreset(snapshot, signal);
       const observed = await inspect(binding, signal);
       if (presetMatches(binding, observed)) return;
       if (observed.started || observed.subagent) return deny();
@@ -181,6 +188,7 @@ export function createDEntryEmployeeSessionGate(
       await native.selectBlankPreset(
         binding.nativeSessionId,
         snapshot.agentPreset,
+        signal,
       );
       if (!presetMatches(binding, await inspect(binding, signal)))
         return deny();

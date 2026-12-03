@@ -15,7 +15,7 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { createDedicatedDatabase, getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
-import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 
@@ -124,6 +124,14 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     await tx`set local statement_timeout = '1500ms'`;
     const scope = { ...context, workspaceId: target.workspaceId };
     if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
+    // Lock the authoritative revision before the domain read. A legitimate
+    // edit completing between two reads cannot turn into a permanent denial.
+    const currentRoster = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      target.employeeInstanceId,
+      'dispatch',
+    );
     const employee = await getEmployeeInstance(
       scope,
       target.employeeInstanceId,
@@ -134,12 +142,10 @@ export async function withDEntryEmployeeSessionAuthority<T>(
       employeeVersionId: employee.source.employeeVersionId,
     };
     if (
-      !(await readPersonVmWakeRoster(
-        tx,
-        host,
-        [{ ...target, ...current }],
-        'dispatch',
-      ))
+      !currentRoster ||
+      currentRoster.workspaceId !== target.workspaceId ||
+      currentRoster.employeeRevision !== current.employeeRevision ||
+      currentRoster.employeeVersionId !== current.employeeVersionId
     )
       return deny();
     const [vm] = await tx`select vm_id from person_virtual_machines

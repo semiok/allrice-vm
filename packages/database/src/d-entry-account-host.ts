@@ -692,11 +692,21 @@ export function createDEntryAccountHostStore(
     async withEvidenceWriter<T>(
       key: DEntryAccountHostKey,
       operation: (tx: TransactionSql) => Promise<T>,
+      signal?: AbortSignal,
     ): Promise<T> {
+      signal?.throwIfAborted();
       const { value } = await sql.begin(async (tx) => {
+        if (signal) {
+          signal.throwIfAborted();
+          await tx`select set_config('lock_timeout', '500ms', true),
+            set_config('statement_timeout', '1500ms', true)`;
+        }
         await lockCurrentVm(tx, key, null, true);
         await exact(tx, key, ['running']);
-        return { value: await operation(tx) };
+        signal?.throwIfAborted();
+        const value = await operation(tx);
+        signal?.throwIfAborted();
+        return { value };
       });
       return value;
     },

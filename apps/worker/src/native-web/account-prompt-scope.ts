@@ -1,4 +1,5 @@
 import type { RequestContext } from '@allrice/contracts';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryPrincipalControlScope,
   DEntryPrincipalIssue,
@@ -9,6 +10,41 @@ import {
   waitForPromptFact,
   type NativePromptObservation,
 } from './prompt-observation.js';
+
+/** Keep the caller's write fence through positive Guest scope or job exit.
+ * Each exact exit check is bounded. Host shutdown cannot cancel the join. */
+export async function joinFailedAccountPrompt(input: {
+  closeScope(): Promise<void>;
+  joinJob(signal: AbortSignal): Promise<void>;
+  quarantine(cause: unknown): void;
+  cleanupTimeoutMs: number;
+  exactStop: AbortSignal;
+}) {
+  try {
+    await input.closeScope();
+    return;
+  } catch (cause) {
+    input.quarantine(cause);
+  }
+  while (!input.exactStop.aborted) {
+    try {
+      await input.joinJob(
+        AbortSignal.any([
+          input.exactStop,
+          AbortSignal.timeout(input.cleanupTimeoutMs),
+        ]),
+      );
+      return;
+    } catch {
+      await delay(250, undefined, {
+        signal: input.exactStop,
+        ref: false,
+      }).catch((error: unknown) => {
+        if (!input.exactStop.aborted) throw error;
+      });
+    }
+  }
+}
 
 /** The inbox write joins before returning its ACK. Its exact principal still
  * serves native Skill reads until the corresponding prompt ends or is dropped. */
@@ -25,7 +61,9 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   send: (
     scope: DEntryPrincipalControlScope,
     observer: NativePromptObservation,
+    markInboxAccepted: () => void,
   ) => Promise<T>,
+  preparationSignal = signal,
 ): Promise<T> {
   const adapterId = owner.modelAdapterId;
   if (!adapterId || issue.access !== 'execute')
@@ -35,7 +73,10 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   let observer: NativePromptObservation | undefined;
   let accepted = false;
   try {
-    const scope = await waitForPromptFact(activity.run(owner.revoked), signal);
+    const scope = await waitForPromptFact(
+      activity.run(owner.revoked),
+      preparationSignal,
+    );
     observer = owner.observeAccountPrompt(
       {
         adapterId,
@@ -47,20 +88,23 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
       features.memory,
       features.vocational,
     );
-    await waitForPromptFact(observer.ready, signal);
+    await waitForPromptFact(observer.ready, preparationSignal);
     signal.throwIfAborted();
-    const receipt = await send(scope, observer);
+    const receipt = await send(scope, observer, () => {
+      accepted = true;
+    });
     accepted = true;
-    // Principal control tracks this activity through native close and Host
-    // shutdown, even if the remote close acknowledgement is missing.
-    void observer.settled
-      .then(activity.close, activity.close)
-      .catch(() =>
-        console.warn('[person-vm] native prompt principal join unconfirmed'),
-      );
     return receipt;
   } finally {
-    if (!accepted) {
+    if (accepted && observer) {
+      // Once the Guest ACKs, a later PG or receipt failure cannot close
+      // this turn's native Skill/Memory scope before its terminal event.
+      void observer.settled
+        .then(activity.close, activity.close)
+        .catch(() =>
+          console.warn('[person-vm] native prompt principal join unconfirmed'),
+        );
+    } else {
       try {
         await observer?.close();
       } finally {

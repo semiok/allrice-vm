@@ -91,6 +91,8 @@ it.each([
   'account-attachment-a2-terminal-team-follow-goal-profile-v7',
   'account-attachment-a2-terminal-team-follow-goal-profile-v8',
   'account-attachment-a2-terminal-team-follow-goal-profile-v9',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v10',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v11',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -104,7 +106,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v10',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v12',
         },
         stop,
         active.signal,
@@ -252,6 +254,7 @@ const prompt = createUserMessage({
   source: {
     kind: 'user',
     rpcId: 'issued-request' as SessionRequestId,
+    principal: { kind: 'allrice-d-entry', scopeId: 'fixture-scope' },
   },
 });
 
@@ -323,6 +326,51 @@ it('rejects another request, a mislabeled schedule and inherited events', () => 
   ).toBeNull();
   expect(nativeInboxFacts(log(events, events.length), original)).toBeNull();
 });
+
+it.each(['prompt', 'delegation'] as const)(
+  'recovers a lost %s inbox reply only from one exact local request origin',
+  (source) => {
+    const request = {
+      source,
+      requestId: original.requestId,
+      scopeId: 'fixture-scope',
+    } as const;
+    const matching = [insertion, start, used, completed];
+    const ambiguous = createUserMessage({
+      content: [{ type: 'text', text: 'different native message' }],
+      source: prompt.source,
+    });
+    expect(nativeInboxFacts(log(matching), request)).toMatchObject({
+      messageId: prompt.id,
+      cursor: 0,
+      terminal: 'succeeded',
+    });
+    expect(
+      nativeInboxFacts(log(matching, matching.length), request),
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(log(matching), { ...request, scopeId: 'other-scope' }),
+    ).toBeNull();
+    expect(nativeInboxFacts(log([used]), request)).toBeNull();
+    expect(
+      nativeInboxFacts(log(matching), {
+        ...request,
+        requestId: 'different-request',
+      }),
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(
+        log([
+          {
+            ...insertion,
+            data: { ...insertion.data, inserted: [prompt, ambiguous] },
+          },
+        ]),
+        request,
+      ),
+    ).toBeNull();
+  },
+);
 
 it('does not attach another turn terminal to the accepted message', () => {
   const other = { ...completed, data: { ...completed.data, turn: 2 } };
@@ -401,21 +449,24 @@ it('accepts only the direct native tool call in the current human turn', () => {
   ).toBeNull();
 });
 
-it('finds one durable native input by its original delegation request without replay', () => {
+it('finds one durable native input by its original delegation request without replay', async () => {
   const requestId = 'c'.repeat(64) as SessionRequestId;
-  const input = createUserMessage({
-    content: prompt.content,
-    source: { kind: 'user', rpcId: requestId },
-  });
+  const source = {
+    kind: 'user',
+    rpcId: requestId,
+    principal: { kind: 'allrice-d-entry', scopeId: 'dispatch-attempt' },
+  } as const;
+  const input = createUserMessage({ content: prompt.content, source });
   const other = createUserMessage({
     content: prompt.content,
-    source: { kind: 'user', rpcId: requestId },
+    source,
   });
+  const wanted = { requestId, scopeId: source.principal.scopeId };
   const inserted: SessionEvent = {
     ...insertion,
     data: { ...insertion.data, inserted: [input] },
   };
-  expect(nativeDelegationReceipt(log([inserted]), requestId)).toMatchObject({
+  expect(nativeDelegationReceipt(log([inserted]), wanted)).toMatchObject({
     messageId: input.id,
     cursor: 0,
     claimed: false,
@@ -423,7 +474,7 @@ it('finds one durable native input by its original delegation request without re
   expect(
     nativeDelegationReceipt(
       log([inserted, start, { ...used, data: input }]),
-      requestId,
+      wanted,
     ),
   ).toMatchObject({
     messageId: input.id,
@@ -432,7 +483,7 @@ it('finds one durable native input by its original delegation request without re
     terminal: null,
   });
   expect(
-    nativeDelegationReceipt(log([inserted, start, used]), requestId),
+    nativeDelegationReceipt(log([inserted, start, used]), wanted),
   ).toMatchObject({ messageId: input.id, claimed: false });
   const repaired = {
     ...completed,
@@ -441,11 +492,64 @@ it('finds one durable native input by its original delegation request without re
   expect(
     nativeDelegationReceipt(
       log([inserted, start, { ...used, data: input }, repaired]),
-      requestId,
+      wanted,
     ),
   ).toMatchObject({ claimed: true, terminal: null });
-  expect(nativeDelegationReceipt(log([inserted], 1), requestId)).toBeNull();
-  expect(nativeDelegationReceipt(log([inserted]), 'a'.repeat(64))).toBeNull();
+  expect(nativeDelegationReceipt(log([inserted], 1), wanted)).toBeNull();
+  expect(
+    nativeDelegationReceipt(log([inserted]), {
+      ...wanted,
+      requestId: 'a'.repeat(64),
+    }),
+  ).toBeNull();
+  expect(
+    nativeDelegationReceipt(log([inserted]), {
+      ...wanted,
+      scopeId: 'unrelated-attempt',
+    }),
+  ).toBeNull();
+  const legacy = { requestId, legacy: true } as const;
+  const joinOldGuest = vi.fn(async () => {});
+  await expect(
+    requireAccountGuestProviders(
+      {
+        providers:
+          'account-attachment-a2-terminal-team-follow-goal-profile-v11',
+      },
+      joinOldGuest,
+      new AbortController().signal,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(joinOldGuest).toHaveBeenCalledOnce();
+  expect(nativeDelegationReceipt(log([inserted]), legacy)).toMatchObject({
+    messageId: input.id,
+    claimed: false,
+  });
+  const unscoped = createUserMessage({
+    content: prompt.content,
+    source: { kind: 'user', rpcId: requestId },
+  });
+  expect(
+    nativeDelegationReceipt(
+      log([{ ...inserted, data: { ...inserted.data, inserted: [unscoped] } }]),
+      legacy,
+    ),
+  ).toBeNull();
+  const resumed = { requestId, messageId: input.id, cursor: 0 };
+  const claimed = log([inserted, start, { ...used, data: input }]);
+  expect(nativeDelegationReceipt(claimed, resumed)).toMatchObject({
+    messageId: input.id,
+    claimed: true,
+  });
+  expect(
+    nativeDelegationReceipt(claimed, { ...resumed, cursor: 1 }),
+  ).toBeNull();
+  expect(
+    nativeDelegationReceipt(claimed, {
+      ...resumed,
+      messageId: other.id,
+    }),
+  ).toBeNull();
   expect(
     nativeDelegationReceipt(
       log([
@@ -457,7 +561,7 @@ it('finds one durable native input by its original delegation request without re
           },
         },
       ]),
-      requestId,
+      wanted,
     ),
   ).toBeNull();
 });

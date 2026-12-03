@@ -471,6 +471,94 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
+      const terminalSignal = new AbortController();
+      const scopeId = randomUUID();
+      const terminalId = randomUUID();
+      const terminalPrincipal = fixture.owner.acquirePrincipal(
+        {
+          scopeId,
+          access: 'page',
+          terminalOwner: true,
+          identity: { ...identity, threadId: null },
+        },
+        terminalSignal.signal,
+        context,
+      );
+      cleanup.push(async () => {
+        terminalSignal.abort();
+        await terminalPrincipal.close();
+      });
+      const terminalPage = await terminalPrincipal.run(signal);
+      await expect(
+        terminalPage.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/create',
+            args: {
+              agentId: sessionId,
+              request: { id: terminalId, cols: 80, rows: 24 },
+            },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { id: terminalId, state: 'running' } });
+      const terminalStream = terminalPage.streamPage(
+        {
+          kind: 'page',
+          scopeId,
+          endpoint: 'terminal/attach',
+          args: { agentId: sessionId, id: terminalId },
+        },
+        AbortSignal.any([signal, terminalSignal.signal]),
+      );
+      const terminalFrames = terminalStream[Symbol.asyncIterator]();
+      await expect(
+        waitForPromptFact(terminalFrames.next(), signal),
+      ).resolves.toMatchObject({
+        done: false,
+        value: { value: { type: 'snapshot', writable: true } },
+      });
+      let terminalSequence = 0;
+      async function assertTerminalWrite() {
+        const marker = randomBytes(8).toString('hex');
+        const sequence = ++terminalSequence;
+        terminalStream.send({
+          type: 'input',
+          value: {
+            type: 'write',
+            sequence,
+            data:
+              "printf '%s%s\\n' " +
+              marker.slice(0, 8) +
+              ' ' +
+              marker.slice(8) +
+              '\r',
+          },
+        });
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+        let acknowledged = false;
+        let output = '';
+        while (!acknowledged || !output.includes(marker)) {
+          const frame = await waitForPromptFact(
+            terminalFrames.next(),
+            deadline,
+          );
+          if (frame.done)
+            throw Error('Native PTY lost while the account was active');
+          const item = frame.value.value;
+          if (!item || typeof item !== 'object' || Array.isArray(item))
+            continue;
+          expect(Reflect.get(item, 'writable')).not.toBe(false);
+          if (
+            Reflect.get(item, 'type') === 'ack' &&
+            Reflect.get(item, 'sequence') === sequence
+          )
+            acknowledged = true;
+          if (Reflect.get(item, 'type') === 'output')
+            output += String(Reflect.get(item, 'data'));
+        }
+      }
       const modelExecution = createProductionNativeModelExecution(
         undefined,
         undefined,
@@ -719,15 +807,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         teamReadCount++;
       }
       expect(teamInstall.installed).toBe(true);
+      await assertTerminalWrite();
       await prompt(false);
       await change('install');
       await prompt(false);
       await change('enable');
       await prompt(true);
+      await assertTerminalWrite();
       lookup.mockResolvedValueOnce(
         new Response('untrusted provider details', { status: 503 }),
       );
       await prompt(true, true);
+      await assertTerminalWrite();
       expect(
         warnings.mock.calls.filter(
           ([message]) => message === '[person-vm.vocational] failed',
@@ -765,6 +856,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       await change('disable');
       await prompt(false);
+      await assertTerminalWrite();
       expect(teamReadCount).toBeGreaterThanOrEqual(7);
       expect(grantReads.every(({ failure }) => !failure)).toBe(true);
       expect(

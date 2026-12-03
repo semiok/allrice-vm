@@ -1,6 +1,7 @@
 import {
   dEntryEmployeeAgentPresetId,
   sameDEntryAccountVm,
+  sameDEntryEmployeeSessionTarget,
   type DEntryAccountHostKey,
   type DEntryEmployeePresetRevision,
   type DEntryEmployeePresetSnapshot,
@@ -33,6 +34,13 @@ import { renderEmployeeInstructions } from './employee-instructions.js';
 function deny(): never {
   throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
 }
+
+export class NativePromptReprepare extends Error {}
+
+export const nativePromptPreparationMs = 3_000;
+export type EmployeeInboxTransaction = Parameters<
+  Parameters<typeof withDEntryEmployeeSessionAuthority>[4]
+>[0];
 
 function assertRevision(
   preset: DEntryEmployeePresetRevision,
@@ -293,19 +301,23 @@ export function createEmployeeSessionAuthority(
       nativeSessionId: string,
       signal: AbortSignal,
     ) {
+      const preparing = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(nativePromptPreparationMs),
+      ]);
       const { binding, preset } = await read(
         context,
         host,
         target,
         nativeSessionId,
-        signal,
+        preparing,
       );
-      await prepare(context, host, target, binding, preset, signal);
+      await prepare(context, host, target, binding, preset, preparing);
       const snapshot = await withAuthority(
         context,
         host,
         target,
-        signal,
+        preparing,
         async (tx, current) => ({
           ...current,
           context: await readCurrentWorkspaceWriteContext(
@@ -317,21 +329,58 @@ export function createEmployeeSessionAuthority(
       );
       return {
         ...snapshot,
-        withInboxAuthority<T>(send: (active: AbortSignal) => Promise<T>) {
+        async withInboxAuthority<T>(
+          send: (
+            active: AbortSignal,
+            tx: EmployeeInboxTransaction,
+          ) => Promise<T>,
+        ) {
+          // Inspect the real Guest before locking PG. The immutable placement
+          // is rechecked on the single locked transaction below.
+          await gate.assertPreset(
+            binding,
+            AbortSignal.any([
+              signal,
+              AbortSignal.timeout(nativePromptPreparationMs),
+            ]),
+          );
           return withAuthority(
             context,
             host,
             target,
             signal,
-            async (_tx, current, active) => {
+            async (tx, current, active) => {
               if (
                 current.employeeRevision !== snapshot.employeeRevision ||
                 current.employeeVersionId !== snapshot.employeeVersionId
               )
+                throw new NativePromptReprepare();
+              const currentRoot = await readDEntryEmployeeSessionOrigin(
+                binding,
+                tx,
+              );
+              if (
+                !currentRoot ||
+                !sameDEntryEmployeeSessionTarget(
+                  currentRoot.binding,
+                  binding,
+                ) ||
+                currentRoot.binding.parentNativeSessionId !== null ||
+                currentRoot.binding.preset.agentPreset !==
+                  binding.preset.agentPreset ||
+                currentRoot.binding.preset.employeeVersionId !==
+                  binding.preset.employeeVersionId ||
+                currentRoot.binding.preset.employeeRevision !==
+                  binding.preset.employeeRevision
+              )
                 return deny();
-              await gate.assertPreset(binding, active);
+              await readCurrentWorkspaceWriteContext(
+                context,
+                target.workspaceId,
+                tx,
+              );
               active.throwIfAborted();
-              return send(active);
+              return send(active, tx);
             },
             true,
           );

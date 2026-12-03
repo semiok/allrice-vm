@@ -14,6 +14,7 @@ type SelectionOption = NonNullable<
 type AuthorizedModel = Awaited<
   ReturnType<typeof readDEntryAccountModelPool>
 >[number];
+type ModelQuery = Parameters<typeof readDEntryAccountModelPool>[1];
 
 /** Older retained Guests can keep using Codex. Enable the additional choice
  * only when the current authenticated control proves its sealed capability. */
@@ -137,10 +138,11 @@ function preferredCodexModel(
 async function readAuthorizedAccountModels(
   target: Parameters<typeof readDEntryAccountModelPool>[0],
   option: SelectionOption,
+  sql?: ModelQuery,
 ) {
   const pool = await readDEntryAccountModelPool(
     target,
-    undefined,
+    sql,
     false,
     option.openAiSolHigh?.(),
   );
@@ -160,12 +162,13 @@ export async function resolveAccountModelRoute(
   option: SelectionOption,
   preferred: { provider: string; model: string; reasoningEffort?: string },
   maintenance = false,
+  sql?: ModelQuery,
 ) {
   const [authorized, saved] = await Promise.all([
-    readAuthorizedAccountModels(target, option),
+    readAuthorizedAccountModels(target, option, sql),
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
-      : readDEntryAccountModelSelection(target),
+      : readDEntryAccountModelSelection(target, sql),
   ]);
   const pool = maintenance
     ? authorized

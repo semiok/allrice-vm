@@ -26,7 +26,7 @@ const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
 export const name = 'allrice-account-subprocess';
 // Retained Guests must have the current delegation tool and PTY retry.
 export const accountGuestProviderProof =
-  'account-attachment-a2-terminal-team-follow-goal-profile-v10';
+  'account-attachment-a2-terminal-team-follow-goal-profile-v12';
 
 export function hasAccountTerminalProvider(ctx: Context) {
   return providers.has(ctx.root);

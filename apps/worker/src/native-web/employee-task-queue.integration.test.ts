@@ -106,14 +106,16 @@ import { openBrandMediaControlFixture } from '../../test/account-brand-media-con
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import {
-  accountTaskDatabaseUnavailable,
   createAccountTaskRuntime,
   retryableAccountQueueConnection,
 } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
+import { waitForPromptFact } from './prompt-observation.js';
 import { withAccountTeamDelegationAuthority } from './production-account-control.js';
+import { PersonVmError } from '@allrice/person-vm';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
+  accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
@@ -1387,6 +1389,86 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
 
+  it('requeues before offering when the initial session origin read is blocked', async () => {
+    const f = await setup({ productionFence: true });
+    const task = await f.prompt(f.a);
+    const { db } = isolated;
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+    await db.begin(async (tx) => {
+      // A3 arms against a session foreign key. Block only the subsequent
+      // preset lookup so the timeout starts after the arm has committed.
+      await tx`lock table allrice_d_entry_employee_presets in access exclusive mode`;
+      await expect(
+        waitForPromptFact(worker.dispatchOne(limit), limit),
+      ).resolves.toBe(true);
+      expect(f.send).not.toHaveBeenCalled();
+      expect(await f.state(task.id)).toBe('queued');
+      expect(await f.queue.readHostActivity(f.initial)).toEqual({
+        active: 0,
+        queued: 1,
+        uncertain: 0,
+      });
+      await vi.waitFor(async () => {
+        expect(
+          await tx`select pid from pg_locks
+          where relation='allrice_d_entry_employee_presets'::regclass and not granted`,
+        ).toHaveLength(0);
+      });
+    });
+    await vi.waitFor(
+      async () => {
+        const [row] = await db<
+          { eligible: boolean }[]
+        >`select eligible_at <= clock_timestamp() as eligible
+        from allrice_d_entry_task_queue where id=${task.id}`;
+        expect(row?.eligible).toBe(true);
+      },
+      { timeout: 2_000 },
+    );
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await f.state(task.id)).toBe('running');
+  }, 12_000);
+
+  it('keeps ordinary prompt dispatch running while no-intake evidence waits for the quota lock', async () => {
+    const f = await setup({ productionFence: true });
+    const rejected = await f.prompt(f.a);
+    const next = await f.prompt(f.b);
+    const offered = deferred();
+    const reply = deferred();
+    f.send.mockImplementationOnce(async (task) => {
+      offered.resolve();
+      await reply.promise;
+      return { ...witness(task), kind: 'not-accepted', retryable: false };
+    });
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const dispatch = Promise.allSettled([worker.dispatchOne(signal)]);
+    try {
+      await Promise.race([
+        offered.promise,
+        dispatch.then(() => {
+          throw Error('Fixture dispatch did not reach the inbox');
+        }),
+      ]);
+      await isolated.db.begin(async (tx) => {
+        await tx`select person_id from allrice_d_entry_task_quotas
+          where person_id=${f.initial.personId} for update`;
+        reply.resolve();
+        await delay(700);
+        expect(await f.state(rejected.id)).toBe('dispatching');
+      });
+      expect(await dispatch).toEqual([{ status: 'fulfilled', value: true }]);
+      expect(await f.state(rejected.id)).toBe('failed');
+      expect(await worker.dispatchOne(signal)).toBe(true);
+      expect(await f.state(next.id)).toBe('running');
+      expect(f.send).toHaveBeenCalledTimes(2);
+    } finally {
+      reply.resolve();
+      await dispatch;
+    }
+  }, 12_000);
+
   it('keeps a page PTY admission readable during workspace, memory and skill prompt preparation', async () => {
     const f = await setup({ productionFence: true });
     const { db } = isolated;
@@ -1542,6 +1624,128 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).resolves.toBe(true);
     expect(await f.state(ticket.id)).toBe('succeeded');
   }, 30_000);
+
+  it('keeps the same dispatcher alive when prompt preflight loses a lock', async () => {
+    const f = await setup({ productionFence: true });
+    const held = vi
+      .spyOn(f.sessionAuthority, 'prepareDispatch')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('fixture lock timeout'), {
+          name: 'PostgresError',
+          code: '55P03',
+        }),
+      );
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const ticket = await f.prompt(f.a);
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await f.state(ticket.id)).toBe('queued');
+    await vi.waitFor(
+      async () => expect(await worker.dispatchOne(signal)).toBe(true),
+      {
+        timeout: 5_000,
+      },
+    );
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.send.mock.lastCall?.[0].id).toBe(ticket.id);
+    expect(await f.state(ticket.id)).toBe('running');
+    held.mockRestore();
+  }, 30_000);
+
+  it.each(['reply-lost', 'receipt-frozen', 'reply-lost-and-frozen'] as const)(
+    'adopts the exact native splice without replaying the prompt after %s',
+    async (mode) => {
+      const f = await setup({ productionFence: true });
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const requestId = randomUUID();
+      const first = await f.prompt(f.a, requestId);
+      const second = await f.prompt(f.a);
+      const worker = f.worker(f.initial, undefined, vi.fn(), true);
+      const events: SessionEvent[] = [];
+      let message!: ReturnType<typeof createUserMessage>;
+      const freeze = randomUUID();
+      f.send.mockImplementationOnce(async (task) => {
+        message = createUserMessage({
+          content: [{ type: 'text', text: 'retained native prompt' }],
+          source: {
+            kind: 'user',
+            rpcId: requestId as SessionRequestId,
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: task.attempt!.attemptId,
+            },
+          },
+        });
+        if (mode !== 'reply-lost')
+          await isolated.db`update person_virtual_machines set lease_owner=${freeze},
+          lease_expires_at=clock_timestamp()+interval '30 seconds'
+          where person_id=${f.initial.personId}`;
+        if (mode !== 'receipt-frozen')
+          throw new PersonVmError('PROVIDER_FAILED');
+        return { ...acceptance(task), messageId: message.id, cursor: 0 };
+      });
+      f.observe.mockImplementation(
+        createAccountTaskObserver({
+          host: f.initial,
+          readInbox: async (root, wanted) => {
+            expect(root).toBe(f.a.nativeSessionId);
+            return nativeInboxFacts(
+              { events, inheritedEventCount: SessionLogOffset(0) },
+              wanted,
+            );
+          },
+          readCheckpoint: async () => null,
+          readTeam: async () => ({ busy: false, revision: 0 }),
+          readActivity: async () => ({ complete: true, work: new Set() }),
+        }),
+      );
+      const unsettled = mode === 'reply-lost' ? 'uncertain' : 'dispatching';
+      try {
+        await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+        expect(await f.state(first.id)).toBe(unsettled);
+      } finally {
+        if (mode !== 'reply-lost')
+          await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+          where person_id=${f.initial.personId} and lease_owner=${freeze}`;
+      }
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe(unsettled);
+      await expect(worker.dispatchOne(signal)).resolves.toBe(false);
+      events.push(
+        {
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(0),
+          time: 0,
+          data: { target: 'next-turn', start: 0, inserted: [message] },
+        },
+        { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: SessionSeq(2),
+          time: 2,
+          surfaceOp: 'append',
+          data: message,
+        },
+        {
+          type: 'turn/end',
+          seq: SessionSeq(3),
+          time: 3,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      );
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('running');
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('succeeded');
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+      expect(await f.state(second.id)).toBe('running');
+    },
+    30_000,
+  );
 
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
     const f = await setup({ productionFence: true });
@@ -3524,6 +3728,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'rejected-commit-retry',
     'preflight-retry',
     'before-offer-retry',
+    'abort-before-offer',
+    'abort-before-offer-write-retry',
     'arm-commit-retry',
   ] as const;
 
@@ -3536,6 +3742,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       recovery === 'read-retry' ||
       recovery === 'preflight-retry' ||
       recovery === 'before-offer-retry' ||
+      recovery === 'abort-before-offer' ||
+      recovery === 'abort-before-offer-write-retry' ||
       recovery === 'arm-commit-retry';
     const f = await setup();
     await openModelGate();
@@ -3803,6 +4011,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({
       constraint_name: 'allrice_d_entry_task_queue_check',
     });
+    await db`update allrice_d_entry_task_queue set input=jsonb_set(
+      input,'{nativeDispatchScopeId}',to_jsonb(${randomUUID()}::text)) where id=${target.id}`;
     expect(await queue.enqueueDelegation(f.initial, b, submit, signal)).toEqual(
       target,
     );
@@ -3885,6 +4095,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
     let observed: ReturnType<typeof acceptance> | undefined;
     f.send.mockImplementationOnce(async (task) => {
+      expect(task.input.nativeDispatchScopeId).toBe(task.attempt?.attemptId);
       observed = acceptance(task);
       throw Error(
         'Native joined the original dispatch but the receipt was lost',
@@ -4055,7 +4266,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await queue.accepted(f.initial, armed, originalReceipt)).toBe(
         true,
       );
-    const replacement = await f.takeover(true);
+    let replacement = await f.takeover(true);
     const [candidate] = await f.hostStore.readRecoveryCandidates(replacement);
     expect(candidate?.executionId).toBe(later.id);
     await f.hostStore.recordRecovery(
@@ -4086,6 +4297,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
     const offered = vi.fn();
     let abortBeforeOffer = recovery === 'before-offer-retry';
+    const loseShutdownEvidenceWrite =
+      recovery === 'abort-before-offer-write-retry';
+    const stop =
+      recovery === 'abort-before-offer' || loseShutdownEvidenceWrite
+        ? new AbortController()
+        : null;
+    const stopping = new DOMException('Fixture Host stopped', 'AbortError');
     f.resume.mockImplementation(
       async (resuming, checkpoint, _active, markOffered) => {
         expect(pending).toBe(true);
@@ -4103,6 +4321,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               code: 'CONNECTION_CLOSED',
             },
           );
+        }
+        if (stop && !stop.signal.aborted) {
+          stop.abort(stopping);
+          _active.throwIfAborted();
         }
         markOffered();
         offered();
@@ -4143,7 +4365,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               }),
           }
         : queue;
-    const successor = f.worker(
+    let successor = f.worker(
       replacement,
       f.sessionAuthority.dispatch,
       recovery === 'lost-resume' ? vi.fn() : undefined,
@@ -4151,7 +4373,107 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       retryQueue,
       productionRecovery,
     );
-    if (recovery === 'arm-commit-retry') {
+    if (stop) {
+      const retiring = AbortSignal.any([signal, stop.signal]);
+      if (loseShutdownEvidenceWrite) {
+        const forbidden = async () => {
+          throw Error('Fixture unexpected authorization');
+        };
+        const waitForPool = deferred();
+        let poolStalled = false;
+        let writeLost = false;
+        const runtime = createAccountTaskRuntime({
+          host: replacement,
+          lifetime: retiring,
+          store: {
+            ...f.hostStore,
+            async withEvidenceWriter<T>(
+              key: typeof replacement,
+              operation: (tx: TransactionSql) => Promise<T>,
+              deadline?: AbortSignal,
+            ) {
+              if (!writeLost) {
+                writeLost = true;
+                throw Object.assign(Error('Fixture PG shutdown write lost'), {
+                  code: 'CONNECTION_CLOSED',
+                });
+              }
+              if (!poolStalled) {
+                poolStalled = true;
+                await waitForPool.promise;
+              }
+              return f.hostStore.withEvidenceWriter(key, operation, deadline);
+            },
+          },
+          authorizePrompt: forbidden,
+          businessProof: {
+            assertSource: forbidden,
+            assertBuiltinModule: forbidden,
+            assertScheduleAdmission: forbidden,
+          },
+          ports: {
+            sessionAuthority: f.sessionAuthority,
+            sessionNative: f.sessionNative,
+            recoveryAuthority: productionRecovery,
+            nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+          },
+        });
+        try {
+          await waitForPromptFact(runtime.done, signal);
+          expect(writeLost).toBe(true);
+          expect(stop.signal.reason).toBe(stopping);
+          expect(await queue.readActiveAttempts(replacement)).toMatchObject([
+            { state: 'dispatching', noAcceptance: null },
+          ]);
+          await expect(
+            runtime.close(AbortSignal.timeout(200)),
+          ).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+            cause: expect.objectContaining({ name: 'TimeoutError' }),
+          });
+          expect(poolStalled).toBe(true);
+          waitForPool.resolve();
+          await db.begin(async (tx) => {
+            await tx`select person_id from allrice_d_entry_task_quotas
+              where person_id=${replacement.personId} for update`;
+            await expect(
+              runtime.close(AbortSignal.timeout(200)),
+            ).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+              cause: expect.objectContaining({ name: 'TimeoutError' }),
+            });
+          });
+        } finally {
+          waitForPool.resolve();
+          await runtime.close(AbortSignal.timeout(3_000));
+        }
+      } else {
+        await expect(successor.recoverOne(retiring)).rejects.toBe(stopping);
+        await successor.flushDelegationEvidence(signal);
+      }
+      expect(offered).not.toHaveBeenCalled();
+      expect(await queue.readActiveAttempts(replacement)).toMatchObject([
+        {
+          state: loseShutdownEvidenceWrite ? 'dispatching' : 'uncertain',
+          noAcceptance: { retryable: true, receiptId: checkpointId },
+        },
+      ]);
+      replacement = await f.takeover(true);
+      const [retired] = await f.hostStore.readRecoveryCandidates(replacement);
+      expect(retired?.executionId).toBe(later.id);
+      await f.hostStore.recordRecovery(replacement, retired!, {
+        state: 'needs-reconciliation',
+      });
+      successor = f.worker(
+        replacement,
+        undefined,
+        undefined,
+        undefined,
+        queue,
+        productionRecovery,
+      );
+      expect(await successor.recoverOne(signal)).toBe(true);
+    } else if (recovery === 'arm-commit-retry') {
       await expect(successor.recoverOne(signal)).rejects.toThrow(
         'commit reply lost',
       );
@@ -4165,6 +4487,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     if (recovery === 'preflight-retry' || recovery === 'before-offer-retry') {
       expect(await f.state(later.id)).toBe('uncertain');
       expect(offered).not.toHaveBeenCalled();
+      const [notOffered] = await queue.readActiveAttempts(replacement);
+      expect(notOffered?.noAcceptance?.receiptId).toBe(checkpointId);
+      expect(
+        await queue.recoverDelegationAcceptance(
+          replacement,
+          notOffered!,
+          originalReceipt,
+          { terminal: false, claimed: true },
+        ),
+      ).toBeNull();
       await successor.observeRunning(signal);
     }
     if (recovery === 'read-retry') {
@@ -4175,6 +4507,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await f.state(later.id)).toBe('uncertain');
       const [resuming] = await queue.readActiveAttempts(replacement);
       expect(resuming?.attempt?.messageId).toBeNull();
+      expect(
+        await queue.accepted(replacement, resuming!, originalReceipt),
+      ).toBe(false);
       f.observe.mockResolvedValueOnce({
         ...originalReceipt,
         attemptId: resuming!.attempt!.attemptId,

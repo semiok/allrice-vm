@@ -160,6 +160,7 @@ export interface DEntryTaskHostAuthority {
   withEvidenceWriter<T>(
     host: DEntryTaskHost,
     operation: (tx: TransactionSql) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T>;
   withWriter<T>(
     host: DEntryTaskHost,
@@ -900,7 +901,8 @@ export function createDEntryTaskQueue(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`(input #- '{delegation,callId}') = (${tx.json(input.input)}::jsonb #- '{delegation,callId}')`
+              ? tx`((input - 'nativeDispatchScopeId') #- '{delegation,callId}') =
+                (${tx.json(input.input)}::jsonb #- '{delegation,callId}')`
               : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -920,6 +922,7 @@ export function createDEntryTaskQueue(
       checkpoint?: DEntryTaskCheckpoint;
       acceptance?: DEntryTaskNativeAcceptance;
       missingAcceptance?: true;
+      delegationAcceptance?: true;
       notAcceptedReceiptId?: string;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
@@ -942,6 +945,27 @@ export function createDEntryTaskQueue(
           ${options.missingAcceptance ? tx`and native_message_id is null` : tx``}
         for update`;
       if (!previous) return null;
+      // Delegation recovers its original receipt under its own witness checks.
+      // The ordinary prompt path still requires a current dispatch attempt.
+      if (
+        options.delegationAcceptance &&
+        (previous.source !== 'delegation' ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
+      if (
+        previous.state === 'uncertain' &&
+        to === 'running' &&
+        !options.delegationAcceptance &&
+        (previous.source !== 'prompt' ||
+          previous.native_operation !== 'dispatch' ||
+          previous.native_generation !== host.generation ||
+          previous.native_instance_id !== host.instanceId ||
+          Number(previous.native_epoch) !== host.leaseEpoch ||
+          previous.native_message_id !== null ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
       if (options.confirmExternalEffects) {
         const current = claim(previous);
         // A witnessed rejection before the inbox could accept this input
@@ -1000,6 +1024,11 @@ export function createDEntryTaskQueue(
           ${
             options.acceptance
               ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
+              : tx``
+          }
+          ${
+            options.arm === 'dispatch' && previous.source === 'delegation'
+              ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
               : tx``
           }
           ${
@@ -1819,6 +1848,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       proof: DEntryTaskNoAcceptance,
+      signal?: AbortSignal,
     ) {
       if (
         typeof proof.retryable !== 'boolean' ||
@@ -1832,9 +1862,12 @@ export function createDEntryTaskQueue(
       const attempt = ticket.attempt.attemptId;
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       try {
-        return await authority.withEvidenceWriter(host, async (tx) => {
-          if ((await lockQuota(tx, host.personId)) === null) return false;
-          const [result] = await tx`update allrice_d_entry_task_queue
+        return await authority.withEvidenceWriter(
+          host,
+          async (tx) => {
+            if ((await lockQuota(tx, host.personId)) === null) return false;
+            signal?.throwIfAborted();
+            const [result] = await tx`update allrice_d_entry_task_queue
           set no_acceptance_retryable=${proof.retryable},no_acceptance_receipt=${proof.receiptId},
             updated_at=clock_timestamp()
           where id=${ticket.id} and person_id=${host.personId}
@@ -1843,8 +1876,10 @@ export function createDEntryTaskQueue(
             and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
-          return Boolean(result);
-        });
+            return Boolean(result);
+          },
+          signal,
+        );
       } catch (error) {
         if (
           error instanceof Error &&
@@ -1900,11 +1935,17 @@ export function createDEntryTaskQueue(
     ) {
       assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
-        await change(host, ticket, ['dispatching', 'recovering'], 'running', {
-          acceptance,
-          receiptId: acceptance.receiptId,
-          clearCheckpoint: true,
-        }),
+        await change(
+          host,
+          ticket,
+          ['dispatching', 'recovering', 'uncertain'],
+          'running',
+          {
+            acceptance,
+            receiptId: acceptance.receiptId,
+            clearCheckpoint: true,
+          },
+        ),
       );
     },
 
@@ -1943,6 +1984,7 @@ export function createDEntryTaskQueue(
           acceptance,
           receiptId: acceptance.receiptId,
           missingAcceptance: true,
+          delegationAcceptance: true,
           clearCheckpoint: true,
         },
       );
@@ -2042,16 +2084,22 @@ export function createDEntryTaskQueue(
 
     /** Supervisors can rebuild observers after joining the previous Worker.
      * Listing an attempt only identifies it. It grants no replay permission. */
-    async readActiveAttempts(host: DEntryTaskHost) {
+    async readActiveAttempts(
+      host: DEntryTaskHost,
+      evidenceSignal?: AbortSignal,
+    ) {
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-      return authority.withWriter(host, async ({ tx }) => {
+      async function read(tx: TransactionSql) {
         const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
             and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
           order by position`;
         return rows.map(claim);
-      });
+      }
+      return evidenceSignal
+        ? authority.withEvidenceWriter(host, read, evidenceSignal)
+        : authority.withWriter(host, ({ tx }) => read(tx));
     },
 
     reconcileUncertain(
