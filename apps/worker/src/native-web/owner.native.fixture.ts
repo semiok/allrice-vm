@@ -499,7 +499,7 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
-       import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
+       import {accountEmployeePresetTools,createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, nativeInboxFacts, readNativeDelegationJournal, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
@@ -586,7 +586,7 @@ export async function setupNativeWebFixture(
                  readAccountGuestTeamGrant(config, lifetime.signal, id, signal, z, forExecution),
              });
              ctx.effect(() => () => antCollab.close());
-             const sessions = createNativeEmployeeSessionPort(ctx, config.plugins);
+             const sessions = createNativeEmployeeSessionPort(ctx, accountEmployeePresetTools(config.plugins));
              ctx.connection.fetch.register({
                path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
                async fetch(request) {
@@ -631,6 +631,14 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: await sessions.inspect(id, body.args.workspaceId, signal),
                    });
+                 if (body.command === 'read-inbox') {
+                   const live = ctx.sessions.get(id);
+                   const snapshot = await ctx.sessionController.inspect(id, signal);
+                   const fact = nativeInboxFacts(snapshot, body.args);
+                   if (fact && live && (!(await ctx.sessions.flush(live)) || ctx.sessions.get(id) !== live))
+                     throw Error('Missing persisted native inbox');
+                   return Response.json({ value: fact });
+                 }
                  if (body.command === 'select-blank-preset') {
                    await sessions.selectBlankPreset(id, body.args.preset, signal);
                    return Response.json({ value: null });

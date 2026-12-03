@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Button,
   IconChevronLeftOutlineRegular,
@@ -12,12 +19,15 @@ import {
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  BrandMediaPublicationPlatformSchema,
   platformFileMaximumBytes,
   type BrandMediaArticle,
   type BrandMediaPublication,
   type BrandMediaReadInput,
-  type BrandMediaTopic,
+  type BrandMediaWorkspaceTopic,
 } from '@allrice/contracts';
+import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
+import { SelectField } from '../../../apps/web/components/select-field';
 import { fileToBase64 } from '../../../apps/web/app/chatflow/chatflow-utils';
 import {
   localDate,
@@ -71,6 +81,7 @@ const tones = {
   published: 'success',
 } as const;
 const platforms = { wechat: '微信公众号', xiaohongshu: '小红书' } as const;
+type PublicationPlatform = keyof typeof platforms;
 const filters = ['all', 'draft', 'scheduled', 'published'] as const;
 const uploadKinds = ['reference', 'image'] as const;
 const uploadLabels = { reference: '参考资料', image: '配图' } as const;
@@ -78,7 +89,14 @@ type UploadKind = (typeof uploadKinds)[number];
 type Cursor = Extract<BrandMediaReadInput, { view: 'articles' }>['cursor'];
 type Operation =
   | { kind: 'help' }
-  | { kind: 'topic'; topic: BrandMediaTopic; requestId: string }
+  | {
+      kind: 'add-topic';
+      title: string;
+      summary: string;
+      platform: PublicationPlatform;
+      requestId: string;
+    }
+  | { kind: 'topic'; topic: BrandMediaWorkspaceTopic; requestId: string }
   | {
       kind: 'schedule';
       article: BrandMediaArticle;
@@ -324,7 +342,6 @@ function ArticleDetail({
         )}
       </div>
       <BrandMediaFiles article={article} client={client} panel={panel} />
-      <p className={css.boundary}>AI 写稿与改稿将在 4.0 会话接入后开放。</p>
     </article>
   );
 }
@@ -332,11 +349,18 @@ function ArticleDetail({
 export function EmployeeBrandMediaWorkspace({
   panel,
   uploadRetry,
+  loginSessionId,
+  generateTopics,
 }: {
   panel: EmployeePluginPanel;
   uploadRetry: BrandMediaUploadRetry;
+  loginSessionId?: string;
+  generateTopics?: () => Promise<void>;
 }) {
-  const client = useMemo(() => createEmployeeBrandMediaClient(panel), [panel]);
+  const client = useMemo(
+    () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
+    [panel, loginSessionId],
+  );
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = localDate(new Date(), timezone).slice(0, 7);
   const [tab, setTab] = useState<Tab>('calendar');
@@ -350,11 +374,15 @@ export function EmployeeBrandMediaWorkspace({
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
   const picker = useRef<HTMLInputElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const focusArticle = useRef<HTMLElement | null>(null);
   const activeFilter = useRef<HTMLButtonElement>(null);
+  const savedTopicAction = useRef<HTMLButtonElement>(null);
+  const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
+  const topicFormId = useId();
 
   const reload = useCallback(() => setRevision((next) => next + 1), []);
   const loadContext = useMemo(() => () => client.context(), [client, revision]);
@@ -384,16 +412,47 @@ export function EmployeeBrandMediaWorkspace({
   const article =
     detail?.data?.view === 'article' ? detail.data.article : undefined;
   const list = collection?.data;
+  const topicList = list?.view === 'topics' ? list : undefined;
+  // A confirmed write receipt lets the user proceed when unrelated old
+  // references make the refreshed collection unavailable.
+  const topics =
+    topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
 
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
   }, []);
+
+  useEffect(() => {
+    const button = savedTopicAction.current;
+    if (
+      !savedTopic ||
+      pendingTopicFocus.current !== savedTopic.id ||
+      operation ||
+      tab !== 'topics' ||
+      !button
+    )
+      return;
+    const previous = document.activeElement;
+    const frame = requestAnimationFrame(() => {
+      pendingTopicFocus.current = undefined;
+      if (
+        !panel.signal.aborted &&
+        button.isConnected &&
+        (document.activeElement === previous ||
+          document.activeElement === document.body)
+      )
+        button.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [operation, panel.signal, savedTopic, tab, topicList]);
 
   function changeTab(next: Tab) {
     setTab(next);
     setSelected(undefined);
     setCursor(undefined);
     setNotice('');
+    setSavedTopic(undefined);
+    pendingTopicFocus.current = undefined;
   }
 
   function openArticle(id: string, trigger?: HTMLElement) {
@@ -411,6 +470,21 @@ export function EmployeeBrandMediaWorkspace({
     setOperation(next);
   }
 
+  async function generate() {
+    if (!generateTopics || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await generateTopics();
+    } catch (error) {
+      if (!panel.signal.aborted) setError(message(error));
+    } finally {
+      inFlight.current = false;
+      if (!panel.signal.aborted) setBusy(false);
+    }
+  }
+
   function closeOperation() {
     if (inFlight.current) return;
     setError('');
@@ -423,7 +497,8 @@ export function EmployeeBrandMediaWorkspace({
       !operation ||
       operation.kind === 'help' ||
       inFlight.current ||
-      needsRevision
+      needsRevision ||
+      invalid
     )
       return;
     inFlight.current = true;
@@ -432,8 +507,22 @@ export function EmployeeBrandMediaWorkspace({
     let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
-        const active = createEmployeeBrandMediaClient(target);
+        const active = createEmployeeBrandMediaClient({
+          ...target,
+          loginSessionId,
+        });
         const { requestId } = operation;
+        if (operation.kind === 'add-topic')
+          return active.command({
+            operation: 'topic.add',
+            candidate: {
+              title: operation.title.trim(),
+              summary: operation.summary.trim(),
+            },
+            sourceRunId: null,
+            publicationPlatform: operation.platform,
+            requestId,
+          });
         if (operation.kind === 'topic') {
           const {
             id: topicId,
@@ -445,7 +534,10 @@ export function EmployeeBrandMediaWorkspace({
             topicId,
             expectedRevision,
             references,
-            requirements: '',
+            requirements:
+              operation.topic.sourceRunId === null
+                ? `目标栏目：${platforms[operation.topic.publicationPlatform]}`
+                : '',
             requestId,
           });
         }
@@ -548,13 +640,23 @@ export function EmployeeBrandMediaWorkspace({
       if (submittedUpload && uploadRetry.pending === submittedUpload)
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
-      if (result.kind === 'article') openArticle(result.article.id);
+      if (result.kind === 'article') {
+        setSavedTopic(undefined);
+        openArticle(result.article.id);
+      }
+      if (result.kind === 'topic' && operation.kind === 'add-topic') {
+        pendingTopicFocus.current = result.topic.id;
+        setSavedTopic(result.topic);
+        setCursor(undefined);
+      }
       setNotice(
-        operation.kind === 'topic'
-          ? '稿件草稿已建立。'
-          : operation.kind === 'schedule'
-            ? '排期已保存。'
-            : uploadLabels[operation.media] + '已添加。',
+        operation.kind === 'add-topic'
+          ? '选题已保存。'
+          : operation.kind === 'topic'
+            ? '稿件草稿已建立。'
+            : operation.kind === 'schedule'
+              ? '排期已保存。'
+              : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
       reload();
@@ -565,7 +667,7 @@ export function EmployeeBrandMediaWorkspace({
           error instanceof EmployeeBrandMediaRequestError &&
           error.status === 409
         ) {
-          setNeedsRevision(true);
+          if (operation.kind !== 'add-topic') setNeedsRevision(true);
           reload();
         }
       }
@@ -575,21 +677,26 @@ export function EmployeeBrandMediaWorkspace({
     }
   }
 
-  const operationTitle =
-    operation?.kind === 'topic'
+  const manualTopic = operation?.kind === 'add-topic' ? operation : undefined;
+  const operationTitle = manualTopic
+    ? '新建选题'
+    : operation?.kind === 'topic'
       ? '从选题创建稿件'
       : operation?.kind === 'schedule'
         ? '修改排期'
         : operation?.kind === 'upload'
           ? '上传' + uploadLabels[operation.media]
           : '使用说明';
-  const action =
-    operation?.kind === 'topic'
+  const action = manualTopic
+    ? '保存选题'
+    : operation?.kind === 'topic'
       ? '创建稿件'
       : operation?.kind === 'schedule'
         ? '保存排期'
         : '添加';
   const invalid =
+    (manualTopic &&
+      (!manualTopic.title.trim() || !manualTopic.summary.trim())) ||
     (operation?.kind === 'schedule' && !operation.value) ||
     (operation?.kind === 'upload' && !operation.file);
   const latestArticle =
@@ -611,6 +718,46 @@ export function EmployeeBrandMediaWorkspace({
     setNeedsRevision(false);
   }
 
+  function editTopic(
+    fields: Partial<
+      Pick<NonNullable<typeof manualTopic>, 'title' | 'summary' | 'platform'>
+    >,
+  ) {
+    if (!manualTopic) return;
+    setOperation({ ...manualTopic, ...fields, requestId: crypto.randomUUID() });
+  }
+
+  const topicActions = (
+    <div className={`${css.actions} ${css['topic-actions']}`}>
+      {generateTopics && (
+        <Button
+          variant="primary"
+          disabled={busy}
+          onClick={() => void generate()}
+        >
+          AI 生成选题
+        </Button>
+      )}
+      {loginSessionId && (
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            openOperation({
+              kind: 'add-topic',
+              title: '',
+              summary: '',
+              platform: 'wechat',
+              requestId: crypto.randomUUID(),
+            })
+          }
+        >
+          新建选题
+        </Button>
+      )}
+    </div>
+  );
+
   return (
     <main
       className={css.surface}
@@ -622,7 +769,7 @@ export function EmployeeBrandMediaWorkspace({
           <Button
             ref={back}
             icon={<IconChevronLeftOutlineRegular size={16} />}
-            onClick={panel.returnToChat}
+            onClick={() => panel.returnToChat()}
           >
             返回聊天
           </Button>
@@ -667,6 +814,12 @@ export function EmployeeBrandMediaWorkspace({
             </span>
           </div>
         )}
+        {tab === 'topics' && (
+          <div className={css['section-bar']}>
+            <h2>选题库</h2>
+            {topicActions}
+          </div>
+        )}
         {(context?.error || collection?.error) && (
           <BrandMediaReadError
             message={context?.error ?? collection?.error ?? ''}
@@ -678,6 +831,7 @@ export function EmployeeBrandMediaWorkspace({
             {notice}
           </p>
         )}
+        {!operation && error && <BrandMediaReadError message={error} />}
         {!collection && (
           <p className={css.empty} role="status">
             <TextShimmer active>正在加载品牌自媒体…</TextShimmer>
@@ -693,13 +847,10 @@ export function EmployeeBrandMediaWorkspace({
             openArticle={openArticle}
           />
         )}
-        {list?.view === 'topics' && (
+        {tab === 'topics' && topics && (
           <>
-            <div className={css['section-bar']}>
-              <h2>选题库</h2>
-            </div>
-            {list.items.length ? (
-              list.items.map((topic) => (
+            {topics.length ? (
+              topics.map((topic) => (
                 <div
                   key={topic.id}
                   className={`${css['topic-row']} ${css['section-bar']}`}
@@ -707,8 +858,14 @@ export function EmployeeBrandMediaWorkspace({
                   <div>
                     <strong>{topic.candidate.title}</strong>
                     <p>{topic.candidate.summary}</p>
+                    {topic.sourceRunId === null && (
+                      <small>{platforms[topic.publicationPlatform]}</small>
+                    )}
                   </div>
                   <Button
+                    ref={
+                      savedTopic?.id === topic.id ? savedTopicAction : undefined
+                    }
                     variant="outline"
                     onClick={() =>
                       openOperation({
@@ -723,20 +880,25 @@ export function EmployeeBrandMediaWorkspace({
                 </div>
               ))
             ) : (
-              <p className={css.empty}>当前没有已保存的选题。</p>
+              <div className={`${css.empty} ${css['topic-empty']}`}>
+                <strong>还没有选题</strong>
+                {loginSessionId && (
+                  <p>让 AI 起草一组选题，或保存你自己的想法。</p>
+                )}
+                {topicActions}
+              </div>
             )}
-            {cursor && (
-              <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
-            )}
-            {list.nextCursor && (
-              <Button onClick={() => setCursor(list.nextCursor ?? undefined)}>
+            {topicList?.nextCursor && (
+              <Button
+                onClick={() => setCursor(topicList.nextCursor ?? undefined)}
+              >
                 下一页
               </Button>
             )}
-            <p className={css.boundary}>
-              AI 选题将在 4.0 会话接入后开放。现在可以从已保存的选题创建稿件。
-            </p>
           </>
+        )}
+        {tab === 'topics' && cursor && (
+          <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
         )}
         {tab === 'articles' && (
           <div
@@ -875,7 +1037,11 @@ export function EmployeeBrandMediaWorkspace({
               </Button>
             ) : (
               <>
-                <Button disabled={busy} onClick={closeOperation}>
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={closeOperation}
+                >
                   取消
                 </Button>
                 <Button
@@ -884,7 +1050,9 @@ export function EmployeeBrandMediaWorkspace({
                     operation.kind === 'topic' ? true : undefined
                   }
                   disabled={busy || invalid || needsRevision}
-                  onClick={() => void submit()}
+                  type={manualTopic ? 'submit' : 'button'}
+                  form={manualTopic ? topicFormId : undefined}
+                  onClick={manualTopic ? undefined : () => void submit()}
                 >
                   {busy ? '正在保存…' : action}
                 </Button>
@@ -893,12 +1061,62 @@ export function EmployeeBrandMediaWorkspace({
           }
         >
           {operation.kind === 'help' && (
-            <>
-              <p>
-                在排期表查看发布计划，在选题库打开已保存的选题，在文章库查看稿件和素材。
-              </p>
-              <p>AI 生成将在 4.0 会话接入后开放。</p>
-            </>
+            <p>在选题库整理想法，从选题创建稿件，再到排期表安排发布。</p>
+          )}
+          {manualTopic && (
+            <form
+              id={topicFormId}
+              className={css['topic-fields']}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}
+            >
+              <label className={css.field}>
+                选题标题
+                <Input
+                  data-modal-autofocus
+                  maxLength={240}
+                  value={manualTopic.title}
+                  disabled={busy}
+                  onChange={(event) => editTopic({ title: event.target.value })}
+                />
+              </label>
+              <label className={css.field}>
+                核心摘要 / 角度
+                <DshTextarea
+                  rows={4}
+                  maxLength={2000}
+                  value={manualTopic.summary}
+                  disabled={busy}
+                  onChange={(event) =>
+                    editTopic({ summary: event.target.value })
+                  }
+                />
+              </label>
+              <label className={css.field}>
+                目标栏目
+                <SelectField
+                  value={manualTopic.platform}
+                  disabled={busy}
+                  onChange={(event) =>
+                    editTopic({
+                      platform: BrandMediaPublicationPlatformSchema.parse(
+                        event.target.value,
+                      ),
+                    })
+                  }
+                >
+                  {BrandMediaPublicationPlatformSchema.options.map(
+                    (platform) => (
+                      <option key={platform} value={platform}>
+                        {platforms[platform]}
+                      </option>
+                    ),
+                  )}
+                </SelectField>
+              </label>
+            </form>
           )}
           {operation.kind === 'topic' && (
             <p className={css.wrap}>{operation.topic.candidate.title}</p>

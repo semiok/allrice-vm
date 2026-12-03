@@ -145,6 +145,8 @@ export function isVocationalNativeTool(name: string) {
   return byName.has(name);
 }
 
+export const vocationalToolUnavailable = 'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE';
+
 type FailureStage =
   'binding' | 'observation' | 'proof' | 'admission' | 'dispatch' | 'delivery';
 const diagnosticCodes = new Set([
@@ -154,7 +156,7 @@ const diagnosticCodes = new Set([
   'ARGUMENTS_MISSING',
   'NATIVE_EVIDENCE_MISMATCH',
   'SKILL_REVOKED',
-  'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+  vocationalToolUnavailable,
   'authorization_denied',
   'd_entry_tool_authority_unavailable',
   'MARKET_DATA_TIMEOUT',
@@ -198,7 +200,7 @@ export function logVocationalToolFailure(
   });
 }
 
-const unavailable = () => Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+const unavailable = () => Error(vocationalToolUnavailable);
 type Declaration = { version: string; schemaDigest: string };
 type SkillPin = { id: string; revision: string };
 

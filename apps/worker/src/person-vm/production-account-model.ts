@@ -125,6 +125,15 @@ function denied(): never {
 
 const modules = createApplicationBuiltinModuleAuthority('worker');
 
+export type AccountModelAdmissionStage =
+  | 'account_host'
+  | 'account_session'
+  | 'native_attempt'
+  | 'schedule_receipt'
+  | 'schedule_adoption'
+  | 'account_task'
+  | 'account_authority';
+
 /** Model ingress uses native attempt/recipient proof and the account's A1/A3/A4
  * evidence before passing the same immutable source to A5 and the gateway. */
 export function createProductionAccountModel(
@@ -148,7 +157,9 @@ export function createProductionAccountModel(
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
+    markStage?: (stage: AccountModelAdmissionStage) => void,
   ) {
+    markStage?.('account_host');
     const {
       key,
       guest,
@@ -165,6 +176,7 @@ export function createProductionAccountModel(
       return denied();
     const active = AbortSignal.any([caller, guest.revoked]);
     active.throwIfAborted();
+    markStage?.('account_session');
     const a1 = await readDEntryEmployeeSessionOrigin({
       organizationId: key.organizationId,
       personId: key.personId,
@@ -233,6 +245,7 @@ export function createProductionAccountModel(
         (active) => assertHostCurrent(active, tx),
       );
     }
+    markStage?.('native_attempt');
     const attempt = await readAttempt(selector, active);
     const teamRelay =
       attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
@@ -351,6 +364,7 @@ export function createProductionAccountModel(
     }
     let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
+      markStage?.('schedule_receipt');
       await createDEntryEmployeeSessionGate(sessions).assertPreset(
         session,
         active,
@@ -388,6 +402,7 @@ export function createProductionAccountModel(
       scheduleTurn = { turn: attempt.sourceTurn, messages: accepted };
     }
     if (scheduledOnly && source && scheduleTurn) {
+      markStage?.('schedule_adoption');
       await queue.adoptDeliveredSchedule(
         key,
         session,
@@ -403,6 +418,7 @@ export function createProductionAccountModel(
         active,
       );
     }
+    markStage?.('account_task');
     const readAdmission = async (tx?: BusinessTransaction) => {
       if (goal)
         return queue.readGoalModelAdmission(key, root.binding, goal, tx);
@@ -469,6 +485,7 @@ export function createProductionAccountModel(
     )
       return denied();
 
+    markStage?.('account_authority');
     const context = task.loginSessionId
       ? await readCurrentWorkspaceWriteContext(
           { ...selector, sessionId: task.loginSessionId },

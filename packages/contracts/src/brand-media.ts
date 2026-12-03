@@ -136,16 +136,27 @@ const record = {
   createdAt: TimestampSchema,
   updatedAt: TimestampSchema,
 };
-/** Only user-selected candidates become topics. Generated candidates stay in Run results. */
+const topic = {
+  ...record,
+  candidate: BrandMediaCandidateSchema,
+  direction: text(8000),
+  references: BrandMediaReferencesSchema,
+};
+/** Generated candidates stay in Run results until selected by a user. */
 export const BrandMediaTopicSchema = z
-  .object({
-    ...record,
-    candidate: BrandMediaCandidateSchema,
-    direction: text(8000),
-    references: BrandMediaReferencesSchema,
-    sourceRunId: id,
-  })
+  .object({ ...topic, sourceRunId: id })
   .strict();
+/** The account workspace also lists topics written directly by the user. */
+export const BrandMediaWorkspaceTopicSchema = z.union([
+  BrandMediaTopicSchema,
+  z
+    .object({
+      ...topic,
+      sourceRunId: z.null(),
+      publicationPlatform: BrandMediaPublicationPlatformSchema,
+    })
+    .strict(),
+]);
 export const BrandMediaArticleSchema = z
   .object({
     ...record,
@@ -252,6 +263,19 @@ export const BrandMediaUserCommandSchema = z.union([
     })
     .strict(),
 ]);
+/** The authenticated native workspace also accepts ideas written by the user. */
+export const BrandMediaWorkspaceCommandSchema = z.union([
+  BrandMediaUserCommandSchema,
+  z
+    .object({
+      ...command,
+      operation: z.literal('topic.add'),
+      candidate: BrandMediaCandidateSchema,
+      sourceRunId: z.null(),
+      publicationPlatform: BrandMediaPublicationPlatformSchema,
+    })
+    .strict(),
+]);
 /** Worker result shape, not a browser command or an implemented tool. */
 export const BrandMediaArticleSubmissionSchema = z
   .object({ ...articleCommand, title: text(240), body: BrandMediaFileSchema })
@@ -320,14 +344,14 @@ export const BrandMediaReadInputSchema = z.discriminatedUnion('view', [
     })
     .strict(),
 ]);
-export const BrandMediaReadResultSchema = z.discriminatedUnion('view', [
-  z
-    .object({
-      view: z.literal('topics'),
-      items: z.array(BrandMediaTopicSchema),
-      nextCursor: cursor.nullable(),
-    })
-    .strict(),
+const topicReadResult = z
+  .object({
+    view: z.literal('topics'),
+    items: z.array(BrandMediaTopicSchema),
+    nextCursor: cursor.nullable(),
+  })
+  .strict();
+const articleReadResults = [
   z
     .object({
       view: z.literal('articles'),
@@ -349,28 +373,64 @@ export const BrandMediaReadResultSchema = z.discriminatedUnion('view', [
         ),
     })
     .strict(),
+] as const;
+export const BrandMediaReadResultSchema = z.discriminatedUnion('view', [
+  topicReadResult,
+  ...articleReadResults,
 ]);
-export const BrandMediaMutationResultSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('topic'), topic: BrandMediaTopicSchema }).strict(),
+export const BrandMediaWorkspaceReadResultSchema = z.discriminatedUnion(
+  'view',
+  [
+    topicReadResult.extend({ items: z.array(BrandMediaWorkspaceTopicSchema) }),
+    ...articleReadResults,
+  ],
+);
+const topicMutationResult = z
+  .object({ kind: z.literal('topic'), topic: BrandMediaTopicSchema })
+  .strict();
+const articleMutationResults = [
   z
     .object({ kind: z.literal('article'), article: BrandMediaArticleSchema })
     .strict(),
   z.object({ kind: z.literal('deleted'), id }).strict(),
+] as const;
+export const BrandMediaMutationResultSchema = z.discriminatedUnion('kind', [
+  topicMutationResult,
+  ...articleMutationResults,
 ]);
+export const BrandMediaWorkspaceMutationResultSchema = z.discriminatedUnion(
+  'kind',
+  [
+    topicMutationResult.extend({ topic: BrandMediaWorkspaceTopicSchema }),
+    ...articleMutationResults,
+  ],
+);
 export type BrandMediaPublication = z.infer<typeof BrandMediaPublicationSchema>;
 export type BrandMediaPublicationChange = z.infer<
   typeof BrandMediaPublicationChangeSchema
 >;
 export type BrandMediaUserCommand = z.infer<typeof BrandMediaUserCommandSchema>;
+export type BrandMediaWorkspaceCommand = z.infer<
+  typeof BrandMediaWorkspaceCommandSchema
+>;
 export type BrandMediaArticleSubmission = z.infer<
   typeof BrandMediaArticleSubmissionSchema
 >;
 export type BrandMediaTopic = z.infer<typeof BrandMediaTopicSchema>;
+export type BrandMediaWorkspaceTopic = z.infer<
+  typeof BrandMediaWorkspaceTopicSchema
+>;
 export type BrandMediaArticle = z.infer<typeof BrandMediaArticleSchema>;
 export type BrandMediaReadInput = z.infer<typeof BrandMediaReadInputSchema>;
 export type BrandMediaReadResult = z.infer<typeof BrandMediaReadResultSchema>;
+export type BrandMediaWorkspaceReadResult = z.infer<
+  typeof BrandMediaWorkspaceReadResultSchema
+>;
 export type BrandMediaMutationResult = z.infer<
   typeof BrandMediaMutationResultSchema
+>;
+export type BrandMediaWorkspaceMutationResult = z.infer<
+  typeof BrandMediaWorkspaceMutationResultSchema
 >;
 
 /** Browser intent only. Identity, exact module and binding revision are rebuilt

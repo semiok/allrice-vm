@@ -3,15 +3,15 @@ import type postgres from 'postgres';
 import {
   BrandMediaArticleSchema,
   BrandMediaImagesSchema,
-  BrandMediaTopicSchema,
+  BrandMediaWorkspaceTopicSchema,
   transitionBrandMediaPublication,
   type BrandMediaArticle,
   type BrandMediaArticleSubmission,
-  type BrandMediaMutationResult,
   type BrandMediaReadInput,
-  type BrandMediaReadResult,
   type BrandMediaTopic,
-  type BrandMediaUserCommand,
+  type BrandMediaWorkspaceCommand,
+  type BrandMediaWorkspaceMutationResult,
+  type BrandMediaWorkspaceReadResult,
 } from '@allrice/contracts';
 import { brandMediaFail as fail } from './errors.ts';
 
@@ -32,13 +32,14 @@ type TopicRow = {
   candidate: BrandMediaTopic['candidate'];
   direction: string;
   reference_pins: BrandMediaTopic['references'];
-  source_run_id: string;
+  source_run_id: string | null;
+  publication_platform: string | null;
   created_at_iso: string;
   updated_at: Date;
 };
 type ArticleRow = Omit<
   TopicRow,
-  'candidate' | 'direction' | 'source_run_id'
+  'candidate' | 'direction' | 'source_run_id' | 'publication_platform'
 > & {
   topic_id: string;
   title: string;
@@ -63,12 +64,15 @@ const record = (row: TopicRow | ArticleRow) => ({
   updatedAt: row.updated_at.toISOString(),
 });
 const topicDto = (row: TopicRow) =>
-  BrandMediaTopicSchema.parse({
+  BrandMediaWorkspaceTopicSchema.parse({
     ...record(row),
     candidate: row.candidate,
     direction: row.direction,
     references: row.reference_pins,
     sourceRunId: row.source_run_id,
+    ...(row.source_run_id === null && {
+      publicationPlatform: row.publication_platform,
+    }),
   });
 const articleDto = (row: ArticleRow) =>
   BrandMediaArticleSchema.parse({
@@ -146,7 +150,8 @@ export async function readBrandMediaRecords(
   tx: Tx,
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
-): Promise<BrandMediaReadResult> {
+  includeManualTopics = false,
+): Promise<BrandMediaWorkspaceReadResult> {
   if (input.view === 'article')
     return {
       view: 'article',
@@ -174,6 +179,7 @@ export async function readBrandMediaRecords(
       TopicRow[]
     >`select *,${createdAt(tx)} from allrice_brand_media_topics
       where ${scopeWhere(tx, scope)} ${cursor}
+        ${includeManualTopics ? tx`` : tx`and source_run_id is not null`}
         and not exists(select 1 from allrice_brand_media_articles a where a.topic_id=allrice_brand_media_topics.id)
       order by created_at desc,id desc limit ${pageSize + 1}`;
     const items = rows.slice(0, pageSize).map(topicDto),
@@ -206,14 +212,19 @@ export async function readBrandMediaRecords(
 export async function applyBrandMediaUserCommand(
   tx: Tx,
   scope: BrandMediaScope,
-  action: BrandMediaUserCommand,
-): Promise<BrandMediaMutationResult> {
+  action: BrandMediaWorkspaceCommand,
+): Promise<BrandMediaWorkspaceMutationResult> {
   if (action.operation === 'topic.add') {
     const id = randomUUID();
+    const direction =
+      action.sourceRunId === null ? action.candidate.summary : action.direction;
+    const references = action.sourceRunId === null ? [] : action.references;
+    const platform =
+      action.sourceRunId === null ? action.publicationPlatform : null;
     await tx`insert into allrice_brand_media_topics
-      (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,reference_pins,source_run_id)
+      (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,reference_pins,source_run_id,publication_platform)
       values(${id},${scope.organizationId},${scope.workspaceId},${scope.ownerId},${scope.instanceId},
-        ${tx.json(action.candidate)},${action.direction},${tx.json(action.references)},${action.sourceRunId})`;
+        ${tx.json(action.candidate)},${direction},${tx.json(references)},${action.sourceRunId},${platform})`;
     return { kind: 'topic', topic: await readTopic(tx, scope, id) };
   }
   if (

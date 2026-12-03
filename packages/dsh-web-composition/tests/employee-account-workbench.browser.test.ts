@@ -19,11 +19,11 @@ import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
+  employeeColorPalette,
   ACCOUNT_OPENAI_SOL_HIGH,
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
-  employeeColorPalette,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -2015,19 +2015,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             roots: [],
           } as AccountDirectory;
+          const collaboratorAccent = 'teal';
           for (const native of roots) {
             const name = native.employee === 'a' ? '产品策划' : '数据分析';
-            const accentColor = native.employee === 'a' ? 'amber' : 'blue';
             const employee = await createEmployeeInstance(context, {
               expectedOwnerId: viewerId,
               workspaceId,
               requestId: randomUUID(),
-              profile: { name, appearance: { accentColor } },
+              profile: {
+                name,
+                ...(native.employee === 'b' && {
+                  appearance: { accentColor: collaboratorAccent },
+                }),
+              },
             });
             const employeeInstanceId = employee.id;
             const version = {
               id: employee.source.employeeVersionId,
-              manifest: { name, appearance: employee.profile.appearance },
+              manifest: { name },
             };
             directory.workspace.employees.push({
               id: employeeInstanceId,
@@ -3610,6 +3615,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             ).toBe(true);
           }
+          async function expectDefaultGuideIcon(dialog: Locator) {
+            expect(
+              await dialog
+                .locator('header > [aria-hidden="true"]')
+                .evaluate((element) => {
+                  const probe = document.createElement('span');
+                  probe.style.color = 'var(--dsw-alias-label-primary)';
+                  probe.style.backgroundColor =
+                    'var(--dsw-alias-interactive-bg-hover)';
+                  document.body.append(probe);
+                  try {
+                    const expected = getComputedStyle(probe);
+                    const actual = getComputedStyle(element);
+                    return (
+                      actual.color === expected.color &&
+                      actual.backgroundColor === expected.backgroundColor
+                    );
+                  } finally {
+                    probe.remove();
+                  }
+                }),
+            ).toBe(true);
+          }
           await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
           await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
@@ -3891,6 +3919,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expectDefaultGuidePrimary(
               teamGuide.getByRole('button', { name: '开启并填入示例' }),
             );
+            await expectDefaultGuideIcon(teamGuide);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-off.png'),
@@ -4912,34 +4941,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               browser.version(),
             );
           const title = '账号工作台品牌选题';
-          const sourceRun = randomUUID();
-          const userMessage = randomUUID();
-          const assistantMessage = randomUUID();
-          await db.begin(async (tx) => {
-            // Model execution is outside this check. Give the saved topic an
-            // existing run owned by the exact employee and thread under test.
-            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state)
-              values (${sourceRun},${organizationId},${workspaceId},${viewerId},'succeeded')`;
-            await tx`insert into allrice_messages
-              (id,organization_id,workspace_id,session_id,owner_id,role,content)
-              values (${userMessage},${organizationId},${workspaceId},${pendingB.threadId},
-                ${viewerId},'user','{"text":"整理选题","citations":[]}'),
-                (${assistantMessage},${organizationId},${workspaceId},${pendingB.threadId},
-                ${viewerId},'assistant','{"text":"合成选题","citations":[]}')`;
-            await tx`insert into allrice_employee_runs
-              (run_id,organization_id,workspace_id,owner_id,employee_assignment_id,
-                employee_version_id,session_id,user_message_id,assistant_message_id,
-                status,provider_snapshot,prompt_snapshot,execution_snapshot)
-              select ${sourceRun},organization_id,workspace_id,owner_id,
-                employee_assignment_id,employee_version_id,id,${userMessage},${assistantMessage},
-                'succeeded','{}','{}','{}'
-              from allrice_chat_sessions where id=${pendingB.threadId}`;
-            await tx`insert into allrice_brand_media_topics
-              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
-              values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
-                ${pendingB.employeeInstanceId},${db.json({ title, summary: '合成选题' })},
-                '品牌账号工作台验收',${sourceRun})`;
-          });
           await page.setViewportSize({ width: 1440, height: 900 });
           const staleBrandRead = Promise.withResolvers<void>();
           const releaseBrandRead = Promise.withResolvers<void>();
@@ -4969,6 +4970,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
+            cancelNavigation: () =>
+              page.evaluate(() => window.__a6Observed!.cancelNavigation()),
+            promptCount: () =>
+              calls.filter(({ method }) => method === 'session/prompt').length,
+            async verifyTopic() {
+              expect(
+                await db`select candidate,source_run_id,publication_platform from allrice_brand_media_topics
+                  where organization_id=${organizationId} and workspace_id=${workspaceId}
+                    and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}`,
+              ).toEqual([
+                {
+                  candidate: {
+                    title,
+                    summary: '按用户实际场景明确三个选题角度。',
+                  },
+                  source_run_id: null,
+                  publication_platform: 'xiaohongshu',
+                },
+              ]);
+            },
             async openFromCatalog(captureVocationalCatalog) {
               await page
                 .getByRole('button', { name: '收起右侧边栏', exact: true })
@@ -5061,6 +5082,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await brandGuide
                       .getByText('数据分析', { exact: true })
                       .waitFor();
+                    await expectDefaultGuideIcon(brandGuide);
                     expect(
                       await brandGuide.evaluate(
                         (dialog) => dialog.scrollWidth <= dialog.clientWidth,
@@ -5080,6 +5102,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (await expandSidebar.isVisible())
                       await expandSidebar.click();
                     await openTeamGuide();
+                    await expectDefaultGuideIcon(teamGuide);
                     await expectDefaultGuidePrimary(
                       teamGuide.getByRole('button', {
                         name: /^(开启并填入示例|填入示例到对话)$/,
@@ -5127,6 +5150,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await selectDraftRange(draft, 0, 1);
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              await expectDefaultGuideIcon(brandGuide);
               await expectDefaultGuidePrimary(
                 brandGuide.getByRole('button', { name: '打开品牌自媒体' }),
               );
@@ -5154,7 +5178,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   } finally {
                     probe.remove();
                   }
-                }, employeeColorPalette.blue.value),
+                }, employeeColorPalette[collaboratorAccent].value),
               ).toBe(true);
               const guideText = [
                 brandGuide.getByText('当前协作员工', { exact: true }),

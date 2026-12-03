@@ -154,6 +154,9 @@ type CaptureAccountBrandMedia = (
     | 'empty'
     | 'installed'
     | 'workspace'
+    | 'topics-empty'
+    | 'topic-form'
+    | 'topic-draft'
     | 'vocational'
     | 'brand-topic'
     | 'brand-topic-details',
@@ -167,6 +170,9 @@ export async function exerciseAccountBrandMedia({
   capture,
   openFromCatalog,
   revoke,
+  promptCount,
+  verifyTopic,
+  cancelNavigation,
 }: {
   page: Page;
   editor: Locator;
@@ -175,6 +181,9 @@ export async function exerciseAccountBrandMedia({
   capture: CaptureAccountBrandMedia;
   openFromCatalog: (capture: CaptureAccountBrandMedia) => Promise<void>;
   revoke: () => Promise<void>;
+  promptCount: () => number;
+  verifyTopic: () => Promise<void>;
+  cancelNavigation: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
   const dock = page.locator('[data-employee-capabilities]');
@@ -212,11 +221,287 @@ export async function exerciseAccountBrandMedia({
   await launch.waitFor();
   await capture('installed');
   await openFromCatalog(capture);
-  await workspace.getByRole('tab', { name: '选题库' }).click();
+  const topicsTab = workspace.getByRole('tab', { name: '选题库' });
+  const ai = workspace.getByRole('button', {
+    name: 'AI 生成选题',
+    exact: true,
+  });
+  const addTopic = workspace.getByRole('button', {
+    name: '新建选题',
+    exact: true,
+  });
+  await topicsTab.click();
+  await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  expect(await workspace.getByText(/4\.0 会话接入/).count()).toBe(0);
+  expect(await ai.count()).toBe(2);
+  expect(await addTopic.count()).toBe(2);
+  await capture('topics-empty');
+
+  const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
+  async function reopenTopics() {
+    if (!(await dock.isVisible())) await button.click();
+    await launch.click();
+    await topicsTab.click();
+  }
+  const threadUrl = page.url();
+  const sent = promptCount();
+  // A revoked stream may deliver a buffered ready frame followed by EOF.
+  const grantRoute = (url: URL) => url.pathname === workspacePath + '/events';
+  const checking = Promise.withResolvers<void>();
+  const releaseGrant = Promise.withResolvers<void>();
+  await page.route(grantRoute, async (route) => {
+    if (!route.request().headers()['x-allrice-expected-session-id'])
+      return route.fallback();
+    checking.resolve();
+    await releaseGrant.promise;
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: 'event: ready\ndata: {}\n\n',
+    });
+  });
+  try {
+    await ai.first().click();
+    await workspace.waitFor({ state: 'hidden' });
+    await editor.waitFor();
+    await checking.promise;
+    expect(await editor.innerHTML()).toBe(before);
+    releaseGrant.resolve();
+    await page
+      .getByText('暂时无法填入选题草稿，请重试。', { exact: true })
+      .waitFor();
+    expect(await editor.innerHTML()).toBe(before);
+  } finally {
+    releaseGrant.resolve();
+    await page.unroute(grantRoute);
+  }
+
+  const contextRoute = (url: URL) =>
+    url.pathname === workspacePath + '/context';
+  async function duringDraftVerification(
+    complete: (release: () => void) => Promise<void>,
+    beforeClick?: () => Promise<void>,
+  ) {
+    await reopenTopics();
+    await workspace.getByText('栏目', { exact: true }).waitFor();
+    const pending = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route(contextRoute, async (route) => {
+      pending.resolve();
+      await release.promise;
+      await route.fallback().catch(() => {});
+    });
+    try {
+      await beforeClick?.();
+      await ai.first().click();
+      await editor.waitFor();
+      await pending.promise;
+      await complete(release.resolve);
+    } finally {
+      release.resolve();
+      await page.unroute(contextRoute);
+    }
+  }
+  async function expectAbandonedDraft(supersede: () => Promise<void>) {
+    await duringDraftVerification(async (release) => {
+      const aborted = page.waitForEvent('requestfailed', (request) =>
+        contextRoute(new URL(request.url())),
+      );
+      await supersede();
+      release();
+      await aborted;
+      expect(await editor.innerHTML()).toBe(before);
+      expect(page.url()).toBe(threadUrl);
+    });
+  }
+  await expectAbandonedDraft(cancelNavigation);
+  const guide = page.getByRole('dialog', {
+    name: '品牌自媒体（BrandMedia）',
+    exact: true,
+  });
+  await expectAbandonedDraft(async () => {
+    await page.getByRole('button', { name: '品牌自媒体', exact: true }).click();
+    await guide.waitFor();
+  });
+  expect(
+    await guide.evaluate((el) => el.contains(document.activeElement)),
+  ).toBe(true);
+  await guide.getByRole('button', { name: '关闭', exact: true }).click();
+
+  await duringDraftVerification(
+    async (release) => {
+      await editor.focus();
+      await editor.evaluate((el) => {
+        const selection = window.getSelection();
+        if (selection) {
+          selection.selectAllChildren(el);
+          selection.collapseToEnd();
+        }
+      });
+      const aborted = page.waitForEvent('requestfailed', (request) =>
+        contextRoute(new URL(request.url())),
+      );
+      await editor.press('Shift+ArrowLeft');
+      expect(
+        await page.locator('html').getAttribute('data-brand-draft-key-abort'),
+      ).toBe('false:true');
+      await aborted;
+      release();
+      expect(await editor.innerHTML()).toBe(before);
+      expect(await page.evaluate(() => getSelection()?.toString())).toBe('。');
+    },
+    () =>
+      page.evaluate((path) => {
+        const original = window.fetch;
+        let signal: AbortSignal | null | undefined;
+        window.fetch = (resource, init) => {
+          const request = resource instanceof Request ? resource : undefined;
+          if (
+            new URL(request?.url ?? String(resource), location.href)
+              .pathname === path
+          ) {
+            signal = init?.signal ?? request?.signal;
+            window.fetch = original;
+          }
+          return original(resource, init);
+        };
+        document.addEventListener(
+          'keydown',
+          function observeArrow(event) {
+            if (event.key !== 'ArrowLeft' || !event.shiftKey) return;
+            document.removeEventListener('keydown', observeArrow, true);
+            // Read the same signal before the product listener and at the target.
+            const beforeKey = signal?.aborted;
+            event.target?.addEventListener(
+              'keydown',
+              () => {
+                document.documentElement.dataset.brandDraftKeyAbort = `${beforeKey}:${signal?.aborted}`;
+              },
+              { capture: true, once: true },
+            );
+          },
+          true,
+        );
+      }, workspacePath + '/context'),
+  );
+
+  await duringDraftVerification(async () => page.keyboard.press('Shift'));
+  await workspace.waitFor({ state: 'hidden' });
+  await expect
+    .poll(() => editor.innerText())
+    .toMatch(
+      /保留这份尚未发送的账号草稿。[\s\S]*行业热点[\s\S]*已启用「品牌选题」工作流时/,
+    );
+  await expect
+    .poll(() => editor.evaluate((el) => el === document.activeElement))
+    .toBe(true);
+  expect(page.url()).toBe(threadUrl);
+  expect(promptCount()).toBe(sent);
+  await capture('topic-draft');
+  await editor.fill('保留这份尚未发送的账号草稿。');
+
+  const topicsRead = (url: URL) =>
+    url.pathname === workspacePath && url.searchParams.get('view') === 'topics';
+  const blockedList = {
+    status: 409,
+    json: {
+      error: {
+        code: 'CONFLICT',
+        message: '选题的参考资料已撤回。',
+        requestId: crypto.randomUUID(),
+        retryable: false,
+      },
+    },
+  };
+  await page.route(topicsRead, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
+  await reopenTopics();
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  expect(await ai.isEnabled()).toBe(true);
+  expect(await addTopic.isEnabled()).toBe(true);
+  await workspace.getByRole('button', { name: '重试', exact: true }).click();
+  await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  await addTopic.last().click();
+  const form = page.getByRole('dialog', { name: '新建选题', exact: true });
+  const saveTopic = form.getByRole('button', { name: '保存选题', exact: true });
+  expect(await saveTopic.isEnabled()).toBe(false);
+  await form.getByRole('textbox', { name: '选题标题' }).fill(title);
+  await form
+    .getByRole('textbox', { name: '核心摘要 / 角度' })
+    .fill('按用户实际场景明确三个选题角度。');
+  await form
+    .getByRole('combobox', { name: '目标栏目' })
+    .selectOption('xiaohongshu');
+  await capture('topic-form');
+  await page.route(topicsRead, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
+  const added = page.waitForResponse((reply) => {
+    const request = reply.request();
+    return (
+      request.method() === 'POST' &&
+      new URL(reply.url()).pathname === workspacePath &&
+      request.postDataJSON()?.operation === 'topic.add'
+    );
+  });
+  await saveTopic.click();
+  const response = await added;
+  expect(response.status(), await response.text()).toBe(200);
+  expect(await response.json()).toMatchObject({
+    replayed: false,
+    result: {
+      kind: 'topic',
+      topic: {
+        candidate: { title },
+        sourceRunId: null,
+        publicationPlatform: 'xiaohongshu',
+      },
+    },
+  });
+  await verifyTopic();
+  await form.waitFor({ state: 'hidden' });
+  await workspace.getByText(title, { exact: true }).waitFor();
   const topic = workspace.getByRole('button', {
     name: '创建稿件',
     exact: true,
   });
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  await expect
+    .poll(() => topic.evaluate((el) => el === document.activeElement))
+    .toBe(true);
+  // The row saved on page one stays out of a failed page two.
+  await page.route(
+    topicsRead,
+    async (route) => {
+      const reply = await route.fetch();
+      const result = await reply.json();
+      const { createdAt, id } = result.items[0];
+      await route.fulfill({
+        json: { ...result, nextCursor: { createdAt, id } },
+      });
+    },
+    { times: 1 },
+  );
+  await workspace.getByRole('button', { name: '重试', exact: true }).click();
+  const laterTopics = (url: URL) =>
+    topicsRead(url) && url.searchParams.has('cursor');
+  await page.route(laterTopics, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
+  await workspace.getByRole('button', { name: '下一页', exact: true }).click();
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  expect(await topic.count()).toBe(0);
+  await workspace
+    .getByRole('button', { name: '返回第一页', exact: true })
+    .click();
+  await workspace.getByText(title, { exact: true }).waitFor();
   await topic.click();
   await page
     .getByRole('dialog')
@@ -258,8 +543,42 @@ export async function exerciseAccountBrandMedia({
   await workspace.waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
 
-  if (!(await dock.isVisible())) await button.click();
-  await launch.click();
+  await reopenTopics();
+  const historyTarget = new URL(threadUrl);
+  const pendingThread = crypto.randomUUID();
+  historyTarget.searchParams.set('threadId', pendingThread);
+  const selecting = Promise.withResolvers<void>();
+  const releaseSelection = Promise.withResolvers<void>();
+  const selectRoute = (url: URL) =>
+    url.pathname === '/api/v1/d-entry/account/select';
+  await page.route(selectRoute, async (route) => {
+    if (route.request().postDataJSON()?.selection?.threadId !== pendingThread)
+      return route.fallback();
+    selecting.resolve();
+    await releaseSelection.promise;
+    await route.fulfill({ status: 404 });
+  });
+  try {
+    await page.evaluate((backUrl) => {
+      const current = location.href;
+      history.pushState(history.state, '', backUrl);
+      history.pushState(history.state, '', current);
+    }, historyTarget.href);
+    await page.goBack();
+    await selecting.promise;
+    await ai.first().click();
+    await workspace
+      .getByRole('alert')
+      .getByText('当前对话已切换，请重新打开品牌自媒体。')
+      .waitFor();
+    expect(page.url()).toBe(historyTarget.href);
+    expect(await workspace.isVisible()).toBe(true);
+    releaseSelection.resolve();
+    await page.waitForURL(threadUrl);
+  } finally {
+    releaseSelection.resolve();
+    await page.unroute(selectRoute);
+  }
   await workspace.getByRole('tab', { name: '文章库' }).click();
   await workspace.getByRole('button', { name: title, exact: true }).click();
   await workspace.getByRole('button', { name: '排期', exact: true }).click();

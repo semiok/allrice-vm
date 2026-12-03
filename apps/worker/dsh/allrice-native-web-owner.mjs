@@ -2756,7 +2756,11 @@ export function applyNativeWebOwner(
                             value.nativeAttemptId,
                             origin.request.toolSchemas,
                           ),
+                      // Scheduled input removes the vocational tools from the
+                      // outbound request. Its native header can still list
+                      // them, so that header cannot attest their use.
                       ...(modelAdapter.vocationalTools?.length &&
+                        !origin.scheduled?.length &&
                         promptFacts.hasVocationalClaim(found.session) && {
                           vocationalToolVersions: readVocationalToolVersions(
                             scope,
