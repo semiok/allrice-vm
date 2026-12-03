@@ -335,6 +335,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         typeof createEmployeeTaskDispatcher
       >[0]['onUncertainDispatch'],
       taskQueue = queue,
+      useProductionRecovery = false,
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -344,23 +345,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
         onUncertainDispatch,
-        recoveryAuthority: {
-          async withCurrent(
-            _host,
-            binding,
-            task,
-            checkpoint,
-            active,
-            operation,
-          ) {
-            if (
-              binding.nativeSessionId !== task.nativeSessionId ||
-              checkpoint.source.receiptId === null
-            )
-              throw new DataAccessError('authorization_denied');
-            return operation(active);
-          },
-        },
+        recoveryAuthority: useProductionRecovery
+          ? createAccountRecoveryAuthority(hostStore)
+          : {
+              async withCurrent(
+                _host,
+                binding,
+                task,
+                checkpoint,
+                active,
+                operation,
+              ) {
+                if (
+                  binding.nativeSessionId !== task.nativeSessionId ||
+                  checkpoint.source.receiptId === null
+                )
+                  throw new DataAccessError('authorization_denied');
+                return operation(active);
+              },
+            },
         scheduleAuthority: {
           async withCurrent(_host, binding, occurrence, active, operation) {
             if (scheduled.get(occurrence) !== binding.nativeSessionId)
@@ -3846,7 +3849,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: originalReceipt.cursor,
       };
     });
-    const successor = f.worker(replacement);
+    const successor = f.worker(
+      replacement,
+      f.sessionAuthority.dispatch,
+      undefined,
+      queue,
+      true,
+    );
     expect(await successor.recoverOne(signal)).toBe(true);
     expect(await f.state(later.id)).toBe(
       recovery === 'uncertain' ? 'uncertain' : 'running',

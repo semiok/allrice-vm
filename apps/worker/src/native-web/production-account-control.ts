@@ -561,6 +561,7 @@ type Entry = {
     discarded: Map<string, number>;
   };
   delegationResults?: Map<string, { messageId: string; result: string | null }>;
+  openingDelegationRoots?: Set<string>;
 };
 
 export function createProductionStageAAccountControl(input: {
@@ -845,25 +846,30 @@ export function createProductionStageAAccountControl(input: {
           identity,
           signal,
         );
+        const opening = (entry.openingDelegationRoots ??= new Set());
+        if (opening.has(operationId)) throw unavailable();
+        opening.add(operationId);
         const root = await createEmployeeSessionAuthority(
           guest.sessions,
           host,
           true,
-        ).open(
-          context,
-          host,
-          {
-            ...selection,
-            personId: host.personId,
-            organizationId: host.organizationId,
-            vmId: host.vmId,
-            nativeWorkspaceId,
-            cwd: '/work/employees/' + selection.employeeInstanceId,
-          },
-          signal,
-          undefined,
-          operationId,
-        );
+        )
+          .open(
+            context,
+            host,
+            {
+              ...selection,
+              personId: host.personId,
+              organizationId: host.organizationId,
+              vmId: host.vmId,
+              nativeWorkspaceId,
+              cwd: '/work/employees/' + selection.employeeInstanceId,
+            },
+            signal,
+            undefined,
+            operationId,
+          )
+          .finally(() => opening.delete(operationId));
         const task = await taskRuntime(entry, guest, owner).enqueueDelegation(
           root.nativeSessionId,
           {

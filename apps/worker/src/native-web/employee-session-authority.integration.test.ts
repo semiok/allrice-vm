@@ -411,6 +411,31 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         nativeSessionId: operationId,
       });
       expect(n.sessions.size).toBe(beforeDelegation + 1);
+      const revised = await thread(employeeB, targetB.nativeWorkspaceId);
+      const beforeRevision = n.create.mock.calls.length;
+      n.preset.mockImplementationOnce(async () => {
+        await db`update allrice_employee_instances set revision=revision+1,
+          profile=profile || '{"name":"Updated delegation recipient"}'::jsonb
+          where id=${employeeB.id}`;
+      });
+      const openRevised = () =>
+        n.authority.open(
+          context,
+          host,
+          revised,
+          signal,
+          undefined,
+          revised.threadId,
+        );
+      await expect(openRevised()).rejects.toThrow(
+        'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+      );
+      expect(n.create).toHaveBeenCalledTimes(beforeRevision);
+      const newBirth = await openRevised();
+      expect(newBirth.nativeSessionId).toBe(revised.threadId);
+      expect(
+        (await readDEntryEmployeeSessionOrigin(newBirth))?.preset.instructions,
+      ).toContain('Updated delegation recipient');
       await revokeSession(login.token);
       await expect(
         n.authority.dispatch(

@@ -11,7 +11,9 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
+  getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
@@ -154,14 +156,28 @@ export function createEmployeeSessionAuthority(
             ),
             instructions: renderEmployeeInstructions(profile),
           };
-          const operationId = await claimDEntryEmployeeSessionRoot(
-            tx,
-            target,
+          const claim = delegatedOperationId
+            ? await claimDEntryDelegatedEmployeeSessionRoot(
+                tx,
+                target,
+                snapshot,
+                delegatedOperationId,
+              )
+            : {
+                operationId: await claimDEntryEmployeeSessionRoot(
+                  tx,
+                  target,
+                  snapshot,
+                ),
+                fresh: true,
+              };
+          if (!claim?.operationId) return deny();
+          return {
+            kind: 'create',
             snapshot,
-            delegatedOperationId,
-          );
-          if (!operationId) return deny();
-          return { kind: 'create', snapshot, operationId } as const;
+            operationId: claim.operationId,
+            fresh: claim.fresh,
+          } as const;
         },
       );
 
@@ -179,7 +195,7 @@ export function createEmployeeSessionAuthority(
           },
         );
       }
-      const { snapshot, operationId } = plan;
+      const { snapshot, operationId, fresh } = plan;
       let dispatched = false;
       const binding = await gate
         .create(
@@ -196,8 +212,24 @@ export function createEmployeeSessionAuthority(
           delegatedOperationId,
         )
         .catch(async (error: unknown) => {
-          if (!dispatched && !delegatedOperationId)
-            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+          if (!dispatched && fresh) {
+            if (delegatedOperationId && accountHost) {
+              await getDatabase().begin(async (tx) => {
+                await assertDEntryAccountHostWriter(
+                  tx,
+                  accountHost,
+                  requireCutover,
+                );
+                await releaseUnsentDEntryEmployeeSessionRoot(
+                  target,
+                  operationId,
+                  tx,
+                );
+              });
+            } else {
+              await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+            }
+          }
           throw error;
         });
       return withAuthority(

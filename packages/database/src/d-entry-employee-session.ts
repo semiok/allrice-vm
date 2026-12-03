@@ -191,6 +191,24 @@ export async function claimDEntryEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
   snapshot: DEntryEmployeePresetSnapshot,
+) {
+  const claim = await claimEmployeeSessionRoot(tx, target, snapshot);
+  return claim?.operationId ?? null;
+}
+
+export function claimDEntryDelegatedEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
+  operationId: string,
+) {
+  return claimEmployeeSessionRoot(tx, target, snapshot, operationId);
+}
+
+async function claimEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
   delegatedOperationId?: string,
 ) {
   const { agentPreset, employeeRevision, employeeVersionId, instructions } =
@@ -219,14 +237,14 @@ export async function claimDEntryEmployeeSessionRoot(
     (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
     values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
     on conflict (thread_id) do nothing returning thread_id`;
-  if (claim) return operationId;
+  if (claim) return { operationId, fresh: true };
   if (!delegatedOperationId) return null;
   const [sameClaim] =
     await tx`select thread_id from allrice_d_entry_employee_root_claims
     where thread_id=${target.threadId} and operation_id=${operationId}
       and vm_id=${target.vmId} and native_workspace_id=${target.nativeWorkspaceId}
       and preset_id=${agentPreset} for share`;
-  return sameClaim ? operationId : null;
+  return sameClaim ? { operationId, fresh: false } : null;
 }
 
 /** The dispatch owner calls this only if its actual native create was never
@@ -234,8 +252,9 @@ export async function claimDEntryEmployeeSessionRoot(
 export async function releaseUnsentDEntryEmployeeSessionRoot(
   target: DEntryEmployeeSessionTarget,
   operationId: string,
+  tx?: TransactionSql,
 ) {
-  const sql = getDatabase();
+  const sql = tx ?? getDatabase();
   await sql`delete from allrice_d_entry_employee_root_claims c
     where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
       and c.native_workspace_id=${target.nativeWorkspaceId} and c.operation_id=${operationId}
