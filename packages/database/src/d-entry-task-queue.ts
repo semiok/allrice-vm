@@ -1912,21 +1912,26 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       acceptance: DEntryTaskNativeAcceptance,
-      terminal: boolean,
+      proof: { terminal: boolean; claimed?: boolean },
     ) {
       assertDEntryTaskNativeAcceptance(acceptance);
       const attempt = ticket.attempt;
+      const resumed = ticket.checkpoint?.source;
       if (
         ticket.source !== 'delegation' ||
         (ticket.state !== 'uncertain' &&
           ticket.state !== 'dispatching' &&
           ticket.state !== 'recovering') ||
-        attempt?.operation !== 'dispatch' ||
-        attempt.messageId
+        !attempt ||
+        attempt.messageId ||
+        (attempt.operation === 'resume' &&
+          (!proof.claimed ||
+            resumed?.messageId !== acceptance.messageId ||
+            resumed.cursor !== acceptance.cursor))
       )
         return null;
       const state =
-        attempt.generation !== host.generation && !terminal
+        attempt.generation !== host.generation && !proof.terminal
           ? 'uncertain'
           : 'running';
       const row = await change(

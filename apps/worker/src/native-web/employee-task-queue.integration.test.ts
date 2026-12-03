@@ -3355,8 +3355,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   });
 
   async function verifyDelegationRecovery(
-    recovery: 'terminal' | 'pending' | 'uncertain',
+    recovery:
+      'terminal' | 'pending' | 'uncertain' | 'lost-resume' | 'read-retry',
   ) {
+    const pending =
+      recovery === 'pending' ||
+      recovery === 'lost-resume' ||
+      recovery === 'read-retry';
     const f = await setup();
     await openModelGate();
     const { db } = isolated;
@@ -3824,27 +3829,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ...acceptance(armed),
       receiptId: armed.attempt!.attemptId,
     };
+    if (recovery === 'read-retry')
+      expect(await queue.accepted(f.initial, armed, originalReceipt)).toBe(
+        true,
+      );
     const replacement = await f.takeover(true);
     const [candidate] = await f.hostStore.readRecoveryCandidates(replacement);
     expect(candidate?.executionId).toBe(later.id);
-    await f.hostStore.recordRecovery(replacement, candidate!, {
-      state: 'needs-reconciliation',
-    });
+    await f.hostStore.recordRecovery(
+      replacement,
+      candidate!,
+      recovery === 'read-retry'
+        ? { state: 'resume-native', cursor: originalReceipt.cursor }
+        : { state: 'needs-reconciliation' },
+    );
     const checkpointId = 'a'.repeat(64);
-    f.observe.mockResolvedValueOnce({
-      ...originalReceipt,
-      kind: 'delegation-receipt',
-      terminal: recovery === 'terminal',
-      ...(recovery === 'pending' && { checkpointId }),
-    });
+    if (recovery === 'read-retry') {
+      f.observe.mockRejectedValueOnce(
+        Error('Native journal temporarily unavailable'),
+      );
+      f.observe.mockResolvedValueOnce({
+        ...originalReceipt,
+        kind: 'checkpoint',
+        checkpointId,
+        acceptance: originalReceipt,
+      });
+    } else {
+      f.observe.mockResolvedValueOnce({
+        ...originalReceipt,
+        kind: 'delegation-receipt',
+        terminal: recovery === 'terminal',
+        ...(pending && { checkpointId }),
+      });
+    }
     f.resume.mockImplementationOnce(async (resuming, checkpoint) => {
-      expect(recovery).toBe('pending');
+      expect(pending).toBe(true);
       expect(checkpoint).toBe(checkpointId);
       expect(resuming.checkpoint?.source).toMatchObject({
         generation: f.initial.generation,
         messageId: originalReceipt.messageId,
         attemptId: originalReceipt.attemptId,
       });
+      if (recovery === 'lost-resume')
+        throw Error('Native continuation acknowledgement lost');
       return {
         ...acceptance(resuming),
         receiptId: originalReceipt.receiptId,
@@ -3855,11 +3882,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const successor = f.worker(
       replacement,
       f.sessionAuthority.dispatch,
-      undefined,
+      recovery === 'lost-resume' ? vi.fn() : undefined,
       queue,
       true,
     );
     expect(await successor.recoverOne(signal)).toBe(true);
+    if (recovery === 'read-retry') {
+      expect(await f.state(later.id)).toBe('recovering');
+      await successor.observeRunning(signal);
+    }
+    if (recovery === 'lost-resume') {
+      expect(await f.state(later.id)).toBe('uncertain');
+      const [resuming] = await queue.readActiveAttempts(replacement);
+      expect(resuming?.attempt?.messageId).toBeNull();
+      f.observe.mockResolvedValueOnce({
+        ...originalReceipt,
+        attemptId: resuming!.attempt!.attemptId,
+        kind: 'delegation-receipt',
+        terminal: false,
+        claimed: true,
+      });
+      await successor.observeRunning(signal);
+    }
     expect(await f.state(later.id)).toBe(
       recovery === 'uncertain' ? 'uncertain' : 'running',
     );
@@ -3868,17 +3912,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       id: later.id,
       generation: replacement.generation,
       attempt: {
-        operation: recovery === 'pending' ? 'resume' : 'dispatch',
-        generation:
-          recovery === 'pending'
-            ? replacement.generation
-            : f.initial.generation,
+        operation: pending ? 'resume' : 'dispatch',
+        generation: pending ? replacement.generation : f.initial.generation,
         messageId: originalReceipt.messageId,
       },
     });
     expect(f.send).not.toHaveBeenCalled();
-    expect(f.resume).toHaveBeenCalledTimes(recovery === 'pending' ? 1 : 0);
-    if (recovery === 'pending') {
+    expect(f.resume).toHaveBeenCalledTimes(pending ? 1 : 0);
+    if (pending) {
       expect(
         await queue.readModelAdmission(
           replacement,
@@ -3917,7 +3958,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   }
 
-  it.each(['terminal', 'pending', 'uncertain'] as const)(
+  it.each([
+    'terminal',
+    'pending',
+    'uncertain',
+    'lost-resume',
+    'read-retry',
+  ] as const)(
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
   );

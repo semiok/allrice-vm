@@ -44,6 +44,7 @@ type DelegationRecoveryReceipt = Witness &
   Readonly<{
     kind: 'delegation-receipt';
     terminal: boolean;
+    claimed?: boolean;
     checkpointId?: string;
   }>;
 export type DEntryTaskRecoveryObservation =
@@ -261,6 +262,14 @@ export function createEmployeeTaskDispatcher(input: {
       return await nativeInbox.observe(task, signal);
     } catch (error) {
       if (signal.aborted) throw error;
+      // A temporary read error cannot revoke the recovery decision already
+      // fenced by A3. A later observation must still be able to use it.
+      if (
+        task.source === 'delegation' &&
+        task.state === 'recovering' &&
+        task.attempt?.generation !== host.generation
+      )
+        return null;
       // A failed read proves no native outcome. Keep the attempt active so
       // a later observation can settle it under the same generation.
       return { kind: 'unknown' } as const;
@@ -386,12 +395,7 @@ export function createEmployeeTaskDispatcher(input: {
     assertWitness(task, receipt);
     assertDEntryTaskNativeAcceptance(receipt);
     if (!receipt.checkpointId) {
-      await queue.recoverDelegationAcceptance(
-        host,
-        task,
-        receipt,
-        receipt.terminal,
-      );
+      await queue.recoverDelegationAcceptance(host, task, receipt, receipt);
       return;
     }
     const attempt = task.attempt;
@@ -416,7 +420,11 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
-  async function reconcile(task: DEntryTaskClaim, signal: AbortSignal) {
+  async function reconcile(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+    inspection?: DEntryTaskRecoveryObservation,
+  ) {
     try {
       const proof = task.noAcceptance;
       if (proof && task.attempt?.operation === 'dispatch') {
@@ -427,7 +435,8 @@ export function createEmployeeTaskDispatcher(input: {
         await dispatch(task, signal, task.checkpoint, proof.receiptId);
         return;
       }
-      const observed = await observeInbox(task, signal);
+      const observed = inspection ?? (await observeInbox(task, signal));
+      if (!observed) return;
       if (observed.kind === 'unknown') {
         await queue.uncertain(host, task);
         return;
@@ -558,6 +567,15 @@ export function createEmployeeTaskDispatcher(input: {
       );
       const observations = observedAttempts.map(async (task) => {
         const observed = await observeInbox(task, active);
+        if (!observed) return;
+        if (
+          task.source === 'delegation' &&
+          task.state === 'recovering' &&
+          (observed.kind === 'checkpoint' || observed.kind === 'unknown')
+        ) {
+          await reconcile(task, active, observed);
+          return;
+        }
         if (observed.kind === 'delegation-receipt') {
           await recoverDelegation(task, observed, active);
           return;

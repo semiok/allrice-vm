@@ -1996,11 +1996,12 @@ export function createProductionStageAAccountControl(input: {
         (task.state === 'uncertain' ||
           task.state === 'dispatching' ||
           task.state === 'recovering') &&
-        attempt?.operation === 'dispatch' &&
+        attempt &&
         !attempt.messageId
       ) {
         const binding = await taskOrigin(entry, task, true);
         const recovered = inboxFacts
+          .extend({ claimed: z.boolean() })
           .nullable()
           .parse(
             await call(
@@ -2011,9 +2012,18 @@ export function createProductionStageAAccountControl(input: {
               owner,
             ),
           );
-        if (recovered) {
+        const resumed = task.checkpoint?.source;
+        if (
+          recovered &&
+          (attempt.operation === 'dispatch' ||
+            (recovered.claimed &&
+              resumed?.messageId === recovered.messageId &&
+              resumed.cursor === recovered.cursor))
+        ) {
           const checkpointId =
-            !recovered.terminal && attempt.generation !== entry.host.generation
+            attempt.operation === 'dispatch' &&
+            !recovered.claimed &&
+            attempt.generation !== entry.host.generation
               ? await readCheckpoint(binding, task.requestId, recovered, signal)
               : null;
           return {
@@ -2024,6 +2034,7 @@ export function createProductionStageAAccountControl(input: {
             messageId: recovered.messageId,
             cursor: recovered.cursor,
             terminal: recovered.terminal !== null,
+            claimed: recovered.claimed,
             ...(checkpointId && { checkpointId }),
           };
         }

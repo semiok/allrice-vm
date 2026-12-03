@@ -213,6 +213,7 @@ export function nativeDelegationReceipt(
 ) {
   if (!/^[a-f0-9]{64}$/.test(requestId)) return null;
   const messages = new Set<string>();
+  let claimed = false;
   for (const event of inspection.events.slice(inspection.inheritedEventCount)) {
     const inputs =
       event.type === 'agent/inbox/spliced'
@@ -227,14 +228,16 @@ export function nativeDelegationReceipt(
         source.rpcId === requestId
       )
         messages.add(id);
+      if (event.type === 'user/message') claimed = true;
     }
   }
   if (messages.size !== 1) return null;
-  return nativeInboxFacts(inspection, {
+  const facts = nativeInboxFacts(inspection, {
     messageId: [...messages][0]!,
     source: 'prompt',
     requestId,
   });
+  return facts && { ...facts, claimed };
 }
 
 export function nativeDelegationIssuer(

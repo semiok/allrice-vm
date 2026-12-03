@@ -417,6 +417,18 @@ it('finds one durable native input by its original delegation request without re
   expect(nativeDelegationReceipt(log([inserted]), requestId)).toMatchObject({
     messageId: input.id,
     cursor: 0,
+    claimed: false,
+  });
+  expect(
+    nativeDelegationReceipt(
+      log([inserted, start, { ...used, data: input }]),
+      requestId,
+    ),
+  ).toMatchObject({
+    messageId: input.id,
+    cursor: 0,
+    claimed: true,
+    terminal: null,
   });
   expect(nativeDelegationReceipt(log([inserted], 1), requestId)).toBeNull();
   expect(nativeDelegationReceipt(log([inserted]), 'a'.repeat(64))).toBeNull();
