@@ -245,41 +245,6 @@ export async function exerciseAccountBrandMedia({
   }
   const threadUrl = page.url();
   const sent = promptCount();
-  const historyTarget = new URL(threadUrl);
-  const pendingThread = crypto.randomUUID();
-  historyTarget.searchParams.set('threadId', pendingThread);
-  const selecting = Promise.withResolvers<void>();
-  const releaseSelection = Promise.withResolvers<void>();
-  const selectRoute = (url: URL) =>
-    url.pathname === '/api/v1/d-entry/account/select';
-  await page.route(selectRoute, async (route) => {
-    if (route.request().postDataJSON()?.selection?.threadId !== pendingThread)
-      return route.fallback();
-    selecting.resolve();
-    await releaseSelection.promise;
-    await route.fulfill({ status: 404 });
-  });
-  try {
-    await page.evaluate((backUrl) => {
-      const current = location.href;
-      history.pushState(history.state, '', backUrl);
-      history.pushState(history.state, '', current);
-    }, historyTarget.href);
-    await page.goBack();
-    await selecting.promise;
-    await ai.first().click();
-    await workspace
-      .getByRole('alert')
-      .getByText('当前对话已切换，请重新打开品牌自媒体。')
-      .waitFor();
-    expect(page.url()).toBe(historyTarget.href);
-    expect(await workspace.isVisible()).toBe(true);
-    releaseSelection.resolve();
-    await page.waitForURL(threadUrl);
-  } finally {
-    releaseSelection.resolve();
-    await page.unroute(selectRoute);
-  }
   // A revoked stream may deliver a buffered ready frame followed by EOF.
   const grantRoute = (url: URL) => url.pathname === workspacePath + '/events';
   const checking = Promise.withResolvers<void>();
@@ -362,18 +327,22 @@ export async function exerciseAccountBrandMedia({
   await guide.getByRole('button', { name: '关闭', exact: true }).click();
 
   await duringDraftVerification(async (release) => {
-    await editor.press('End');
-    await editor.press('Shift+ArrowLeft');
-    const selectedText = () => page.evaluate(() => getSelection()?.toString());
-    const selected = await selectedText();
-    expect(selected).toBeTruthy();
-    const finished = page.waitForEvent('requestfailed', (request) =>
-      grantRoute(new URL(request.url())),
+    await editor.focus();
+    await editor.evaluate((el) => {
+      const selection = window.getSelection();
+      if (selection) {
+        selection.selectAllChildren(el);
+        selection.collapseToEnd();
+      }
+    });
+    const aborted = page.waitForEvent('requestfailed', (request) =>
+      contextRoute(new URL(request.url())),
     );
+    await editor.press('Shift+ArrowLeft');
+    await aborted;
     release();
-    await finished;
     expect(await editor.innerHTML()).toBe(before);
-    expect(await selectedText()).toBe(selected);
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe('。');
   });
 
   await duringDraftVerification(async () => page.keyboard.press('Shift'));
@@ -534,8 +503,42 @@ export async function exerciseAccountBrandMedia({
   await workspace.waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
 
-  if (!(await dock.isVisible())) await button.click();
-  await launch.click();
+  await reopenTopics();
+  const historyTarget = new URL(threadUrl);
+  const pendingThread = crypto.randomUUID();
+  historyTarget.searchParams.set('threadId', pendingThread);
+  const selecting = Promise.withResolvers<void>();
+  const releaseSelection = Promise.withResolvers<void>();
+  const selectRoute = (url: URL) =>
+    url.pathname === '/api/v1/d-entry/account/select';
+  await page.route(selectRoute, async (route) => {
+    if (route.request().postDataJSON()?.selection?.threadId !== pendingThread)
+      return route.fallback();
+    selecting.resolve();
+    await releaseSelection.promise;
+    await route.fulfill({ status: 404 });
+  });
+  try {
+    await page.evaluate((backUrl) => {
+      const current = location.href;
+      history.pushState(history.state, '', backUrl);
+      history.pushState(history.state, '', current);
+    }, historyTarget.href);
+    await page.goBack();
+    await selecting.promise;
+    await ai.first().click();
+    await workspace
+      .getByRole('alert')
+      .getByText('当前对话已切换，请重新打开品牌自媒体。')
+      .waitFor();
+    expect(page.url()).toBe(historyTarget.href);
+    expect(await workspace.isVisible()).toBe(true);
+    releaseSelection.resolve();
+    await page.waitForURL(threadUrl);
+  } finally {
+    releaseSelection.resolve();
+    await page.unroute(selectRoute);
+  }
   await workspace.getByRole('tab', { name: '文章库' }).click();
   await workspace.getByRole('button', { name: title, exact: true }).click();
   await workspace.getByRole('button', { name: '排期', exact: true }).click();

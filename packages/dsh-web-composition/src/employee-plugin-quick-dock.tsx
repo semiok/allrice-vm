@@ -77,6 +77,30 @@ type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
 const noTeam: TeamSnapshot | null = null;
 const getNoTeam = () => noTeam;
 const subscribeNoTeam = () => () => {};
+const modifierKeys = new Set([
+  'Alt',
+  'AltGraph',
+  'CapsLock',
+  'Control',
+  'Meta',
+  'NumLock',
+  'ScrollLock',
+  'Shift',
+]);
+
+function isSessionComposer(
+  target: EventTarget | null,
+  id: InputDock['sessionId'],
+) {
+  return (
+    target instanceof HTMLElement &&
+    target.isContentEditable &&
+    target.hasAttribute('data-composer-input') &&
+    target
+      .closest('[data-conversation-session]')
+      ?.getAttribute('data-conversation-session') === id
+  );
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -252,7 +276,14 @@ export function bindEmployeePluginQuickDock(
       document.addEventListener(
         'keydown',
         (event) => {
-          if (event.key === 'Escape' || event.key === 'Tab') supersede();
+          // Selection updates can lag behind the key's browser default action.
+          if (
+            event.key === 'Escape' ||
+            event.key === 'Tab' ||
+            (isSessionComposer(event.target, id) &&
+              !modifierKeys.has(event.key))
+          )
+            supersede();
         },
         options,
       );
@@ -295,12 +326,7 @@ export function bindEmployeePluginQuickDock(
               owns.signal.aborted ||
               owns.root.target.nativeSessionId !== sessionId ||
               editors.get(sessionId) !== inputActions ||
-              !(focused instanceof HTMLElement) ||
-              !focused.isContentEditable ||
-              !focused.hasAttribute('data-composer-input') ||
-              focused
-                .closest('[data-conversation-session]')
-                ?.getAttribute('data-conversation-session') !== sessionId
+              !isSessionComposer(focused, sessionId)
             )
               return;
             lastInsertion.set(owns, {
