@@ -1950,6 +1950,25 @@ export function createProductionStageAAccountControl(input: {
       if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
+      const sessionRead = body.command === 'read-session';
+      const received = performance.now();
+      function logSessionReadFailure(
+        stage:
+          | 'exact-host'
+          | 'root-origin'
+          | 'egress-admission'
+          | 'projection'
+          | 'delivery',
+        error: unknown,
+        active: AbortSignal,
+      ) {
+        if (!sessionRead) return;
+        console.warn('[person-vm] account Guest session read failed', {
+          stage,
+          elapsedMs: Math.round(performance.now() - received),
+          ...accountControlDiagnostic(error, active),
+        });
+      }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
         throw denied();
@@ -1972,6 +1991,7 @@ export function createProductionStageAAccountControl(input: {
         await verify(signal);
       } catch (error) {
         if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+        logSessionReadFailure('exact-host', error, signal);
         throw error;
       }
       const id =
@@ -1981,7 +2001,12 @@ export function createProductionStageAAccountControl(input: {
             ? body.args.parent
             : body.args.id;
       const { personId, organizationId } = entry.host;
-      const origin = finishing ? null : await currentOrigin(entry, id);
+      const origin = finishing
+        ? null
+        : await currentOrigin(entry, id).catch((error: unknown) => {
+            logSessionReadFailure('root-origin', error, signal);
+            throw error;
+          });
       if (!finishing && !origin) {
         if (brandRead) logBrandMediaReadFailure('root-origin');
         throw denied();
@@ -1998,9 +2023,10 @@ export function createProductionStageAAccountControl(input: {
       return {
         context,
         assertCurrent: verify,
-        ...(brandRead && {
-          onAuthorizationFailure(error: unknown) {
-            logBrandMediaReadFailure('egress-admission', error);
+        ...((brandRead || sessionRead) && {
+          onAuthorizationFailure(error: unknown, active: AbortSignal) {
+            if (brandRead) logBrandMediaReadFailure('egress-admission', error);
+            logSessionReadFailure('egress-admission', error, active);
           },
         }),
         async dispatch(response, active) {
@@ -2397,8 +2423,14 @@ export function createProductionStageAAccountControl(input: {
               adapter: entry.adapter,
               requestId: context.requestId,
               signal: active,
+            }).catch((error: unknown) => {
+              logSessionReadFailure('projection', error, active);
+              throw error;
             });
-            await verify(active);
+            await verify(active).catch((error: unknown) => {
+              logSessionReadFailure('delivery', error, active);
+              throw error;
+            });
             response.writeHead(200, { 'content-type': 'application/json' });
             response.end(JSON.stringify(projection));
             return;

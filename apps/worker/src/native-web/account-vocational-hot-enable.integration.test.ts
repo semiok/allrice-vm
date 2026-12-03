@@ -668,9 +668,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(true);
       }
 
+      const teamIdentity = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+      });
       const teamInstall = await changeTeamTaskPlugin(
         context,
-        identity,
+        teamIdentity,
         { operation: 'install', revision: 0, employeeIds: [employee.id] },
         signal,
         db,
