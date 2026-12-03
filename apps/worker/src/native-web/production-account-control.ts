@@ -2248,6 +2248,7 @@ export function createProductionStageAAccountControl(input: {
       requestId: string,
       acceptance: { messageId: string; cursor: number },
       signal: AbortSignal,
+      teamReturn = false,
     ) {
       const proof = z
         .object({ checkpointId: z.hex().length(64) })
@@ -2262,6 +2263,7 @@ export function createProductionStageAAccountControl(input: {
               requestId,
               messageId: acceptance.messageId,
               cursor: acceptance.cursor,
+              ...(teamReturn && { teamReturn: true }),
             },
             signal,
             owner,
@@ -2275,12 +2277,15 @@ export function createProductionStageAAccountControl(input: {
         readInbox(entry, root, wanted, signal, owner),
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
-        const { binding } = await taskOrigin(
-          entry,
-          task,
-          task.input.teamReturnToLead === true,
+        const teamReturn = task.input.teamReturnToLead === true;
+        const { binding } = await taskOrigin(entry, task, teamReturn);
+        return readCheckpoint(
+          binding,
+          task.requestId,
+          acceptance,
+          signal,
+          teamReturn,
         );
-        return readCheckpoint(binding, task.requestId, acceptance, signal);
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
       readActivity: (root, signal, purpose) =>
@@ -2383,7 +2388,13 @@ export function createProductionStageAAccountControl(input: {
             attempt.operation === 'dispatch' &&
             !recovered.claimed &&
             attempt.generation !== entry.host.generation
-              ? await readCheckpoint(binding, task.requestId, recovered, signal)
+              ? await readCheckpoint(
+                  binding,
+                  task.requestId,
+                  recovered,
+                  signal,
+                  task.input.teamReturnToLead === true,
+                )
               : null;
           return {
             kind: 'delegation-receipt' as const,

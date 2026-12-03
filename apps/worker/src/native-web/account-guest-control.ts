@@ -1689,7 +1689,24 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     'read-archived': (args: { id: string }, signal: AbortSignal) =>
       guest.history.readArchived(args.id, signal),
-    'read-resume': async (args: Resume, signal: AbortSignal) => {
+    'read-resume': async (
+      args: Resume & { teamReturn?: true },
+      signal: AbortSignal,
+    ) => {
+      if (args.teamReturn === true) {
+        if (
+          !matchesRecoveryRoot(args) ||
+          !/^[a-f0-9]{64}$/.test(args.requestId)
+        )
+          return null;
+        const retained = await readNativeDelegationJournal(
+          ctx,
+          args.nativeSessionId as SessionId,
+          signal,
+        );
+        const proof = readPendingAccountRecovery(retained, args);
+        return proof ? { checkpointId: proof.checkpointId } : null;
+      }
       const proof = await pendingResume(args, signal);
       return proof ? { checkpointId: proof.checkpointId } : null;
     },
