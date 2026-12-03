@@ -1141,17 +1141,27 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           void running.catch(() => {});
           let result;
           try {
-            const pid = await Promise.race([
+            const lockHolderPid = await Promise.race([
               held.promise,
               running.then(() => {
                 throw Error('Missing Run lock holder');
               }),
             ]);
-            await vi.waitFor(async () => {
-              const [waiting] = await db`select pid from pg_stat_activity
-                where ${pid}=any(pg_blocking_pids(pid)) and query like '%select execution_spec from allrice_runs%'`;
-              expect(waiting).toBeDefined();
-            });
+            // Publication stages its artifacts after cleanup returns. Observe
+            // the pending row-lock wait on the fixture writer's transaction.
+            await vi.waitFor(
+              async () => {
+                const [waiting] = await db`select pid from pg_locks
+                  where locktype = 'transactionid' and not granted and pid is not null
+                    and ${lockHolderPid}=any(pg_blocking_pids(pid))
+                  limit 1`;
+                expect(
+                  waiting,
+                  'A5 publication waits for the Run lock',
+                ).toBeDefined();
+              },
+              { timeout: 5_000 },
+            );
           } finally {
             release.resolve();
             await writer;
