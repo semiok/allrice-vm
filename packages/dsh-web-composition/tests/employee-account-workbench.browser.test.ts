@@ -19,6 +19,7 @@ import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
+  employeeColorPalette,
   ACCOUNT_OPENAI_SOL_HIGH,
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
@@ -2014,13 +2015,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             roots: [],
           } as AccountDirectory;
+          const collaboratorAccent = 'teal';
           for (const native of roots) {
             const name = native.employee === 'a' ? '产品策划' : '数据分析';
             const employee = await createEmployeeInstance(context, {
               expectedOwnerId: viewerId,
               workspaceId,
               requestId: randomUUID(),
-              profile: { name },
+              profile: {
+                name,
+                ...(native.employee === 'b' && {
+                  appearance: { accentColor: collaboratorAccent },
+                }),
+              },
             });
             const employeeInstanceId = employee.id;
             const version = {
@@ -3592,6 +3599,45 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '团队任务',
             exact: true,
           });
+          async function expectDefaultGuidePrimary(button: Locator) {
+            expect(
+              await button.evaluate((element) => {
+                const style = getComputedStyle(element);
+                const theme = getComputedStyle(document.body);
+                return [
+                  '--dsw-alias-button-primary-fill',
+                  '--dsw-alias-label-primary-foreground',
+                ].every(
+                  (token) =>
+                    style.getPropertyValue(token) ===
+                    theme.getPropertyValue(token),
+                );
+              }),
+            ).toBe(true);
+          }
+          async function expectDefaultGuideIcon(dialog: Locator) {
+            expect(
+              await dialog
+                .locator('header > [aria-hidden="true"]')
+                .evaluate((element) => {
+                  const probe = document.createElement('span');
+                  probe.style.color = 'var(--dsw-alias-label-primary)';
+                  probe.style.backgroundColor =
+                    'var(--dsw-alias-interactive-bg-hover)';
+                  document.body.append(probe);
+                  try {
+                    const expected = getComputedStyle(probe);
+                    const actual = getComputedStyle(element);
+                    return (
+                      actual.color === expected.color &&
+                      actual.backgroundColor === expected.backgroundColor
+                    );
+                  } finally {
+                    probe.remove();
+                  }
+                }),
+            ).toBe(true);
+          }
           await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
           await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
@@ -3866,6 +3912,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamGuide
               .getByRole('button', { name: '开启并填入示例' })
               .waitFor();
+            await expectDefaultGuidePrimary(
+              teamGuide.getByRole('button', { name: '开启并填入示例' }),
+            );
+            await expectDefaultGuideIcon(teamGuide);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-off.png'),
@@ -3876,6 +3926,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '填入示例到对话' })
               .waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('true');
+            expect(
+              await antToggle.evaluate(
+                (element) =>
+                  getComputedStyle(element).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ) ===
+                  getComputedStyle(document.body).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ),
+              ),
+            ).toBe(true);
             await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
             if (dockEvidence)
@@ -5021,6 +5082,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await brandGuide
                       .getByText('数据分析', { exact: true })
                       .waitFor();
+                    await expectDefaultGuideIcon(brandGuide);
                     expect(
                       await brandGuide.evaluate(
                         (dialog) => dialog.scrollWidth <= dialog.clientWidth,
@@ -5037,6 +5099,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .getByRole('button', { name: '关闭', exact: true })
                       .click();
                     await brandGuide.waitFor({ state: 'hidden' });
+                    if (await expandSidebar.isVisible())
+                      await expandSidebar.click();
+                    await openTeamGuide();
+                    await expectDefaultGuideIcon(teamGuide);
+                    await expectDefaultGuidePrimary(
+                      teamGuide.getByRole('button', {
+                        name: /^(开启并填入示例|填入示例到对话)$/,
+                      }),
+                    );
+                    expect(
+                      await teamGuide.evaluate(
+                        (dialog) => dialog.scrollWidth <= dialog.clientWidth,
+                      ),
+                    ).toBe(true);
+                    await page.screenshot({
+                      path: join(
+                        dockEvidence,
+                        `team-guide-${width}-${theme}.png`,
+                      ),
+                      animations: 'disabled',
+                    });
+                    await teamGuide
+                      .getByRole('button', {
+                        name: '关闭',
+                        exact: true,
+                      })
+                      .click();
+                    await teamGuide.waitFor({ state: 'hidden' });
                   }
                 }
                 await page.setViewportSize({ width: 1440, height: 900 });
@@ -5060,6 +5150,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await selectDraftRange(draft, 0, 1);
               await brandShortcut.click();
               await brandGuide.getByText('数据分析', { exact: true }).waitFor();
+              await expectDefaultGuideIcon(brandGuide);
+              await expectDefaultGuidePrimary(
+                brandGuide.getByRole('button', { name: '打开品牌自媒体' }),
+              );
+              expect(
+                await brandGuide.evaluate((dialog, expectedAccent) => {
+                  const row = dialog.querySelector<HTMLElement>(
+                    '[style*="--ar-collaborator-tone"]',
+                  );
+                  const avatar = row?.querySelector('[aria-hidden="true"]');
+                  if (!row || !avatar) return false;
+                  const probe = document.createElement('span');
+                  row.append(probe);
+                  try {
+                    probe.style.backgroundColor =
+                      'var(--dsw-alias-interactive-bg-hover)';
+                    const rowUsesDefault =
+                      getComputedStyle(row).backgroundColor ===
+                      getComputedStyle(probe).backgroundColor;
+                    probe.style.backgroundColor = expectedAccent;
+                    return (
+                      rowUsesDefault &&
+                      getComputedStyle(avatar).backgroundColor ===
+                        getComputedStyle(probe).backgroundColor
+                    );
+                  } finally {
+                    probe.remove();
+                  }
+                }, employeeColorPalette[collaboratorAccent].value),
+              ).toBe(true);
               const guideText = [
                 brandGuide.getByText('当前协作员工', { exact: true }),
                 brandGuide.getByText('试试这样说', { exact: true }),

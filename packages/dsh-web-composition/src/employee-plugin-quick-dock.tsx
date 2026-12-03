@@ -40,9 +40,7 @@ import {
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import { exampleInsertion } from './employee-plugin-quick-dock-model';
 import {
-  EmployeePluginIcon,
   EmployeePluginShortcuts,
-  employeePluginTone,
   morePluginShortcuts,
 } from './employee-plugin-shortcuts';
 import css from './employee-plugin-quick-dock.module.css';
@@ -607,19 +605,20 @@ export function bindEmployeePluginQuickDock(
             onClose={close}
             className={css.modal}
           >
-            <div className={css.guide} style={employeePluginTone(shown.plugin)}>
+            <div className={css.guide}>
               <header className={css.guideHeader}>
-                <EmployeePluginIcon plugin={shown.plugin} />
+                <span className={css.guideIcon} aria-hidden="true">
+                  <shown.plugin.Icon size={16} />
+                </span>
                 <div className={css.heading}>
                   <h2>{shown.plugin.title}</h2>
                   <p>{shown.plugin.description}</p>
                 </div>
                 <div className={css.headerActions}>
                   {shown.plugin.kind === 'conversation' && (
-                    <div className={css.switchGroup} data-on={teamEnabled}>
+                    <div className={css.switchGroup}>
                       <span>{teamEnabled ? '已开启' : '未开启'}</span>
                       <Switch
-                        className={css.switch}
                         checked={teamEnabled}
                         disabled={
                           teamState?.enabled === undefined ||
@@ -685,7 +684,6 @@ export function bindEmployeePluginQuickDock(
                     <Button
                       size="md"
                       variant="primary"
-                      className={css.primary}
                       disabled={working}
                       onClick={() => void useShortcut(true)}
                     >
@@ -704,7 +702,6 @@ export function bindEmployeePluginQuickDock(
                   <Button
                     size="md"
                     variant="primary"
-                    className={css.primary}
                     disabled={teamState?.busy || working}
                     onClick={() => void useShortcut(false)}
                   >
