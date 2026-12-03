@@ -821,9 +821,16 @@ export function readDEntrySidebarSessionPage(
     threadId?: string;
     accountVmId?: string | null;
     includeTeamSessions?: boolean;
+    includeArchivedTeamSessions?: boolean;
   } = {},
 ) {
-  const { threadId, accountVmId, includeTeamSessions, ...page } = options;
+  const {
+    threadId,
+    accountVmId,
+    includeTeamSessions,
+    includeArchivedTeamSessions,
+    ...page
+  } = options;
   return readChatSessionPage(
     context,
     workspaceId,
@@ -834,6 +841,7 @@ export function readDEntrySidebarSessionPage(
       threadId,
       accountVmId,
       includeTeamSessions,
+      includeArchivedTeamSessions,
     },
   );
 }
@@ -848,6 +856,7 @@ async function readChatSessionPage(
     threadId?: string;
     accountVmId?: string | null;
     includeTeamSessions?: boolean;
+    includeArchivedTeamSessions?: boolean;
   },
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput, sql);
@@ -862,7 +871,12 @@ async function readChatSessionPage(
   const publishedSession = sql`and (s.execution_generation <> '4.0' or ${
     dEntry?.includeTeamSessions
       ? accountDelegationPublished(sql)
-      : sql`not ${accountDelegationPrepared(sql)}`
+      : sql`not ${accountDelegationPrepared(sql)}
+        ${
+          dEntry?.includeArchivedTeamSessions
+            ? sql`or (s.archived_at is not null and ${accountDelegationPublished(sql)})`
+            : sql``
+        }`
   })`;
   const dEntryFilter = dEntry
     ? sql`and s.owner_id=${requireUser(context)}

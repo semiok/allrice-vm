@@ -561,6 +561,36 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               if (!projected) throw Error('Missing authorized team report');
               modelMessages = projected.messages;
+              // The provider has accepted its input. Revoke a disclosed
+              // member before any output is offered back to the Guest.
+              const authority = modelExecution.authority;
+              const delivery = authority.openDelivery?.(modelCall, active);
+              if (!delivery?.deliver || !delivery.deliverTerminal)
+                throw Error('Missing account model delivery owner');
+              await authority.assertDeliveryObserved?.(modelCall, active);
+              const disclose = vi.fn(async (current: () => void) => current());
+              const grant = (enabled: boolean) => db`
+                update allrice_employee_assignments set active=${enabled} where id=(
+                  select assignment_id from allrice_employee_instances where id=${receiver.root.employeeInstanceId}
+                )`;
+              await grant(false);
+              try {
+                await expect(
+                  delivery.deliver(active, disclose),
+                ).rejects.toMatchObject({
+                  code: 'AUTHORIZATION_DENIED',
+                });
+                await expect(
+                  delivery.deliverTerminal(active, disclose),
+                ).rejects.toMatchObject({
+                  code: 'AUTHORIZATION_DENIED',
+                });
+                expect(disclose).not.toHaveBeenCalled();
+              } finally {
+                await grant(true);
+              }
+              await delivery.deliver(active, disclose);
+              expect(disclose).toHaveBeenCalledOnce();
             }
             expect(
               body.tools?.some(

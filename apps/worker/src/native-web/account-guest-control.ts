@@ -955,7 +955,12 @@ export async function readAccountGuestSessionBinding(
       await response.body?.cancel();
       // A drain keeps this original read pending. Only the exact Host
       // response can open it once the matching write authority returns.
-      await delay(100, undefined, { signal: active.signal, ref: false });
+      await delay(100, undefined, { signal: active.signal, ref: false }).catch(
+        (error: unknown) => {
+          active.signal.throwIfAborted();
+          throw error;
+        },
+      );
       response = await read();
     }
     active.signal.throwIfAborted();

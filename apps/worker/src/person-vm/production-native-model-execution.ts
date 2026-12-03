@@ -3663,6 +3663,10 @@ export function createProductionNativeModelExecution(
           const cancel = () => stop.abort(lifetime.reason);
           lifetime.addEventListener('abort', cancel, { once: true });
           if (lifetime.aborted) cancel();
+          const deliver = (active: AbortSignal, write: () => Promise<void>) =>
+            account.withTeamReturnDelivery
+              ? account.withTeamReturnDelivery(active, write)
+              : write();
           return {
             signal: entry.delivery,
             canDispatch() {
@@ -3676,7 +3680,10 @@ export function createProductionNativeModelExecution(
                 active,
               );
               if (!proof) return reject();
-              await proof.deliver(write, active);
+              await proof.deliver(
+                (guard) => deliver(active, () => write(guard)),
+                active,
+              );
             },
             async deliverTerminal(active, write) {
               const proof = await openAccountStreamAuthority(
@@ -3688,7 +3695,9 @@ export function createProductionNativeModelExecution(
                 { modelDelivery: true },
               );
               try {
-                await proof.deliver((guard) => write(guard, proof.signal));
+                await proof.deliver((guard) =>
+                  deliver(proof.signal, () => write(guard, proof.signal)),
+                );
               } finally {
                 await proof.close();
               }

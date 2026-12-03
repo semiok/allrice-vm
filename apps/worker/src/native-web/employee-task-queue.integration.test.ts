@@ -3957,15 +3957,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const c = await delegate(colleagueC, '请提供第二项数字');
     if (revocation === 'switch-changed') {
       await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${b.root.threadId}`;
-      const archived = await readDEntrySessionArchivePage(
-        f.context,
-        b.root.workspaceId,
-        {
-          archivedOnly: true,
-          employeeInstanceId: b.root.employeeInstanceId,
-        },
-      );
-      expect(archived.sessions.map(({ id }) => id)).toContain(b.root.threadId);
+      for (const options of [
+        { archivedOnly: true },
+        { includeArchived: true },
+      ]) {
+        const archived = await readDEntrySessionArchivePage(
+          f.context,
+          b.root.workspaceId,
+          {
+            ...options,
+          },
+        );
+        expect(archived.sessions.map(({ id }) => id)).toContain(
+          b.root.threadId,
+        );
+        expect(archived.sessions.map(({ id }) => id)).not.toContain(
+          c.root.threadId,
+        );
+      }
       await db`update allrice_chat_sessions set archived_at=null where id=${b.root.threadId}`;
     }
     expect((await queue.readActiveAttempts(host)).map(({ id }) => id)).toEqual([

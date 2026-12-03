@@ -56,7 +56,10 @@ import {
   scheduledRunId,
 } from './production-scheduled-model.js';
 import type { NativeRunJournalOwners } from './production-native-run-reconciliation.js';
-import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../d-entry/account-stream-authority.js';
 import {
   assertAccountTeamReturn,
   readAccountTeamReturnModelText,
@@ -611,6 +614,23 @@ export function createProductionAccountModel(
         }
       }
     }
+    async function withTeamReturnDelivery(
+      signal: AbortSignal,
+      write: () => Promise<void>,
+    ) {
+      let offered = false;
+      await awaitAccountAuthorityRead(signal, async () => {
+        // Keep the disclosure rows shared through this write. A failure
+        // after offering the chunk cannot replay it on the same stream.
+        if (offered) return denied();
+        await getDatabase().begin(async (tx) => {
+          await assertPluginGrants(signal, tx);
+          signal.throwIfAborted();
+          offered = true;
+          await write();
+        });
+      });
+    }
     async function assertTeamGrant(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -752,6 +772,9 @@ export function createProductionAccountModel(
         teamReturnTask || wanted.teamGrantEpoch || wanted.brandMediaGrant
           ? assertPluginGrants
           : undefined,
+      withTeamReturnDelivery: teamReturnTask
+        ? withTeamReturnDelivery
+        : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

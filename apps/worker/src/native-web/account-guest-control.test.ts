@@ -93,6 +93,7 @@ it.each([
   'account-attachment-a2-terminal-team-follow-goal-profile-v9',
   'account-attachment-a2-terminal-team-follow-goal-profile-v10',
   'account-attachment-a2-terminal-team-follow-goal-profile-v11',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v12',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -106,7 +107,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v12',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v13',
         },
         stop,
         active.signal,
@@ -179,18 +180,27 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     }
-    const attempts = send.mock.calls.length;
-    send.mockResolvedValueOnce(
+    const draining = () =>
       new Response(null, {
         status: 503,
         headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
-      }),
-    );
+      });
+    const attempts = send.mock.calls.length;
+    send.mockResolvedValueOnce(draining());
     await expect(read()).resolves.toMatchObject({
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 2);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
+    const duringDrain = new AbortController();
+    const cancelled = new Error('fixture cancelled while draining');
+    send.mockResolvedValueOnce(draining());
+    const frozenRead = read(guest.signal, duringDrain.signal);
+    await delay(5);
+    duringDrain.abort(cancelled);
+    await expect(frozenRead).rejects.toBe(cancelled);
+    expect(getEventListeners(duringDrain.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     for (const source of ['guest', 'caller'] as const) {
       const activeGuest = new AbortController();
