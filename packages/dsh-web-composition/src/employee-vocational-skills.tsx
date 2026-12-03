@@ -1028,7 +1028,11 @@ function VocationalView({
                 <ul className={css.bindings}>
                   {installed.map((item) => (
                     <li key={item.id}>
-                      <span>{'title' in item ? item.title : item.name}</span>
+                      <span>
+                        {'title' in item
+                          ? item.title
+                          : (item.card?.title ?? item.name)}
+                      </span>
                       {toggle(item, employee)}
                     </li>
                   ))}

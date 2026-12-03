@@ -1478,6 +1478,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '产品策划', exact: true })
           .click();
         await expect.poll(() => shelf.getByRole('switch').count()).toBe(4);
+        for (const title of ['周报核对', '文献笔记', '表格整理']) {
+          await shelf
+            .getByRole('listitem')
+            .getByText(title, { exact: true })
+            .waitFor();
+        }
         await capture('employee-toggles', shelf);
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
@@ -5114,6 +5120,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await db`select enabled from allrice_personal_skill_bindings`,
               ).toEqual([]);
+              const typeTabs = catalog.getByRole('tablist', {
+                name: '职业技能类型',
+              });
+              await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
+              await catalog
+                .getByRole('button', { name: '产品策划', exact: true })
+                .click();
+              await catalog
+                .getByRole('listitem')
+                .getByText('catalog-weekly', { exact: true })
+                .waitFor();
+              await typeTabs.getByRole('tab', { name: /^通用技能 /u }).click();
               await captureVocationalCatalog('vocational');
               await skill
                 .getByRole('button', { name: 'catalog-weekly', exact: true })
