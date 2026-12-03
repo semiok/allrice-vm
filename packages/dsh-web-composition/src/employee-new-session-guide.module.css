@@ -1,10 +1,68 @@
 .shell {
-  /* Match the native hero input card's horizontal clearance and width cap. */
+  display: flex;
+  flex: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+  flex-direction: column;
+}
+
+/* The blank native seat contains both the guide and the original composer.
+   Expand that seat only while the guide is mounted. */
+:global([data-conversation-content][data-content-phase='hero'])
+  > :global([data-conversation-scroll]):has(
+    > :global([data-composer-seat]) .shell
+  ) {
+  justify-content: flex-start;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
+:global([data-composer-seat]):has(.shell) {
+  flex: 1;
+  min-block-size: 0;
+}
+
+:global([data-composer-seat])
+  :has(> :global([data-slot='conversation.input.dock']) > .shell) {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  padding-block-end: var(--ar-space-4);
+}
+
+:global([data-composer-seat])
+  :has(> :global([data-slot='conversation.input.dock']) > .shell)
+  > :has(.hiddenMark) {
+  display: none;
+}
+
+.column {
+  box-sizing: border-box;
   inline-size: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
   max-inline-size: var(--dsh-composer-card-max-width, 100%);
   min-inline-size: 0;
   margin-inline: auto;
+  padding-block: var(--ar-space-4) var(--ar-space-5);
   container: new-session-guide / inline-size;
+}
+
+.header {
+  flex: none;
+}
+
+.header .column {
+  padding-block-end: var(--ar-space-1);
+}
+
+.scroll {
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.header + .scroll .column {
+  padding-block-start: var(--ar-space-2);
 }
 
 .hiddenMark:global([data-allrice-hero-brand]) {
@@ -213,12 +271,10 @@
   display: grid;
   justify-items: start;
   gap: 11px;
-  max-block-size: min(44vh, 410px);
-  overflow: auto;
   padding: 2px;
 }
 
-.details h2 {
+:is(.details, .guideExample) h2 {
   margin: 0;
   color: var(--ar-text);
   font: var(--ar-font-title);
@@ -566,6 +622,19 @@
   gap: 13px;
   font: var(--ar-font-reading);
   overflow-wrap: anywhere;
+}
+
+.guideExample {
+  display: grid;
+  gap: var(--ar-space-3);
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.exampleActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
 }
 
 .example p,

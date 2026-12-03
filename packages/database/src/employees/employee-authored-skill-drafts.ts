@@ -223,6 +223,8 @@ export async function readEmployeeAuthoredSkillDraft(
   if (!context.sessionId || context.actor.type !== 'user')
     throw new DataAccessError('authorization_denied');
   const db = getDatabase();
+  // Pending drafts and confirmation use the issuing login. Read-only callers
+  // can see the scoped receipt once confirmation has erased the draft archive.
   const [row] = await db<
     {
       archive: Uint8Array | null;
@@ -245,7 +247,8 @@ export async function readEmployeeAuthoredSkillDraft(
     where d.id=${UuidSchema.parse(draftId)} and d.organization_id=${context.organizationId}
       and d.workspace_id=${context.workspaceId} and d.owner_id=${owner(context)}
       and d.employee_instance_id=${scope.instanceId} and d.thread_id=${scope.threadId}
-      and d.login_session_id=${context.sessionId}
+      and (d.login_session_id=${context.sessionId}
+        or (${!archive} and r.response is not null and d.archive is null))
       and (r.response is not null or (d.employee_version_id=${scope.employeeVersionId}
         and d.employee_revision=${scope.employeeRevision}))`;
   if (!row) throw new DataAccessError('not_found');

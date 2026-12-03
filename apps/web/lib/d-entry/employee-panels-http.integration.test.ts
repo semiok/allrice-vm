@@ -9,9 +9,14 @@ import { createServer, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, Response as BrowserResponse } from 'playwright-core';
+import type {
+  Browser,
+  Page,
+  Response as BrowserResponse,
+} from 'playwright-core';
 import { randomUUID, createHash } from 'node:crypto';
 import { on, once } from 'node:events';
 import { Readable } from 'node:stream';
@@ -20,6 +25,9 @@ import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import {
   brandMediaModule,
   brandMediaRelease,
+  dEntryEmployeeAgentPresetId,
+  employeeSkillAuthorRef,
+  EmployeeAuthoredSkillConfirmResultSchema,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   REFERENCE_UPLOAD_MAX_BYTES,
@@ -27,11 +35,17 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  claimDEntryEmployeeSessionRoot,
   createChatSession,
   createEmployeeInstance,
   ensureDEntryNativeRoot,
+  pinDEntryEmployeeSession,
+  readDEntryAccountDirectory,
   readDEntryEmployeeDirectory,
   requireDEntryNativeIdentity,
+  requireEmployeePanelsAccess,
+  runtimePolicyDigest,
+  stageEmployeeAuthoredSkill,
   updateDEntryReleasePolicy,
   type BuiltinModuleId,
 } from '@allrice/database';
@@ -40,6 +54,12 @@ import {
   POST as addCapabilityModule,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import {
+  GET as readAuthoredSkill,
+  POST as confirmAuthoredSkill,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/authored/[draftId]/route';
+import { prepareEmployeeAuthoredSkill } from '@allrice/skill-import';
+import { routeManagedAccountEntry } from '../../../../packages/dsh-web-composition/tests/managed-account-boot.fixture';
 import { authorizeFixturePlatformAdministrator } from '../../../../packages/database/src/platform-authority.fixture.ts';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import {
@@ -50,6 +70,7 @@ import {
   ensureBootstrapPortalPrincipal,
   createSession,
   authenticateSession,
+  revokeSession,
 } from '../../../../packages/database/src/identity.ts';
 import {
   employeeManifest,
@@ -118,6 +139,8 @@ suite(
     const running = new Set<Promise<void>>();
     const fixtureAssets = new Map<string, Uint8Array>();
     let fixtureDocument: string | undefined;
+    let observeAuthoredBrowserReceipt:
+      ((request: Request, draftId: string, status: number) => void) | undefined;
     let receiptGate:
       | {
           requestId: string;
@@ -248,6 +271,39 @@ suite(
             }
             const pieces = url.pathname.split('/').slice(5);
             const panelEmployeeInstanceId = pieces.shift()!;
+            if (
+              pieces.length === 3 &&
+              pieces[0] === 'skills' &&
+              pieces[1] === 'authored'
+            ) {
+              const route = {
+                params: Promise.resolve({
+                  panelEmployeeInstanceId,
+                  draftId: pieces[2]!,
+                }),
+              };
+              const response =
+                request.method === 'GET'
+                  ? await readAuthoredSkill(request, route)
+                  : request.method === 'POST'
+                    ? await confirmAuthoredSkill(request, route)
+                    : new Response(null, { status: 405 });
+              if (
+                incoming.headers['x-fixture-authored-browser-request'] === '1'
+              )
+                observeAuthoredBrowserReceipt?.(
+                  request,
+                  pieces[2]!,
+                  response.status,
+                );
+              outgoing
+                .writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                )
+                .end(Buffer.from(await response.arrayBuffer()));
+              return;
+            }
             const parts = pieces.map((part, index) =>
               index === 2 &&
               pieces[0] === 'materials' &&
@@ -519,6 +575,619 @@ suite(
         init,
       );
     }
+    it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
+      'reopens installed and upgraded authored Skill cards after logout with the new Cookie and keeps pending drafts private',
+      { timeout: 90_000 },
+      async () => {
+        const organizationSlug = 'authored-history-' + randomUUID();
+        const owner = await person('admin', organizationSlug);
+        const other = await person('member', organizationSlug, 'other-panels');
+        const otherWorkspace = await person(
+          'admin',
+          organizationSlug,
+          'workspace-panels',
+          'another-workspace',
+        );
+        const otherOrganization = await person();
+        for (const { context, selection } of [
+          otherWorkspace,
+          otherOrganization,
+        ])
+          await f.db`insert into allrice_memberships
+            (id,organization_id,workspace_id,user_id,role)
+            values (${randomUUID()},${context.organizationId},${selection.workspaceId},${owner.context.actor.id},'admin')`;
+        await release(owner, other, {
+          ...owner,
+          context: {
+            ...owner.context,
+            organizationId: otherOrganization.context.organizationId,
+          },
+        });
+        type Account = {
+          context: typeof owner.context;
+          selection: { workspaceId: string; employeeInstanceId: string };
+        };
+        const openThread = (account: Account) =>
+          createChatSession(account.context, account.selection, {
+            executionGeneration: '4.0',
+          });
+        const thread = await openThread(owner);
+        const otherThread = await openThread(owner);
+        const otherUserThread = await openThread(other);
+        const scope = await requireEmployeePanelsAccess(owner.context, {
+          ...owner.selection,
+          threadId: thread.id,
+        });
+        const runId = randomUUID();
+        await f.db`insert into allrice_runs
+          (id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+          values (${runId},${scope.organizationId},${scope.workspaceId},${scope.personId},'running','{}','{}')`;
+        const { employeeRevision, employeeVersionId, ...address } = scope;
+        const session = {
+          ...address,
+          threadId: thread.id,
+          vmId: randomUUID(),
+          parentNativeSessionId: null,
+          cwd: '/work/employees/' + scope.employeeInstanceId,
+          preset: {
+            employeeRevision,
+            employeeVersionId,
+            agentPreset: dEntryEmployeeAgentPresetId(
+              address.employeeInstanceId,
+              employeeRevision,
+              employeeVersionId,
+            ),
+          },
+        };
+        type NativeRoot = {
+          nativeSessionId: string;
+          nativeWorkspaceId: string;
+        };
+        let sequence = 0;
+        async function stage(
+          native: NativeRoot,
+          operation: 'create' | 'update',
+          name: string,
+          version: string,
+        ) {
+          const draft = await prepareEmployeeAuthoredSkill(
+            {
+              operation,
+              changeSummary: operation === 'update' ? '增加异常检查' : null,
+              skillMd: `---\nname: ${name}\ntitle: 工作记录核对\ndescription: 核对工作记录。\nversion: ${version}\nexamples:\n  - 检查本周记录\n---\n\n核对所有输入并列出差异。\n`,
+            },
+            signal(),
+          );
+          const callId = randomUUID();
+          const witnessId = randomUUID();
+          const draftId = await f.db.begin(async (tx) => {
+            await tx`insert into allrice_run_events
+              (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+              values (${witnessId},${scope.organizationId},${scope.workspaceId},${runId},${sequence++},
+                'harness.native',${tx.json({
+                  kind: 'witness',
+                  source: 'dsh-native-tool-operation-v1',
+                  tool: employeeSkillAuthorRef,
+                  nativeSessionId: native.nativeSessionId,
+                  callId,
+                })})`;
+            return stageEmployeeAuthoredSkill(
+              tx,
+              owner.context,
+              { ...session, ...native },
+              { runId, witnessId, callId },
+              {
+                operation,
+                name,
+                description: draft.definition.description,
+                card: draft.card,
+                definitionDigest: runtimePolicyDigest(draft.definition),
+                changeSummary: draft.args.changeSummary ?? undefined,
+                archive: draft.archive,
+                attachmentCount: draft.resources.length,
+              },
+              signal(),
+            );
+          });
+          return { draftId, callId };
+        }
+        const require = createRequire(import.meta.url);
+        function headers(account: Account) {
+          return {
+            Origin: base,
+            'x-allrice-organization-id': account.context.organizationId!,
+            'x-allrice-workspace-id': account.selection.workspaceId,
+            'x-allrice-expected-viewer-id': account.context.actor.id,
+          };
+        }
+        function draftUrl(
+          account: Account,
+          threadId: string,
+          id: string,
+          origin = base,
+        ) {
+          const { employeeInstanceId, workspaceId } = account.selection;
+          return `${origin}/api/v1/d-entry/panels/${employeeInstanceId}/skills/authored/${id}?workspaceId=${workspaceId}&threadId=${threadId}`;
+        }
+        const originalUrl = (draftId: string) =>
+          draftUrl(owner, thread.id, draftId);
+        async function expectDenied(
+          page: Page,
+          account: Account,
+          threadId: string,
+          draftId: string,
+          statuses = [404],
+        ) {
+          const url = draftUrl(account, threadId, draftId);
+          const authority = headers(account);
+          const read = await page.request.get(url, { headers: authority });
+          const write = await page.request.post(url, {
+            headers: authority,
+            data: { enabledEmployeeIds: [] },
+          });
+          expect(statuses).toContain(read.status());
+          expect(statuses).toContain(write.status());
+        }
+        const fixture = new URL(
+          '../../../../packages/dsh-web-composition/tests/fixtures/',
+          import.meta.url,
+        );
+        // Load the rc.2 launcher at runtime to keep Next's ambient types
+        // local to the Web fixture.
+        const { startInstalledProfile } = await vi.importActual<{
+          startInstalledProfile(
+            client: URL,
+            options: {
+              expectedDshVersion: string;
+              stockLayout: boolean;
+              hostFixture: { source: URL; patch: object[] };
+            },
+          ): Promise<{
+            root: string;
+            origin: string;
+            authUrl: string;
+            close(): Promise<void>;
+          }>;
+        }>('../../../../packages/dsh-web-composition/tests/installed-profile');
+        const host = await startInstalledProfile(
+          new URL('account-workbench-client.js', fixture),
+          {
+            expectedDshVersion: '0.2.1-rc.2',
+            stockLayout: true,
+            hostFixture: {
+              source: new URL('authored-skill-browser-host.js', fixture),
+              patch: [
+                {
+                  id: 'agent-default-model',
+                  config: {
+                    provider: 'account-workbench-fixture',
+                    model: 'authored-fixture',
+                  },
+                },
+              ],
+            },
+          },
+        );
+        const browserUrl = (draftId: string) =>
+          draftUrl(owner, thread.id, draftId, host.origin);
+        async function apply(
+          page: Page,
+          draftId: string,
+          action: string,
+          label: string,
+        ) {
+          const [response] = await Promise.all([
+            page.waitForResponse(
+              (item) =>
+                item.url() === browserUrl(draftId) &&
+                item.request().method() === 'POST',
+              { timeout: 10_000 },
+            ),
+            page.getByRole('button', { name: action, exact: true }).click(),
+          ]);
+          expect(response.status()).toBe(200);
+          await page.getByText(label, { exact: true }).waitFor();
+          return EmployeeAuthoredSkillConfirmResultSchema.parse(
+            await response.json(),
+          ).skill;
+        }
+        let browser: Browser | undefined;
+        const storage = await import('../storage/runtime');
+        const storageMock = vi
+          .spyOn(storage, 'getStorageAdapter')
+          .mockReturnValue(runtimeFixtureStorage(f.db));
+        try {
+          const native = await vi.waitFor(
+            async () =>
+              JSON.parse(
+                await readFile(
+                  join(host.root, 'fixture-plugin/authored-skill.json'),
+                  'utf8',
+                ),
+              ) as NativeRoot,
+            { timeout: 15_000 },
+          );
+          const selection = { ...owner.selection, threadId: thread.id };
+          await writeFile(
+            join(host.root, 'fixture-plugin', 'authored-panel-origin.txt'),
+            base,
+          );
+          await f.db.begin(async (tx) => {
+            const pinned = { ...session, ...native };
+            const claimed = await claimDEntryEmployeeSessionRoot(tx, pinned, {
+              ...pinned.preset,
+              instructions: 'Isolated authored Skill history fixture',
+            });
+            expect(claimed).not.toBeNull();
+            await pinDEntryEmployeeSession(tx, pinned);
+          });
+          const editor = (page: Page) =>
+            page.locator(
+              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+            );
+          browser = await require('playwright-core').chromium.launch({
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+          });
+          const authPage = await browser!.newPage();
+          await authPage.goto(host.authUrl);
+          const proceed = authPage.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          if (await proceed.isVisible()) await proceed.click();
+          const nativeAuth = await authPage.context().storageState();
+          await authPage.close();
+          async function login(token: string) {
+            const context = await browser!.newContext({
+              storageState: nativeAuth,
+            });
+            await context.addCookies([
+              {
+                name: 'allrice_session',
+                value: token,
+                url: base,
+                httpOnly: true,
+              },
+              {
+                name: 'allrice_session',
+                value: token,
+                url: host.origin,
+                httpOnly: true,
+              },
+            ]);
+            const page = await context.newPage();
+            page.setDefaultTimeout(7000);
+            return page;
+          }
+          async function openHistory(page: Page, token: string) {
+            const auth = await authenticateSession(token, {
+              organizationId: scope.organizationId,
+              workspaceId: scope.workspaceId,
+            });
+            if (!auth?.sessionId)
+              throw Error('The browser fixture login is missing');
+            const directory = await readDEntryAccountDirectory(
+              auth,
+              selection,
+              session.vmId,
+              signal(),
+            );
+            expect(
+              directory.roots.find((root) => root.threadId === thread.id),
+            ).toMatchObject(native);
+            expect(
+              directory.workspace.sessions.some(({ id }) => id === thread.id),
+            ).toBe(true);
+            const inbound: {
+              draftId: string;
+              method: string;
+              status: number;
+            }[] = [];
+            observeAuthoredBrowserReceipt = (request, draftId, status) => {
+              expect(
+                request.headers
+                  .get('cookie')
+                  ?.split(';')
+                  .some(
+                    (cookie) => cookie.trim() === 'allrice_session=' + token,
+                  ),
+              ).toBe(true);
+              inbound.push({ draftId, method: request.method, status });
+            };
+            await page.addInitScript(
+              ({ loginSessionId, principal, selection, directory }) => {
+                const lifetime = new AbortController();
+                Object.assign(window, {
+                  __a6Sockets: [],
+                  __a6Admission: {
+                    principal,
+                    loginSessionId,
+                    signal: lifetime.signal,
+                    initial: selection,
+                    sidebar: { createEmployee() {}, openEmployeeSettings() {} },
+                    getDirectory: () => ({
+                      workspace: directory.workspace,
+                      roots: directory.roots.map((target) => ({
+                        target,
+                        signal: lifetime.signal,
+                      })),
+                    }),
+                    subscribeDirectory: () => () => {},
+                    async openThread() {
+                      throw Error(
+                        'The original Session must already be enrolled',
+                      );
+                    },
+                  },
+                });
+                window.addEventListener('pagehide', () => lifetime.abort(), {
+                  once: true,
+                });
+              },
+              {
+                loginSessionId: auth.sessionId,
+                principal: {
+                  organizationId: scope.organizationId,
+                  personId: scope.personId,
+                  vmId: session.vmId,
+                },
+                selection,
+                directory,
+              },
+            );
+            await page.route('**/api/v1/me/native-task-queue?*', (route) =>
+              route.fulfill({
+                json: { tasks: [], activeLimit: 4, nextCursor: null },
+              }),
+            );
+            await routeManagedAccountEntry(page, host.origin);
+            await page.goto(host.origin);
+            await editor(page).waitFor();
+            return inbound;
+          }
+          const completedTurns = (page: Page) =>
+            page.getByRole('button', { name: /^已完成，用时/ });
+          async function expandTurns(page: Page, count: number) {
+            const groups = completedTurns(page);
+            await groups.nth(count - 1).waitFor();
+            for (const group of await groups.all())
+              if ((await group.getAttribute('aria-expanded')) === 'false')
+                await group.click();
+            for (const tool of await page
+              .getByRole('button', { name: '已调用工具', exact: true })
+              .all())
+              if ((await tool.getAttribute('aria-expanded')) === 'false')
+                await tool.click();
+          }
+          const plan = join(
+            host.root,
+            'fixture-plugin',
+            'authored-drafts.json',
+          );
+          const drafts: Awaited<ReturnType<typeof stage>>[] = [];
+          async function sendDraft(
+            page: Page,
+            args: [
+              operation: 'create' | 'update',
+              name: string,
+              version: string,
+            ],
+            text: string,
+          ) {
+            const draft = await stage(native, ...args);
+            drafts.push(draft);
+            await writeFile(plan, JSON.stringify(drafts));
+            await editor(page).fill(text);
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            await expandTurns(page, drafts.length);
+            return draft;
+          }
+          const original = await login(owner.login.token);
+          await openHistory(original, owner.login.token);
+          const install = await sendDraft(
+            original,
+            ['create', 'authored-history', '1.0.0'],
+            '请创建一个核对工作记录的技能。',
+          );
+          const installed = await apply(
+            original,
+            install.draftId,
+            '确认安装',
+            '已安装',
+          );
+          const upgrade = await sendDraft(
+            original,
+            ['update', 'authored-history', '1.1.0'],
+            '请升级技能并增加异常检查。',
+          );
+          const upgraded = await apply(
+            original,
+            upgrade.draftId,
+            '确认升级',
+            '已升级',
+          );
+          expect(upgraded.id).toBe(installed.id);
+          expect(upgraded.version).toBe(2);
+          const pending = await sendDraft(
+            original,
+            ['create', 'pending-history', '1.0.0'],
+            '再准备一份技能，留待确认。',
+          );
+          await original
+            .getByRole('button', { name: '确认安装', exact: true })
+            .waitFor();
+          const persisted = () => f.db`select id,archive is not null as pending
+            from allrice_employee_authored_skill_drafts
+            where id in ${f.db(drafts.map(({ draftId }) => draftId))}
+            order by id`;
+          const before = await persisted();
+          expect(before).toHaveLength(3);
+          expect(before.filter((row) => row.pending)).toEqual([
+            { id: pending.draftId, pending: true },
+          ]);
+          // Read the genuine pending draft before rotating the Cookie.
+          const pendingBefore = await original.request.get(
+            originalUrl(pending.draftId),
+            { headers: headers(owner) },
+          );
+          expect(pendingBefore.status()).toBe(200);
+          expect(await pendingBefore.json()).toMatchObject({
+            status: 'pending',
+          });
+          const otherScopes: { account: Account; threadId: string }[] = [
+            { account: owner, threadId: otherThread.id },
+          ];
+          for (const destination of [
+            owner,
+            otherWorkspace,
+            otherOrganization,
+          ]) {
+            const workspaceId = destination.selection.workspaceId;
+            const context = await authenticateSession(owner.login.token, {
+              organizationId: destination.context.organizationId,
+              workspaceId,
+            });
+            if (context?.sessionId !== owner.login.id)
+              throw Error('Missing active scope for the original viewer');
+            const employee = await createEmployeeInstance(context, {
+              workspaceId,
+              expectedOwnerId: scope.personId,
+              requestId: randomUUID(),
+              profile: { name: '另一位员工' },
+            });
+            const account = {
+              context,
+              selection: { workspaceId, employeeInstanceId: employee.id },
+            };
+            otherScopes.push({
+              account,
+              threadId: (await openThread(account)).id,
+            });
+          }
+          for (const { account, threadId } of otherScopes)
+            await expectDenied(original, account, threadId, pending.draftId);
+          const foreign = await login(other.login.token);
+          await expectDenied(
+            foreign,
+            other,
+            otherUserThread.id,
+            pending.draftId,
+          );
+          const archive = (archived: boolean) =>
+            f.db`update allrice_chat_sessions
+              set archived_at=case when ${archived} then clock_timestamp() else null end
+              where id=${thread.id}`;
+          await archive(true);
+          await expectDenied(
+            original,
+            owner,
+            thread.id,
+            pending.draftId,
+            [403, 404],
+          );
+          await archive(false);
+          await revokeSession(owner.login.token);
+          expect(
+            (
+              await original.request.get(originalUrl(install.draftId), {
+                headers: headers(owner),
+              })
+            ).status(),
+          ).toBe(401);
+          await original.context().close();
+          await rm(plan);
+          const nextLogin = await createSession(scope.personId);
+          expect(nextLogin.id).not.toBe(owner.login.id);
+          const history = await login(nextLogin.token);
+          const [reopened, inbound] = await Promise.all([
+            Promise.all(
+              drafts.map(({ draftId }) =>
+                history.waitForResponse(
+                  (item) =>
+                    item.url() === browserUrl(draftId) &&
+                    item.request().method() === 'GET',
+                  { timeout: 10_000 },
+                ),
+              ),
+            ),
+            (async () => {
+              const observations = await openHistory(history, nextLogin.token);
+              await expandTurns(history, drafts.length);
+              return observations;
+            })(),
+          ]);
+          expect(reopened.map((response) => response.status())).toEqual([
+            200, 200, 404,
+          ]);
+          expect(inbound).toEqual(
+            expect.arrayContaining([
+              { draftId: install.draftId, method: 'GET', status: 200 },
+              { draftId: upgrade.draftId, method: 'GET', status: 200 },
+              { draftId: pending.draftId, method: 'GET', status: 404 },
+            ]),
+          );
+          for (const [response, status, skill] of [
+            [reopened[0]!, 'installed', installed],
+            [reopened[1]!, 'upgraded', upgraded],
+          ] as const)
+            expect(await response.json()).toMatchObject({
+              status,
+              receipt: {
+                installationId: skill.id,
+                versionId: skill.versionId,
+                revision: skill.revision,
+              },
+              employees: [],
+            });
+          const cards = history.getByRole('region', { name: '技能预览' });
+          await cards.nth(0).getByText('已安装', { exact: true }).waitFor();
+          await cards.nth(1).getByText('已升级', { exact: true }).waitFor();
+          await cards
+            .nth(2)
+            .getByText('预览已失效，请让员工重新提交。')
+            .waitFor();
+          expect(
+            await history
+              .getByRole('button', { name: /确认安装|确认升级/ })
+              .count(),
+          ).toBe(0);
+          for (const { draftId } of drafts)
+            expect(
+              (
+                await history.request.post(originalUrl(draftId), {
+                  headers: headers(owner),
+                  data: { enabledEmployeeIds: [] },
+                })
+              ).status(),
+            ).toBe(404);
+          for (const { account, threadId } of otherScopes)
+            await expectDenied(history, account, threadId, upgrade.draftId);
+          await expectDenied(
+            foreign,
+            other,
+            otherUserThread.id,
+            upgrade.draftId,
+          );
+          await archive(true);
+          for (const { draftId } of drafts)
+            await expectDenied(history, owner, thread.id, draftId, [403, 404]);
+          expect(await persisted()).toEqual(before);
+          expect(
+            await f.db`select version from allrice_personal_skill_versions
+            where installation_id=${installed.id} order by version`,
+          ).toEqual([{ version: 1 }, { version: 2 }]);
+        } finally {
+          observeAuthoredBrowserReceipt = undefined;
+          storageMock.mockRestore();
+          try {
+            await browser?.close();
+          } finally {
+            await host.close();
+          }
+        }
+      },
+    );
     it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       'runs the product panel with the original Cookie through favorite, publication and original receipt',
       { timeout: 45_000 },
