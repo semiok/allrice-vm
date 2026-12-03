@@ -66,7 +66,7 @@ import {
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
-import { nativeWebSkillSource } from './skill-source.js';
+import * as nativeSkills from './skill-source.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes a hot-enabled market Skill and confirms employee-authored versions alongside sealed memory on the same running rc.2 conversation',
@@ -678,6 +678,38 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         employeeRelease: employeeVersionId,
       };
       const originalPid = fixture.child.pid;
+      const reads: unknown[] = [];
+      const source = nativeSkills.nativeWebSkillSource;
+      const skillProbe = vi
+        .spyOn(nativeSkills, 'nativeWebSkillSource')
+        .mockImplementation((...args) => {
+          const real = source(...args);
+          return (
+            real && {
+              ...real,
+              async read(request, signal) {
+                try {
+                  const response = await real.read(request, signal);
+                  reads.push({
+                    request,
+                    kind: response.kind,
+                    names:
+                      response.kind === 'catalog'
+                        ? response.entries.map(({ name }) => name)
+                        : undefined,
+                  });
+                  return response;
+                } catch (e) {
+                  reads.push({ request, error: String(e) });
+                  throw e;
+                }
+              },
+            }
+          );
+        });
+      cleanup.push(async () => {
+        skillProbe.mockRestore();
+      });
       async function prompt(
         expected: boolean,
         upstreamUnavailable = false,
@@ -1051,7 +1083,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           id: first.skill.id,
         }),
       ]);
-      const skillSource = nativeWebSkillSource(
+      const skillSource = source(
         context,
         {
           scopeId: randomUUID(),
@@ -1071,11 +1103,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         kind: 'catalog',
         entries: expect.arrayContaining([expect.objectContaining({ name })]),
       });
+      reads.length = 0;
       const load = await prompt(false, false, {
         name: 'skill',
         args: { name },
       });
-      expect(load.result).toMatchObject({
+      expect(load.result, JSON.stringify(reads)).toMatchObject({
         isError: false,
         text: expect.stringContaining(marker),
       });

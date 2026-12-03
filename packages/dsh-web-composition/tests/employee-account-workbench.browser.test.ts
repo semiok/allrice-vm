@@ -1307,6 +1307,14 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           await group.waitFor();
           if ((await group.getAttribute('aria-expanded')) === 'false')
             await group.click();
+          const tool = page
+            .getByRole('button', { name: '已调用工具', exact: true })
+            .last();
+          if (
+            (await tool.isVisible()) &&
+            (await tool.getAttribute('aria-expanded')) === 'false'
+          )
+            await tool.click();
         };
         await expandNewestTurn();
         await install.waitFor().catch(async (error: unknown) => {

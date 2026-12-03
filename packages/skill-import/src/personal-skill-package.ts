@@ -62,13 +62,14 @@ export async function inspectPersonalSkillPackage(
   files: readonly PersonalSkillPackageFile[],
   signal?: AbortSignal,
   candidatePaths?: readonly string[],
+  authored = false,
 ): Promise<PersonalSkillPackageCandidate[]> {
   return inspectSkillPackage(
     files,
     parsePersonalSkill,
     signal,
     candidatePaths,
-    true,
+    authored,
   );
 }
 
@@ -80,7 +81,7 @@ export async function inspectSkillPackage<
   parse: (bytes: Uint8Array) => Promise<T>,
   signal?: AbortSignal,
   candidatePaths?: readonly string[],
-  personal = false,
+  authored = false,
 ): Promise<SkillPackageCandidate<T>[]> {
   signal?.throwIfAborted();
   const names = new Set<string>();
@@ -161,10 +162,10 @@ export async function inspectSkillPackage<
       const path = entry.path.slice(prefix.length);
       if (
         !/^(?:references|assets|scripts)\//u.test(path) &&
-        !(personal && path.startsWith('templates/'))
+        !(authored && path.startsWith('templates/'))
       )
         continue;
-      const pathSchema = personal
+      const pathSchema = authored
         ? PersonalSkillResourcePathSchema
         : SkillResourcePathSchema;
       if (!pathSchema.safeParse(path).success) {
@@ -199,7 +200,7 @@ export async function inspectSkillPackage<
       const referenced = new Set(
         Array.from(
           candidate.parsed.definition.content.matchAll(
-            personal
+            authored
               ? /(?<![\w:/])((?:references|assets|scripts|templates)\/[A-Za-z0-9_./-]+)/gu
               : /(?<![\w:/])((?:references|assets|scripts)\/[A-Za-z0-9_./-]+)/gu,
           ),

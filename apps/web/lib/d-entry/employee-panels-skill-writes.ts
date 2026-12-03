@@ -435,6 +435,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       }),
       signal,
       ['SKILL.md'],
+      true,
     );
     if (!candidate?.parsed || candidate.issues.length)
       throw new SkillPreviewError('source_invalid');
