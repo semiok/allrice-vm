@@ -2,7 +2,12 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
-    inject: ['sessions', 'workspaces', 'allriceEmployeeAccountSelection'],
+    inject: [
+      'sessions',
+      'workspaces',
+      'theme',
+      'allriceEmployeeAccountSelection',
+    ],
     apply(ctx) {
       const { target, workbench, events, directoryListeners } =
         window.__delegationNavigation;
@@ -73,6 +78,9 @@ window.__ModuleLoader__.load({
         );
       });
       Object.assign(window.__delegationNavigation, {
+        setTheme(mode) {
+          ctx.theme.setTheme(mode);
+        },
         setCold(value) {
           cold = value;
           for (const listener of new Set([...sessions, ...workspaces]))

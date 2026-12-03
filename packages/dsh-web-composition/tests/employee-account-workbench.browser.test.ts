@@ -3662,7 +3662,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               calls.filter(({ method }) => method === 'session/prompt'),
             ).toEqual([]);
-            expect(await composerTeam.count()).toBe(0);
+            await composerTeamState(false).waitFor();
             await clearGuideDraft(editor(roots[0]!));
             await guide
               .getByRole('button', { name: '返回新会话', exact: true })

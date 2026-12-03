@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   DEntryAccountHostKey,
   DEntryTaskQueueState,
@@ -21,7 +22,10 @@ export type DEntryTeamReturn = {
 };
 
 export function dEntryTeamReturnRequestId(runId: string) {
-  return 'team-return:' + runId;
+  // Reuse the native 64-hex delegation inbox and recovery receipt format.
+  return createHash('sha256')
+    .update(JSON.stringify(['allrice-team-return', runId]))
+    .digest('hex');
 }
 
 export function dEntryTeamReturnContext(
@@ -82,7 +86,9 @@ export function readDEntryTeamReturns(
           : sql`and not exists (
               select 1 from allrice_d_entry_task_queue returned
               where returned.person_id=lead.person_id and returned.organization_id=lead.organization_id
-                and returned.source='delegation' and returned.request_id='team-return:' || lead.id::text
+                  and returned.source='delegation' and returned.native_session_id=lead.native_session_id
+                  and returned.input->'delegation'->>'runId'=lead.id::text
+                  and returned.input->>'teamReturnToLead'='true'
             )`
       }
     group by lead.id

@@ -6,6 +6,7 @@ import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 
 const delegationId = '55555555-5555-4555-8555-555555555555';
@@ -22,6 +23,7 @@ type NativeRoot = {
 
 type Trace = {
   events: string[];
+  setTheme(value: 'light' | 'dark'): void;
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   inspect(): {
     rootKnown: boolean;
@@ -96,6 +98,7 @@ function accountFixture(native: NativeRoot[]) {
           visibility: 'private',
           archivedAt: null,
           updatedAt: '2026-12-03T00:00:00Z',
+          ...(i === 1 && { teamSession: true }),
         })),
       },
     },
@@ -129,7 +132,7 @@ async function accountBrowserBundle() {
       resolveDir: fileURLToPath(new URL('../../../', import.meta.url)),
       contents: `
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installDelegationNavigation = (bootstrap, target) => {
+        window.installDelegationNavigation = (bootstrap, target, board) => {
           const events = [];
           const directoryListeners = new Set();
           const fetch = window.fetch.bind(window);
@@ -155,7 +158,7 @@ async function accountBrowserBundle() {
                 off();
               };
             },
-            antCollab: undefined,
+            antCollab: board ? async () => ({ enabled: true, revision: 1, grantEpoch: bootstrap.accountId }) : undefined,
             loginSessionId: undefined,
             sidebar: { openEmployeeSettings() {} },
           };
@@ -266,8 +269,13 @@ suite(
               'coldRootUnknown',
               'warmRootKnown',
               'cancelColdRootKnown',
+              'coldTeamRoster',
             ] as const) {
-              const page = await browser.newPage({ storageState });
+              const roster = mode === 'coldTeamRoster';
+              const page = await browser.newPage({
+                storageState,
+                ...(roster && { viewport: { width: 1440, height: 900 } }),
+              });
               const release = Promise.withResolvers<void>();
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
@@ -283,8 +291,18 @@ suite(
                       }
                     : bootstrap;
                 await page.addInitScript({
-                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)});`,
+                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
                 });
+                if (roster)
+                  await page.route('**/team-task-plugin?*', (route) =>
+                    route.fulfill({
+                      json: {
+                        installed: true,
+                        revision: 1,
+                        enabledEmployeeIds: [first.employeeInstanceId],
+                      },
+                    }),
+                  );
                 await page.route(
                   '**/api/v1/d-entry/account/select',
                   async (route) => {
@@ -306,7 +324,32 @@ suite(
                 await page.route(
                   '**/api/v1/d-entry/account/delegation',
                   async (route) => {
-                    expect(route.request().postDataJSON()).toEqual({
+                    const request = route.request().postDataJSON();
+                    if (roster && request.threadId) {
+                      expect(request.threadId).toBe(first.threadId);
+                      await route.fulfill({
+                        json: {
+                          lead: {
+                            ...bootstrap.initial,
+                            employeeName: '产品策划',
+                            accentColor: 'amber',
+                          },
+                          leadRunning: false,
+                          tasks: [
+                            {
+                              ...selection,
+                              id: delegationId,
+                              employeeName: '数据分析',
+                              accentColor: 'blue',
+                              state: 'succeeded',
+                              description: '独立复核报告表中的数字。',
+                            },
+                          ],
+                        },
+                      });
+                      return;
+                    }
+                    expect(request).toEqual({
                       accountId: bootstrap.accountId,
                       workspaceId: target.workspaceId,
                       id: delegationId,
@@ -368,14 +411,17 @@ suite(
                   await firstComposer.fill('把这一项委派给同事');
                   await send.click();
                 }
-                const link = await delegationLink(page).catch(
-                  async (cause: unknown) => {
-                    throw new Error(
-                      `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
-                      { cause },
-                    );
-                  },
-                );
+                const link = roster
+                  ? page.getByRole('button', {
+                      name: '查看数据分析的执行过程',
+                      exact: true,
+                    })
+                  : await delegationLink(page).catch(async (cause: unknown) => {
+                      throw new Error(
+                        `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
+                        { cause },
+                      );
+                    });
                 const inspect = () =>
                   page.evaluate(() => window.__delegationNavigation.inspect());
                 const events = () =>
@@ -400,6 +446,50 @@ suite(
                   selected: first.threadId,
                   waiters: noWaiters,
                 });
+                if (roster) {
+                  expect(
+                    await page
+                      .getByRole('treeitem', { name: /同事的独立复核/ })
+                      .count(),
+                  ).toBe(0);
+                  const header = page.getByRole('button', {
+                    name: '智能体团队',
+                    exact: true,
+                  });
+                  await header.click();
+                  const panel = page.getByRole('dialog', {
+                    name: '智能体团队',
+                    exact: true,
+                  });
+                  await panel
+                    .getByText('已完成', { exact: true })
+                    .first()
+                    .waitFor();
+                  await panel
+                    .getByRole('heading', { name: /^共享任务/ })
+                    .waitFor();
+                  if (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1') {
+                    const output = await createBrowserArtifacts();
+                    for (const theme of ['light', 'dark'] as const) {
+                      await page.emulateMedia({ colorScheme: theme });
+                      await page.evaluate(
+                        (mode) => window.__delegationNavigation.setTheme(mode),
+                        theme,
+                      );
+                      await page.waitForFunction(
+                        (dark) =>
+                          document.body.hasAttribute('data-ds-dark-theme') ===
+                          dark,
+                        theme === 'dark',
+                      );
+                      await page.screenshot({
+                        path: join(output, `team-roster-1440-${theme}.png`),
+                        animations: 'disabled',
+                      });
+                    }
+                    console.info('Team roster screenshots:', output);
+                  }
+                }
                 await link.click();
                 try {
                   await expect

@@ -229,7 +229,7 @@ export async function readDEntryDelegationTeam(
       where source='delegation' and thread_id=${selected.threadId}
         and native_session_id=${selected.nativeSessionId}
         and vm_id=${host.vmId} and person_id=${host.personId} and organization_id=${host.organizationId}
-        and request_id not like 'team-return:%'
+        and input->>'teamReturnToLead' is distinct from 'true'
       order by position limit 1`;
     const [upstream] = delegated
       ? await tx<
@@ -264,7 +264,7 @@ export async function readDEntryDelegationTeam(
         and i.owner_id=q.person_id and i.organization_id=q.organization_id
         and i.workspace_id=q.workspace_id and i.archived_at is null
       where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
-        and q.source='delegation' and q.request_id not like 'team-return:%'
+        and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
         and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
       order by q.position desc limit 100`;
     const tasks = [];

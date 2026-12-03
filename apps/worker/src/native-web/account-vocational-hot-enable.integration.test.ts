@@ -68,6 +68,7 @@ import {
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
+import { inboxFacts } from './account-guest-control.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
@@ -1102,8 +1103,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               active,
             );
-            expect(await observer.readInsertedMessageId(active)).toBeTruthy();
-            return { kind: 'accepted', settled: observer.settled };
+            const messageId = await observer.readInsertedMessageId(active);
+            if (!messageId) throw Error('Missing native input message');
+            return { kind: 'accepted', messageId, settled: observer.settled };
           },
         );
         dispatch.abort();
@@ -1581,99 +1583,107 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             prepareOutsideDispatchFence: true,
             resume: unexpected,
             async send(task, active) {
-              const root = rootsBySession.get(task.nativeSessionId);
-              if (!root || !task.attempt)
-                throw Error('Missing admitted team root');
-              const score = scores.get(task.id);
-              const started = await beginTurn(
-                task,
-                root,
-                {
-                  expected: false,
-                  upstreamUnavailable: false,
-                  runtimeDispatch: true,
-                  nativeCalls: [],
-                  async reply(messages) {
-                    if (score !== undefined) {
-                      workersStarted.add(root.nativeSessionId);
-                      if (workersStarted.size === 2) bothStarted.resolve();
-                      await waitForPromptFact(releaseScores.promise, active);
-                      return String(score);
-                    }
-                    expect(task.requestId).toBe(
-                      dEntryTeamReturnRequestId(issuedDelegation.runId),
-                    );
-                    expect(root.nativeSessionId).toBe(sessionId);
-                    const received = z
-                      .array(
-                        z.object({
-                          content: z.array(
-                            z.object({
-                              type: z.string(),
-                              text: z.string().optional(),
-                            }),
-                          ),
-                        }),
-                      )
-                      .parse(messages);
-                    const report = received
-                      .flatMap(({ content }) => content)
-                      .find(({ text }) =>
-                        text?.startsWith('团队任务的结果已返回。'),
-                      )?.text;
-                    if (!report)
-                      throw Error('Missing coalesced native result message');
-                    const results = z
-                      .array(
-                        z.object({
-                          employee: z.string(),
-                          status: z.literal('succeeded'),
-                          result: z.string(),
-                        }),
-                      )
-                      .parse(JSON.parse(report.split('\n')[1]!));
-                    expect(results.map(({ result }) => Number(result))).toEqual(
-                      [14, 5],
-                    );
-                    const sum = results.reduce(
-                      (total, { result }) => total + Number(result),
-                      0,
-                    );
-                    const response =
-                      results
-                        .map(
-                          ({ employee, result }) => employee + '报了 ' + result,
+              try {
+                const root = rootsBySession.get(task.nativeSessionId);
+                if (!root || !task.attempt)
+                  throw Error('Missing admitted team root');
+                const score = scores.get(task.id);
+                const started = await beginTurn(
+                  task,
+                  root,
+                  {
+                    expected: false,
+                    upstreamUnavailable: false,
+                    runtimeDispatch: true,
+                    nativeCalls: [],
+                    async reply(messages) {
+                      if (score !== undefined) {
+                        workersStarted.add(root.nativeSessionId);
+                        if (workersStarted.size === 2) bothStarted.resolve();
+                        await waitForPromptFact(releaseScores.promise, active);
+                        return String(score);
+                      }
+                      expect(task.requestId).toBe(
+                        dEntryTeamReturnRequestId(issuedDelegation.runId),
+                      );
+                      expect(root.nativeSessionId).toBe(sessionId);
+                      const received = z
+                        .array(
+                          z.object({
+                            content: z.array(
+                              z.object({
+                                type: z.string(),
+                                text: z.string().optional(),
+                              }),
+                            ),
+                          }),
                         )
-                        .join('，') +
-                      '，加总为 ' +
-                      sum +
-                      '。';
-                    summaryText.resolve(response);
-                    return response;
+                        .parse(messages);
+                      const report = received
+                        .flatMap(({ content }) => content)
+                        .find(({ text }) =>
+                          text?.startsWith('团队任务的结果已返回。'),
+                        )?.text;
+                      if (!report)
+                        throw Error('Missing coalesced native result message');
+                      const results = z
+                        .array(
+                          z.object({
+                            employee: z.string(),
+                            status: z.literal('succeeded'),
+                            result: z.string(),
+                          }),
+                        )
+                        .parse(JSON.parse(report.split('\n')[1]!));
+                      expect(
+                        results.map(({ result }) => Number(result)),
+                      ).toEqual([14, 5]);
+                      const sum = results.reduce(
+                        (total, { result }) => total + Number(result),
+                        0,
+                      );
+                      const response =
+                        results
+                          .map(
+                            ({ employee, result }) =>
+                              employee + '报了 ' + result,
+                          )
+                          .join('，') +
+                        '，加总为 ' +
+                        sum +
+                        '。';
+                      summaryText.resolve(response);
+                      return response;
+                    },
                   },
-                },
-                active,
-              );
-              const attempt = await fixture.owner.readNativeAttemptFor(
-                context,
-                {
-                  kind: 'session',
-                  sessionId: SessionId(task.nativeSessionId),
-                },
-                active,
-              );
-              const accepted = attempt?.observation?.human;
-              if (!accepted || accepted.occurrence.requestId !== task.requestId)
-                throw Error('Missing native team inbox receipt');
-              const receipt = {
-                executionId: task.id,
-                attemptId: task.attempt.attemptId,
-                receiptId: accepted.occurrence.messageId,
-                messageId: accepted.occurrence.messageId,
-                cursor: accepted.sequence,
-              };
-              executing.set(task.id, { active: started, receipt });
-              return { kind: 'accepted', ...receipt };
+                  active,
+                );
+                const fact = inboxFacts.parse(
+                  await fixtureControl(
+                    'read-inbox',
+                    {
+                      id: task.nativeSessionId,
+                      requestId: task.requestId,
+                      messageId: started.ack.messageId,
+                      source: task.source,
+                      scopeId: task.attempt.attemptId,
+                    },
+                    active,
+                  ),
+                );
+                const receipt = {
+                  executionId: task.id,
+                  attemptId: task.attempt.attemptId,
+                  receiptId: fact.messageId,
+                  messageId: fact.messageId,
+                  cursor: fact.cursor,
+                };
+                executing.set(task.id, { active: started, receipt });
+                return { kind: 'accepted', ...receipt };
+              } catch (error) {
+                firstError.reject(error);
+                throw error;
+              }
             },
             async observe(task) {
               const current = executing.get(task.id);

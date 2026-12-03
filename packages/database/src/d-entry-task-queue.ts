@@ -1753,6 +1753,7 @@ export function createDEntryTaskQueue(
         {
           requestId,
           input: {
+            teamReturnToLead: true,
             delegation: {
               runId: delivery.runId,
               nativeSessionId: delivery.nativeSessionId,
