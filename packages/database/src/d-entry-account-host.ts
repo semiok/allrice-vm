@@ -396,6 +396,25 @@ function executionWriter(
         }
       } else if (change.state === 'recovering') {
         if (!prior || prior.stage === 'finished') return denied();
+        if (change.acceptance) {
+          // The queue only supplies this for an exact delegation receipt and
+          // its original pending inbox checkpoint after Host takeover.
+          if (
+            prior.stage !== 'effect-unknown' ||
+            prior.message_id !== null ||
+            change.previousAttempt?.generation === key.generation ||
+            change.previousAttempt?.operation !== 'dispatch' ||
+            change.previousAttempt.messageId !== null ||
+            !change.checkpoint
+          )
+            return denied();
+          await writeFence(
+            ref,
+            'accepted',
+            change.acceptance.messageId,
+            change.acceptance.cursor,
+          );
+        }
         // Same-generation observer takeover keeps the existing execution fact.
       } else if (
         change.state === 'running' ||

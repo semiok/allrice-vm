@@ -917,6 +917,7 @@ export function createDEntryTaskQueue(
       receiptId?: string;
       checkpoint?: DEntryTaskCheckpoint;
       acceptance?: DEntryTaskNativeAcceptance;
+      missingAcceptance?: true;
       notAcceptedReceiptId?: string;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
@@ -936,6 +937,7 @@ export function createDEntryTaskQueue(
           and source<>'goal'
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
+          ${options.missingAcceptance ? tx`and native_message_id is null` : tx``}
         for update`;
       if (!previous) return null;
       if (options.confirmExternalEffects) {
@@ -1899,6 +1901,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       acceptance: DEntryTaskNativeAcceptance,
+      proof: { terminal: boolean; checkpointId?: string },
     ) {
       assertDEntryTaskNativeAcceptance(acceptance);
       const attempt = ticket.attempt;
@@ -1910,20 +1913,33 @@ export function createDEntryTaskQueue(
         attempt?.operation !== 'dispatch' ||
         attempt.messageId
       )
-        return false;
-      return Boolean(
-        await change(
-          host,
-          ticket,
-          ['uncertain', 'dispatching', 'recovering'],
-          'running',
-          {
-            acceptance,
-            receiptId: acceptance.receiptId,
-            clearCheckpoint: true,
-          },
-        ),
+        return null;
+      const prior = attempt.generation !== host.generation;
+      if (proof.checkpointId && (!prior || proof.terminal))
+        throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+      const checkpoint = proof.checkpointId && {
+        checkpointId: proof.checkpointId,
+        source: { ...attempt, ...acceptance },
+        evidenceId: acceptance.receiptId,
+      };
+      const state = checkpoint
+        ? 'recovering'
+        : prior && !proof.terminal
+          ? 'uncertain'
+          : 'running';
+      const row = await change(
+        host,
+        ticket,
+        ['uncertain', 'dispatching', 'recovering'],
+        state,
+        {
+          acceptance,
+          receiptId: acceptance.receiptId,
+          missingAcceptance: true,
+          ...(checkpoint ? { checkpoint } : { clearCheckpoint: true }),
+        },
       );
+      return row ? claim(row) : null;
     },
 
     async uncertain(

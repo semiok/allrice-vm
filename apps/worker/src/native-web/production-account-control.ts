@@ -1944,6 +1944,32 @@ export function createProductionStageAAccountControl(input: {
       true,
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
+    async function readCheckpoint(
+      binding: DEntryEmployeeSessionBinding,
+      requestId: string,
+      acceptance: { messageId: string; cursor: number },
+      signal: AbortSignal,
+    ) {
+      const proof = z
+        .object({ checkpointId: z.hex().length(64) })
+        .nullable()
+        .parse(
+          await call(
+            entry,
+            'read-resume',
+            {
+              binding,
+              nativeSessionId: binding.nativeSessionId,
+              requestId,
+              messageId: acceptance.messageId,
+              cursor: acceptance.cursor,
+            },
+            signal,
+            owner,
+          ),
+        );
+      return proof?.checkpointId ?? null;
+    }
     const observeCurrentTask = createAccountTaskObserver({
       host: entry.host,
       readInbox: (root, wanted, signal) =>
@@ -1951,25 +1977,7 @@ export function createProductionStageAAccountControl(input: {
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
         const binding = await taskOrigin(entry, task);
-        const proof = z
-          .object({ checkpointId: z.hex().length(64) })
-          .nullable()
-          .parse(
-            await call(
-              entry,
-              'read-resume',
-              {
-                binding,
-                nativeSessionId: binding.nativeSessionId,
-                requestId: task.requestId,
-                messageId: acceptance.messageId,
-                cursor: acceptance.cursor,
-              },
-              signal,
-              owner,
-            ),
-          );
-        return proof?.checkpointId ?? null;
+        return readCheckpoint(binding, task.requestId, acceptance, signal);
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
       readActivity: (root, signal, purpose) =>
@@ -1985,7 +1993,7 @@ export function createProductionStageAAccountControl(input: {
         attempt?.operation === 'dispatch' &&
         !attempt.messageId
       ) {
-        await taskOrigin(entry, task, true);
+        const binding = await taskOrigin(entry, task, true);
         const recovered = inboxFacts
           .nullable()
           .parse(
@@ -1997,15 +2005,22 @@ export function createProductionStageAAccountControl(input: {
               owner,
             ),
           );
-        if (recovered)
+        if (recovered) {
+          const checkpointId =
+            !recovered.terminal && attempt.generation !== entry.host.generation
+              ? await readCheckpoint(binding, task.requestId, recovered, signal)
+              : null;
           return {
-            kind: 'accepted' as const,
+            kind: 'delegation-receipt' as const,
             executionId: task.id,
             attemptId: attempt.attemptId,
             receiptId: recovered.messageId,
             messageId: recovered.messageId,
             cursor: recovered.cursor,
+            terminal: recovered.terminal !== null,
+            ...(checkpointId && { checkpointId }),
           };
+        }
       }
       return observeCurrentTask(task, signal);
     }

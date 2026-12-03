@@ -39,9 +39,17 @@ export type DEntryTaskTerminalReceipt = Witness &
     kind: 'succeeded' | 'failed';
     acceptance: DEntryTaskNativeAcceptance;
   }>;
+type DelegationRecoveryReceipt = Witness &
+  DEntryTaskNativeAcceptance &
+  Readonly<{
+    kind: 'delegation-receipt';
+    terminal: boolean;
+    checkpointId?: string;
+  }>;
 export type DEntryTaskRecoveryObservation =
   | DEntryTaskInboxReceipt
   | DEntryTaskTerminalReceipt
+  | DelegationRecoveryReceipt
   | (Witness &
       Readonly<{
         kind: 'checkpoint';
@@ -370,8 +378,39 @@ export function createEmployeeTaskDispatcher(input: {
     }
   }
 
+  async function resumeRecoveredDelegation(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ) {
+    if (
+      task.source !== 'delegation' ||
+      task.state !== 'recovering' ||
+      task.attempt?.operation !== 'dispatch' ||
+      !task.checkpoint
+    )
+      return false;
+    await dispatch(task, signal, task.checkpoint);
+    return true;
+  }
+
+  async function recoverDelegation(
+    task: DEntryTaskClaim,
+    receipt: DelegationRecoveryReceipt,
+    signal: AbortSignal,
+  ) {
+    assertWitness(task, receipt);
+    const recovered = await queue.recoverDelegationAcceptance(
+      host,
+      task,
+      receipt,
+      receipt,
+    );
+    if (recovered) await resumeRecoveredDelegation(recovered, signal);
+  }
+
   async function reconcile(task: DEntryTaskClaim, signal: AbortSignal) {
     try {
+      if (await resumeRecoveredDelegation(task, signal)) return;
       const proof = task.noAcceptance;
       if (proof && task.attempt?.operation === 'dispatch') {
         await settleUnacceptedDispatch(task, proof);
@@ -399,6 +438,9 @@ export function createEmployeeTaskDispatcher(input: {
           break;
         case 'accepted':
           await queue.accepted(host, task, observed);
+          break;
+        case 'delegation-receipt':
+          await recoverDelegation(task, observed, signal);
           break;
         case 'checkpoint':
           if (
@@ -508,16 +550,10 @@ export function createEmployeeTaskDispatcher(input: {
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
       const observations = observedAttempts.map(async (task) => {
+        if (await resumeRecoveredDelegation(task, active)) return;
         const observed = await observeInbox(task, active);
-        if (
-          observed.kind === 'accepted' &&
-          task.source === 'delegation' &&
-          (task.state === 'uncertain' ||
-            task.state === 'dispatching' ||
-            task.state === 'recovering')
-        ) {
-          assertWitness(task, observed);
-          await queue.recoverDelegationAcceptance(host, task, observed);
+        if (observed.kind === 'delegation-receipt') {
+          await recoverDelegation(task, observed, active);
           return;
         }
         if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;

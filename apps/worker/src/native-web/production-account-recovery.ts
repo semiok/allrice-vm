@@ -1,8 +1,9 @@
-import type {
-  DEntryAccountExecutionFence,
-  DEntryAccountHostKey,
-  DEntryEmployeeSessionBinding,
-  RequestContext,
+import {
+  DEntryDelegationOriginSchema,
+  type DEntryAccountExecutionFence,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -132,10 +133,20 @@ export function createAccountRecoveryAuthority(
         {
           address: binding,
           host,
-          source: {
-            kind: 'human',
-            context: login(binding, task.id, task.loginSessionId),
-          },
+          source:
+            task.source === 'delegation'
+              ? {
+                  kind: 'delegation',
+                  issuer: DEntryDelegationOriginSchema.parse(
+                    task.input.delegation,
+                  ),
+                  loginSessionId: task.loginSessionId,
+                  executionId: task.id,
+                }
+              : {
+                  kind: 'human',
+                  context: login(binding, task.id, task.loginSessionId),
+                },
         },
         signal,
         async (_scope, tx, active) => {
