@@ -3928,9 +3928,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.setViewportSize({ width, height: 900 });
                 for (const theme of ['light', 'dark'] as const) {
                   await page.emulateMedia({ colorScheme: theme });
-                  await page.evaluate(
-                    (value) => window.__a6Observed!.setTheme(value),
-                    theme,
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
                   );
                   if (await expandSidebar.isVisible())
                     await expandSidebar.click();
@@ -3959,7 +3960,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               await page.setViewportSize({ width: 1440, height: 900 });
               await page.emulateMedia({ colorScheme: 'light' });
-              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
               if (await expandSidebar.isVisible()) await expandSidebar.click();
               await openTeamGuide();
             }
