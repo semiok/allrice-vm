@@ -3797,14 +3797,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         child.observed,
       ),
     ).toBe(true);
-    await expect(f.worker().dispatchOne(signal)).rejects.toMatchObject({
-      code: 'authorization_denied',
+    const next = await queue.reserve(f.initial);
+    expect(next?.id).toBe(later.id);
+    const armed = (await queue.arm(f.initial, next!, 'dispatch'))!;
+    const originalReceipt = acceptance(armed);
+    const replacement = await f.takeover(true);
+    const [candidate] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(candidate?.executionId).toBe(later.id);
+    await f.hostStore.recordRecovery(replacement, candidate!, {
+      state: 'needs-reconciliation',
     });
+    f.observe.mockResolvedValueOnce(originalReceipt);
+    expect(await f.worker(replacement).recoverOne(signal)).toBe(true);
+    expect(await f.state(later.id)).toBe('running');
+    expect(await queue.readActiveAttempts(replacement)).toMatchObject([
+      {
+        id: later.id,
+        generation: replacement.generation,
+        attempt: {
+          generation: f.initial.generation,
+          messageId: originalReceipt.messageId,
+          attemptId: originalReceipt.attemptId,
+        },
+      },
+    ]);
     expect(f.send).not.toHaveBeenCalled();
-    expect(await f.state(later.id)).toBe('failed');
     await revokeSession(f.login.token);
     await expect(
-      withDEntryBusinessAuthority(request, signal, async () => {}),
+      withDEntryBusinessAuthority(
+        { ...request, host: replacement },
+        signal,
+        async () => {},
+      ),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
   it(

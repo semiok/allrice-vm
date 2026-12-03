@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   DEntryDelegationToolInputSchema,
   DEntryDelegationToolName,
@@ -43,6 +44,7 @@ import {
   type AntCollabStore,
 } from './account-ant-collab.js';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
+import { nativeDelegationIssuer } from './account-guest-control.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 it('opens and persists team preferences in the released DSH JSON storage domain', async () => {
@@ -994,6 +996,9 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
     let grant: string | null = null;
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const called = vi.fn();
+    const nativeCall = ToolCallId('delegate-native-list');
+    let sendDelegationTool = false;
+    let nativeIssuer: string | null = null;
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
@@ -1014,7 +1019,15 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
               { type: 'text', text: JSON.stringify(value) },
             ],
           },
-          async execute(args) {
+          async execute(args, { agent, callId }) {
+            if (agent && callId === nativeCall)
+              nativeIssuer = nativeDelegationIssuer(
+                {
+                  inheritedEventCount: agent.session.inheritedEventCount,
+                  events: agent.session.snapshotEvents(),
+                },
+                callId,
+              );
             called({
               installedEpoch,
               revision,
@@ -1073,6 +1086,34 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       'fetch',
       vi.fn(async (_url, init) => {
         calls.push(JSON.parse(init.body));
+        if (sendDelegationTool) {
+          sendDelegationTool = false;
+          const call = {
+            type: 'tool-call',
+            id: nativeCall,
+            name: DEntryDelegationToolName,
+            arguments: JSON.stringify({
+              operation: 'list',
+              employeeInstanceId: null,
+            }),
+          };
+          return new Response(
+            [
+              { type: 'block-start', index: 0, blockType: 'tool-call' },
+              {
+                type: 'tool-call-delta',
+                index: 0,
+                id: call.id,
+                name: call.name,
+                argumentsDelta: call.arguments,
+              },
+              { type: 'block-end', index: 0, block: call },
+              { type: 'finish', reason: { kind: 'tool-calls' } },
+            ]
+              .map((item) => JSON.stringify(item))
+              .join('\n') + '\n',
+          );
+        }
         return new Response(
           [
             { type: 'block-start', index: 0, blockType: 'text' },
@@ -1138,6 +1179,16 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       await send(owner.agent, []);
       await ant.set(id, { enabled: true, revision: 0 }, epoch);
       await send(owner.agent, [DEntryDelegationToolName]);
+      const human = createUserMessage({
+        content: [{ type: 'text', text: '先查看我有哪些同事。' }],
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+      });
+      sendDelegationTool = true;
+      owner.agent.send(human, 'next-turn', true);
+      await owner.agent.whenIdle();
+      expect(nativeIssuer).toBe(human.id);
+      expect(called).toHaveBeenCalledOnce();
+      called.mockClear();
       await send(colleague.agent, []);
       expect(
         ctx.tools.get(DEntryDelegationToolName, colleague.agent),
