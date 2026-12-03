@@ -17,6 +17,28 @@
   width: min(848px, 100%);
 }
 
+.vocationalSourceDialog[role='dialog'] {
+  width: min(528px, 100%);
+}
+
+.vocationalSources,
+.vocationalSourcePanel {
+  display: grid;
+  gap: var(--ar-space-3);
+}
+
+.vocationalSourceTabs {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.vocationalSourcePanel > p {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
 .page {
   display: flex;
   flex: 1;

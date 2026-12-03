@@ -39,7 +39,9 @@ import {
   EmployeeSkillFeedback,
   EmployeeSkillPage,
   EmployeeSkillSourceForm,
+  VocationalSkillSourceDialog,
   type EmployeeSkillSourceDraft,
+  type VocationalSkillSourceProps,
 } from './employee-skill-source-form';
 import {
   EmployeeSkillConfirmation,
@@ -161,6 +163,7 @@ export interface EmployeeSkillLayer {
   detail?: boolean;
   blocked: boolean;
   onBack: () => void;
+  vocationalSource?: VocationalSkillSourceProps;
 }
 
 /** One native modal at a time. The final details host must replace its reader
@@ -171,6 +174,14 @@ export function EmployeeSkillLayerDialog({
   layer: EmployeeSkillLayer | null;
 }) {
   if (!layer) return null;
+  if (layer.vocationalSource)
+    return (
+      <VocationalSkillSourceDialog
+        key={layer.navigationKey}
+        {...layer.vocationalSource}
+        onBack={layer.onBack}
+      />
+    );
   return (
     <Modal
       key={layer.navigationKey}
@@ -204,6 +215,7 @@ export interface EmployeeSkillsHostProps {
   navigationRef?: Ref<{ navigateHome: () => void }>;
   onNotice?: (message: string) => void;
   onSkillChanged?: () => void;
+  onCreateSkillDraft?: () => void;
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
 }
 
@@ -409,6 +421,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   onStart,
   onNotice,
   onSkillChanged,
+  onCreateSkillDraft,
   onView,
 }: Omit<
   EmployeeSkillsHostProps,
@@ -586,9 +599,21 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     });
   };
 
-  const readSource = async () => {
-    const source = currentPage.current;
-    if (source?.kind !== 'source' || source.reading || pending.current) return;
+  const readSource = async (selectedZip?: File) => {
+    const currentSource = currentPage.current;
+    if (
+      currentSource?.kind !== 'source' ||
+      currentSource.reading ||
+      pending.current ||
+      (selectedZip && currentSource.draft.tab !== 'zip')
+    )
+      return;
+    const source = selectedZip
+      ? {
+          ...currentSource,
+          draft: { ...currentSource.draft, file: selectedZip },
+        }
+      : currentSource;
     const unresolved = blockingWrite(source.current?.installationId);
     if (unresolved) {
       resume(unresolved);
@@ -990,6 +1015,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   if (page) {
     let title: string;
     let content: ReactNode;
+    let vocationalSource: VocationalSkillSourceProps | undefined;
     if (page.kind === 'detail') {
       title = page.skill.displayName;
       content = (
@@ -1051,22 +1077,33 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       );
     } else if (page.kind === 'source') {
       title = page.current ? `更新“${page.current.displayName}”` : '添加技能';
-      content = (
-        <EmployeeSkillSourceForm
-          standalone={!!scope.dEntryThreadId}
-          operation={page.current ? 'update' : 'install'}
-          name={page.current?.displayName}
-          draft={page.draft}
-          reading={page.reading}
-          error={page.error}
-          onChange={(draft) => {
-            if (!page.reading) show({ ...page, draft, error: undefined });
-          }}
-          onRead={() => void readSource()}
-          onBack={back}
-          parentBackLabel={backLabel}
-        />
-      );
+      const sourceForm = {
+        draft: page.draft,
+        reading: page.reading,
+        error: page.error,
+        onChange: (draft: EmployeeSkillSourceDraft) => {
+          if (!page.reading) show({ ...page, draft, error: undefined });
+        },
+      };
+      if (!page.current && onCreateSkillDraft) {
+        vocationalSource = {
+          ...sourceForm,
+          onRead: (file) => void readSource(file),
+          onCreateSkillDraft,
+        };
+      } else {
+        content = (
+          <EmployeeSkillSourceForm
+            {...sourceForm}
+            standalone={!!scope.dEntryThreadId}
+            operation={page.current ? 'update' : 'install'}
+            name={page.current?.displayName}
+            onRead={() => void readSource()}
+            onBack={back}
+            parentBackLabel={backLabel}
+          />
+        );
+      }
     } else if (page.kind === 'confirm') {
       title =
         page.payload.preview.operation === 'update' ? '确认更新' : '确认添加';
@@ -1154,6 +1191,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       detail: page.kind === 'detail' || page.kind === 'detail-read',
       blocked: pending.current || starting,
       onBack: back,
+      vocationalSource,
     };
   }
   const renderSection = (onNavigate?: () => void) => (

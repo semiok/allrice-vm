@@ -22,6 +22,7 @@ import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/ac
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
 } from '@allrice/contracts';
@@ -1140,6 +1141,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           name: string,
           title: string,
           source: unknown,
+          category?: string,
         ) => ({
           id: id(n),
           name,
@@ -1148,6 +1150,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             title,
             version: '1.0.0',
             examples: ['检查本周数据和项目摘要'],
+            category,
           },
           revision: 1,
           state: 'installed',
@@ -1166,6 +1169,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           'weekly-report-check',
           '周报核对',
           authored(id(1)),
+          '文档办公',
         );
         const github = item(32, 'literature-notes', '文献笔记', {
           kind: 'github',
@@ -1180,11 +1184,53 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           ...file,
           license: { status: 'unknown' },
         });
-        const zip = item(33, 'table-layout', '表格整理', {
-          kind: 'attachment',
-          objectId: id(81),
-          fileName: 'table-layout.zip',
-          ...file,
+        const zip = item(
+          33,
+          'table-layout',
+          '表格整理',
+          {
+            kind: 'attachment',
+            objectId: id(81),
+            fileName: 'table-layout.zip',
+            ...file,
+          },
+          '数据分析',
+        );
+        const fixtureStates = new Map([
+          ['office', 'builtin'],
+          ['web-research', 'builtin'],
+          ['skill-creator', 'builtin'],
+          ['doc-coauthoring', 'installed'],
+          ['official-document', 'uninstalled'],
+          ['alphaear-stock', 'uninstalled'],
+          ['brand-topic', 'uninstalled'],
+        ]);
+        const { skills: fixtureCatalog } = z
+          .object({
+            skills: z.array(
+              OfficialSkillViewSchema.omit({
+                state: true,
+                revision: true,
+                enabledEmployeeIds: true,
+              }).strip(),
+            ),
+          })
+          .parse(
+            JSON.parse(
+              await readFile(
+                new URL(
+                  '../../../skills/vocational/catalog.json',
+                  import.meta.url,
+                ),
+                'utf8',
+              ),
+            ),
+          );
+        const official = fixtureCatalog.flatMap((skill) => {
+          const state = fixtureStates.get(skill.name);
+          return state
+            ? [{ ...skill, state, revision: 1, enabledEmployeeIds: [] }]
+            : [];
         });
         await page.route('**/api/v1/me/native-task-queue?*', (route) =>
           route.fulfill({
@@ -1204,7 +1250,22 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               json: {
                 employee,
                 library: [...(stored.has(id(1)) ? [fresh] : []), github, zip],
+                official,
               },
+            });
+          } else if (url.pathname.endsWith('/skills/preview')) {
+            await route.fulfill({ status: 422, json: {} });
+          } else if (url.pathname.endsWith('/scene-skills')) {
+            await route.fulfill({
+              json: {
+                instanceId: target.employeeInstanceId,
+                source: 'published',
+                skills: [],
+              },
+            });
+          } else if (url.pathname.endsWith('/modules')) {
+            await route.fulfill({
+              json: { instanceId: target.employeeInstanceId, modules: [] },
             });
           } else if (url.pathname.endsWith('/skills')) {
             await route.fulfill({ json: employee });
@@ -1370,8 +1431,42 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
         const shelf = page.getByRole('region', { name: '职业技能' });
+        const typeTabs = shelf.getByRole('tablist', { name: '职业技能类型' });
+        for (const label of [
+          '通用技能 9',
+          '工作流程 1',
+          '应用插件 1',
+          '行业解决方案 0',
+          '员工启停 2',
+        ])
+          await typeTabs
+            .getByRole('tab', { name: label, exact: true })
+            .waitFor();
+        const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
+        expect(await filters.getByRole('tab').allTextContents()).toEqual([
+          '全部 9',
+          '已安装 7',
+          '我的添加 3',
+          '文档办公 3',
+          '研究与证据 1',
+          '技能与工作法 1',
+          '中文写作与公文 1',
+          '数据分析 2',
+        ]);
+        await filters
+          .getByRole('tab', { name: '文档办公 3', exact: true })
+          .click();
+        expect(await shelf.locator('article').count()).toBe(3);
         await shelf
-          .getByRole('tab', { name: '我的添加', exact: true })
+          .getByRole('button', { name: '周报核对', exact: true })
+          .waitFor();
+        await filters
+          .getByRole('tab', { name: '已安装 7', exact: true })
+          .click();
+        expect(await shelf.locator('article').count()).toBe(7);
+        expect(await shelf.getByText('内置', { exact: true }).count()).toBe(3);
+        await shelf
+          .getByRole('tab', { name: '我的添加 3', exact: true })
           .click()
           .catch(async (error: unknown) => {
             await page.screenshot({
@@ -1389,9 +1484,105 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await shelf.getByText('GitHub 导入', { exact: false }).waitFor();
         await shelf.getByText('ZIP 上传', { exact: false }).waitFor();
         expect(await shelf.locator('article').count()).toBe(3);
+        const header = shelf.locator('header').first();
+        const add = header.getByRole('button', {
+          name: '添加技能',
+          exact: true,
+        });
+        await add.waitFor();
+        expect(await header.getByRole('button').count()).toBe(1);
+        expect(await add.locator('svg').getAttribute('width')).toBe('16');
         await capture('my-additions', shelf);
-        await shelf.getByRole('tab', { name: '已安装', exact: true }).click();
-        expect(await shelf.locator('article').count()).toBe(3);
+
+        await add.click();
+        const sourceDialog = page.getByRole('dialog', {
+          name: '添加技能',
+          exact: true,
+        });
+        const sourceTabs = sourceDialog.getByRole('tablist', {
+          name: '技能来源',
+        });
+        const githubTab = sourceTabs.getByRole('tab', { name: 'GitHub 导入' });
+        const zipTab = sourceTabs.getByRole('tab', { name: '上传技能包' });
+        const employeeTab = sourceTabs.getByRole('tab', { name: '让员工创建' });
+        const githubUrl = sourceDialog.getByLabel('GitHub 仓库地址');
+        await githubUrl.waitFor();
+        expect(await sourceTabs.getByRole('tab').allTextContents()).toEqual([
+          'GitHub 导入',
+          '上传技能包',
+          '让员工创建',
+        ]);
+        expect(await githubTab.getAttribute('aria-selected')).toBe('true');
+        expect(
+          await sourceDialog.evaluate(
+            (element) => getComputedStyle(element).width,
+          ),
+        ).toBe('528px');
+        expect(await githubUrl.getAttribute('placeholder')).toBe(
+          'https://github.com/组织/仓库',
+        );
+        expect(
+          await githubUrl.evaluate(
+            (element) => element === document.activeElement,
+          ),
+        ).toBe(true);
+        await capture('add-skill-github', sourceDialog);
+        await zipTab.click();
+        await sourceDialog
+          .getByRole('button', { name: '选择文件', exact: true })
+          .waitFor();
+        await capture('add-skill-zip', sourceDialog);
+        await zipTab.press('ArrowRight');
+        expect(await employeeTab.getAttribute('aria-selected')).toBe('true');
+        await sourceDialog
+          .getByRole('button', { name: '去创建', exact: true })
+          .waitFor();
+        await capture('add-skill-employee', sourceDialog);
+        await page.keyboard.press('Escape');
+        await sourceDialog.waitFor({ state: 'hidden' });
+        expect(
+          await add.evaluate((element) => element === document.activeElement),
+        ).toBe(true);
+
+        await add.click();
+        const repository = 'https://github.com/example/literature-notes';
+        await githubUrl.fill(repository);
+        const githubRead = page.waitForRequest(
+          (request) =>
+            new URL(request.url()).pathname.endsWith('/skills/preview') &&
+            request.method() === 'POST',
+        );
+        await sourceDialog
+          .getByRole('button', { name: '读取仓库', exact: true })
+          .click();
+        expect((await githubRead).postDataJSON()).toMatchObject({
+          source: { kind: 'github', url: repository },
+        });
+        await sourceDialog.getByRole('alert').waitFor();
+        await sourceDialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        await sourceDialog.waitFor({ state: 'hidden' });
+
+        expect(
+          await filters
+            .getByRole('tab', { name: '我的添加 3', exact: true })
+            .getAttribute('aria-selected'),
+        ).toBe('true');
+        await add.click();
+        await employeeTab.click();
+        await sourceDialog
+          .getByRole('button', { name: '去创建', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        await expect
+          .poll(async () =>
+            (await editor.locator(':scope > p').allTextContents()).join('\n'),
+          )
+          .toBe(
+            '请帮我做一个技能。它要完成的工作是：\n我会提供：\n我希望得到：',
+          );
+        expect(posts).toHaveLength(2);
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
           join(artifacts, 'BROWSER.json'),
@@ -3138,7 +3329,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '职业技能', exact: true })
               .click();
             await vocational
-              .getByRole('tab', { name: '应用插件', exact: true })
+              .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
               .click();
             await teamCard.waitFor();
           }
@@ -3686,11 +3877,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await vocational
-              .getByRole('tab', { name: '行业解决方案', exact: true })
+              .getByRole('tab', { name: /^行业解决方案(?: \d+)?$/u })
               .click();
             await teamCard.waitFor({ state: 'hidden' });
             await vocational
-              .getByRole('tab', { name: '应用插件', exact: true })
+              .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
               .click();
             await teamCard.getByText('未安装', { exact: true }).waitFor();
             await page
@@ -4668,8 +4859,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               holdVocationalCatalog = catalogRead.promise;
               const catalog = page.getByRole('region', { name: '职业技能' });
               const workflowTab = catalog.getByRole('tab', {
-                name: '工作流程',
-                exact: true,
+                name: /^工作流程(?: \d+)?$/u,
               });
               try {
                 await navigation.click();
@@ -4688,10 +4878,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '重试', exact: true })
                 .click();
               await catalog
-                .getByRole('tab', { name: '通用技能', exact: true })
+                .getByRole('tab', { name: /^通用技能(?: \d+)?$/u })
                 .click();
               const cards = catalog.locator('article');
               await expect.poll(() => cards.count()).toBe(31);
+              const filters = catalog.getByRole('tablist', {
+                name: '通用技能筛选',
+              });
+              await filters
+                .getByRole('tab', { name: '全部 31', exact: true })
+                .waitFor();
+              await filters
+                .getByRole('tab', { name: '已安装 9', exact: true })
+                .waitFor();
               const brandTitle = page.getByRole('button', {
                 name: '品牌选题',
                 exact: true,
@@ -4713,6 +4912,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '安装', exact: true })
                 .click();
               await alpha.getByText('已安装', { exact: true }).waitFor();
+              await filters
+                .getByRole('tab', { name: '已安装 10', exact: true })
+                .waitFor();
               await alpha
                 .getByRole('button', {
                   name: 'AlphaEar 股票基本面研究',
@@ -4741,20 +4943,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '确认卸载', exact: true })
                 .click();
               await alpha.getByText('未安装', { exact: true }).waitFor();
+              await filters
+                .getByRole('tab', { name: '已安装 9', exact: true })
+                .waitFor();
               const add = catalog.getByRole('button', {
                 name: '添加技能',
                 exact: true,
               });
-              await catalog
-                .getByRole('button', { name: '请员工创建', exact: true })
+              const dialog = page.getByRole('dialog');
+              await add.click();
+              await dialog
+                .getByRole('tab', { name: '让员工创建', exact: true })
+                .click();
+              await dialog
+                .getByRole('button', { name: '去创建', exact: true })
                 .click();
               await catalog
                 .getByText('当前对话有草稿或正在提交，原输入已保留。')
                 .waitFor();
               await add.click();
-              const dialog = page.getByRole('dialog');
               await dialog
-                .getByRole('tab', { name: '压缩包', exact: true })
+                .getByRole('tab', { name: '上传技能包', exact: true })
                 .click();
               const zip = await createFileArchive([
                 {
@@ -4764,14 +4973,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ),
                 },
               ]);
-              await dialog.getByLabel('选择 ZIP 文件').setInputFiles({
+              const fileChooser = page.waitForEvent('filechooser');
+              await dialog
+                .getByRole('button', { name: '选择文件', exact: true })
+                .click();
+              await (
+                await fileChooser
+              ).setFiles({
                 name: 'catalog-weekly.zip',
                 mimeType: 'application/zip',
                 buffer: Buffer.from(zip),
               });
-              await dialog
-                .getByRole('button', { name: '读取', exact: true })
-                .click();
               await dialog
                 .getByRole('button', { name: '确认添加', exact: true })
                 .click();
@@ -4813,7 +5025,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await db`select id from allrice_chat_sessions order by id`,
               ).toEqual(before);
               await catalog
-                .getByRole('tab', { name: '工作流程', exact: true })
+                .getByRole('tab', { name: /^工作流程(?: \d+)?$/u })
                 .click();
               const brandTopic = cards.filter({ has: brandTitle });
               await brandTopic.getByText('未安装', { exact: true }).waitFor();
@@ -4925,7 +5137,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               await brandDetails.waitFor({ state: 'hidden' });
               await catalog
-                .getByRole('tab', { name: '应用插件', exact: true })
+                .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
                 .click();
               // The main-slot catalog has unmounted the composer. A shortcut
               // still returns to the retained conversation and safely fills it.
@@ -4941,7 +5153,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await draft.fill(original);
               await navigation.click();
               await catalog
-                .getByRole('tab', { name: '应用插件', exact: true })
+                .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
                 .click();
               await catalog
                 .getByRole('article')
