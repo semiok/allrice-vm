@@ -138,11 +138,17 @@ type Facts = Readonly<{
 }>;
 
 export type NativeInboxLookup =
-  | Readonly<{ source: 'prompt'; requestId: string; messageId?: string }>
+  | Readonly<{
+      source: 'prompt';
+      requestId: string;
+      scopeId: string;
+      messageId?: string;
+    }>
   | Readonly<{
       source: 'prompt' | 'schedule' | 'recovery';
       requestId?: string;
       messageId: string;
+      scopeId?: string;
     }>;
 
 export function nativeInboxFacts(
@@ -168,18 +174,22 @@ export function nativeInboxFacts(
       source?.kind === 'user' &&
       'rpcId' in source &&
       typeof source.rpcId === 'string' &&
-      (wanted.requestId === undefined || source.rpcId === wanted.requestId)
+      (wanted.requestId === undefined || source.rpcId === wanted.requestId) &&
+      (wanted.scopeId === undefined ||
+        (source.principal?.kind === 'allrice-d-entry' &&
+          'scopeId' in source.principal &&
+          source.principal.scopeId === wanted.scopeId))
     );
   }
   if (messageId === undefined) {
-    if (wanted.source !== 'prompt' || !wanted.requestId) return null;
+    if (wanted.source !== 'prompt' || !wanted.requestId || !wanted.scopeId)
+      return null;
     const matches = new Set<string>();
     for (const event of events) {
       if (event.type === 'agent/inbox/spliced') {
         for (const inserted of event.data.inserted)
           if (matchesInput(inserted)) matches.add(inserted.id);
-      } else if (event.type === 'user/message' && matchesInput(event.data))
-        matches.add(event.data.id);
+      }
       if (matches.size > 1) return null;
     }
     [messageId] = matches;

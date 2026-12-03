@@ -197,6 +197,18 @@ export async function readDEntryAccountModelSelection(
     : null;
 }
 
+/** A missing picker row also needs to be ordered against its first save. */
+export async function lockDEntryAccountModelSelection(
+  tx: TransactionSql,
+  target: Readonly<{ employeeInstanceId: string }>,
+  write = false,
+) {
+  const key = 'account-model-selection:' + target.employeeInstanceId;
+  if (write) await tx`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+  else
+    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key},0))`;
+}
+
 export async function saveDEntryAccountModelSelection(
   context: RequestContext,
   host: DEntryAccountHostKey,
@@ -228,6 +240,7 @@ export async function saveDEntryAccountModelSelection(
         !sameDEntryEmployeeSessionTarget(root.binding, target)
       )
         throw deny();
+      await lockDEntryAccountModelSelection(tx, target, true);
       const route = (
         await readDEntryAccountModelPool(target, tx, true, openAiSolHigh?.())
       ).find(

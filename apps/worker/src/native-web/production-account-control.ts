@@ -41,6 +41,7 @@ import {
   getDatabase,
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
+  lockDEntryAccountModelSelection,
   pinDEntryEmployeeSession,
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
@@ -1554,24 +1555,26 @@ export function createProductionStageAAccountControl(input: {
   ) {
     const adapter = entry.adapter;
     const option = adapter?.accountModelSelection;
-    return adapter &&
-      option &&
-      binding.parentNativeSessionId === null &&
-      accountModelSelectionEnabled(adapter, binding.nativeSessionId)
-      ? ((
-          await resolveAccountModelRoute(
-            binding,
-            option,
-            {
-              provider: adapter.provider,
-              model: adapter.model,
-              reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
-            },
-            false,
-            tx,
-          )
-        )?.selected ?? null)
-      : null;
+    if (
+      !adapter ||
+      !option ||
+      binding.parentNativeSessionId !== null ||
+      !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
+    )
+      return null;
+    if (tx) await lockDEntryAccountModelSelection(tx, binding);
+    const route = await resolveAccountModelRoute(
+      binding,
+      option,
+      {
+        provider: adapter.provider,
+        model: adapter.model,
+        reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+      },
+      false,
+      tx,
+    );
+    return route?.selected ?? null;
   }
 
   function taskRuntime(
@@ -1660,7 +1663,7 @@ export function createProductionStageAAccountControl(input: {
             if (!staged) return noAcceptance(retryable);
           }
           stage = 'prompt-scope';
-          const scopeId = randomUUID();
+          const scopeId = attempt.attemptId;
           return await withAccountPromptScope(
             owner,
             {
@@ -1732,9 +1735,39 @@ export function createProductionStageAAccountControl(input: {
                       'code' in error &&
                       typeof error.code === 'string' &&
                       isCertainNativePromptRejection(invocation, error.code);
-                    // A transport failure can precede Guest completion.
-                    // Keep the exact write fence until the scope joins.
-                    if (!rejected) await scope.close();
+                    // An unacknowledged close is not a Guest join. Only this
+                    // exact pinned job can be cancelled through the provider.
+                    if (!rejected) {
+                      try {
+                        await scope.close();
+                      } catch (cause) {
+                        stage = 'inbox-join';
+                        const job = entry.job;
+                        if (
+                          !job ||
+                          entries.get(entry.host.personId) !== entry ||
+                          entry.owner !== owner
+                        )
+                          throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                            cause,
+                          });
+                        console.warn(
+                          '[person-vm] native inbox scope close unconfirmed',
+                          {
+                            executionId: task.id,
+                            ...accountControlDiagnostic(cause),
+                          },
+                        );
+                        await job.cancelAndWait(
+                          AbortSignal.any([
+                            input.lifetime,
+                            AbortSignal.timeout(
+                              input.configuration.cleanupTimeoutMs,
+                            ),
+                          ]),
+                        );
+                      }
+                    }
                     throw error;
                   });
               });
@@ -1759,6 +1792,7 @@ export function createProductionStageAAccountControl(input: {
                   requestId: task.requestId,
                   messageId,
                   source: 'prompt',
+                  scopeId,
                 },
                 signal,
                 owner,

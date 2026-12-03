@@ -1570,23 +1570,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const second = await f.prompt(f.a);
       const worker = f.worker(f.initial, undefined, vi.fn(), true);
       const events: SessionEvent[] = [];
-      const message = createUserMessage({
-        content: [{ type: 'text', text: 'retained native prompt' }],
-        source: { kind: 'user', rpcId: requestId as SessionRequestId },
-      });
+      let message!: ReturnType<typeof createUserMessage>;
       const freeze = randomUUID();
-      if (mode === 'reply-lost') {
-        f.send.mockRejectedValueOnce(new Error('lost native inbox reply'));
-      } else {
-        f.send.mockImplementationOnce(async (task) => {
+      f.send.mockImplementationOnce(async (task) => {
+        message = createUserMessage({
+          content: [{ type: 'text', text: 'retained native prompt' }],
+          source: {
+            kind: 'user',
+            rpcId: requestId as SessionRequestId,
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: task.attempt!.attemptId,
+            },
+          },
+        });
+        if (mode !== 'reply-lost')
           await isolated.db`update person_virtual_machines set lease_owner=${freeze},
           lease_expires_at=clock_timestamp()+interval '30 seconds'
           where person_id=${f.initial.personId}`;
-          if (mode === 'reply-lost-and-frozen')
-            throw new PersonVmError('PROVIDER_FAILED');
-          return { ...acceptance(task), messageId: message.id, cursor: 0 };
-        });
-      }
+        if (mode !== 'receipt-frozen')
+          throw new PersonVmError('PROVIDER_FAILED');
+        return { ...acceptance(task), messageId: message.id, cursor: 0 };
+      });
       f.observe.mockImplementation(
         createAccountTaskObserver({
           host: f.initial,

@@ -49,7 +49,11 @@ export function createAccountTaskObserver(input: {
       // positive durable splice in the exact current native Session.
       const fact = await input.readInbox(
         task.nativeSessionId,
-        { source: 'prompt', requestId: task.requestId },
+        {
+          source: 'prompt',
+          requestId: task.requestId,
+          scopeId: attempt.attemptId,
+        },
         signal,
       );
       if (!fact) return { kind: 'unknown' };

@@ -186,6 +186,7 @@ const prompt = createUserMessage({
   source: {
     kind: 'user',
     rpcId: 'issued-request' as SessionRequestId,
+    principal: { kind: 'allrice-d-entry', scopeId: 'fixture-scope' },
   },
 });
 
@@ -259,7 +260,11 @@ it('rejects another request, a mislabeled schedule and inherited events', () => 
 });
 
 it('recovers a lost inbox reply only from one exact local request origin', () => {
-  const request = { source: 'prompt', requestId: original.requestId } as const;
+  const request = {
+    source: 'prompt',
+    requestId: original.requestId,
+    scopeId: 'fixture-scope',
+  } as const;
   const matching = [insertion, start, used, completed];
   const ambiguous = createUserMessage({
     content: [{ type: 'text', text: 'different native message' }],
@@ -271,6 +276,10 @@ it('recovers a lost inbox reply only from one exact local request origin', () =>
     terminal: 'succeeded',
   });
   expect(nativeInboxFacts(log(matching, matching.length), request)).toBeNull();
+  expect(
+    nativeInboxFacts(log(matching), { ...request, scopeId: 'other-scope' }),
+  ).toBeNull();
+  expect(nativeInboxFacts(log([used]), request)).toBeNull();
   expect(
     nativeInboxFacts(log(matching), {
       ...request,
