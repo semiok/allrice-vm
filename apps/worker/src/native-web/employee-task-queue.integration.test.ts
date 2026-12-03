@@ -4709,10 +4709,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         db,
         { identity, bindingRevision: module.revision, signal },
       );
-      expect(manualTopic).toMatchObject({
-        kind: 'topic',
-        topic: { sourceRunId: null },
-      });
+      if (manualTopic.kind !== 'topic') throw Error('Missing manual topic');
+      expect(manualTopic.topic.sourceRunId).toBeNull();
+      // Newer manual topics must not crowd the Run-backed row off page one.
+      await db`insert into allrice_brand_media_topics
+        (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,publication_platform,created_at)
+        select gen_random_uuid(),organization_id,workspace_id,owner_id,instance_id,
+          candidate,direction,publication_platform,created_at + interval '1 second'
+        from allrice_brand_media_topics cross join generate_series(1,101)
+        where id=${manualTopic.topic.id}`;
       const reverse = await openBrandMediaControlFixture(
         host,
         f.hostStore,
