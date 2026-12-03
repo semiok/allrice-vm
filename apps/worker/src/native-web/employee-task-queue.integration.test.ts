@@ -3820,7 +3820,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const next = await queue.reserve(f.initial);
     expect(next?.id).toBe(later.id);
     const armed = (await queue.arm(f.initial, next!, 'dispatch'))!;
-    const originalReceipt = acceptance(armed);
+    const originalReceipt = {
+      ...acceptance(armed),
+      receiptId: armed.attempt!.attemptId,
+    };
     const replacement = await f.takeover(true);
     const [candidate] = await f.hostStore.readRecoveryCandidates(replacement);
     expect(candidate?.executionId).toBe(later.id);
@@ -3875,6 +3878,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     expect(f.send).not.toHaveBeenCalled();
     expect(f.resume).toHaveBeenCalledTimes(recovery === 'pending' ? 1 : 0);
+    if (recovery === 'pending') {
+      expect(
+        await queue.readModelAdmission(
+          replacement,
+          b,
+          'delegation',
+          originalReceipt.messageId,
+          originalReceipt.cursor,
+        ),
+      ).toMatchObject({ id: later.id, generation: replacement.generation });
+    }
     const queued = await f.prompt(f.b);
     if (recovery !== 'uncertain') {
       f.observe.mockResolvedValueOnce({
