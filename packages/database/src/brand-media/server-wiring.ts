@@ -20,6 +20,7 @@ import {
   BrandMediaReadResultSchema,
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
+  BrandMediaWorkspaceCommandSchema,
   EmployeeModuleScopeSchema,
   brandMediaModule,
   brandMediaPromptPreamble,
@@ -317,7 +318,8 @@ async function assertResult(
     await assertArticle(tx, context, scope, result.article, lock);
   if (result.kind === 'topic') {
     await assertReferences(tx, context, scope, result.topic.references, lock);
-    await assertSourceRun(tx, context, scope, result.topic.sourceRunId, lock);
+    if (result.topic.sourceRunId !== null)
+      await assertSourceRun(tx, context, scope, result.topic.sourceRunId, lock);
   }
 }
 async function transaction<T>(
@@ -490,7 +492,9 @@ export async function commandBrandMediaUser(
   db: Db = getDatabase(),
   access?: DEntryBrandMediaAccess,
 ) {
-  const input = BrandMediaUserCommandSchema.parse(raw);
+  const input = (
+    access ? BrandMediaWorkspaceCommandSchema : BrandMediaUserCommandSchema
+  ).parse(raw);
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
     if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
@@ -503,7 +507,7 @@ export async function commandBrandMediaUser(
     );
     if ('references' in input)
       await assertReferences(tx, context, scope, input.references);
-    if (input.operation === 'topic.add')
+    if (input.operation === 'topic.add' && input.sourceRunId !== null)
       await assertSourceRun(tx, context, scope, input.sourceRunId);
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);

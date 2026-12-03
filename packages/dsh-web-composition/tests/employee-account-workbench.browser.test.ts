@@ -4747,34 +4747,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               browser.version(),
             );
           const title = '账号工作台品牌选题';
-          const sourceRun = randomUUID();
-          const userMessage = randomUUID();
-          const assistantMessage = randomUUID();
-          await db.begin(async (tx) => {
-            // Model execution is outside this check. Give the saved topic an
-            // existing run owned by the exact employee and thread under test.
-            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state)
-              values (${sourceRun},${organizationId},${workspaceId},${viewerId},'succeeded')`;
-            await tx`insert into allrice_messages
-              (id,organization_id,workspace_id,session_id,owner_id,role,content)
-              values (${userMessage},${organizationId},${workspaceId},${pendingB.threadId},
-                ${viewerId},'user','{"text":"整理选题","citations":[]}'),
-                (${assistantMessage},${organizationId},${workspaceId},${pendingB.threadId},
-                ${viewerId},'assistant','{"text":"合成选题","citations":[]}')`;
-            await tx`insert into allrice_employee_runs
-              (run_id,organization_id,workspace_id,owner_id,employee_assignment_id,
-                employee_version_id,session_id,user_message_id,assistant_message_id,
-                status,provider_snapshot,prompt_snapshot,execution_snapshot)
-              select ${sourceRun},organization_id,workspace_id,owner_id,
-                employee_assignment_id,employee_version_id,id,${userMessage},${assistantMessage},
-                'succeeded','{}','{}','{}'
-              from allrice_chat_sessions where id=${pendingB.threadId}`;
-            await tx`insert into allrice_brand_media_topics
-              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
-              values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
-                ${pendingB.employeeInstanceId},${db.json({ title, summary: '合成选题' })},
-                '品牌账号工作台验收',${sourceRun})`;
-          });
           await page.setViewportSize({ width: 1440, height: 900 });
           const staleBrandRead = Promise.withResolvers<void>();
           const releaseBrandRead = Promise.withResolvers<void>();
@@ -4804,6 +4776,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
+            promptCount: () =>
+              calls.filter(({ method }) => method === 'session/prompt').length,
+            async verifyTopic() {
+              expect(
+                await db`select candidate,source_run_id,publication_platform from allrice_brand_media_topics
+                  where organization_id=${organizationId} and workspace_id=${workspaceId}
+                    and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}`,
+              ).toEqual([
+                {
+                  candidate: {
+                    title,
+                    summary: '按用户实际场景明确三个选题角度。',
+                  },
+                  source_run_id: null,
+                  publication_platform: 'xiaohongshu',
+                },
+              ]);
+            },
             async openFromCatalog(captureVocationalCatalog) {
               await page
                 .getByRole('button', { name: '收起右侧边栏', exact: true })

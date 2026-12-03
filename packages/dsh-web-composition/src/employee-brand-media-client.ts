@@ -9,7 +9,7 @@ import {
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
-  type BrandMediaUserCommand,
+  type BrandMediaWorkspaceCommand,
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
@@ -149,7 +149,7 @@ export function createEmployeeBrandMediaClient(
       if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');
       return data;
     },
-    async command(input: WithoutScope<BrandMediaUserCommand>) {
+    async command(input: WithoutScope<BrandMediaWorkspaceCommand>) {
       return receipt.parse(await json('', input));
     },
     async upload(input: z.input<typeof upload>) {

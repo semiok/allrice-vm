@@ -136,16 +136,23 @@ const record = {
   createdAt: TimestampSchema,
   updatedAt: TimestampSchema,
 };
-/** Only user-selected candidates become topics. Generated candidates stay in Run results. */
-export const BrandMediaTopicSchema = z
-  .object({
-    ...record,
-    candidate: BrandMediaCandidateSchema,
-    direction: text(8000),
-    references: BrandMediaReferencesSchema,
-    sourceRunId: id,
-  })
-  .strict();
+const topic = {
+  ...record,
+  candidate: BrandMediaCandidateSchema,
+  direction: text(8000),
+  references: BrandMediaReferencesSchema,
+};
+/** Generated candidates stay in Run results until selected by a user. */
+export const BrandMediaTopicSchema = z.union([
+  z.object({ ...topic, sourceRunId: id }).strict(),
+  z
+    .object({
+      ...topic,
+      sourceRunId: z.null(),
+      publicationPlatform: BrandMediaPublicationPlatformSchema,
+    })
+    .strict(),
+]);
 export const BrandMediaArticleSchema = z
   .object({
     ...record,
@@ -249,6 +256,19 @@ export const BrandMediaUserCommandSchema = z.union([
         objectId: true,
         checksum: true,
       }),
+    })
+    .strict(),
+]);
+/** The authenticated native workspace also accepts ideas written by the user. */
+export const BrandMediaWorkspaceCommandSchema = z.union([
+  BrandMediaUserCommandSchema,
+  z
+    .object({
+      ...command,
+      operation: z.literal('topic.add'),
+      candidate: BrandMediaCandidateSchema,
+      sourceRunId: z.null(),
+      publicationPlatform: BrandMediaPublicationPlatformSchema,
     })
     .strict(),
 ]);
@@ -362,6 +382,9 @@ export type BrandMediaPublicationChange = z.infer<
   typeof BrandMediaPublicationChangeSchema
 >;
 export type BrandMediaUserCommand = z.infer<typeof BrandMediaUserCommandSchema>;
+export type BrandMediaWorkspaceCommand = z.infer<
+  typeof BrandMediaWorkspaceCommandSchema
+>;
 export type BrandMediaArticleSubmission = z.infer<
   typeof BrandMediaArticleSubmissionSchema
 >;

@@ -154,6 +154,9 @@ type CaptureAccountBrandMedia = (
     | 'empty'
     | 'installed'
     | 'workspace'
+    | 'topics-empty'
+    | 'topic-form'
+    | 'topic-draft'
     | 'vocational'
     | 'brand-topic'
     | 'brand-topic-details',
@@ -167,6 +170,8 @@ export async function exerciseAccountBrandMedia({
   capture,
   openFromCatalog,
   revoke,
+  promptCount,
+  verifyTopic,
 }: {
   page: Page;
   editor: Locator;
@@ -175,6 +180,8 @@ export async function exerciseAccountBrandMedia({
   capture: CaptureAccountBrandMedia;
   openFromCatalog: (capture: CaptureAccountBrandMedia) => Promise<void>;
   revoke: () => Promise<void>;
+  promptCount: () => number;
+  verifyTopic: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
   const dock = page.locator('[data-employee-capabilities]');
@@ -212,7 +219,81 @@ export async function exerciseAccountBrandMedia({
   await launch.waitFor();
   await capture('installed');
   await openFromCatalog(capture);
-  await workspace.getByRole('tab', { name: '选题库' }).click();
+  const topicsTab = workspace.getByRole('tab', { name: '选题库' });
+  const ai = workspace.getByRole('button', {
+    name: 'AI 生成选题',
+    exact: true,
+  });
+  const addTopic = workspace.getByRole('button', {
+    name: '新建选题',
+    exact: true,
+  });
+  await topicsTab.click();
+  await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  expect(await workspace.getByText(/4\.0 会话接入/).count()).toBe(0);
+  expect(await ai.count()).toBe(2);
+  expect(await addTopic.count()).toBe(2);
+  await capture('topics-empty');
+
+  const threadUrl = page.url();
+  const sent = promptCount();
+  await ai.first().click();
+  await workspace.waitFor({ state: 'hidden' });
+  await expect
+    .poll(() => editor.innerText())
+    .toMatch(
+      /保留这份尚未发送的账号草稿。[\s\S]*「品牌选题」工作流[\s\S]*行业热点/,
+    );
+  await expect
+    .poll(() => editor.evaluate((el) => el === document.activeElement))
+    .toBe(true);
+  expect(page.url()).toBe(threadUrl);
+  expect(promptCount()).toBe(sent);
+  await capture('topic-draft');
+  await editor.fill('保留这份尚未发送的账号草稿。');
+
+  if (!(await dock.isVisible())) await button.click();
+  await launch.click();
+  await topicsTab.click();
+  await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  await addTopic.last().click();
+  const form = page.getByRole('dialog', { name: '新建选题', exact: true });
+  const saveTopic = form.getByRole('button', { name: '保存选题', exact: true });
+  expect(await saveTopic.isEnabled()).toBe(false);
+  await form.getByRole('textbox', { name: '选题标题' }).fill(title);
+  await form
+    .getByRole('textbox', { name: '核心摘要 / 角度' })
+    .fill('按用户实际场景明确三个选题角度。');
+  await form
+    .getByRole('combobox', { name: '目标栏目' })
+    .selectOption('xiaohongshu');
+  await capture('topic-form');
+  const added = page.waitForResponse((reply) => {
+    const request = reply.request();
+    return (
+      request.method() === 'POST' &&
+      new URL(reply.url()).pathname ===
+        `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace` &&
+      request.postDataJSON()?.operation === 'topic.add'
+    );
+  });
+  await saveTopic.click();
+  const response = await added;
+  expect(response.status(), await response.text()).toBe(200);
+  expect(await response.json()).toMatchObject({
+    replayed: false,
+    result: {
+      kind: 'topic',
+      topic: {
+        candidate: { title },
+        sourceRunId: null,
+        publicationPlatform: 'xiaohongshu',
+      },
+    },
+  });
+  await verifyTopic();
+  await form.waitFor({ state: 'hidden' });
+  await workspace.getByText(title, { exact: true }).waitFor();
   const topic = workspace.getByRole('button', {
     name: '创建稿件',
     exact: true,

@@ -36,6 +36,8 @@ import { BrandMediaReadError } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
 const moduleId = brandMediaRelease.moduleId;
+const topicDraft =
+  '请使用「品牌选题」工作流，结合已有品牌资料和近期行业热点，提出一批可发布的选题。每个选题请给出标题、切入角度和推荐栏目。没有资料支持的信息，请标明待核实。';
 type LauncherFocus = {
   selection: EmployeePluginSelection;
   grant: EmployeePluginGrant;
@@ -130,12 +132,18 @@ export function bindEmployeeBrandMedia(ctx: Context) {
       const uploadRetry: BrandMediaUploadRetry = {};
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
-        Panel: (panel) => (
-          <EmployeeBrandMediaWorkspace
-            panel={panel}
-            uploadRetry={uploadRetry}
-          />
-        ),
+        Panel: (panel) => {
+          const insertDraft = native.get('allriceEmployeePluginDraft');
+          return (
+            <EmployeeBrandMediaWorkspace
+              panel={panel}
+              uploadRetry={uploadRetry}
+              generateTopics={
+                insertDraft && (() => insertDraft(panel, topicDraft))
+              }
+            />
+          );
+        },
         observeGrant: observeBrandMediaGrant,
       });
     });

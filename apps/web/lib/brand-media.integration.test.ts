@@ -739,6 +739,75 @@ suite(
         await f.db`select id from allrice_chat_sessions
         where owner_id=${a.context.actor.id} and title='品牌自媒体'`,
       ).toHaveLength(0);
+      const manual = {
+        requestId: randomUUID(),
+        operation: 'topic.add',
+        candidate: { title: '手填选题', summary: '用实际场景讲清选题角度。' },
+        sourceRunId: null,
+        publicationPlatform: 'xiaohongshu',
+      };
+      const saveManual = (input = manual) =>
+        nativeBusiness.POST(nativeRequest('', input), route);
+      await expect(
+        commandBrandMediaUser(a.context, { ...a.scope, ...manual }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
+      const beforeManualRuns =
+        await f.db`select count(*)::int as count from allrice_runs`;
+      const manualResponse = await saveManual();
+      expect(manualResponse.status).toBe(200);
+      const manualReceipt = await manualResponse.json();
+      expect(manualReceipt).toMatchObject({
+        replayed: false,
+        result: {
+          kind: 'topic',
+          topic: {
+            candidate: manual.candidate,
+            sourceRunId: null,
+            publicationPlatform: 'xiaohongshu',
+          },
+        },
+      });
+      expect(await (await saveManual()).json()).toEqual({
+        ...manualReceipt,
+        replayed: true,
+      });
+      expect(
+        (await saveManual({ ...manual, publicationPlatform: 'wechat' })).status,
+      ).toBe(409);
+      expect(
+        await f.db`select count(*)::int as count from allrice_runs`,
+      ).toEqual(beforeManualRuns);
+      const manualTopic = manualReceipt.result.topic;
+      expect(
+        await f.db`select source_run_id,publication_platform from allrice_brand_media_topics where id=${manualTopic.id}`,
+      ).toEqual([{ source_run_id: null, publication_platform: 'xiaohongshu' }]);
+      expect(
+        await f.db`select decision,reason from allrice_audit_events
+        where resource_id=${a.scope.instanceId} and action='brand.media.topic.add'
+          and metadata->>'requestId'=${manual.requestId}`,
+      ).toEqual([{ decision: 'recorded', reason: 'human_business_action' }]);
+      const manualArticle = await nativeBusiness.POST(
+        nativeRequest('', {
+          requestId: randomUUID(),
+          operation: 'article.start',
+          topicId: manualTopic.id,
+          expectedRevision: manualTopic.revision,
+          references: [],
+          requirements: '目标栏目：小红书',
+        }),
+        route,
+      );
+      expect(manualArticle.status).toBe(200);
+      expect(await manualArticle.json()).toMatchObject({
+        result: {
+          kind: 'article',
+          article: {
+            topicId: manualTopic.id,
+            title: manual.candidate.title,
+            requirements: '目标栏目：小红书',
+          },
+        },
+      });
       const withdrawn = await reference(a);
       const createdTopic = await nativeBusiness.POST(
         nativeRequest('', {
@@ -1075,6 +1144,10 @@ suite(
         ).toBe(403);
         expect(
           (await nativeBusiness.POST(nativeRequest('', input), route)).status,
+        ).toBe(403);
+        expect((await saveManual()).status).toBe(403);
+        expect(
+          (await saveManual({ ...manual, requestId: randomUUID() })).status,
         ).toBe(403);
         expect(
           (

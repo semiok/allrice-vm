@@ -3,7 +3,7 @@ import {
   AddEmployeeModuleInputSchema,
   BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
-  BrandMediaUserCommandSchema,
+  BrandMediaWorkspaceCommandSchema,
   BrandMediaWorkspaceContextSchema,
   brandMediaRelease,
   sameDEntryIdentity,
@@ -249,7 +249,9 @@ export async function commandEmployeeBrandMedia(
     const fields = z
       .record(z.string(), z.unknown())
       .parse(await request.json());
-    const input = BrandMediaUserCommandSchema.parse(withTarget(fields, target));
+    const input = BrandMediaWorkspaceCommandSchema.parse(
+      withTarget(fields, target),
+    );
     const { context, access } = await current();
     const result = await commandBrandMediaUser(
       context,
