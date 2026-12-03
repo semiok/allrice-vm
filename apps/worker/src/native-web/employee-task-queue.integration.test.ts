@@ -29,6 +29,7 @@ import {
   addEmployeeInstanceModule,
   assertDEntryAccountHostWriter,
   authenticateSession,
+  closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
   createChatSession,
   createDEntryAccountHostStore,
@@ -199,6 +200,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
+    // The production LISTEN connection is separate from the fixture query pool.
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
     await isolated.db`create table a4_test_execution_journal (
       execution_id uuid not null, generation uuid not null, evidence jsonb not null
     )`;
@@ -206,7 +209,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   afterAll(async () => {
     try {
-      await isolated?.close();
+      try {
+        await closeDEntryAuthorityFeeds();
+      } finally {
+        await isolated?.close();
+      }
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
