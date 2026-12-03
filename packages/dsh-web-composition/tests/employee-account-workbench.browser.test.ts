@@ -2015,13 +2015,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             roots: [],
           } as AccountDirectory;
+          const collaboratorAccent = 'teal';
           for (const native of roots) {
             const name = native.employee === 'a' ? '产品策划' : '数据分析';
             const employee = await createEmployeeInstance(context, {
               expectedOwnerId: viewerId,
               workspaceId,
               requestId: randomUUID(),
-              profile: { name },
+              profile: {
+                name,
+                ...(native.employee === 'b' && {
+                  appearance: { accentColor: collaboratorAccent },
+                }),
+              },
             });
             const employeeInstanceId = employee.id;
             const version = {
@@ -5153,7 +5159,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   } finally {
                     probe.remove();
                   }
-                }, employeeColorPalette.blue.value),
+                }, employeeColorPalette[collaboratorAccent].value),
               ).toBe(true);
               const guideText = [
                 brandGuide.getByText('当前协作员工', { exact: true }),
