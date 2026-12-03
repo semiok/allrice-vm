@@ -33,7 +33,11 @@ import {
   employeePluginDirectoryChanged,
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
-import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
+import {
+  sameEmployeePluginGrant,
+  sameEmployeePluginScope,
+} from './employee-plugin-carrier-authority';
+import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import { exampleInsertion } from './employee-plugin-quick-dock-model';
 import {
   EmployeePluginIcon,
@@ -73,6 +77,41 @@ type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
 const noTeam: TeamSnapshot | null = null;
 const getNoTeam = () => noTeam;
 const subscribeNoTeam = () => () => {};
+const modifierKeys = new Set([
+  'Alt',
+  'AltGraph',
+  'CapsLock',
+  'Control',
+  'Meta',
+  'NumLock',
+  'ScrollLock',
+  'Shift',
+]);
+
+function isSessionComposer(
+  target: EventTarget | null,
+  id: InputDock['sessionId'],
+) {
+  return (
+    target instanceof HTMLElement &&
+    target.isContentEditable &&
+    target.hasAttribute('data-composer-input') &&
+    target
+      .closest('[data-conversation-session]')
+      ?.getAttribute('data-conversation-session') === id
+  );
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    allriceEmployeePluginDraft: (
+      panel: EmployeePluginPanel,
+      text: string,
+      reauthorize: (signal: AbortSignal, revoke: () => void) => Promise<void>,
+    ) => Promise<void>;
+  }
+}
+
 function SelectedEmployee({ employee }: { employee: Employee }) {
   const { name, appearance } = employee.currentVersion.manifest;
   const accent = employeeAccent(name, appearance?.accentColor);
@@ -139,16 +178,140 @@ export function bindEmployeePluginQuickDock(
       onEditorMount.add(ready);
     });
   }
-  let focusInput: ((id: InputDock['sessionId']) => void) | undefined;
+  let inputFor:
+    | ((
+        id: InputDock['sessionId'],
+      ) => ReturnType<Context['conversation']['input']['for']> | undefined)
+    | undefined;
   ctx.inject(['conversation'], (native) => {
-    focusInput = (id) => {
+    inputFor = (id) => {
       const binding = native.sessions.binding(id);
-      if (binding) native.conversation.input.for(binding.ctx).focus();
+      return binding ? native.conversation.input.for(binding.ctx) : undefined;
     };
     native.effect(() => () => {
-      focusInput = undefined;
+      inputFor = undefined;
     });
   });
+
+  async function prepareInsertion(
+    owns: EmployeeAccountActiveRoot,
+    example: string,
+    signal: AbortSignal,
+    remembered: ReturnType<typeof lastInsertion.get>,
+  ) {
+    const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+    const actions = await waitForEditor(
+      id,
+      AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    );
+    const live = actions.captureInsertion();
+    const range =
+      remembered?.actions === actions &&
+      remembered.span.draftRev === live.draftRev
+        ? remembered.span
+        : live;
+    const { span, text } = exampleInsertion(range, example);
+    return () => {
+      if (signal.aborted || selection.getSnapshot() !== owns) return false;
+      if (editors.get(id) !== actions)
+        throw Error('Editor changed before insertion');
+      // Moving the caret or selecting text leaves the draft revision intact.
+      const currentRange = actions.captureInsertion();
+      if (currentRange.start !== live.start || currentRange.end !== live.end)
+        return false;
+      if (!actions.insertText(text, span))
+        throw Error('Draft changed before insertion');
+      return true;
+    };
+  }
+
+  ctx.provide(
+    'allriceEmployeePluginDraft',
+    async (panel, text, reauthorize) => {
+      const owns = selection.getSnapshot();
+      const sameLocation = () => {
+        const query = new URLSearchParams(location.search);
+        return (
+          query.get('workspaceId') === panel.scope.workspaceId &&
+          query.get('employeeInstanceId') === panel.scope.employeeInstanceId &&
+          query.get('threadId') === panel.scope.threadId
+        );
+      };
+      if (
+        !owns ||
+        owns.signal.aborted ||
+        panel.signal.aborted ||
+        !sameEmployeePluginScope(panel.scope, owns.root.target) ||
+        !sameLocation()
+      )
+        throw Error('当前对话已切换，请重新打开品牌自媒体。');
+      const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+      const remembered = lastInsertion.get(owns);
+      panel.returnToChat({ restoreFocus: false });
+      if (
+        selection.getSnapshot() !== owns ||
+        ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+      )
+        return;
+      const navigation = ctx.layout.beginNavigation();
+      const handoff = new AbortController();
+      const interaction = new AbortController();
+      const signal = AbortSignal.any([
+        owns.signal,
+        navigation,
+        handoff.signal,
+        interaction.signal,
+        AbortSignal.timeout(5000),
+      ]);
+      const current = () =>
+        !owns.signal.aborted &&
+        !navigation.aborted &&
+        !interaction.signal.aborted &&
+        sameLocation() &&
+        selection.getSnapshot() === owns &&
+        ctx.layout.panelInfo.getSnapshot().activePanelId === null;
+      const options = { capture: true, signal };
+      const supersede = () => interaction.abort();
+      document.addEventListener('pointerdown', supersede, options);
+      document.addEventListener(
+        'keydown',
+        (event) => {
+          // Selection updates can lag behind the key's browser default action.
+          if (
+            event.key === 'Escape' ||
+            event.key === 'Tab' ||
+            (isSessionComposer(event.target, id) &&
+              !modifierKeys.has(event.key))
+          )
+            supersede();
+        },
+        options,
+      );
+      document.addEventListener(
+        'focusin',
+        (event) => {
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[role="dialog"]')
+          )
+            supersede();
+        },
+        options,
+      );
+      try {
+        const insert = await prepareInsertion(owns, text, signal, remembered);
+        if (!current()) return;
+        await reauthorize(signal, () => handoff.abort());
+        if (current() && insert()) inputFor?.(id)?.focus();
+      } catch {
+        if (current())
+          inputFor?.(id)?.notify('error', '暂时无法填入选题草稿，请重试。');
+      } finally {
+        handoff.abort();
+      }
+    },
+  );
+
   ctx.slots.inject(dockSlot, () =>
     ctx.slots.register(
       { name: dockSlot, id: 'allrice-plugin-example-input' },
@@ -163,12 +326,7 @@ export function bindEmployeePluginQuickDock(
               owns.signal.aborted ||
               owns.root.target.nativeSessionId !== sessionId ||
               editors.get(sessionId) !== inputActions ||
-              !(focused instanceof HTMLElement) ||
-              !focused.isContentEditable ||
-              !focused.hasAttribute('data-composer-input') ||
-              focused
-                .closest('[data-conversation-session]')
-                ?.getAttribute('data-conversation-session') !== sessionId
+              !isSessionComposer(focused, sessionId)
             )
               return;
             lastInsertion.set(owns, {
@@ -363,7 +521,7 @@ export function bindEmployeePluginQuickDock(
                 launchers.get(morePluginShortcuts);
               if (button?.isConnected && button.getClientRects().length)
                 button.focus();
-              else focusInput?.(id);
+              else inputFor?.(id)?.focus();
             },
             signal,
           );
@@ -373,37 +531,30 @@ export function bindEmployeePluginQuickDock(
           }
           return;
         }
-        const remembered = lastInsertion.get(owns);
         // Main panels can unmount the composer. Return to the retained
         // conversation and wait for that exact editor before claiming a range.
+        const remembered = lastInsertion.get(owns);
         if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
           ctx.layout.selectPanel(null);
-        const actions = await waitForEditor(
-          id,
-          AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        const insert = await prepareInsertion(
+          owns,
+          shown.plugin.example,
+          signal,
+          remembered,
         );
         if (!current()) return;
-        const live = actions.captureInsertion();
-        const range =
-          remembered?.actions === actions &&
-          remembered.span.draftRev === live.draftRev
-            ? remembered.span
-            : live;
-        const { span, text } = exampleInsertion(range, shown.plugin.example);
         if (
           shown.plugin.kind === 'conversation' &&
           !teamEnabled &&
           !(await teamDock?.setEnabled(owns, true, signal))
         )
           throw Error('Team task state unavailable');
-        if (!current()) return;
-        if (editors.get(id) !== actions || !actions.insertText(text, span))
-          throw Error('Draft changed before insertion');
+        if (!current() || !insert()) return;
         close();
         closeMobile();
         requestAnimationFrame(() => {
           if (selection.getSnapshot() === owns && !owns.signal.aborted)
-            focusInput?.(id);
+            inputFor?.(id)?.focus();
         });
       } catch {
         if (current())

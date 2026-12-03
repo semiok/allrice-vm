@@ -1,15 +1,15 @@
 import {
   ApiErrorSchema,
-  BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
-  BrandMediaReadResultSchema,
+  BrandMediaWorkspaceMutationResultSchema,
+  BrandMediaWorkspaceReadResultSchema,
   BrandMediaWorkspaceContextSchema,
   DeliverableUploadResultProjectionSchema,
   UuidSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
-  type BrandMediaUserCommand,
+  type BrandMediaWorkspaceCommand,
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
@@ -21,7 +21,7 @@ import {
 } from './employee-plugin-carrier-authority';
 
 const receipt = z.object({
-  result: BrandMediaMutationResultSchema,
+  result: BrandMediaWorkspaceMutationResultSchema,
   replayed: z.boolean(),
 });
 const upload = WorkbenchFileUploadSchema.omit({ workspaceId: true });
@@ -36,6 +36,9 @@ const fileMetadata = z
 type WithoutScope<T> = T extends { workspaceId: string; instanceId: string }
   ? Omit<T, 'workspaceId' | 'instanceId'>
   : never;
+export type EmployeeBrandMediaTarget = EmployeePluginWriteTarget & {
+  readonly loginSessionId?: string;
+};
 
 export class EmployeeBrandMediaRequestError extends Error {
   constructor(
@@ -49,7 +52,7 @@ export class EmployeeBrandMediaRequestError extends Error {
 /** The carrier supplies the current target and lifetime. These headers and
  * selectors are preconditions and the server resolves actual authority. */
 export function createEmployeeBrandMediaClient(
-  { scope, grant, signal }: EmployeePluginWriteTarget,
+  { scope, grant, signal, loginSessionId }: EmployeeBrandMediaTarget,
   fetcher = globalThis.fetch,
 ) {
   if (
@@ -60,6 +63,7 @@ export function createEmployeeBrandMediaClient(
   const root = `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/brand-media/workspace`;
   const headers = {
     'x-allrice-expected-viewer-id': scope.personId,
+    ...(loginSessionId && { 'x-allrice-expected-session-id': loginSessionId }),
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
     'x-allrice-module-binding-revision': String(grant.revision),
@@ -143,13 +147,13 @@ export function createEmployeeBrandMediaClient(
             typeof value === 'object' ? JSON.stringify(value) : value,
           );
       }
-      const data = BrandMediaReadResultSchema.parse(
+      const data = BrandMediaWorkspaceReadResultSchema.parse(
         await json('', undefined, query),
       );
       if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');
       return data;
     },
-    async command(input: WithoutScope<BrandMediaUserCommand>) {
+    async command(input: WithoutScope<BrandMediaWorkspaceCommand>) {
       return receipt.parse(await json('', input));
     },
     async upload(input: z.input<typeof upload>) {

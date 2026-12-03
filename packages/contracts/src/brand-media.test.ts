@@ -29,6 +29,8 @@ import {
   BrandMediaReferenceSchema,
   BrandMediaReferencesSchema,
   BrandMediaUserCommandSchema,
+  BrandMediaWorkspaceCommandSchema,
+  BrandMediaWorkspaceReadResultSchema,
   transitionBrandMediaPublication,
   type BrandMediaPublication,
   type BrandMediaPublicationChange,
@@ -232,6 +234,49 @@ describe('品牌自媒体 s1.3 data contract', () => {
       references: [],
     };
     expect(BrandMediaUserCommandSchema.parse(add)).toEqual(add);
+    expect(BrandMediaWorkspaceCommandSchema.parse(add)).toEqual(add);
+  });
+
+  it('accepts manual topic provenance only on the native workspace command', () => {
+    const input = {
+      ...scope,
+      requestId: id(7),
+      operation: 'topic.add',
+      candidate: { title: '冬季通勤', summary: '面向通勤上班族' },
+      sourceRunId: null,
+      publicationPlatform: 'xiaohongshu',
+    };
+    expect(BrandMediaWorkspaceCommandSchema.parse(input)).toEqual(input);
+    expect(BrandMediaUserCommandSchema.safeParse(input).success).toBe(false);
+    for (const fields of [
+      { sourceRunId: undefined },
+      { sourceRunId: id(8) },
+      { publicationPlatform: undefined },
+      { publicationPlatform: 'other' },
+      { references: [] },
+    ])
+      expect(
+        BrandMediaWorkspaceCommandSchema.safeParse({ ...input, ...fields })
+          .success,
+      ).toBe(false);
+  });
+
+  it('lists user-written topics in the account workspace without expanding the sealed read result', () => {
+    const manual = {
+      ...scope,
+      id: id(6),
+      revision: 1,
+      candidate: { title: '冬季通勤', summary: '面向通勤上班族' },
+      direction: '介绍冬季新品',
+      references: [],
+      sourceRunId: null,
+      publicationPlatform: 'xiaohongshu',
+      createdAt: article.createdAt,
+      updatedAt: article.updatedAt,
+    };
+    const read = { view: 'topics', items: [manual], nextCursor: null };
+    expect(BrandMediaWorkspaceReadResultSchema.parse(read)).toEqual(read);
+    expect(BrandMediaReadResultSchema.safeParse(read).success).toBe(false);
   });
 
   it('pins reference revisions and catches duplicates including UUID case variants', () => {

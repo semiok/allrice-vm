@@ -217,13 +217,23 @@
   border-bottom: 1px solid var(--dsw-alias-border-l4);
   overflow-wrap: anywhere;
 }
-.boundary {
-  padding: 12px 16px;
-  color: var(--dsw-alias-label-secondary);
-  line-height: var(--dsw-font-s-14-line-height);
+.topic-actions {
+  flex-wrap: wrap;
 }
-.article-detail .boundary {
-  padding-inline: 0;
+.topic-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding-block: 32px;
+  text-align: center;
+}
+.topic-empty strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--dsw-font-base-16-font-size);
+}
+.topic-fields {
+  display: grid;
+  gap: 12px;
 }
 .error,
 .notice {

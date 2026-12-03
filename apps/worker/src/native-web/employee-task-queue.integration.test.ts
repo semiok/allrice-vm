@@ -4732,6 +4732,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         { identity, bindingRevision: module.revision, signal },
       );
       if (result.kind !== 'topic') throw Error('Missing fixture topic');
+      const { result: manualTopic } = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          candidate: {
+            title: 'Manual workspace topic',
+            summary: 'Synthetic only',
+          },
+          sourceRunId: null,
+          publicationPlatform: 'xiaohongshu',
+        },
+        db,
+        { identity, bindingRevision: module.revision, signal },
+      );
+      if (manualTopic.kind !== 'topic') throw Error('Missing manual topic');
+      expect(manualTopic.topic.sourceRunId).toBeNull();
+      // Newer manual topics must not crowd the Run-backed row off page one.
+      await db`insert into allrice_brand_media_topics
+        (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,publication_platform,created_at)
+        select gen_random_uuid(),organization_id,workspace_id,owner_id,instance_id,
+          candidate,direction,publication_platform,created_at + interval '1 second'
+        from allrice_brand_media_topics cross join generate_series(1,101)
+        where id=${manualTopic.topic.id}`;
       const reverse = await openBrandMediaControlFixture(
         host,
         f.hostStore,
@@ -4893,8 +4918,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 {
                   id: result.topic.id,
                   candidate: { title: 'Owned acceptance marker' },
+                  sourceRunId: f.historicalRunId,
                 },
               ],
+              nextCursor: null,
             },
           },
         });

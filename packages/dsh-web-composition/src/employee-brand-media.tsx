@@ -19,7 +19,6 @@ import {
   sameEmployeePluginScope,
   type EmployeePluginGrant,
   type EmployeePluginSelection,
-  type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
 import {
@@ -27,7 +26,10 @@ import {
   employeePluginGrantChanged,
   readEmployeePluginDirectory,
 } from './employee-plugin-carrier-http';
-import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
+import {
+  createEmployeeBrandMediaClient,
+  type EmployeeBrandMediaTarget,
+} from './employee-brand-media-client';
 import {
   EmployeeBrandMediaWorkspace,
   type BrandMediaUploadRetry,
@@ -36,6 +38,8 @@ import { BrandMediaReadError } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
 const moduleId = brandMediaRelease.moduleId;
+const topicDraft =
+  '请结合已有品牌资料和近期行业热点，提出一批可发布的选题。已启用「品牌选题」工作流时，请用它整理。每个选题请给出标题、切入角度和推荐栏目。没有资料支持的信息，请标明待核实。';
 type LauncherFocus = {
   selection: EmployeePluginSelection;
   grant: EmployeePluginGrant;
@@ -90,7 +94,7 @@ function returnLauncherFocus(
 }
 
 export function observeBrandMediaGrant(
-  target: EmployeePluginWriteTarget,
+  target: EmployeeBrandMediaTarget,
   opening: AbortSignal,
   revoke: () => void,
 ) {
@@ -128,15 +132,36 @@ export function bindEmployeeBrandMedia(ctx: Context) {
       // The main slot can unmount during a transport interruption. Retain
       // only the pending receipt, not the File or any browser storage.
       const uploadRetry: BrandMediaUploadRetry = {};
+      const loginSessionId =
+        typeof window === 'undefined'
+          ? undefined
+          : window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
-        Panel: (panel) => (
-          <EmployeeBrandMediaWorkspace
-            panel={panel}
-            uploadRetry={uploadRetry}
-          />
-        ),
-        observeGrant: observeBrandMediaGrant,
+        Panel: (panel) => {
+          const insertDraft = native.get('allriceEmployeePluginDraft');
+          return (
+            <EmployeeBrandMediaWorkspace
+              panel={panel}
+              uploadRetry={uploadRetry}
+              loginSessionId={loginSessionId}
+              generateTopics={
+                loginSessionId && insertDraft
+                  ? () =>
+                      insertDraft(panel, topicDraft, async (signal, revoke) => {
+                        const target = { ...panel, loginSessionId, signal };
+                        await observeBrandMediaGrant(target, signal, revoke);
+                        // Buffered readiness may predate withdrawal. Recheck
+                        // current authority while the feed still watches it.
+                        await createEmployeeBrandMediaClient(target).context();
+                      })
+                  : undefined
+              }
+            />
+          );
+        },
+        observeGrant: (target, signal, revoke) =>
+          observeBrandMediaGrant({ ...target, loginSessionId }, signal, revoke),
       });
     });
   });

@@ -17,6 +17,7 @@ import {
 } from 'vitest';
 import {
   BrandMediaReadResultSchema,
+  BrandMediaWorkspaceReadResultSchema,
   EmployeeDefinitionSchema,
   allRiceToolManifest,
   brandMediaModule,
@@ -632,8 +633,16 @@ suite(
           panelEmployeeInstanceId: selection.employeeInstanceId,
         }),
       };
-      function nativeRequest(path = '', input?: object, signal?: AbortSignal) {
-        browser.token = a.token;
+      function nativeRequest(
+        path = '',
+        input?: object,
+        signal?: AbortSignal,
+        login: { token: string; expected?: string } = {
+          token: a.token,
+          expected: a.context.sessionId,
+        },
+      ) {
+        browser.token = login.token;
         const query = new URLSearchParams({
           workspaceId: selection.workspaceId,
           threadId: thread.id,
@@ -647,6 +656,9 @@ suite(
               'x-allrice-organization-id': a.context.organizationId,
               'x-allrice-workspace-id': selection.workspaceId,
               'x-allrice-expected-viewer-id': a.context.actor.id,
+              ...(login.expected && {
+                'x-allrice-expected-session-id': login.expected,
+              }),
               'x-allrice-module-binding-revision': String(binding.revision),
               'x-allrice-employee-revision': String(identity.employeeRevision),
               'x-allrice-employee-version-id': identity.employeeVersionId,
@@ -667,6 +679,15 @@ suite(
         publicationPlatforms: ['wechat', 'xiaohongshu'],
         truncated: false,
       });
+      const readTopics = () => {
+        const request = nativeRequest();
+        const url = new URL(request.url);
+        url.searchParams.set('view', 'topics');
+        return nativeBusiness.GET(
+          new Request(url, { headers: request.headers }),
+          route,
+        );
+      };
       const platformEmail = `platform-${randomUUID()}@example.test`;
       const platformSetting = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
       const [viewer] =
@@ -739,6 +760,95 @@ suite(
         await f.db`select id from allrice_chat_sessions
         where owner_id=${a.context.actor.id} and title='品牌自媒体'`,
       ).toHaveLength(0);
+      const manual = {
+        requestId: randomUUID(),
+        operation: 'topic.add',
+        candidate: { title: '手填选题', summary: '用实际场景讲清选题角度。' },
+        sourceRunId: null,
+        publicationPlatform: 'xiaohongshu',
+      };
+      const saveManual = (input = manual) =>
+        nativeBusiness.POST(nativeRequest('', input), route);
+      await expect(
+        commandBrandMediaUser(a.context, { ...a.scope, ...manual }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
+      const otherLogin = await createSession(a.context.actor.id);
+      for (const expected of [a.context.sessionId, undefined]) {
+        const staleSave = await nativeBusiness.POST(
+          nativeRequest('', manual, undefined, {
+            token: otherLogin.token,
+            expected,
+          }),
+          route,
+        );
+        expect(staleSave.status).toBe(403);
+      }
+      expect(
+        await f.db`select id from allrice_brand_media_topics
+        where instance_id=${a.scope.instanceId} and source_run_id is null`,
+      ).toHaveLength(0);
+      const beforeManualRuns =
+        await f.db`select count(*)::int as count from allrice_runs`;
+      const manualResponse = await saveManual();
+      expect(manualResponse.status).toBe(200);
+      const manualReceipt = await manualResponse.json();
+      expect(manualReceipt).toMatchObject({
+        replayed: false,
+        result: {
+          kind: 'topic',
+          topic: {
+            candidate: manual.candidate,
+            sourceRunId: null,
+            publicationPlatform: 'xiaohongshu',
+          },
+        },
+      });
+      expect(await (await saveManual()).json()).toEqual({
+        ...manualReceipt,
+        replayed: true,
+      });
+      expect(
+        (await saveManual({ ...manual, publicationPlatform: 'wechat' })).status,
+      ).toBe(409);
+      expect(
+        await f.db`select count(*)::int as count from allrice_runs`,
+      ).toEqual(beforeManualRuns);
+      const manualTopic = manualReceipt.result.topic;
+      expect(
+        await f.db`select source_run_id,publication_platform from allrice_brand_media_topics where id=${manualTopic.id}`,
+      ).toEqual([{ source_run_id: null, publication_platform: 'xiaohongshu' }]);
+      const manualList = await readTopics();
+      expect(manualList.status).toBe(200);
+      expect(
+        BrandMediaWorkspaceReadResultSchema.parse(await manualList.json()),
+      ).toMatchObject({ view: 'topics', items: [manualTopic] });
+      expect(
+        await f.db`select decision,reason from allrice_audit_events
+        where resource_id=${a.scope.instanceId} and action='brand.media.topic.add'
+          and metadata->>'requestId'=${manual.requestId}`,
+      ).toEqual([{ decision: 'recorded', reason: 'human_business_action' }]);
+      const manualArticle = await nativeBusiness.POST(
+        nativeRequest('', {
+          requestId: randomUUID(),
+          operation: 'article.start',
+          topicId: manualTopic.id,
+          expectedRevision: manualTopic.revision,
+          references: [],
+          requirements: '目标栏目：小红书',
+        }),
+        route,
+      );
+      expect(manualArticle.status).toBe(200);
+      expect(await manualArticle.json()).toMatchObject({
+        result: {
+          kind: 'article',
+          article: {
+            topicId: manualTopic.id,
+            title: manual.candidate.title,
+            requirements: '目标栏目：小红书',
+          },
+        },
+      });
       const withdrawn = await reference(a);
       const createdTopic = await nativeBusiness.POST(
         nativeRequest('', {
@@ -751,15 +861,6 @@ suite(
       const savedTopic = await createdTopic.json();
       if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
       const { topic } = savedTopic.result;
-      const readTopics = () => {
-        const request = nativeRequest();
-        const url = new URL(request.url);
-        url.searchParams.set('view', 'topics');
-        return nativeBusiness.GET(
-          new Request(url, { headers: request.headers }),
-          route,
-        );
-      };
       const grantedRead = await readTopics();
       expect(grantedRead.status).toBe(200);
       expect(await grantedRead.json()).toMatchObject({
@@ -1075,6 +1176,10 @@ suite(
         ).toBe(403);
         expect(
           (await nativeBusiness.POST(nativeRequest('', input), route)).status,
+        ).toBe(403);
+        expect((await saveManual()).status).toBe(403);
+        expect(
+          (await saveManual({ ...manual, requestId: randomUUID() })).status,
         ).toBe(403);
         expect(
           (
