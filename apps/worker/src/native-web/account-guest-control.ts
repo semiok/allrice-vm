@@ -5,7 +5,7 @@ import {
 } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 import { createRequire } from 'node:module';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type {

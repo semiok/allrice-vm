@@ -994,8 +994,13 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
     let grant: string | null = null;
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const called = vi.fn();
+    let toolContext: Context | undefined;
+    const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
+      toolContext = scope;
+    });
+    if (!toolContext) throw Error('Missing native scope for delegation tools');
     const ant = createAccountAntCollab(
-      ctx,
+      toolContext,
       {
         createScope,
         delegationTool: (installedEpoch, revision) => ({
@@ -1183,6 +1188,7 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       await ant.close();
       await colleague.dispose();
       await owner.dispose();
+      releaseToolContext();
     }
   } finally {
     vi.unstubAllGlobals();

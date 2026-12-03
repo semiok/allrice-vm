@@ -30,6 +30,7 @@ import {
   findExistingDEntryAccountThread,
   listChatSessions,
   openDEntryAccountThread,
+  readPersonAutomationRoster,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
@@ -108,6 +109,7 @@ import { openBrandMediaControlFixture } from '../../test/account-brand-media-con
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { readNativeProfileActivity } from './activity.js';
+import { withAccountTeamDelegationAuthority } from './production-account-control.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -1632,15 +1634,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     await expect(update('goal', null)).rejects.toMatchObject({
       code: '23514',
-      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+      constraint_name: 'allrice_d_entry_task_queue_login_source_check',
     });
     await expect(update('schedule', sessionId)).rejects.toMatchObject({
       code: '23514',
-      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+      constraint_name: 'allrice_d_entry_task_queue_login_source_check',
     });
     await expect(update('prompt', null)).rejects.toMatchObject({
       code: '23514',
-      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+      constraint_name: 'allrice_d_entry_task_queue_login_source_check',
     });
     await expect(
       isolated.db`update allrice_d_entry_task_queue
@@ -3318,6 +3320,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   });
 
+  it('retains the Goal, prompt and schedule login rules when migration 0272 adds delegation', async () => {
+    const f = await setup();
+    const task = await f.prompt(f.a);
+    const { db } = isolated;
+    await db.begin(async (tx) => {
+      for (const source of ['prompt', 'goal', 'delegation']) {
+        await expect(tx`update allrice_d_entry_task_queue set source=${source}
+          where id=${task.id} returning source`).resolves.toEqual([{ source }]);
+        await expect(
+          tx.savepoint(async (probe) => {
+            await probe`update allrice_d_entry_task_queue set login_session_id=null where id=${task.id}`;
+          }),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+      await expect(tx`update allrice_d_entry_task_queue
+        set source='schedule',login_session_id=null where id=${task.id} returning source`).resolves.toEqual(
+        [{ source: 'schedule' }],
+      );
+      await expect(
+        tx.savepoint(async (probe) => {
+          await probe`update allrice_d_entry_task_queue set login_session_id=${f.context.sessionId} where id=${task.id}`;
+        }),
+      ).rejects.toMatchObject({ code: '23514' });
+      await expect(
+        tx.savepoint(async (probe) => {
+          await probe`update allrice_d_entry_task_queue set source='unrecognized' where id=${task.id}`;
+        }),
+      ).rejects.toMatchObject({ code: '23514' });
+    });
+  });
+
   it('queues a colleague at quota one and bills the independently admitted B Session', async () => {
     const f = await setup();
     await openModelGate();
@@ -3426,7 +3459,121 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         '独立处理第二项',
       ),
     ).not.toEqual(ids);
-    const target = await queue.enqueueDelegation(f.initial, b, submit, signal);
+    const employeeA = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    let preference = { enabled: false, revision: 0 };
+    let epoch = randomUUID();
+    const readPreference = vi.fn(async () => preference);
+    const issue = vi.fn<
+      Parameters<
+        typeof withAccountTeamDelegationAuthority<
+          Awaited<ReturnType<typeof queue.enqueueDelegation>>
+        >
+      >[3]
+    >(async (_issuer, requireGrant) =>
+      queue.enqueueDelegation(f.initial, b, submit, signal, requireGrant),
+    );
+    const authority = (
+      operation: 'list' | 'delegate',
+      preferenceRevision = preference.revision,
+    ) => ({
+      host: f.initial,
+      id: f.a.nativeSessionId,
+      callId: issuer.callId,
+      messageId: parent.observed.messageId,
+      grantEpoch: epoch,
+      preferenceRevision,
+      operation,
+    });
+    const deliver = (revision?: number) =>
+      withAccountTeamDelegationAuthority(
+        authority('delegate', revision),
+        signal,
+        readPreference,
+        issue,
+      );
+    await expect(deliver()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(readPreference).not.toHaveBeenCalled();
+    const installed = await changeTeamTaskPlugin(
+      f.context,
+      employeeA,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const granted = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!granted) throw Error('Fixture missing delegation grant');
+    epoch = granted;
+    await expect(deliver()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(issue).not.toHaveBeenCalled();
+
+    preference = { enabled: true, revision: 1 };
+    const modelPinned = deferred();
+    const releaseModelPin = deferred();
+    const hold = db.begin(async (tx) => {
+      await assertDEntryAccountHostWriter(tx, f.initial, true);
+      modelPinned.resolve();
+      await releaseModelPin.promise;
+    });
+    try {
+      await Promise.race([modelPinned.promise, hold]);
+      const colleagues = await withAccountTeamDelegationAuthority(
+        authority('list'),
+        signal,
+        readPreference,
+        async ({ context, binding }, verifyGrant) => {
+          const employees = await readPersonAutomationRoster(context, signal);
+          await db.begin((tx) => verifyGrant(tx, binding));
+          return employees.filter(
+            ({ id }) => id !== binding.employeeInstanceId,
+          );
+        },
+      );
+      expect(colleagues.map(({ id }) => id)).toContain(f.b.employeeInstanceId);
+      expect(colleagues.map(({ id }) => id)).not.toContain(
+        f.a.employeeInstanceId,
+      );
+    } finally {
+      releaseModelPin.resolve();
+      await hold;
+    }
+    const target = await deliver();
+    preference = { enabled: false, revision: 2 };
+    await expect(deliver(1)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    preference = { enabled: true, revision: 3 };
+    await expect(deliver(1)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await changeTeamTaskPlugin(
+      f.context,
+      employeeA,
+      {
+        operation: 'uninstall',
+        revision: installed.revision,
+      },
+      signal,
+      db,
+    );
+    await expect(deliver()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(issue).toHaveBeenCalledOnce();
     expect(target.state).toBe('queued');
     const afterPublication = await ordinaryDirectory();
     expect(afterPublication.sessions.some(({ id }) => id === b.threadId)).toBe(
