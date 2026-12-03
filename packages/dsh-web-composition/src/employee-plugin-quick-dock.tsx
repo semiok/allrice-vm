@@ -199,11 +199,20 @@ export function bindEmployeePluginQuickDock(
     'allriceEmployeePluginDraft',
     async (panel, text, reauthorize) => {
       const owns = selection.getSnapshot();
+      const sameLocation = () => {
+        const query = new URLSearchParams(location.search);
+        return (
+          query.get('workspaceId') === panel.scope.workspaceId &&
+          query.get('employeeInstanceId') === panel.scope.employeeInstanceId &&
+          query.get('threadId') === panel.scope.threadId
+        );
+      };
       if (
         !owns ||
         owns.signal.aborted ||
         panel.signal.aborted ||
-        !sameEmployeePluginScope(panel.scope, owns.root.target)
+        !sameEmployeePluginScope(panel.scope, owns.root.target) ||
+        !sameLocation()
       )
         throw Error('当前对话已切换，请重新打开品牌自媒体。');
       const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
@@ -228,12 +237,19 @@ export function bindEmployeePluginQuickDock(
         !owns.signal.aborted &&
         !navigation.aborted &&
         !interaction.signal.aborted &&
+        sameLocation() &&
         selection.getSnapshot() === owns &&
         ctx.layout.panelInfo.getSnapshot().activePanelId === null;
       const options = { capture: true, signal };
       const supersede = () => interaction.abort();
       document.addEventListener('pointerdown', supersede, options);
-      document.addEventListener('keydown', supersede, options);
+      document.addEventListener(
+        'keydown',
+        (event) => {
+          if (event.key === 'Escape' || event.key === 'Tab') supersede();
+        },
+        options,
+      );
       document.addEventListener(
         'focusin',
         (event) => {

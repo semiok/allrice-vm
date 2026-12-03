@@ -415,7 +415,8 @@ export function EmployeeBrandMediaWorkspace({
   const topicList = list?.view === 'topics' ? list : undefined;
   // A confirmed write receipt lets the user proceed when unrelated old
   // references make the refreshed collection unavailable.
-  const topics = topicList?.items ?? (savedTopic ? [savedTopic] : undefined);
+  const topics =
+    topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
 
   useEffect(() => {
     back.current?.focus({ preventScroll: true });

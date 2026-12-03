@@ -245,6 +245,41 @@ export async function exerciseAccountBrandMedia({
   }
   const threadUrl = page.url();
   const sent = promptCount();
+  const historyTarget = new URL(threadUrl);
+  const pendingThread = crypto.randomUUID();
+  historyTarget.searchParams.set('threadId', pendingThread);
+  const selecting = Promise.withResolvers<void>();
+  const releaseSelection = Promise.withResolvers<void>();
+  const selectRoute = (url: URL) =>
+    url.pathname === '/api/v1/d-entry/account/select';
+  await page.route(selectRoute, async (route) => {
+    if (route.request().postDataJSON()?.selection?.threadId !== pendingThread)
+      return route.fallback();
+    selecting.resolve();
+    await releaseSelection.promise;
+    await route.fulfill({ status: 404 });
+  });
+  try {
+    await page.evaluate((backUrl) => {
+      const current = location.href;
+      history.pushState(history.state, '', backUrl);
+      history.pushState(history.state, '', current);
+    }, historyTarget.href);
+    await page.goBack();
+    await selecting.promise;
+    await ai.first().click();
+    await workspace
+      .getByRole('alert')
+      .getByText('当前对话已切换，请重新打开品牌自媒体。')
+      .waitFor();
+    expect(page.url()).toBe(historyTarget.href);
+    expect(await workspace.isVisible()).toBe(true);
+    releaseSelection.resolve();
+    await page.waitForURL(threadUrl);
+  } finally {
+    releaseSelection.resolve();
+    await page.unroute(selectRoute);
+  }
   // A revoked stream may deliver a buffered ready frame followed by EOF.
   const grantRoute = (url: URL) => url.pathname === workspacePath + '/events';
   const checking = Promise.withResolvers<void>();
@@ -276,11 +311,13 @@ export async function exerciseAccountBrandMedia({
     await page.unroute(grantRoute);
   }
 
-  async function expectAbandonedDraft(supersede: () => Promise<void>) {
+  const contextRoute = (url: URL) =>
+    url.pathname === workspacePath + '/context';
+  async function duringDraftVerification(
+    complete: (release: () => void) => Promise<void>,
+  ) {
     await reopenTopics();
     await workspace.getByText('栏目', { exact: true }).waitFor();
-    const contextRoute = (url: URL) =>
-      url.pathname === workspacePath + '/context';
     const pending = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     await page.route(contextRoute, async (route) => {
@@ -292,18 +329,23 @@ export async function exerciseAccountBrandMedia({
       await ai.first().click();
       await editor.waitFor();
       await pending.promise;
-      const aborted = page.waitForEvent('requestfailed', (request) =>
-        contextRoute(new URL(request.url())),
-      );
-      await supersede();
-      release.resolve();
-      await aborted;
-      expect(await editor.innerHTML()).toBe(before);
-      expect(page.url()).toBe(threadUrl);
+      await complete(release.resolve);
     } finally {
       release.resolve();
       await page.unroute(contextRoute);
     }
+  }
+  async function expectAbandonedDraft(supersede: () => Promise<void>) {
+    await duringDraftVerification(async (release) => {
+      const aborted = page.waitForEvent('requestfailed', (request) =>
+        contextRoute(new URL(request.url())),
+      );
+      await supersede();
+      release();
+      await aborted;
+      expect(await editor.innerHTML()).toBe(before);
+      expect(page.url()).toBe(threadUrl);
+    });
   }
   await expectAbandonedDraft(cancelNavigation);
   const guide = page.getByRole('dialog', {
@@ -319,8 +361,7 @@ export async function exerciseAccountBrandMedia({
   ).toBe(true);
   await guide.getByRole('button', { name: '关闭', exact: true }).click();
 
-  await reopenTopics();
-  await ai.first().click();
+  await duringDraftVerification(async () => page.keyboard.press('Shift'));
   await workspace.waitFor({ state: 'hidden' });
   await expect
     .poll(() => editor.innerText())
