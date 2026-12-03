@@ -470,6 +470,7 @@ type Entry = {
   adapter?: NativeWebModelAdapter;
   web: WebGuest;
   stop: AbortController;
+  exactStop?: AbortController;
   profiles: Map<string, EmployeeProfile>;
   job?: PersonVmManagedJob;
   opening?: Promise<void>;
@@ -1107,6 +1108,10 @@ export function createProductionStageAAccountControl(input: {
     reason: 'shutdown' | 'job-joined' | 'vm-stopped',
     signal: AbortSignal,
   ) {
+    // Both callers verify the original binding and an exact native exit
+    // before handing it to retirement. Normal Worker shutdown is not proof.
+    if (reason !== 'shutdown')
+      (entry.exactStop ??= new AbortController()).abort();
     if (!entry.retiring) {
       entry.retiring = (async () => {
         entry.stop.abort(new PersonVmError('LEASE_LOST'));
@@ -1700,7 +1705,7 @@ export function createProductionStageAAccountControl(input: {
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
             },
             signal,
-            async (scope, observer) => {
+            async (scope, observer, markInboxAccepted) => {
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
@@ -1771,10 +1776,13 @@ export function createProductionStageAAccountControl(input: {
                           );
                         },
                         cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+                        exactStop: (entry.exactStop ??= new AbortController())
+                          .signal,
                       });
                     }
                     throw error;
                   });
+                markInboxAccepted();
               });
               stage = 'inbox-receipt';
               const messageId = await observer

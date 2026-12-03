@@ -326,6 +326,11 @@ export function createEmployeeSessionAuthority(
                   binding.preset.employeeRevision
               )
                 return deny();
+              await readCurrentWorkspaceWriteContext(
+                context,
+                target.workspaceId,
+                tx,
+              );
               active.throwIfAborted();
               return send(active, tx);
             },

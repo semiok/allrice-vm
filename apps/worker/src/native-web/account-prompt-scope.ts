@@ -18,6 +18,7 @@ export async function joinFailedAccountPrompt(input: {
   joinJob(signal: AbortSignal): Promise<void>;
   quarantine(cause: unknown): void;
   cleanupTimeoutMs: number;
+  exactStop: AbortSignal;
 }) {
   try {
     await input.closeScope();
@@ -25,12 +26,22 @@ export async function joinFailedAccountPrompt(input: {
   } catch (cause) {
     input.quarantine(cause);
   }
-  for (;;) {
+  while (!input.exactStop.aborted) {
     try {
-      await input.joinJob(AbortSignal.timeout(input.cleanupTimeoutMs));
+      await input.joinJob(
+        AbortSignal.any([
+          input.exactStop,
+          AbortSignal.timeout(input.cleanupTimeoutMs),
+        ]),
+      );
       return;
     } catch {
-      await delay(250, undefined, { ref: false });
+      await delay(250, undefined, {
+        signal: input.exactStop,
+        ref: false,
+      }).catch((error: unknown) => {
+        if (!input.exactStop.aborted) throw error;
+      });
     }
   }
 }
@@ -50,6 +61,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   send: (
     scope: DEntryPrincipalControlScope,
     observer: NativePromptObservation,
+    markInboxAccepted: () => void,
   ) => Promise<T>,
   preparationSignal = signal,
 ): Promise<T> {
@@ -78,18 +90,21 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
     );
     await waitForPromptFact(observer.ready, preparationSignal);
     signal.throwIfAborted();
-    const receipt = await send(scope, observer);
+    const receipt = await send(scope, observer, () => {
+      accepted = true;
+    });
     accepted = true;
-    // Principal control tracks this activity through native close and Host
-    // shutdown, even if the remote close acknowledgement is missing.
-    void observer.settled
-      .then(activity.close, activity.close)
-      .catch(() =>
-        console.warn('[person-vm] native prompt principal join unconfirmed'),
-      );
     return receipt;
   } finally {
-    if (!accepted) {
+    if (accepted && observer) {
+      // Once the Guest ACKs, a later PG or receipt failure cannot close
+      // this turn's native Skill/Memory scope before its terminal event.
+      void observer.settled
+        .then(activity.close, activity.close)
+        .catch(() =>
+          console.warn('[person-vm] native prompt principal join unconfirmed'),
+        );
+    } else {
       try {
         await observer?.close();
       } finally {
