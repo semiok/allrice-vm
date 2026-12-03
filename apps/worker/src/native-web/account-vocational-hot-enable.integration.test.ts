@@ -564,6 +564,88 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     name === employeeSkillAuthorTool,
                 ) ?? false,
               ).toBe(!turn.delegated);
+            if (turn.delegated && turn.frames === 1) {
+              const task = turn.armed;
+              const receiver = task && rootsBySession.get(task.nativeSessionId);
+              if (!receiver || !turn.messageId)
+                throw Error('Missing accepted delegation');
+              const { epoch } = await readAccountGuestTeamGrant(receiver);
+              if (!epoch)
+                throw Error('The receiver needs a current Team grant');
+              const id = receiver.nativeSessionId;
+              const issue = vi.fn(async () => null);
+              await expect(
+                withAccountTeamDelegationAuthority(
+                  {
+                    host,
+                    id,
+                    callId: randomUUID(),
+                    messageId: turn.messageId,
+                    grantEpoch: epoch,
+                    preferenceRevision: 1,
+                  },
+                  active,
+                  (checking) =>
+                    nativeTeamControl(
+                      'read-ant-collab-preference',
+                      { id, grantEpoch: epoch },
+                      checking,
+                    ),
+                  issue,
+                ),
+              ).rejects.toMatchObject({ code: 'authorization_denied' });
+              expect(issue).not.toHaveBeenCalled();
+            }
+            const seen = (body.tools ?? [])
+              .map(({ name }: { name: string }) => name)
+              .filter((name: string) => marketNames.has(name))
+              .sort();
+            expect(seen, JSON.stringify(grantReads)).toEqual(
+              turn.expected ? definitions.map(({ name }) => name).sort() : [],
+            );
+            callQuote = turn.expected && turn.frames === 1;
+            if (turn.expected) await readTeamStatus();
+            const next = turn.nativeCalls[turn.frames - 1];
+            if (next)
+              expect(body.tools).toEqual(
+                expect.arrayContaining([
+                  expect.objectContaining({ name: next.name }),
+                ]),
+              );
+            if (turn.frames > 1 && turn.frames <= turn.nativeCalls.length + 1) {
+              const index = turn.frames - 2;
+              const callId = index ? turn.callId + '-' + index : turn.callId;
+              const result = body.messages.find(
+                (message: { role: string; toolCallId?: string }) =>
+                  message.role === 'tool' && message.toolCallId === callId,
+              );
+              expect(result?.content[0]?.type).toBe('text');
+              turn.nativeResults.push({
+                isError: result.isError,
+                text: result.content[0].text,
+              });
+            }
+            if (turn.expected && !callQuote) {
+              const result = body.messages.find(
+                (message: { role: string; toolCallId?: string }) =>
+                  message.role === 'tool' && message.toolCallId === turn.callId,
+              );
+              expect(result).toMatchObject({
+                isError: turn.upstreamUnavailable,
+              });
+              if (turn.upstreamUnavailable) {
+                expect(result.content[0].text).toContain(
+                  'Native vocational call unavailable',
+                );
+              } else {
+                expect(JSON.parse(result.content[0].text)).toMatchObject({
+                  provider: 'yahoo-finance-public',
+                  symbol: 'AAPL',
+                  quote: { currency: 'USD', marketPrice: 123 },
+                });
+              }
+              resultSeen();
+            }
             if (turn.armed?.input.teamReturnToLead === true) {
               expect(JSON.stringify(body.messages)).not.toContain('结果：14');
               const projected = await attached.prepareReferences?.(
@@ -651,88 +733,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               write.mockRestore();
               response.end();
               return;
-            }
-            if (turn.delegated && turn.frames === 1) {
-              const task = turn.armed;
-              const receiver = task && rootsBySession.get(task.nativeSessionId);
-              if (!receiver || !turn.messageId)
-                throw Error('Missing accepted delegation');
-              const { epoch } = await readAccountGuestTeamGrant(receiver);
-              if (!epoch)
-                throw Error('The receiver needs a current Team grant');
-              const id = receiver.nativeSessionId;
-              const issue = vi.fn(async () => null);
-              await expect(
-                withAccountTeamDelegationAuthority(
-                  {
-                    host,
-                    id,
-                    callId: randomUUID(),
-                    messageId: turn.messageId,
-                    grantEpoch: epoch,
-                    preferenceRevision: 1,
-                  },
-                  active,
-                  (checking) =>
-                    nativeTeamControl(
-                      'read-ant-collab-preference',
-                      { id, grantEpoch: epoch },
-                      checking,
-                    ),
-                  issue,
-                ),
-              ).rejects.toMatchObject({ code: 'authorization_denied' });
-              expect(issue).not.toHaveBeenCalled();
-            }
-            const seen = (body.tools ?? [])
-              .map(({ name }: { name: string }) => name)
-              .filter((name: string) => marketNames.has(name))
-              .sort();
-            expect(seen, JSON.stringify(grantReads)).toEqual(
-              turn.expected ? definitions.map(({ name }) => name).sort() : [],
-            );
-            callQuote = turn.expected && turn.frames === 1;
-            if (turn.expected) await readTeamStatus();
-            const next = turn.nativeCalls[turn.frames - 1];
-            if (next)
-              expect(body.tools).toEqual(
-                expect.arrayContaining([
-                  expect.objectContaining({ name: next.name }),
-                ]),
-              );
-            if (turn.frames > 1 && turn.frames <= turn.nativeCalls.length + 1) {
-              const index = turn.frames - 2;
-              const callId = index ? turn.callId + '-' + index : turn.callId;
-              const result = body.messages.find(
-                (message: { role: string; toolCallId?: string }) =>
-                  message.role === 'tool' && message.toolCallId === callId,
-              );
-              expect(result?.content[0]?.type).toBe('text');
-              turn.nativeResults.push({
-                isError: result.isError,
-                text: result.content[0].text,
-              });
-            }
-            if (turn.expected && !callQuote) {
-              const result = body.messages.find(
-                (message: { role: string; toolCallId?: string }) =>
-                  message.role === 'tool' && message.toolCallId === turn.callId,
-              );
-              expect(result).toMatchObject({
-                isError: turn.upstreamUnavailable,
-              });
-              if (turn.upstreamUnavailable) {
-                expect(result.content[0].text).toContain(
-                  'Native vocational call unavailable',
-                );
-              } else {
-                expect(JSON.parse(result.content[0].text)).toMatchObject({
-                  provider: 'yahoo-finance-public',
-                  symbol: 'AAPL',
-                  quote: { currency: 'USD', marketPrice: 123 },
-                });
-              }
-              resultSeen();
             }
           }
           const tool = callQuote
