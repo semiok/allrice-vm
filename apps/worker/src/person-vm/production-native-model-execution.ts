@@ -7,7 +7,11 @@ import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
 } from './production-dentry-business.js';
-import { createProductionAccountModel } from './production-account-model.js';
+import {
+  createProductionAccountModel,
+  type AccountModelAdmissionStage,
+} from './production-account-model.js';
+import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import { createProductionAccountSearchAuthority } from './production-account-search-authority.js';
 import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
@@ -98,6 +102,7 @@ import {
   logVocationalToolFailure,
   prepareVocationalAdmission,
   vocationalTools,
+  vocationalToolUnavailable,
 } from './production-vocational-tools.js';
 import {
   createHostSearch,
@@ -565,6 +570,56 @@ type Installed = Awaited<
   ): Promise<void>;
   confirmStopped(ownerId: string, signal: AbortSignal): Promise<string>;
 };
+
+type ResolvedModelReference = Awaited<
+  ReturnType<NonNullable<ManagedHostService['resolve']>>
+>;
+
+type ModelReferenceStage =
+  | AccountModelAdmissionStage
+  | 'selection'
+  | 'attribution'
+  | 'model_route'
+  | 'egress_authorization'
+  | 'gateway_admission'
+  | 'vocational_admission'
+  | 'execution_evidence'
+  | 'reserve_call'
+  | 'issue_reference';
+
+function logModelReferenceFailure(
+  stage: ModelReferenceStage,
+  error: unknown,
+  signal: AbortSignal,
+) {
+  const diagnostic = accountControlDiagnostic(error, signal);
+  let reasonCode =
+    diagnostic.errorCode ??
+    diagnostic.cancellation?.errorCode ??
+    (signal.aborted
+      ? 'ABORTED'
+      : diagnostic.errorType === 'Error'
+        ? 'UNKNOWN'
+        : diagnostic.errorType);
+  if (
+    error instanceof ModelGatewayError ||
+    error instanceof EgressError ||
+    error instanceof DataAccessError ||
+    error instanceof IdentityError
+  )
+    reasonCode = error.code;
+  else if (
+    stage === 'vocational_admission' &&
+    error instanceof Error &&
+    error.message === vocationalToolUnavailable
+  )
+    reasonCode = vocationalToolUnavailable;
+  // Never log the model request, error message, SQL, or native proofs.
+  console.warn('[person-vm] native model reference refused', {
+    stage,
+    reasonCode,
+  });
+}
 
 const reject = (): never => {
   throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -2632,7 +2687,10 @@ export function createProductionNativeModelExecution(
         method: 'POST',
         admissionOwner: 'service',
         async resolve(request, binding, signal) {
-          return run(signal, async (active) => {
+          let stage: ModelReferenceStage = 'selection';
+          const resolve = async (
+            active: AbortSignal,
+          ): Promise<ResolvedModelReference> => {
             const wanted = await readSelection(request, active);
             if (
               (wanted.teamGrantEpoch &&
@@ -2654,12 +2712,17 @@ export function createProductionNativeModelExecution(
             };
             // An authenticated new child has its own first execution. An
             // unrelated retained human observer cannot decide its authority.
+            stage = 'attribution';
             const accountAdmission = await authorizeAccount?.(
               binding,
               wanted,
               kind,
               active,
+              (checkpoint) => {
+                stage = checkpoint;
+              },
             );
+            stage = 'attribution';
             const childWitness =
               authorizeAccount || kind === 'session-title'
                 ? null
@@ -2731,6 +2794,7 @@ export function createProductionNativeModelExecution(
                   ...(scheduledOnly && { scheduledOnly: true as const }),
                 }),
               };
+              stage = 'model_route';
               const option = input.scoped?.accountModelSelection;
               const fallback =
                 input.scoped?.select(binding, native) ?? input.route;
@@ -3084,6 +3148,7 @@ export function createProductionNativeModelExecution(
               recoveredOriginalRequestId,
               accountChild,
             } = matched;
+            stage = 'attribution';
             const attributed = accountAdmission
               ? await accountAdmission.bind(proposedCall, active)
               : await account?.bind(
@@ -3106,6 +3171,7 @@ export function createProductionNativeModelExecution(
             if (matched.fromCheckpoint && !attributed?.recovering)
               return reject();
             const call = attributed?.call ?? proposedCall;
+            stage = 'model_route';
             const route = await assertCallRoute(call, active);
             const callId = call.native.callId;
             const deadline = AbortSignal.timeout(30_000);
@@ -3164,14 +3230,23 @@ export function createProductionNativeModelExecution(
               input.bindReference(call, signal);
               return {
                 context: call.context,
+                onAuthorizationFailure(error, current) {
+                  logModelReferenceFailure(
+                    'egress_authorization',
+                    error,
+                    current,
+                  );
+                },
                 async dispatch(response, current) {
-                  current.throwIfAborted();
+                  let dispatchStage: ModelReferenceStage = 'gateway_admission';
                   try {
+                    current.throwIfAborted();
                     const authorization = AbortSignal.any([current, effective]);
                     const reference = await host.issueReference(
                       call,
                       authorization,
                       async (admitted) => {
+                        dispatchStage = 'execution_evidence';
                         const inherited = new Set(inheritedPromptIndexes);
                         const firstObservedIndex = recoveredOriginalRequestId
                           ? 1
@@ -3198,6 +3273,7 @@ export function createProductionNativeModelExecution(
                             call,
                             admitted,
                           );
+                        dispatchStage = 'vocational_admission';
                         const vocationalAdmission =
                           vocational && accountAdmission
                             ? await prepareVocationalAdmission(
@@ -3206,6 +3282,7 @@ export function createProductionNativeModelExecution(
                                 admitted,
                               )
                             : undefined;
+                        dispatchStage = 'execution_evidence';
                         const evidence = await persistExecution(
                           call,
                           scope,
@@ -3319,6 +3396,7 @@ export function createProductionNativeModelExecution(
                             sourceTurn,
                             coalesced,
                           );
+                        dispatchStage = 'reserve_call';
                         await host.reserveNativeModelCall(call);
                         admitted.throwIfAborted();
                         if (evidence && author) {
@@ -3345,6 +3423,7 @@ export function createProductionNativeModelExecution(
                               vocationalAdmission,
                             });
                         }
+                        dispatchStage = 'issue_reference';
                         return input.issueCall(
                           call,
                           effective,
@@ -3360,6 +3439,7 @@ export function createProductionNativeModelExecution(
                     });
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {
+                    logModelReferenceFailure(dispatchStage, error, current);
                     revoke();
                     if (scheduled) return rejectScheduleEgress(error);
                     throw error;
@@ -3372,7 +3452,13 @@ export function createProductionNativeModelExecution(
               revoke();
               throw error;
             }
-          });
+          };
+          try {
+            return await run(signal, resolve);
+          } catch (error) {
+            logModelReferenceFailure(stage, error, signal);
+            throw error;
+          }
         },
       }));
       async function readMemoryIndex(

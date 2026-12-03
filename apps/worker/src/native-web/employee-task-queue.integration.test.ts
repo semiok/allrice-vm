@@ -3,9 +3,13 @@ import {
   readTeamTaskPluginGrant,
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { rm } from 'node:fs/promises';
 import { createServer, ServerResponse, type IncomingMessage } from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
@@ -18,25 +22,31 @@ import {
   brandMediaRelease,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
+  employeeSkillAuthorRef,
+  vocationalManagedTools,
 } from '@allrice/contracts';
 import {
   addEmployeeInstanceModule,
   assertDEntryAccountHostWriter,
   authenticateSession,
+  closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   listChatSessions,
+  listDEntryNativeRunCandidates,
   openDEntryAccountThread,
   readPersonAutomationRoster,
   pinDEntryEmployeeSession,
+  publishDEntryNativeRunTerminal,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
+  manageOfficialVocationalSkill,
   requireDEntryAccountSessionChangeRoot,
   recordDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
@@ -61,8 +71,16 @@ import {
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
+import {
+  createModelGateway,
+  createNativeModelCallReferences,
+  createOwnedModelTransport,
+  createPostgresModelGatewayStore,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   createAssistantMessage,
@@ -84,6 +102,12 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
+import {
+  closeServer,
+  FixtureAdmission,
+  listen,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createAccountGoalGuestFixture } from '../../test/account-goal-guest.fixture.js';
@@ -92,7 +116,10 @@ import {
   type AccountNativeModelGuest,
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
+import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
 import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -100,11 +127,17 @@ import {
 } from '../d-entry/account-workbench-http.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
-import { readAccountGuestSession } from './production-account-control.js';
+import {
+  readAccountGuestSession,
+  readCurrentAccountGuestSessionOrigin,
+} from './production-account-control.js';
+import type { NativeInboxLookup } from './account-guest-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
+import { setupNativeWebFixture } from './owner.native.fixture.js';
+import type { NativeWebOwner } from './owner.js';
 import {
   createAccountTaskRuntime,
   retryableAccountQueueConnection,
@@ -167,6 +200,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
+    // The production LISTEN connection is separate from the fixture query pool.
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
     await isolated.db`create table a4_test_execution_journal (
       execution_id uuid not null, generation uuid not null, evidence jsonb not null
     )`;
@@ -174,7 +209,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   afterAll(async () => {
     try {
-      await isolated?.close();
+      try {
+        await closeDEntryAuthorityFeeds();
+      } finally {
+        await isolated?.close();
+      }
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
@@ -5319,6 +5358,867 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
+
+  it(
+    'executes a native recurring reminder with a managed Skill and without a browser login',
+    { timeout: 180_000 },
+    async () => {
+      const f = await setup({
+        productionFence: true,
+      });
+      await openModelGate();
+      const { db } = isolated;
+      const context = f.context;
+      const host = f.initial;
+      const active = AbortSignal.timeout(170_000);
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      await queue.configureAccount(host.personId, 1);
+      const identity = await requireEmployeePanelsAccess(
+        context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+          threadId: f.a.threadId,
+        },
+        db,
+      );
+      const model = {
+        provider: 'openai-codex',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'high',
+      } as const;
+      const { connectionId } = (await readPlatformModelSettings(db))
+        .configuration;
+      await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+
+      const [slot] = await db<
+        { revision: string }[]
+      >`select extract(epoch from updated_at)::text as revision
+        from allrice_codex_subscriptions where slot=1 and enabled`;
+      if (!slot) throw Error('Missing fixture Codex slot');
+      const codex = { connectionId, slot: 1 as const, revision: slot.revision };
+      const cleanup: (() => Promise<void>)[] = [];
+      const roots: string[] = [];
+      const assistantCalls: ModelCallBinding[] = [];
+      const diagnostics: unknown[] = [];
+      const { skills } = await readOfficialSkillSources(
+        active,
+        vocationalManagedTools,
+      );
+      const market = skills.find(({ name }) => name === 'market-data');
+      if (!market) throw Error('Missing official market-data Skill');
+      const marketTools = vocationalTools.filter(({ ref }) =>
+        market.requiredToolRefs.includes(ref),
+      );
+      expect(marketTools).toHaveLength(2);
+      const modelExecution = createProductionNativeModelExecution(
+        undefined,
+        undefined,
+        { workerId: randomUUID(), storageRoot: isolated.storageRoot },
+      );
+      const store = createPostgresModelGatewayStore(db);
+      const references = createNativeModelCallReferences(
+        modelExecution.authority,
+        active,
+      );
+      const transport = createOwnedModelTransport('scheduled-model-fixture');
+      cleanup.push(() => transport.close());
+      let origin: string;
+      const reminder = 'Isolated automation reminder.';
+      const gateway = createModelGateway({
+        ownerId: randomUUID(),
+        authority: {
+          ...modelExecution.authority,
+          async withAccountModelDispatch(
+            call,
+            signal,
+            routeAuthority,
+            _effort,
+            send,
+            transaction,
+          ) {
+            if (!routeAuthority?.codex)
+              throw Error('Missing exact Codex grant');
+            const scope = { ...session, codex: routeAuthority.codex };
+            await withDEntryAccountModelPoolDispatch(
+              scope,
+              {
+                connectionId,
+                model: call.model,
+                reasoningEffort: model.reasoningEffort,
+              },
+              signal,
+              (tx) =>
+                withDEntryAccountFirstModelDispatch(
+                  call.native.scheduledOnly ? undefined : call.context,
+                  scope,
+                  signal,
+                  (assertLoginCurrent) => send(transaction, assertLoginCurrent),
+                  tx,
+                  call.native.scheduledMessageIds
+                    ? undefined
+                    : (modelExecution.authority.teamModelDispatchGuard?.(
+                        call,
+                        signal,
+                      ) ??
+                        ((locked) =>
+                          modelExecution.authority.lockAccountExecution!(
+                            call,
+                            signal,
+                            locked,
+                          ))),
+                ),
+              transaction,
+            );
+          },
+        },
+        store,
+        admission: new FixtureAdmission().injection,
+        provider: {
+          classify(input) {
+            const url = new URL(
+              input instanceof Request ? input.url : String(input),
+            );
+            return url.href === origin + '/fixture-upstream'
+              ? { kind: 'model', protocol: 'openai-responses' }
+              : null;
+          },
+          fetchOwned: transport.fetchOwned,
+          async assertDispatchCurrent(signal) {
+            signal.throwIfAborted();
+            return { codex, assertCurrent: () => signal.throwIfAborted() };
+          },
+          async *stream(call, input, signal) {
+            if (call.native.scheduledOnly)
+              expect(
+                input.tools?.some(({ name }) =>
+                  marketTools.some((tool) => tool.name === name),
+                ),
+              ).toBe(false);
+            const response = await fetch(origin + '/fixture-upstream', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: call.model }),
+              signal,
+            });
+            expect(response.status).toBe(200);
+            await response.text();
+            const create =
+              call.native.attemptKind === 'assistant' &&
+              assistantCalls.length === 0;
+            if (call.native.attemptKind === 'assistant')
+              assistantCalls.push(call);
+            if (create) {
+              expect(input.tools).toEqual(
+                expect.arrayContaining([
+                  expect.objectContaining({ name: 'schedule_create' }),
+                ]),
+              );
+              yield {
+                type: 'tool-call-delta',
+                index: 0,
+                id: ToolCallId(randomUUID()),
+                name: 'schedule_create',
+                argumentsDelta: JSON.stringify({
+                  title: 'Isolated recurring reminder',
+                  prompt: 'Return the isolated automation reminder.',
+                  every_seconds: 60,
+                }),
+              };
+            } else {
+              yield {
+                type: 'text-delta',
+                index: 0,
+                text: call.native.scheduledOnly ? reminder : 'Reminder set.',
+              };
+            }
+            yield {
+              type: 'finish',
+              reason: { kind: create ? 'tool-calls' : 'stop' },
+            };
+          },
+        },
+      });
+      cleanup.push(() => gateway.close());
+      const egress = createProductionEgressAuthority({
+        accountHost: true,
+        startup: {
+          catalog: () => {
+            throw Error('Unexpected legacy catalog');
+          },
+        },
+        modelRoute: model,
+        modelAuthority: modelExecution.authority,
+        lifetime: active,
+      });
+      type Attach = typeof modelExecution.attach;
+      let installedModel: Awaited<ReturnType<Attach>>;
+      let fixture: Awaited<ReturnType<typeof setupNativeWebFixture>>;
+      async function control<T>(
+        command: string,
+        args: object,
+        signal = active,
+      ): Promise<T> {
+        const result = await native.readAccountControl(
+          '3'.repeat(64),
+          JSON.stringify({ generation: host.generation, command, args }),
+          (checking) => fixture.current(context, host, checking),
+          signal,
+        );
+        if (!result || typeof result !== 'object' || !('value' in result))
+          throw Error('Missing native account control result: ' + command);
+        return result.value as T;
+      }
+      type Inbox = {
+        messageId: string;
+        cursor: number;
+        terminal: 'succeeded' | 'failed' | null;
+      };
+      function readInbox(
+        id: string,
+        wanted: NativeInboxLookup,
+        signal: AbortSignal,
+      ) {
+        return control<Inbox | null>('read-inbox', { id, ...wanted }, signal);
+      }
+      let armed: DEntryTaskClaim | undefined;
+      let native: NativeWebOwner;
+      const capability = randomBytes(32).toString('base64url');
+      const server = createServer((request, response) => {
+        void (async () => {
+          if (request.url === '/fixture-upstream') {
+            request.resume();
+            await once(request, 'end');
+            response
+              .writeHead(200, { 'content-type': 'text/event-stream' })
+              .end(
+                'data: ' +
+                  JSON.stringify({
+                    type: 'response.completed',
+                    response: {
+                      usage: {
+                        input_tokens: 3,
+                        output_tokens: 4,
+                        total_tokens: 7,
+                      },
+                    },
+                  }) +
+                  '\n\n',
+              );
+            return;
+          }
+          const service = installedModel?.references?.find(
+            ({ path }) => path === request.url,
+          );
+          if (service?.resolve) {
+            if (request.url === '/v1/reference' && armed) {
+              const observed = await native.readNativeAttemptFor(
+                context,
+                {
+                  kind: 'session',
+                  sessionId: SessionId(armed.nativeSessionId),
+                },
+                active,
+              );
+              const human = observed?.observation?.human;
+              if (!human || human.occurrence.requestId !== armed.requestId)
+                throw Error('Missing actual human model observation');
+              const inbox = await readInbox(
+                armed.nativeSessionId,
+                {
+                  source: 'prompt',
+                  requestId: armed.requestId,
+                  messageId: human.occurrence.messageId,
+                },
+                active,
+              );
+              if (!inbox) throw Error('Missing durable human splice');
+              expect(
+                await queue.accepted(host, armed, {
+                  ...inbox,
+                  receiptId: inbox.messageId,
+                }),
+              ).toBe(true);
+              armed = undefined;
+            }
+            const resolved = await service.resolve(
+              request,
+              host,
+              active,
+              () => {},
+            );
+            try {
+              await egress.authority.allow(
+                resolved.context,
+                host,
+                'model-reference',
+                active,
+              );
+              await resolved.dispatch(response, active);
+            } finally {
+              await resolved.close?.();
+            }
+            return;
+          }
+          if (request.url === '/v1/account-control') {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const { command, args } = JSON.parse(
+              Buffer.concat(chunks).toString('utf8'),
+            );
+            if (
+              command !== 'read-session' ||
+              args.id !== session.nativeSessionId
+            )
+              throw Error('Unexpected Guest operation');
+            const value = await readAccountGuestSession({
+              session,
+              request: args,
+              adapter: { vocationalTools: marketTools },
+              requestId: randomUUID(),
+              signal: active,
+            });
+            response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(JSON.stringify(value));
+            return;
+          }
+          if (request.url !== '/v1/stream' || !installedModel?.redeem)
+            throw Error('Unexpected isolated model operation');
+          const call = await references.resolveCall(
+            request.headers,
+            host,
+            active,
+          );
+          installedModel.redeem(call, active);
+          egress.bindModelCall(call, active);
+          await egress.authority.allow(call.context, host, 'model', active);
+          await gateway.handle(request, response, call, active);
+        })().catch((error: unknown) => {
+          diagnostics.push(error);
+          if (!response.headersSent) response.writeHead(403).end();
+          else response.destroy();
+        });
+      });
+
+      let session: DEntryEmployeeSessionBinding;
+      const failures: unknown[] = [];
+      try {
+        origin = await listen(server);
+        cleanup.push(() => closeServer(server));
+        const installed = createRequire(
+          new URL(
+            '../../../../packages/dsh-web-composition/package.json',
+            import.meta.url,
+          ),
+        ).resolve('@deepseek-ai/dsh/package.json');
+        fixture = await setupNativeWebFixture(
+          join(dirname(installed), 'lib/bin.js'),
+          roots,
+          cleanup,
+          undefined,
+          {
+            accountHost: true,
+            accountHostKey: host,
+            accountVocationalControl: true,
+            nativeMemoryEnabled: true,
+            identity,
+            loginSessionId: context.sessionId,
+            startupTimeoutMs: 20_000,
+          },
+          {
+            ...model,
+            origin,
+            capability,
+            vocationalTools,
+            modelInfo: {
+              provider: model.provider,
+              id: model.model,
+              name: model.model,
+            },
+          },
+        );
+        native = fixture.owner;
+
+        const placement = await control<{ id: string; cwd: string }>(
+          'fixture-enroll',
+          { id: f.a.employeeInstanceId },
+        );
+        const sessions: DEntryEmployeeSessionNativePort = {
+          ensurePreset: (preset, signal) =>
+            control('ensure-preset', { preset }, signal),
+          create: (args) => control('create-session', args),
+          async inspect(id, workspaceId, signal) {
+            const fact = await control<
+              Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+            >('inspect-session', { id, workspaceId }, signal);
+            expect(fact.cwd).toBe(placement.cwd);
+            return { ...fact, cwd: f.a.cwd };
+          },
+          selectBlankPreset: (id, preset, signal) =>
+            control('select-blank-preset', { id, preset }, signal),
+        };
+        const thread = await createChatSession(
+          context,
+          {
+            title: 'Scheduled account model',
+            workspaceId: f.a.workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+          },
+          { executionGeneration: '4.0' },
+        );
+        session = await createEmployeeSessionAuthority(sessions).open(
+          context,
+          host,
+          {
+            ...f.a,
+            threadId: thread.id,
+            nativeWorkspaceId: placement.id,
+          },
+          active,
+        );
+        await saveDEntryAccountModelSelection(
+          context,
+          host,
+          session,
+          connectionId,
+          model,
+          active,
+        );
+        await db`update allrice_d_entry_account_hosts set job_id=${native.nativeInstanceId} where person_id=${host.personId}`;
+        const current = createProductionPersonVmAuthority(
+          fixture.lifetime.signal,
+        );
+        installedModel = await modelExecution.attach(
+          {
+            current,
+            lifetime: fixture.lifetime.signal,
+            providers: {
+              applicationBuild: { manifestDigest: 'schedule-fixture' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              async currentModel() {
+                return {
+                  key: host,
+                  guest: native,
+                  sessions,
+                  async readAcceptedMessage(
+                    id: string,
+                    messageId: string,
+                    signal: AbortSignal,
+                  ) {
+                    if (!(await readCurrentAccountGuestSessionOrigin(host, id)))
+                      throw Error('Missing current account session origin');
+                    return readInbox(
+                      id,
+                      { messageId, source: 'schedule' },
+                      signal,
+                    );
+                  },
+                };
+              },
+            },
+            issueReference: gateway.issueReference!.bind(gateway),
+            reserveNativeModelCall: store.reserveNativeCall,
+          } as unknown as Parameters<Attach>[0],
+          {
+            route: { ...model, transport: 'sse', classify: () => null },
+            routeRevoked: fixture.lifetime.signal,
+            assertRouteCurrent: async () => fixture.lifetime.signal,
+            bindReference: (call, signal) =>
+              egress.bindModelCall(call, signal, 'model-reference'),
+            issueCall: references.issue,
+            readModelMetadata: vi.fn(),
+            confirmTransportStopped: vi.fn(),
+            scoped: {
+              accountModelSelection: { connectionId, reasoningEffort: 'high' },
+              allowsAccountSelection: () => true,
+              offersOpenAiSolHigh: () => false,
+              accountModelPin: () => undefined,
+              select: () => model,
+              assertCurrent: async () => fixture.lifetime.signal,
+              guestCatalog: vi.fn(),
+              applies: () => false,
+            },
+          },
+        );
+        const verify = (signal: AbortSignal) =>
+          fixture.current(context, host, signal);
+        const dispatcher = createEmployeeTaskDispatcher({
+          host,
+          queue,
+          lifetime: fixture.lifetime.signal,
+          sessionNative: sessions,
+          sessionAuthority: createEmployeeSessionAuthority(sessions),
+          nativeInbox: {
+            send: () => {
+              throw Error('Unexpected second native dispatch');
+            },
+            resume: () => {
+              throw Error('Unexpected native replay');
+            },
+            observe: createAccountTaskObserver({
+              host,
+              readInbox,
+              readCheckpoint: async () => null,
+              readTeam: async () => ({ busy: false, revision: 0 }),
+              readActivity: (id, signal, purpose) =>
+                native.readNativeActivity(
+                  verify,
+                  signal,
+                  SessionId(id),
+                  purpose,
+                ),
+            }),
+          },
+          scheduleAuthority: {
+            async withCurrent() {
+              throw Error('The native timer already delivered');
+            },
+          },
+          recoveryAuthority: createAccountRecoveryAuthority(f.hostStore),
+        });
+        cleanup.push(() => installedModel.close());
+        // A valid account root cannot mint a reference without the native
+        // attempt receipt. Assert the production diagnostic has only fixed fields.
+        const warnings = vi.spyOn(console, 'warn');
+        try {
+          const response = await fetch(origin + '/v1/reference', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              provider: model.provider,
+              model: model.model,
+              sessionId: session.nativeSessionId,
+              adapterId: native.modelAdapterId,
+              recipient: randomBytes(32).toString('base64url'),
+            }),
+            signal: active,
+          });
+          expect(response.status).toBe(403);
+          expect(warnings).toHaveBeenCalledWith(
+            '[person-vm] native model reference refused',
+            {
+              stage: 'native_attempt',
+              reasonCode: 'AUTHORIZATION_DENIED',
+            },
+          );
+          expect(diagnostics.splice(0)).toHaveLength(1);
+        } finally {
+          warnings.mockRestore();
+        }
+        const requestId = randomUUID();
+        const input = {
+          request: {
+            sessionId: SessionId(session.nativeSessionId),
+            requestId,
+            mode: 'queue',
+            content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
+          },
+        };
+        const task = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId, input },
+          active,
+        );
+        const claim = await queue.reserve(host);
+        if (!claim) throw Error('Missing human claim');
+        expect(claim.id).toBe(task.id);
+        const dispatch = await queue.arm(host, claim, 'dispatch');
+        if (!dispatch?.attempt) throw Error('Missing human dispatch');
+        armed = dispatch;
+        const scopeId = dispatch.attempt.attemptId;
+        const principal = native.acquirePrincipal(
+          {
+            scopeId,
+            access: 'execute',
+            identity: { ...identity, threadId: thread.id },
+            root: {
+              nativeSessionId: SessionId(session.nativeSessionId),
+              rootOriginDigest: 'fixture-native-create-proof',
+              rootBindingRef: 'fixture-owner-root',
+            },
+          },
+          active,
+          context,
+        );
+        cleanup.push(() => principal.close());
+        const scope = await principal.run(active);
+        if (!native.modelAdapterId) throw Error('Missing native model adapter');
+        const observation = native.observeAccountPrompt(
+          {
+            adapterId: native.modelAdapterId,
+            scopeId,
+            requestId,
+            sessionId: SessionId(session.nativeSessionId),
+          },
+          active,
+          true,
+        );
+        cleanup.push(() => observation.close());
+        await observation.ready;
+        await expect(
+          scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId,
+              args: NativeSession.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse(input),
+            },
+            active,
+          ),
+        ).resolves.toMatchObject({ value: { accepted: true } });
+        await expect(observation.settled).resolves.toBe('ended');
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Human reference failed');
+        expect(assistantCalls).toHaveLength(2);
+        async function finishRun(id: string) {
+          const journalOwner = {
+            ...host,
+            vmInstanceId: host.instanceId,
+            workspaceId: session.workspaceId,
+            employeeInstanceId: session.employeeInstanceId,
+            employeeRelease: session.preset.employeeVersionId,
+          };
+          const { candidates } =
+            await listDEntryNativeRunCandidates(journalOwner);
+          const candidate = candidates.findLast(
+            ({ runId, attempt }) =>
+              runId === id && attempt.kind === 'assistant',
+          );
+          if (!candidate) throw Error('Missing scheduled Run');
+          const readTerminal = () =>
+            native.readPersistedRunTerminalFor(
+              dEntryNativeRunJournalSelection(candidate),
+              verify,
+              active,
+            );
+          await expect.poll(readTerminal, { timeout: 5_000 }).not.toBeNull();
+          const terminal = await readTerminal();
+          if (!terminal) throw Error('Missing scheduled terminal');
+          expect(terminal.reason).toBe('completed');
+          await expect(
+            publishDEntryNativeRunTerminal(candidate, terminal, active, {
+              owner: journalOwner,
+            }),
+          ).resolves.toBe(true);
+          expect(
+            await db`select state from allrice_runs where id=${candidate.runId}`,
+          ).toEqual([{ state: 'succeeded' }]);
+          await expect
+            .poll(
+              async () => {
+                await dispatcher.observeRunning(active);
+                return f.state(id);
+              },
+              { timeout: 5_000 },
+            )
+            .toBe('succeeded');
+        }
+        await finishRun(task.id);
+        expect(await f.state(task.id)).toBe('succeeded');
+        const builtin = await readAccountGuestSession({
+          session,
+          request: { id: session.nativeSessionId, vocational: true },
+          adapter: { vocationalTools },
+          requestId: randomUUID(),
+          signal: active,
+        });
+        expect(builtin.vocational).toContain(employeeSkillAuthorRef);
+        const management = {
+          source: 'official',
+          workspaceId: session.workspaceId,
+          installationId: market.id,
+        } as const;
+        const verifySelection = async (
+          candidate: typeof context,
+          tx: TransactionSql,
+        ) => {
+          await requireEmployeePanelsAccess(
+            candidate,
+            {
+              employeeInstanceId: identity.employeeInstanceId,
+              workspaceId: identity.workspaceId,
+              threadId: thread.id,
+            },
+            tx,
+            { activeThread: true },
+          );
+        };
+        const installation = await manageOfficialVocationalSkill(
+          context,
+          {
+            ...management,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            operation: 'install',
+          },
+          verifySelection,
+          vocationalManagedTools,
+        );
+        const enabled = await manageOfficialVocationalSkill(
+          context,
+          {
+            ...management,
+            requestId: randomUUID(),
+            expectedRevision: installation.revision,
+            operation: 'enable',
+            instanceId: session.employeeInstanceId,
+          },
+          verifySelection,
+          vocationalManagedTools,
+        );
+        expect(enabled.enabledEmployeeIds).toContain(
+          session.employeeInstanceId,
+        );
+
+        async function transcript() {
+          const stream = scope.stream(
+            {
+              endpoint: 'session/follow',
+              scopeId,
+              args: {
+                request: {
+                  address: {
+                    kind: 'session',
+                    sessionId: SessionId(session.nativeSessionId),
+                  },
+                },
+              },
+            },
+            active,
+          );
+          try {
+            const first = await stream[Symbol.asyncIterator]().next();
+            const snapshot = NativeSession.methods['session/follow'].result
+              .create()
+              .parse(first.value?.value);
+            if (snapshot.type !== 'snapshot')
+              throw Error('Missing native history');
+            return snapshot.records.map(({ event }) => event);
+          } finally {
+            await stream.close();
+          }
+        }
+        const [scheduled] = await native.readScheduleCatalog(verify, active);
+        expect(scheduled).toMatchObject({
+          kind: 'every',
+          status: 'active',
+          sessionId: session.nativeSessionId,
+        });
+        await expect
+          .poll(
+            async () => {
+              const [record] = await native.readScheduleCatalog(verify, active);
+              return Boolean(record?.lastDelivery);
+            },
+            { timeout: 70_000 },
+          )
+          .toBe(true);
+        const [delivered] = await native.readScheduleCatalog(verify, active);
+        const messageId = delivered!.lastDelivery!.messageId;
+        const readScheduled = () =>
+          readInbox(
+            session.nativeSessionId,
+            { source: 'schedule', messageId },
+            active,
+          );
+        await expect
+          .poll(async () => (await readScheduled())?.terminal ?? null, {
+            timeout: 15_000,
+          })
+          .not.toBeNull();
+        const events = await transcript();
+        expect(
+          JSON.stringify(events).includes(
+            'Native managed model call was denied',
+          ),
+        ).toBe(false);
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Scheduled reference failed');
+        expect(await readScheduled()).toMatchObject({ terminal: 'succeeded' });
+        expect(
+          JSON.stringify(
+            events.filter(({ type }) => type === 'assistant/message'),
+          ).includes(reminder),
+        ).toBe(true);
+        expect(assistantCalls).toHaveLength(3);
+        const call = assistantCalls.at(-1)!;
+        expect(call).toMatchObject({
+          provider: model.provider,
+          model: model.model,
+          accountModelSelection: { connectionId, reasoningEffort: 'high' },
+          native: { scheduledOnly: true },
+        });
+        expect(
+          await db`select source,state,login_session_id from allrice_d_entry_task_queue where id=${call.execution.runId}`,
+        ).toEqual([
+          { source: 'schedule', state: 'running', login_session_id: null },
+        ]);
+        await finishRun(call.execution.runId);
+        const [attempt] = await db`select a.closed_at is not null as closed,
+            a.receipt->>'outcome' as outcome, a.receipt->>'httpStatus' as status
+          from allrice_model_gateway_attempts a join allrice_model_gateway_calls c on c.id=a.call_id
+          where c.binding->'execution'->>'runId'=${call.execution.runId}`;
+        expect(attempt).toEqual({
+          closed: true,
+          outcome: 'closed',
+          status: '200',
+        });
+        await expect(
+          native.runSchedule(
+            'schedule/delete',
+            {
+              request: {
+                sessionId: session.nativeSessionId,
+                id: scheduled!.id,
+              },
+            },
+            verify,
+            active,
+          ),
+        ).resolves.toMatchObject({ value: { deleted: true } });
+        // Observe beyond the deleted record's actual next scheduled time.
+        await delay(
+          Math.max(0, Date.parse(delivered!.scheduledAt) - Date.now()) + 500,
+          undefined,
+          { signal: active },
+        );
+        await expect(
+          native.readScheduleCatalog(verify, active),
+        ).resolves.toEqual([]);
+        expect(assistantCalls).toHaveLength(3);
+        expect(diagnostics).toHaveLength(0);
+        expect(
+          await db`select count(*)::int as count from allrice_d_entry_task_queue
+          where person_id=${host.personId} and source='schedule'`,
+        ).toEqual([{ count: 1 }]);
+      } catch (error) {
+        failures.push(error);
+      }
+      for (const close of cleanup.reverse()) {
+        try {
+          await close();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      for (const root of roots) {
+        try {
+          await rm(root, { recursive: true, force: true });
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length)
+        throw new AggregateError(failures, 'Native schedule fixture failed');
+    },
+  );
 
   it.each(['schedule', 'mixed'] as const)(
     'admits every accepted schedule contributor on one A4 slot for a %s turn',
