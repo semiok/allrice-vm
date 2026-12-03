@@ -5,8 +5,101 @@ import type { Locator, Page } from 'playwright-core';
 import { expect } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
 
+type GuidePaint = {
+  sessionId: string;
+  home: boolean;
+  cards: string[];
+  subtitle: string;
+  brandAction: boolean;
+};
+
+declare global {
+  interface Window {
+    __newSessionGuidePaints?: () => GuidePaint[];
+  }
+}
+
+export function recordGuidePaints() {
+  window.__newSessionGuidePaints?.();
+  const paints: GuidePaint[] = [];
+  let last = '';
+  let frame = 0;
+  function sample() {
+    const guide = document.querySelector('section[aria-label="新建对话引导"]');
+    if (!guide) return;
+    const heading = guide.querySelector('h1');
+    const sessionId = guide
+      .closest('[data-conversation-session]')
+      ?.getAttribute('data-conversation-session');
+    if (!sessionId) return;
+    const paint = {
+      sessionId,
+      home: Boolean(heading),
+      cards: Array.from(guide.querySelectorAll('[data-guide-page]'), (card) =>
+        card.getAttribute('data-guide-page')!,
+      ),
+      subtitle: heading?.nextElementSibling?.textContent ?? '',
+      brandAction: Boolean(
+        guide
+          .querySelector(
+            '[data-guide-detail="apps"] button:has([data-guide-illustration="brand"])',
+          )
+          ?.getClientRects().length,
+      ),
+    };
+    const signature = JSON.stringify(paint);
+    if (signature !== last) {
+      paints.push(paint);
+      last = signature;
+    }
+  }
+  const observer = new MutationObserver(() => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(sample);
+  });
+  observer.observe(document, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['data-guide-pages', 'data-conversation-session'],
+  });
+  frame = requestAnimationFrame(sample);
+  window.__newSessionGuidePaints = () => {
+    cancelAnimationFrame(frame);
+    observer.disconnect();
+    return paints;
+  };
+}
+
+export function collectGuidePaints(page: Page, nativeSessionId: string) {
+  return page.evaluate(async (sessionId) => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    const paints = window.__newSessionGuidePaints!().filter(
+      (paint) => paint.sessionId === sessionId,
+    );
+    return {
+      home: paints
+        .filter(({ home }) => home)
+        .map(({ cards, subtitle }) => ({ cards, subtitle })),
+      showedBrandAction: paints.some(({ brandAction }) => brandAction),
+    };
+  }, nativeSessionId);
+}
+
 export function blankSessionGuide(page: Page) {
   return page.getByRole('region', { name: '新建对话引导' });
+}
+
+export async function expectGuideDirectoryPending(page: Page) {
+  const guide = blankSessionGuide(page);
+  await guide.getByRole('heading', { name: /^你好/ }).waitFor();
+  expect(await guide.locator('[data-guide-page]').count()).toBe(0);
+  expect(
+    await guide.getByText(/可以直接写下任务|看一个接近手头工作/).count(),
+  ).toBe(0);
 }
 
 export async function clearGuideDraft(editor: Locator) {
@@ -51,9 +144,9 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await editor.press('End');
   await editor.press('ArrowLeft');
   await guide.getByRole('button', { name: /^定时任务/ }).click();
-  const modal = page.getByRole('dialog', { name: '定时任务' });
-  await modal.getByRole('button', { name: '用这个示例' }).click();
-  await modal.waitFor({ state: 'hidden' });
+  const example = guide.getByRole('region', { name: '定时任务' });
+  await example.getByRole('button', { name: '用这个示例' }).click();
+  await example.waitFor({ state: 'hidden' });
   await expect
     .poll(() => editor.innerText())
     .toBe('前文后请每个工作日早上九点提醒我检查当天的日程。文');
@@ -65,13 +158,9 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await clearGuideDraft(editor);
 
   await guide.getByRole('button', { name: /^交付资料/ }).click();
-  await page
-    .getByRole('dialog', { name: '交付资料' })
-    .getByRole('button', { name: '打开交付成果' })
-    .click();
-  await page
-    .getByRole('dialog', { name: '交付资料' })
-    .waitFor({ state: 'hidden' });
+  const deliveryExample = guide.getByRole('region', { name: '交付资料' });
+  await deliveryExample.getByRole('button', { name: '打开交付成果' }).click();
+  await deliveryExample.waitFor({ state: 'hidden' });
   await guide.getByRole('button', { name: '返回新会话', exact: true }).click();
   const delivery = page.getByRole('tab', { name: /^交付成果/ });
   await delivery.getByRole('button', { name: '关闭', exact: true }).click();
@@ -82,6 +171,135 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   });
   if (await collapse.isVisible()) await collapse.click();
   await card.waitFor();
+}
+
+async function checkFullHeightGuide(
+  page: Page,
+  { width, height }: { width: number; height: number },
+  detailScreenshot?: string,
+) {
+  const guide = blankSessionGuide(page);
+  const scroll = guide.locator('[data-allrice-guide-scroll]');
+  const composer = page.locator('[data-composer-card]');
+  const listBack = guide.getByRole('button', {
+    name: '返回新会话',
+    exact: true,
+  });
+  const detailName = width === 390 ? '定时任务' : '交付资料';
+  const guideCard = guide.getByRole('button', {
+    name: new RegExp('^' + detailName),
+  });
+  const list = await scroll.evaluate((area) => {
+    const viewport = area.getBoundingClientRect();
+    const cards = Array.from(
+      area.querySelectorAll('button:has([data-guide-illustration])'),
+    );
+    return {
+      bottom: viewport.bottom,
+      scrollHeight: area.scrollHeight,
+      clientHeight: area.clientHeight,
+      fitsWidth: area.scrollWidth === area.clientWidth,
+      shownCards: cards.filter((card) => {
+        const { top, bottom } = card.getBoundingClientRect();
+        return top >= viewport.top && bottom <= viewport.bottom;
+      }).length,
+    };
+  });
+  const originalComposer = (await composer.boundingBox())!;
+  expect(height - originalComposer.y - originalComposer.height).toBeCloseTo(
+    16,
+    0,
+  );
+  expect(list.bottom).toBeLessThanOrEqual(originalComposer.y);
+  expect(list.fitsWidth).toBe(true);
+  if (width === 1440) {
+    expect(list.shownCards).toBe(5);
+    expect(list.scrollHeight).toBe(list.clientHeight);
+  }
+
+  await guideCard.scrollIntoViewIfNeeded();
+  const listTop = await scroll.evaluate((area) => area.scrollTop);
+  if (width === 390) expect(listTop).toBeGreaterThan(0);
+  expect(await composer.boundingBox()).toEqual(originalComposer);
+  await guideCard.click();
+  const detail = guide.getByRole('region', { name: detailName });
+  const back = guide.getByRole('button', { name: '返回使用指南', exact: true });
+  await detail.waitFor();
+  expect(await composer.boundingBox()).toEqual(originalComposer);
+  const originalBack = await back.boundingBox();
+  // Use a long example in the browser fixture to exercise real overflow.
+  await detail.evaluate((region) => {
+    const sample = region.querySelector('blockquote')!;
+    for (let index = 1; index <= 24; index++) {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = `待办 ${index}：记录讨论结论、整理相关资料并说明下一步由谁负责。`;
+      sample.before(paragraph);
+    }
+  });
+  const scrolled = await scroll.evaluate((area) => {
+    area.scrollTop = area.scrollHeight;
+    return {
+      top: area.scrollTop,
+      fitsWidth: area.scrollWidth === area.clientWidth,
+    };
+  });
+  expect(scrolled.top).toBeGreaterThan(0);
+  expect(scrolled.fitsWidth).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    width,
+  );
+  const viewport = (await scroll.boundingBox())!;
+  const insert = (await detail
+    .getByRole('button', { name: '用这个示例' })
+    .boundingBox())!;
+  expect(insert.y).toBeGreaterThanOrEqual(viewport.y);
+  expect(insert.y + insert.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height,
+  );
+  expect(insert.y + insert.height).toBeLessThanOrEqual(originalComposer.y);
+  expect(await back.boundingBox()).toEqual(originalBack);
+  expect(await composer.boundingBox()).toEqual(originalComposer);
+  if (detailScreenshot)
+    await page.screenshot({ path: detailScreenshot, animations: 'disabled' });
+  if (width === 390) await page.keyboard.press('Escape');
+  else await back.click();
+  await listBack.waitFor();
+  expect(await scroll.evaluate((area) => area.scrollTop)).toBe(listTop);
+  expect(
+    await guideCard.evaluate((card) => card === document.activeElement),
+  ).toBe(true);
+}
+
+async function checkShortHomeBack(page: Page) {
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 360 });
+  try {
+    const guide = blankSessionGuide(page);
+    const area = guide.locator('[data-allrice-guide-scroll]');
+    const card = guide.getByRole('button', { name: /^使用指南/ });
+    await card.scrollIntoViewIfNeeded();
+    await card.focus();
+    const originalTop = await area.evaluate((scroll) => scroll.scrollTop);
+    expect(originalTop).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
+    await guide
+      .getByRole('button', { name: '返回新会话', exact: true })
+      .waitFor();
+    await page.keyboard.press('Escape');
+    await card.waitFor();
+    expect(await card.evaluate((node) => node === document.activeElement)).toBe(
+      true,
+    );
+    expect(await area.evaluate((scroll) => scroll.scrollTop)).toBe(originalTop);
+    const container = (await area.boundingBox())!;
+    const restored = (await card.boundingBox())!;
+    expect(restored.y).toBeGreaterThanOrEqual(container.y);
+    expect(restored.y + restored.height).toBeLessThanOrEqual(
+      container.y + container.height,
+    );
+  } finally {
+    await page.setViewportSize(viewport);
+  }
 }
 
 export async function installGuideBrandMedia(
@@ -152,10 +370,14 @@ export async function captureNewSessionGuide(
   }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
-  if (!enabled && !parent) return;
-  const artifacts = await createBrowserArtifacts(
-    enabled ? join(process.env.HOME!, '..', 'evidence', enabled) : parent,
-  );
+  if (variant === 'double') await checkShortHomeBack(page);
+  if (!enabled && !parent && variant !== 'guide') return;
+  const artifacts =
+    enabled || parent
+      ? await createBrowserArtifacts(
+          enabled ? join(process.env.HOME!, '..', 'evidence', enabled) : parent,
+        )
+      : undefined;
   const viewport = page.viewportSize()!;
   const media = await page.evaluate(() => ({
     colorScheme: matchMedia('(prefers-color-scheme: dark)').matches
@@ -176,8 +398,11 @@ export async function captureNewSessionGuide(
         )
         .waitFor();
     for (const width of [1440, 390]) {
-      await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
-      for (const mode of ['light', 'dark'] as const) {
+      const size = { width, height: width === 1440 ? 900 : 844 };
+      await page.setViewportSize(size);
+      for (const mode of artifacts
+        ? (['light', 'dark'] as const)
+        : (['light'] as const)) {
         await page.emulateMedia({ colorScheme: mode });
         await page.waitForFunction(
           (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
@@ -245,12 +470,25 @@ export async function captureNewSessionGuide(
             } else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
           }
         }
-        await page.screenshot({
-          path: join(artifacts, variant + '-' + width + '-' + mode + '.png'),
-          animations: 'disabled',
-        });
+        if (artifacts)
+          await page.screenshot({
+            path: join(artifacts, variant + '-' + width + '-' + mode + '.png'),
+            animations: 'disabled',
+          });
+        if (variant === 'guide')
+          await checkFullHeightGuide(
+            page,
+            size,
+            artifacts &&
+              join(artifacts, `detail-${width}-${mode}-scrolled.png`),
+          );
       }
     }
+    if (!artifacts) return;
+    if (detail)
+      await guide
+        .getByRole('button', { name: '返回新会话', exact: true })
+        .focus();
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     const drawings = guide
       .getByRole('button')
