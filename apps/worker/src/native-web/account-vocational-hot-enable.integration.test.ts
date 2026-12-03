@@ -1708,30 +1708,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         )?.text;
                       if (!report)
                         throw Error('Missing coalesced native result message');
-                      const returned = z
-                        .object({
-                          originatingRunId: z.uuid(),
-                          reports: z.array(
-                            z.object({
-                              delegationId: z.uuid(),
-                              employee: z.string(),
-                              threadId: z.uuid(),
-                              task: z.string().min(1),
-                              status: z.literal('succeeded'),
-                              result: z.string(),
-                            }),
-                          ),
-                        })
-                        .parse(JSON.parse(report.split('\n')[1]!));
-                      expect(returned.originatingRunId).toBe(
-                        issuedDelegation.runId,
+                      const results = Array.from(
+                        report.matchAll(
+                          /^(.+) · 已完成\n> 任务：.+\n> 结果：(\d+)$/gmu,
+                        ),
+                        ([, employee, result]) => ({
+                          employee,
+                          result: Number(result),
+                        }),
                       );
-                      const results = returned.reports;
-                      expect(
-                        results.map(({ result }) => Number(result)),
-                      ).toEqual([14, 5]);
+                      expect(results).toEqual([
+                        { employee: '小蓝哥', result: 14 },
+                        { employee: '小红妹', result: 5 },
+                      ]);
+                      expect(report).not.toContain(issuedDelegation.runId);
                       const sum = results.reduce(
-                        (total, { result }) => total + Number(result),
+                        (total, { result }) => total + result,
                         0,
                       );
                       const response =

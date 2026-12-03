@@ -4039,10 +4039,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       JSON.stringify({
         originatingRunId: lead.id,
         reports: [
-          { delegationId: b.id, status: 'succeeded', result: '14' },
+          {
+            delegationId: b.id,
+            employee: '小蓝哥',
+            status: 'succeeded',
+            task: '独立报数',
+            result: '14',
+          },
           {
             delegationId: c.id,
+            employee: '小红妹',
             status: 'failed',
+            task: '独立报数',
             result: 'C private detail',
           },
         ],
@@ -4185,13 +4193,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       db.begin((tx) => preparedBeforeRevocation!.assertBeforeOffer(tx, signal)),
     ).rejects.toBeInstanceOf(NativePromptReprepare);
     const redacted = await prepare();
-    expect(JSON.parse(redacted!.text.split('\n')[1]!)).toEqual({
-      originatingRunId: lead.id,
-      reports: [
-        { delegationId: b.id, status: 'succeeded', result: '14' },
-        { status: 'unavailable' },
-      ],
-    });
+    expect(redacted!.text).toContain(
+      '小蓝哥 · 已完成\n> 任务：独立报数\n> 结果：14\n\n一项委派结果暂不可查看。',
+    );
+    expect(redacted!.text).not.toMatch(/小红妹|C private detail/);
+    expect(redacted!.text).not.toContain(lead.id);
     await expect(
       db.begin(async (tx) => {
         await redacted!.assertBeforeOffer(tx, signal);
