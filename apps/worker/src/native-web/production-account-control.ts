@@ -49,6 +49,7 @@ import {
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
@@ -1720,6 +1721,12 @@ export function createProductionStageAAccountControl(input: {
                 active.throwIfAborted();
                 if (selected) {
                   stage = 'sync-model';
+                  await readCurrentWorkspaceWriteContext(
+                    authority.context,
+                    binding.workspaceId,
+                    tx,
+                  );
+                  active.throwIfAborted();
                   await call(
                     entry,
                     'sync-model',
@@ -1740,6 +1747,13 @@ export function createProductionStageAAccountControl(input: {
                     },
                   );
                 }
+                stage = 'inbox-authority';
+                await readCurrentWorkspaceWriteContext(
+                  authority.context,
+                  binding.workspaceId,
+                  tx,
+                );
+                active.throwIfAborted();
                 stage = 'inbox-offer';
                 offered = true;
                 await scope
