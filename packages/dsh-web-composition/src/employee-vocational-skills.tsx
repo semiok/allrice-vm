@@ -75,6 +75,7 @@ const skillFilters = [
 type SkillFilter =
   (typeof skillFilters)[number]['value'] | `category:${string}`;
 type CapabilitySection = 'workflows' | 'plugins';
+type PublishedWorkflows = Awaited<ReturnType<typeof readVocationalWorkflows>>;
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -334,9 +335,8 @@ function VocationalView({
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>('skills');
   const [skillFilter, setSkillFilter] = useState<SkillFilter>('all');
-  const [publishedWorkflows, setPublishedWorkflows] = useState<Awaited<
-    ReturnType<typeof readVocationalWorkflows>
-  > | null>();
+  const [publishedWorkflows, setPublishedWorkflows] =
+    useState<PublishedWorkflows | null>();
   const [brandAvailable, setBrandAvailable] = useState<boolean | null>();
   const [workflowRead, setWorkflowRead] = useState(0);
   const [pluginRead, setPluginRead] = useState(0);
@@ -409,13 +409,22 @@ function VocationalView({
     if (!scope.threadId) return;
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    void readVocationalWorkflows(scope, signal).then(
-      (items) => {
-        if (!signal.aborted) setPublishedWorkflows(items);
-      },
-      () => {
-        if (!signal.aborted) setPublishedWorkflows(null);
-      },
+    const settle = (items: PublishedWorkflows | null) => {
+      if (signal.aborted) return;
+      setPublishedWorkflows(items);
+      setSelection((current) =>
+        current?.workflow &&
+        !items?.some(
+          ({ id, ref }) =>
+            id === current.id &&
+            JSON.stringify(ref) === JSON.stringify(current.workflow),
+        )
+          ? undefined
+          : current,
+      );
+    };
+    void readVocationalWorkflows(scope, signal).then(settle, () =>
+      settle(null),
     );
     return () => read.abort();
   }, [scope, scopeSignal, revision, workflowRead]);
@@ -1079,9 +1088,9 @@ function VocationalView({
           value={section}
           onChange={(next) => {
             if (next === section) return;
-            if (next === 'workflows' && publishedWorkflows != null)
+            if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
-            if (next === 'plugins' && brandAvailable != null)
+            if (next === 'plugins' && brandAvailable !== undefined)
               setPluginRead((read) => read + 1);
             setSection(next);
           }}

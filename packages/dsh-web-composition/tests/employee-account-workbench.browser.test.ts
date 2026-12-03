@@ -1131,6 +1131,15 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             promptRequests++;
         });
         let skillCatalogAvailable = true;
+        let personalWorkflowVisible = false;
+        let workflowsDenied = false;
+        const workflowRecheckReply = Promise.withResolvers<void>();
+        const personalWorkflow = {
+          sceneId: id(50),
+          name: '部门汇总工作流程',
+          description: '把各部门的交接要点汇总成一份草稿。',
+          revision: 1,
+        };
         let githubPreviewRequests = 0;
         const githubPreviewReply = Promise.withResolvers<void>();
         const stored = new Map<string, 'installed' | 'upgraded'>();
@@ -1269,13 +1278,18 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
           } else if (url.pathname.endsWith('/scene-skills')) {
-            await route.fulfill({
-              json: {
-                instanceId: target.employeeInstanceId,
-                source: 'published',
-                skills: [],
-              },
-            });
+            if (workflowsDenied) {
+              await workflowRecheckReply.promise;
+              await route.fulfill({ status: 403, json: {} });
+            } else {
+              await route.fulfill({
+                json: {
+                  instanceId: target.employeeInstanceId,
+                  source: 'personal',
+                  skills: personalWorkflowVisible ? [personalWorkflow] : [],
+                },
+              });
+            }
           } else if (url.pathname.endsWith('/modules')) {
             await route.fulfill({
               json: { instanceId: target.employeeInstanceId, modules: [] },
@@ -1646,6 +1660,45 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           );
         expect(posts).toHaveLength(2);
         expect(promptRequests).toBe(2);
+
+        skillCatalogAvailable = true;
+        personalWorkflowVisible = true;
+        await page
+          .getByRole('button', { name: '职业技能', exact: true })
+          .click();
+        const workflows = typeTabs.getByRole('tab', {
+          name: '工作流程 2',
+          exact: true,
+        });
+        await workflows.waitFor();
+        workflowsDenied = true;
+        const workflowCard = shelf.getByRole('button', {
+          name: personalWorkflow.name,
+          exact: true,
+        });
+        const workflowDetails = page.getByRole('dialog', {
+          name: personalWorkflow.name,
+          exact: true,
+        });
+        try {
+          await workflows.click();
+          await workflowCard.click();
+          await workflowDetails
+            .getByText(personalWorkflow.description)
+            .waitFor();
+        } finally {
+          workflowRecheckReply.resolve();
+        }
+        await workflowDetails.waitFor({ state: 'hidden' });
+        await workflowCard.waitFor({ state: 'hidden' });
+        await shelf.getByText('暂时无法读取已发布的工作流程。').waitFor();
+        workflowsDenied = false;
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await typeTabs
+          .getByRole('tab', { name: '工作流程', exact: true })
+          .click();
+        await workflows.waitFor();
+        await workflowCard.waitFor();
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
           join(artifacts, 'BROWSER.json'),

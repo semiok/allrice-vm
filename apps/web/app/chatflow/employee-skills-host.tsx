@@ -593,7 +593,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     )
       return;
     const unresolved = blockingWrite(skill?.installationId);
-    if (unresolved) {
+    if (current?.canInstall && unresolved) {
       resume(unresolved);
       return;
     }
@@ -625,11 +625,6 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           draft: { ...currentSource.draft, file: selectedZip },
         }
       : currentSource;
-    const unresolved = blockingWrite(source.current?.installationId);
-    if (unresolved) {
-      resume(unresolved);
-      return;
-    }
     if (source.draft.tab === 'github' && !source.draft.github.trim()) {
       show({ ...source, error: '请先填写仓库链接。' });
       return;
@@ -651,11 +646,18 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       !controller.signal.aborted &&
       sequence === readSequence.current;
     show({ ...source, reading: true, error: undefined });
+    let readingCatalog = true;
     try {
       const fresh = await loadCatalog(controller.signal);
       if (!live() || !fresh) return;
       if (!fresh.canInstall) {
         revoke();
+        return;
+      }
+      readingCatalog = false;
+      const unresolved = blockingWrite(source.current?.installationId);
+      if (unresolved) {
+        resume(unresolved);
         return;
       }
       const current = source.current
@@ -736,9 +738,9 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       show({
         ...source,
         reading: false,
-        error: catalog.current
-          ? sourceError(error, source.draft, copy)
-          : copy.catalogError,
+        error: readingCatalog
+          ? copy.catalogError
+          : sourceError(error, source.draft, copy),
       });
     }
   };
