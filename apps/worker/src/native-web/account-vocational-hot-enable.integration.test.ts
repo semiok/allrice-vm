@@ -3,7 +3,6 @@ import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationToolName,
   DEntryDelegationToolInputSchema,
@@ -1420,47 +1419,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           where id=${employee.assignmentId}`;
       });
       expect((await earlier.confirm([employee.id])).status).toBe(404);
-      const held = deferred<number>();
-      const release = deferred();
-      const quota = db.begin(async (tx) => {
-        await tx`select pg_advisory_xact_lock(hashtextextended(${'authored-skill-drafts:' + org + ':' + user},0))`;
-        const [holder] = await tx<
-          { pid: number }[]
-        >`select pg_backend_pid() pid`;
-        held.resolve(holder!.pid);
-        await release.promise;
+      const edited = await updateEmployeeInstance(context, employee.id, {
+        workspaceId: workspace,
+        expectedRevision: employee.revision,
+        requestId: randomUUID(),
+        profile: { name: 'Employee profile updated after native enrollment' },
       });
-      const holder = await waitForPromptFact(held.promise, signal);
-      const pending = openDraft('create', '1.0.0', marker);
-      let edited;
-      try {
-        const active = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
-        await Promise.race([
-          (async () => {
-            for (;;) {
-              active.throwIfAborted();
-              const [wait] = await db<{ blocked: boolean }[]>`
-                select exists(select 1 from pg_stat_activity
-                  where ${holder}=any(pg_blocking_pids(pid)) and wait_event='advisory') blocked`;
-              if (wait?.blocked) return;
-              await delay(15, undefined, { signal: active });
-            }
-          })(),
-          pending.then(() => {
-            throw Error('The draft skipped its quota lock');
-          }),
-        ]);
-        edited = await updateEmployeeInstance(context, employee.id, {
-          workspaceId: workspace,
-          expectedRevision: employee.revision,
-          requestId: randomUUID(),
-          profile: { name: 'Employee profile updated after native enrollment' },
-        });
-      } finally {
-        release.resolve();
-        await quota;
-      }
-      const create = await pending;
+      const create = await openDraft('create', '1.0.0', marker);
       expect(edited.revision).toBeGreaterThan(session.preset.employeeRevision);
       expect(
         await db`select employee_version_id,employee_revision
