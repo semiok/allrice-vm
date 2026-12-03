@@ -172,6 +172,9 @@ export async function expectPluginCardLayout(
   shelf: Locator,
   labels: readonly [string, string],
 ) {
+  // Compare resting controls after the previous click leaves the pointer over
+  // the newly rendered action.
+  await shelf.page().mouse.move(0, 0);
   const titles = ['品牌自媒体', '团队任务'] as const;
   const cards = await Promise.all(
     titles.map(async (title, index) => {
@@ -199,7 +202,11 @@ export async function expectPluginCardLayout(
     }),
   );
   const [brand, team] = cards;
-  expect(brand).toMatchObject({ height: 28, borderStyle: 'solid' });
+  expect(brand).toMatchObject({
+    height: 28,
+    borderStyle: 'solid',
+    background: 'rgba(0, 0, 0, 0)',
+  });
   expect(brand!.border).toBeGreaterThan(0);
   expect(team).toEqual(brand);
 }
