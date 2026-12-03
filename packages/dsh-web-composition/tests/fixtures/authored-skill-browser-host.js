@@ -9,6 +9,8 @@ const { LlmAdapter, isAgentLoopRequest } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
 const tool = 'mcp__allrice__vocational_author_personal_skill';
+const delegation = 'delegate_to_colleague';
+const delegationId = 'd3010000-0000-4000-8000-000000000090';
 const fixture = dirname(fileURLToPath(import.meta.url));
 export const inject = [
   'llm',
@@ -45,6 +47,21 @@ export function apply(ctx) {
       },
     }),
   );
+  ctx.effect(() =>
+    ctx.tools.register({
+      name: delegation,
+      description: 'Synthetic delegation receipt for the browser fixture.',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'object' },
+        render: (_args, result) => [
+          { type: 'text', text: JSON.stringify(result) },
+        ],
+        presentationMeta: (_args, result) => result,
+      },
+      execute: () => ({ delegationId, state: 'queued' }),
+    }),
+  );
   class Model extends LlmAdapter {
     async listModels(provider) {
       return [{ provider, id: 'authored-fixture', name: 'Author fixture' }];
@@ -57,6 +74,16 @@ export function apply(ctx) {
       const lastTool = request.messages.findLastIndex(
         ({ role }) => role === 'tool',
       );
+      const delegationRequested = request.messages[lastUser]?.content.some(
+        (part) => part.type === 'text' && part.text === '把复核交给同事。',
+      );
+      const call = delegationRequested
+        ? { id: delegationId, name: delegation, arguments: '{}' }
+        : next && {
+            id: next,
+            name: tool,
+            arguments: JSON.stringify({ draftId: next }),
+          };
       await writeFile(
         join(fixture, 'authored-model.json'),
         JSON.stringify({
@@ -67,19 +94,21 @@ export function apply(ctx) {
           tools: request.tools?.map(({ name }) => name),
         }),
       );
-      if (isAgentLoopRequest(request) && next && lastUser > lastTool) {
-        const block = {
-          type: 'tool-call',
-          name: tool,
-          id: next,
-          arguments: JSON.stringify({ draftId: next }),
-        };
+      if (isAgentLoopRequest(request) && call && lastUser > lastTool) {
+        if (
+          delegationRequested &&
+          ![tool, delegation].every((name) =>
+            request.tools.some((candidate) => candidate.name === name),
+          )
+        )
+          throw Error('Expected both tool definitions in the same request');
+        const block = { type: 'tool-call', ...call };
         yield { type: 'block-start', blockType: 'tool-call', index: 0 };
         yield {
           type: 'tool-call-delta',
           index: 0,
-          id: next,
-          name: tool,
+          id: call.id,
+          name: call.name,
           argumentsDelta: block.arguments,
         };
         yield { type: 'block-end', index: 0, block };

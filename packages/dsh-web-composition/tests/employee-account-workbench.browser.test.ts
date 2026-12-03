@@ -969,7 +969,7 @@ async function buildManagedAccountAssets() {
 
 suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
   it(
-    'shows native install and upgrade cards, then filters the three personal sources',
+    'shows native Skill and Team cards in the same conversation and filters all three Skill sources',
     { timeout: 120_000 },
     async () => {
       const host = await startInstalledProfile(
@@ -1049,8 +1049,16 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         };
         const other = id(26);
         const loginSessionId = id(27);
+        const delegationId = id(90);
+        const recipientThread = id(91);
         await page.addInitScript(
-          ({ target, other, loginSessionId }) => {
+          ({
+            target,
+            other,
+            loginSessionId,
+            delegationId,
+            recipientThread,
+          }) => {
             window.__a6Sockets = [];
             const Socket = window.WebSocket;
             window.WebSocket = class extends Socket {
@@ -1114,12 +1122,23 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
                   EmployeeAccountWorkbenchPort['getDirectory']
                 >,
               subscribeDirectory: () => () => {},
+              async readDelegation(id) {
+                if (id !== delegationId) throw Error('Wrong delegation ID');
+                return {
+                  id,
+                  workspaceId: target.workspaceId,
+                  employeeInstanceId: other,
+                  threadId: recipientThread,
+                  state: 'succeeded',
+                  result: '同事已完成独立复核。',
+                };
+              },
               async openThread() {
                 throw new Error('Fixture has one Session');
               },
             };
           },
-          { target, other, loginSessionId },
+          { target, other, loginSessionId, delegationId, recipientThread },
         );
 
         let promptRequests = 0;
@@ -1725,6 +1744,34 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .click();
         await workflows.waitFor();
         await workflowCard.waitFor();
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        const completedTurns = page.getByRole('button', {
+          name: /^已完成，用时/,
+        });
+        const turnsBeforeDelegating = await completedTurns.count();
+        await send('把复核交给同事。');
+        await expect
+          .poll(() => completedTurns.count())
+          .toBe(turnsBeforeDelegating + 1);
+        await expandNewestTurn();
+        await page
+          .getByRole('button', { name: '打开同事的会话', exact: true })
+          .waitFor();
+        await page.getByText('同事已完成独立复核。', { exact: true }).waitFor();
+        const upgradeTurn = completedTurns.nth(turnsBeforeDelegating - 1);
+        if ((await upgradeTurn.getAttribute('aria-expanded')) === 'false')
+          await upgradeTurn.click();
+        for (const tool of await page
+          .getByRole('button', { name: '已调用工具', exact: true })
+          .all()) {
+          if ((await tool.getAttribute('aria-expanded')) === 'false')
+            await tool.click();
+        }
+        await preview.getByText('已升级', { exact: true }).waitFor();
+        expect(posts).toHaveLength(2);
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
           join(artifacts, 'BROWSER.json'),
