@@ -100,7 +100,10 @@ import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
-import { createAccountTaskRuntime } from './account-task-runtime.js';
+import {
+  accountTaskDatabaseUnavailable,
+  createAccountTaskRuntime,
+} from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
@@ -1477,6 +1480,58 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         operationId,
       ),
     );
+  }, 30_000);
+
+  it('keeps an untouched prompt queued when PostgreSQL refuses the isolated dispatch connection', async () => {
+    const f = await setup({ productionFence: true });
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const offer = vi.fn(async (task: DEntryTaskClaim) => acceptance(task));
+    f.send.mockImplementation(async (task, _active, authority) => {
+      if (!authority?.withInboxAuthority)
+        throw Error('Expected an exact native inbox fence');
+      try {
+        return await authority.withInboxAuthority(() => offer(task));
+      } catch (error) {
+        if (!accountTaskDatabaseUnavailable(error)) throw error;
+        return {
+          kind: 'not-accepted',
+          executionId: task.id,
+          attemptId: task.attempt!.attemptId,
+          receiptId: randomUUID(),
+          retryable: true,
+        };
+      }
+    });
+    const dedicated = vi
+      .spyOn(database, 'createDedicatedDatabase')
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('fixture connection refused'), {
+          name: 'PostgresError',
+          code: '53300',
+        });
+      });
+    try {
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      expect(await f.state(ticket.id)).toBe('queued');
+      expect(offer).not.toHaveBeenCalled();
+    } finally {
+      dedicated.mockRestore();
+    }
+    await vi.waitFor(
+      async () => expect(await worker.dispatchOne(signal)).toBe(true),
+      { timeout: 5_000 },
+    );
+    expect(offer).toHaveBeenCalledOnce();
+    const task = offer.mock.calls[0]![0];
+    await expect(
+      worker.finish(task, {
+        ...witness(task),
+        kind: 'succeeded',
+        acceptance: acceptance(task),
+      }),
+    ).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('succeeded');
   }, 30_000);
 
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {

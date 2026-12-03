@@ -32,6 +32,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  databaseErrorCode,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
   DEntryEmployeeVmUnavailableError,
@@ -1747,7 +1748,7 @@ export function createProductionStageAAccountControl(input: {
             (error instanceof DEntryEmployeeVmUnavailableError ||
               error instanceof DEntryAccountHostFenceError ||
               ['55P03', '57014', '40001', '40P01'].includes(
-                diagnostic.errorCode ?? '',
+                databaseErrorCode(error) ?? '',
               ));
           const retryable =
             !offered &&
