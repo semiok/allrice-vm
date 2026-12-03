@@ -1790,8 +1790,10 @@ export function createProductionStageAAccountControl(input: {
                           );
                         },
                         cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
-                        exactStop: (entry.exactStop ??= new AbortController())
-                          .signal,
+                        exactStop: AbortSignal.any([
+                          (entry.exactStop ??= new AbortController()).signal,
+                          owner.jobExited,
+                        ]),
                       });
                     }
                     throw error;
