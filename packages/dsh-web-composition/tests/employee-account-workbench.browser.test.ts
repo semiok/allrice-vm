@@ -7,8 +7,6 @@ import type { AddressInfo, Socket } from 'node:net';
 import { createRequire } from 'node:module';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import {
   chromium,
   type Page,
@@ -71,7 +69,10 @@ import {
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
-import { employeeWebKernelOptions } from '../build-web-entry.mjs';
+import {
+  buildManagedAccountAssets,
+  routeManagedAccountEntry,
+} from './managed-account-boot.fixture';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
@@ -87,8 +88,11 @@ import {
   blankSessionGuide,
   captureNewSessionGuide,
   clearGuideDraft,
+  collectGuidePaints,
+  expectGuideDirectoryPending,
   exerciseGuideDraft,
   installGuideBrandMedia,
+  recordGuidePaints,
 } from './new-session-guide.browser-cases';
 import {
   exerciseAccountBrandMedia,
@@ -96,7 +100,10 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
-import { employeePluginDirectoryChanged } from '../src/employee-plugin-carrier-http';
+import {
+  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
+} from '../src/employee-plugin-carrier-http';
 import { requireEmployeePanelsAccess } from '@allrice/database';
 import {
   changeTeamTaskPlugin,
@@ -954,20 +961,6 @@ function visibleText(page: Page, text: string) {
     .waitFor();
 }
 
-async function buildManagedAccountAssets() {
-  const kernel = await build({
-    ...employeeWebKernelOptions,
-    absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),
-    entryPoints: ['src/employee-account-entry.ts'],
-    outdir: 'managed-fixture-entry',
-    format: 'esm',
-    write: false,
-  });
-  return new Map(
-    kernel.outputFiles.map((file) => [basename(file.path), file.contents]),
-  );
-}
-
 suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
   it(
     'shows native Skill and Team cards in the same conversation and filters all three Skill sources',
@@ -1793,75 +1786,6 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
   );
 });
 
-async function routeManagedAccountEntry(page: Page, origin: string) {
-  const files = await buildManagedAccountAssets();
-  const directory = '/a6-managed-test/';
-  await page.route(origin + directory + '*', (route) => {
-    const name = basename(new URL(route.request().url()).pathname);
-    const body = files.get(name);
-    if (!body) return route.abort();
-    return route.fulfill({
-      contentType: name.endsWith('.js')
-        ? 'text/javascript'
-        : name.endsWith('.css')
-          ? 'text/css'
-          : 'application/octet-stream',
-      body: Buffer.from(body),
-    });
-  });
-  // Keep the real Host's authenticated HTML, injections, module table,
-  // stylesheet and assets. Substitute only its JavaScript entrypoint so the
-  // browser exercises this checkout's packaged account AppWebEntry producer.
-  await page.route(
-    (url) =>
-      url.origin === origin && /^\/assets\/index-[^/]+\.js$/.test(url.pathname),
-    (route) =>
-      route.fulfill({
-        contentType: 'text/javascript',
-        body: `
-      import { startEmployeeAccountWebEntry } from '${directory}employee-account-entry.js';
-      // Standalone DSH HTML has loaded its boot table. Its original AppFrame
-      // entrypoint is fully replaced by this test; hand over the startup latch.
-      await window.__DSH_BOOT_READY__?.promise;
-      delete window.__DSH_BOOT_READY__;
-      const style = document.createElement('link');
-      style.rel = 'stylesheet';
-      style.href = '${directory}employee-account-entry.css';
-      document.head.append(style);
-      const transport = {
-        fetch: (input, init) => fetch(new URL(input, document.baseURI), init),
-        createWebSocket: (url) => new WebSocket(url),
-        loadBundle: (input) => new Promise((resolve, reject) => {
-          const script = document.createElement('script');
-          script.src = new URL(input, document.baseURI).href;
-          script.onload = () => { script.remove(); resolve(); };
-          script.onerror = () => { script.remove(); reject(Error('Native bundle failed')); };
-          document.head.append(script);
-        }),
-      };
-      window.__a6Runtime = startEmployeeAccountWebEntry(
-        document.getElementById('root'),
-        window.__a6Admission,
-        {
-          transport,
-          bootstrap: async (signal) => {
-            signal.throwIfAborted();
-            return [{ kind: 'global', name: '__a6Applied', value: true }];
-          },
-          cancel: () => window.__a6Sockets.forEach((socket) => socket.close()),
-          close: async () => {
-            await window.__a6DelayClose;
-            await Promise.all(window.__a6Sockets.map((socket) =>
-              socket.readyState === WebSocket.CLOSED ? undefined : new Promise((resolve) => socket.addEventListener('close', resolve, { once: true }))
-            ));
-          },
-        },
-      );
-    `,
-      }),
-  );
-}
-
 suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'A8 managed account transport with genuine rc.2 and PostgreSQL',
   () => {
@@ -2483,6 +2407,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let failTeamRead = true;
           let holdTeamRenewal: Promise<void> | undefined;
           let holdVocationalCatalog: Promise<void> | undefined;
+          const guideBrandStreamPath = `/api/v1/d-entry/panels/${employeeInstanceId}/brand-media/workspace/events`;
+          let guideBrandStreamStatus: 200 | 503 | undefined;
+          type GuideDirectoryReply = { status: number; body: string };
+          let guideDirectory:
+            | {
+                path: string;
+                started: () => void;
+                resume: Promise<GuideDirectoryReply | undefined>;
+              }
+            | undefined;
+          function holdGuideDirectory(
+            employeeId: string,
+            type: 'modules' | 'team-task-plugin' = 'modules',
+          ) {
+            const requested = Promise.withResolvers<void>();
+            const response = Promise.withResolvers<
+              GuideDirectoryReply | undefined
+            >();
+            const held = {
+              path: `/api/v1/d-entry/panels/${employeeId}/${type}`,
+              started: requested.resolve,
+              resume: response.promise,
+            };
+            guideDirectory = held;
+            return {
+              requested: requested.promise,
+              release(reply?: GuideDirectoryReply) {
+                if (guideDirectory === held) guideDirectory = undefined;
+                response.resolve(reply);
+              },
+            };
+          }
           let offerOfficialApi = true;
           const modelSelection = {
             connectionId,
@@ -3210,6 +3166,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   upload.status,
                 );
               }
+              if (
+                request.method === 'GET' &&
+                guideDirectory?.path === url.pathname
+              ) {
+                guideDirectory.started();
+                const reply = await guideDirectory.resume;
+                if (response.destroyed) return;
+                if (reply)
+                  return send(reply.body, 'application/json', reply.status);
+              }
               if (request.method === 'GET' && holdVocationalCatalog) {
                 if (url.pathname.endsWith('/vocational-skills')) {
                   await holdVocationalCatalog;
@@ -3218,6 +3184,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if (url.pathname.endsWith('/scene-skills')) {
                   return send('{}', 'application/json', 503);
                 }
+              }
+              if (
+                guideBrandStreamStatus &&
+                url.pathname === guideBrandStreamPath
+              ) {
+                return guideBrandStreamStatus === 200
+                  ? send('data: {}\n\n', 'text/event-stream')
+                  : send('{}', 'application/json', 503);
               }
               if (
                 await accountCookie.run(
@@ -3389,24 +3363,194 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               model: 'gpt-6.1-sol',
             },
           });
-          await page.goto(origin + '/chatflow/4.0/account');
-          const editor = (native: (typeof roots)[number]) =>
+          const editor = (native: { nativeSessionId: string }) =>
             page.locator(
               `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
             );
-          await editor(roots[0]!)
-            .waitFor()
-            .catch(async (cause: unknown) => {
-              throw Error(
-                JSON.stringify({
-                  errors,
-                  ui: await page.locator('body').ariaSnapshot(),
-                  sockets,
-                  exchanges,
-                }),
-                { cause },
-              );
+          const guide = blankSessionGuide(page);
+          const guideCard = guide.getByRole('button', { name: /^使用指南/ });
+          const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
+          const pendingGuide = { cards: [], subtitle: '' };
+          const singleGuide = {
+            cards: ['guide'],
+            subtitle: '可以直接写下任务，或先了解工作台的入口。',
+          };
+          const doubleGuide = {
+            cards: ['apps', 'guide'],
+            subtitle: '看一个接近手头工作的例子，或直接写下任务。',
+          };
+          await page.addInitScript(recordGuidePaints);
+          const firstDirectory = holdGuideDirectory(employeeInstanceId);
+          try {
+            await page.goto(origin + '/chatflow/4.0/account');
+            await editor(roots[0]!)
+              .waitFor()
+              .catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    errors,
+                    ui: await page.locator('body').ariaSnapshot(),
+                    sockets,
+                    exchanges,
+                  }),
+                  { cause },
+                );
+              });
+            await firstDirectory.requested;
+            await expectGuideDirectoryPending(page);
+            await installGuideBrandMedia(page, {
+              organizationId,
+              workspaceId,
+              viewerId,
+              employeeInstanceId,
+              threadId,
             });
+            await delay(8_100);
+            await expectGuideDirectoryPending(page);
+          } finally {
+            firstDirectory.release();
+          }
+          await guide.locator('[data-guide-pages="2"]').waitFor();
+          expect(
+            (await collectGuidePaints(page, roots[0]!.nativeSessionId)).home,
+          ).toEqual([pendingGuide, doubleGuide]);
+          const originalGuideCard = await guideCard.boundingBox();
+          const otherId = directory.roots[1]!.employeeInstanceId;
+          await page.evaluate(recordGuidePaints);
+          const otherEmployee = holdGuideDirectory(otherId, 'team-task-plugin');
+          const otherModuleReply = page.waitForResponse(
+            (reply) =>
+              reply.ok() &&
+              new URL(reply.url()).pathname ===
+                `/api/v1/d-entry/panels/${otherId}/modules`,
+          );
+          try {
+            await page
+              .getByRole('treeitem', { name: /数据分析.*个工作/ })
+              .click();
+            await editor(roots[1]!).waitFor();
+            await otherEmployee.requested;
+            await otherModuleReply;
+            await expectGuideDirectoryPending(page);
+            const updatedTeam = holdGuideDirectory(otherId, 'team-task-plugin');
+            try {
+              await page.evaluate(
+                (topic) => window.dispatchEvent(new Event(topic)),
+                `allrice.team-task-plugin:${organizationId}:${viewerId}`,
+              );
+              await updatedTeam.requested;
+              // A superseded directory claimed this employee had Team Tasks.
+              otherEmployee.release({
+                status: 200,
+                body: JSON.stringify({
+                  installed: true,
+                  enabledEmployeeIds: [otherId],
+                  revision: 1,
+                }),
+              });
+              await expectGuideDirectoryPending(page);
+            } finally {
+              updatedTeam.release();
+            }
+          } finally {
+            otherEmployee.release();
+          }
+          await guide.locator('[data-guide-pages="1"]').waitFor();
+          expect(
+            (await collectGuidePaints(page, roots[1]!.nativeSessionId)).home,
+          ).toEqual([pendingGuide, singleGuide]);
+          await page.evaluate(recordGuidePaints);
+          const reopened = holdGuideDirectory(employeeInstanceId);
+          const brandRow = guide.getByRole('button', { name: /^品牌自媒体/ });
+          const backToGuideHome = guide.getByRole('button', {
+            name: '返回新会话',
+            exact: true,
+          });
+          try {
+            await page.evaluate(() => history.back());
+            await editor(roots[0]!).waitFor();
+            await reopened.requested;
+            await delay(8_100);
+            await guide.locator('[data-guide-pages="2"]').waitFor();
+            expect(await guideCard.boundingBox()).toEqual(originalGuideCard);
+            expect(
+              (await collectGuidePaints(page, roots[0]!.nativeSessionId)).home,
+            ).toEqual([doubleGuide]);
+            await appsCard.click();
+            await guide.locator('[data-guide-detail="apps"]').waitFor();
+            expect(await brandRow.count()).toBe(0);
+            await backToGuideHome.click();
+            await page.evaluate(recordGuidePaints);
+            const conflict = page.waitForResponse(
+              (reply) =>
+                reply.status() === 409 &&
+                new URL(reply.url()).pathname ===
+                  `/api/v1/d-entry/panels/${employeeInstanceId}/modules`,
+            );
+            reopened.release({ status: 409, body: '{}' });
+            await conflict;
+            expect(
+              (await collectGuidePaints(page, roots[0]!.nativeSessionId)).home,
+            ).toEqual([doubleGuide]);
+          } finally {
+            reopened.release();
+          }
+          const brandTopic = employeePluginGrantChanged({
+            organizationId,
+            workspaceId,
+            personId: viewerId,
+            employeeInstanceId,
+            threadId,
+          });
+          const refreshBrandGuide = () =>
+            page.evaluate(
+              (topic) => window.dispatchEvent(new Event(topic)),
+              brandTopic,
+            );
+          await appsCard.click();
+          const appsPage = guide.locator('[data-guide-detail="apps"]');
+          await appsPage.waitFor();
+          for (const status of [503, 200] as const) {
+            const openingStream = holdGuideDirectory(employeeInstanceId);
+            guideBrandStreamStatus = status;
+            try {
+              await refreshBrandGuide();
+              await openingStream.requested;
+              expect(await brandRow.count()).toBe(0);
+              await page.evaluate(recordGuidePaints);
+              const stream = page.waitForResponse(
+                (reply) =>
+                  reply.status() === status &&
+                  new URL(reply.url()).pathname === guideBrandStreamPath,
+              );
+              openingStream.release();
+              await (await stream).finished();
+              if (status === 200) {
+                await guide.locator('[data-guide-pages="1"]').waitFor();
+                // Ready and EOF can arrive on separate frames. Check paints
+                // after the guide has consumed the stream closure.
+                await page.evaluate(recordGuidePaints);
+              }
+              const paints = await collectGuidePaints(
+                page,
+                roots[0]!.nativeSessionId,
+              );
+              expect(paints.showedBrandAction).toBe(false);
+              if (status === 503) {
+                expect(paints.home).toEqual([]);
+                expect(await appsPage.isVisible()).toBe(true);
+              } else {
+                expect(paints.home).toEqual([singleGuide]);
+                expect(await appsCard.count()).toBe(0);
+              }
+              expect(await brandRow.count()).toBe(0);
+            } finally {
+              openingStream.release();
+              guideBrandStreamStatus = undefined;
+            }
+          }
+          await refreshBrandGuide();
+          await guide.locator('[data-guide-pages="2"]').waitFor();
           const quickDock = page.getByRole('region', {
             name: '应用插件快捷区',
           });
@@ -3466,30 +3610,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             ).toBe(true);
           }
-          await exerciseGuideDraft(page, editor(roots[0]!));
-          expect(
-            calls.filter(({ method }) => method === 'session/prompt'),
-          ).toEqual([]);
-          await captureNewSessionGuide(page, browser.version(), 'single');
-          await blankSessionGuide(page)
-            .getByRole('button', { name: /^使用指南/ })
-            .click();
-          await captureNewSessionGuide(page, browser.version(), 'guide');
-          await blankSessionGuide(page)
-            .getByRole('button', { name: '返回新会话', exact: true })
-            .click();
-          const guide = blankSessionGuide(page);
-          const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
-          await installGuideBrandMedia(page, {
-            organizationId,
-            workspaceId,
-            viewerId,
-            employeeInstanceId,
-            threadId,
-          });
-          await appsCard.waitFor();
           await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
+          await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
           await captureNewSessionGuide(page, browser.version(), 'apps');
           await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
           const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
@@ -3524,6 +3647,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             employeePluginDirectoryChanged,
           );
           await quickDock.waitFor({ state: 'detached' });
+          await exerciseGuideDraft(page, editor(roots[0]!));
+          expect(
+            calls.filter(({ method }) => method === 'session/prompt'),
+          ).toEqual([]);
+          await captureNewSessionGuide(page, browser.version(), 'single');
+          await guideCard.click();
+          await captureNewSessionGuide(page, browser.version(), 'guide');
+          await guide
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
@@ -5714,6 +5847,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
+          await page
+            .getByRole('treeitem', { name: /产品策划.*个工作/ })
+            .click();
+          await editor(roots[0]!).waitFor();
+          await guide.locator('[data-guide-pages="2"]').waitFor();
+          await page.evaluate(() => history.back());
+          await editor(roots[1]!).waitFor();
           const selections: {
             selection: { threadId?: string };
             operationId?: string;
@@ -5788,23 +5928,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               selections.push(request.postDataJSON());
           });
           phase = 'explicit-new';
-          await page
-            .getByRole('button', { name: /和 产品策划 开新会话/ })
-            .click();
-          await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
-          const created = explicitCreates[0]!;
-          expect(created.employeeInstanceId).toBe(employeeInstanceId);
-          expect(created.threadId).not.toBe(threadId);
-          await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-          expect((await selectionReceipt).status()).toBe(200);
-          await page.waitForURL(
-            (url) => url.searchParams.get('threadId') === created.threadId,
-          );
-          await page
-            .locator(
-              `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
-            )
-            .waitFor();
+          await page.evaluate(recordGuidePaints);
+          const newDirectory = holdGuideDirectory(employeeInstanceId);
+          let created: (typeof explicitCreates)[number];
+          try {
+            await page
+              .getByRole('button', { name: /和 产品策划 开新会话/ })
+              .click();
+            await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
+            created = explicitCreates[0]!;
+            expect(created.employeeInstanceId).toBe(employeeInstanceId);
+            expect(created.threadId).not.toBe(threadId);
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            expect((await selectionReceipt).status()).toBe(200);
+            await page.waitForURL(
+              (url) => url.searchParams.get('threadId') === created.threadId,
+            );
+            await editor(created).waitFor();
+            await newDirectory.requested;
+            await guide.locator('[data-guide-pages="2"]').waitFor();
+            expect(
+              (await collectGuidePaints(page, created.nativeSessionId)).home,
+            ).toEqual([doubleGuide]);
+          } finally {
+            newDirectory.release();
+          }
           await expect(
             page.evaluate(() => window.__a6SelectionRpc),
           ).resolves.toEqual({
@@ -5891,8 +6039,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect.poll(() => chip.innerText()).toContain('产品策划');
           await guide.getByRole('button', { name: /^使用指南/ }).click();
           await guide.getByRole('button', { name: /^企业资料/ }).click();
-          await page
-            .getByRole('dialog', { name: '企业资料', exact: true })
+          await guide
+            .getByRole('region', { name: '企业资料', exact: true })
             .getByRole('button', { name: '用这个示例' })
             .click();
           await expect
