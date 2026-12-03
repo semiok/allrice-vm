@@ -59,10 +59,11 @@ export function createNativeEmployeeSessionPort(
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     },
 
-    create({ workspaceId, agentPreset }) {
+    create({ workspaceId, agentPreset, sessionId }) {
       return ctx.sessionController.create({
         workspaceId: workspaceId as WorkspaceId,
         agentPreset,
+        ...(sessionId && { sessionId: sessionId as SessionId }),
       });
     },
 

@@ -216,12 +216,12 @@ export type DEntryTaskClaim = Ticket &
 
 /** Only an ordinary dispatch still owned by its original Host can settle
  * independently of a browser PTY. Adoption changes the claim, not the attempt. */
-export function isCurrentDEntryPromptDispatch(
+export function isCurrentDEntryInboxDispatch(
   host: DEntryTaskHost,
   task: DEntryTaskClaim,
 ): boolean {
   return (
-    task.source === 'prompt' &&
+    (task.source === 'prompt' || task.source === 'delegation') &&
     task.state === 'running' &&
     task.generation === host.generation &&
     task.attempt?.operation === 'dispatch' &&
@@ -954,7 +954,8 @@ export function createDEntryTaskQueue(
             tx,
             current,
             to === 'succeeded' &&
-              previous.source === 'prompt' &&
+              (previous.source === 'prompt' ||
+                previous.source === 'delegation') &&
               previous.state === 'running',
           )) ||
           (!rejectedBeforeAcceptance &&
@@ -962,7 +963,7 @@ export function createDEntryTaskQueue(
               tx,
               host,
               current,
-              isCurrentDEntryPromptDispatch(host, current),
+              isCurrentDEntryInboxDispatch(host, current),
             )))
         )
           return null;
@@ -1903,20 +1904,25 @@ export function createDEntryTaskQueue(
       const attempt = ticket.attempt;
       if (
         ticket.source !== 'delegation' ||
-        (ticket.state !== 'uncertain' && ticket.state !== 'dispatching') ||
+        (ticket.state !== 'uncertain' &&
+          ticket.state !== 'dispatching' &&
+          ticket.state !== 'recovering') ||
         attempt?.operation !== 'dispatch' ||
-        attempt.messageId ||
-        attempt.generation !== host.generation ||
-        attempt.instanceId !== host.instanceId ||
-        attempt.leaseEpoch !== host.leaseEpoch
+        attempt.messageId
       )
         return false;
       return Boolean(
-        await change(host, ticket, ['uncertain', 'dispatching'], 'running', {
-          acceptance,
-          receiptId: acceptance.receiptId,
-          clearCheckpoint: true,
-        }),
+        await change(
+          host,
+          ticket,
+          ['uncertain', 'dispatching', 'recovering'],
+          'running',
+          {
+            acceptance,
+            receiptId: acceptance.receiptId,
+            clearCheckpoint: true,
+          },
+        ),
       );
     },
 

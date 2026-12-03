@@ -1,4 +1,4 @@
-import { DEntryDelegationToolName } from '@allrice/contracts';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
   type createAccountAntCollab,

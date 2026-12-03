@@ -119,26 +119,6 @@ export function withTeamTaskSessionMutation<T>(
   );
 }
 
-/** Hold the existing shared session fence across tool admission. A toggle
- * takes the exclusive form of this same fence before writing to the Guest. */
-export function withTeamTaskSessionRead<T>(
-  account: Account,
-  nativeRoot: string,
-  signal: AbortSignal,
-  read: () => Promise<T>,
-) {
-  return withDedicatedCallerTransaction(
-    getDatabase(),
-    async (tx) => {
-      if (!(await lockTeamTaskSession(tx, account, nativeRoot)))
-        throw new TeamTaskPluginConflict();
-      signal.throwIfAborted();
-      return read();
-    },
-    signal,
-  );
-}
-
 function view(state: Setting, workspaceId: string): TeamTaskPluginView {
   return {
     revision: state.revision,

@@ -3479,21 +3479,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     >(async (_issuer, requireGrant) =>
       queue.enqueueDelegation(f.initial, b, submit, signal, requireGrant),
     );
-    const authority = (
-      operation: 'list' | 'delegate',
-      preferenceRevision = preference.revision,
-    ) => ({
+    const authority = (preferenceRevision = preference.revision) => ({
       host: f.initial,
       id: f.a.nativeSessionId,
       callId: issuer.callId,
       messageId: parent.observed.messageId,
       grantEpoch: epoch,
       preferenceRevision,
-      operation,
     });
     const deliver = (revision?: number) =>
       withAccountTeamDelegationAuthority(
-        authority('delegate', revision),
+        authority(revision),
         signal,
         readPreference,
         issue,
@@ -3532,7 +3528,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     try {
       await Promise.race([modelPinned.promise, hold]);
       const colleagues = await withAccountTeamDelegationAuthority(
-        authority('list'),
+        authority(),
         signal,
         readPreference,
         async ({ context, binding }, verifyGrant) => {
@@ -3551,13 +3547,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       releaseModelPin.resolve();
       await hold;
     }
+    // An OFF committed while the receiver is prepared must still win the
+    // final queue transaction, even after the first Guest read proved ON.
+    await expect(
+      withAccountTeamDelegationAuthority(
+        authority(),
+        signal,
+        readPreference,
+        async (_issuer, requireGrant) => {
+          await withTeamTaskSessionMutation(
+            f.initial,
+            f.a.nativeSessionId,
+            signal,
+            async () => {
+              preference = { enabled: false, revision: 2 };
+            },
+          );
+          return queue.enqueueDelegation(
+            f.initial,
+            b,
+            submit,
+            signal,
+            requireGrant,
+          );
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    preference = { enabled: true, revision: 3 };
     const target = await deliver();
-    preference = { enabled: false, revision: 2 };
-    await expect(deliver(1)).rejects.toMatchObject({
+    preference = { enabled: false, revision: 4 };
+    await expect(deliver(3)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
-    preference = { enabled: true, revision: 3 };
-    await expect(deliver(1)).rejects.toMatchObject({
+    preference = { enabled: true, revision: 5 };
+    await expect(deliver(3)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
     await changeTeamTaskPlugin(
@@ -3661,6 +3684,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         parent.observed,
       ),
     ).toBe(true);
+    // The admitted delivery only needs its original login and B's authority
+    // after A settles, even when the issuing conversation is archived.
+    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
     let observed: ReturnType<typeof acceptance> | undefined;
     f.send.mockImplementationOnce(async (task) => {
       observed = acceptance(task);
@@ -3729,8 +3755,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).toMatchObject({ id: target.id });
 
-    // Retiring A after B's acceptance leaves B current and independently billed.
-    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
     const source = {
       kind: 'delegation',
       issuer,

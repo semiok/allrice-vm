@@ -48,7 +48,6 @@ export async function requireDEntryDelegationIssuer(
   tx: TransactionSql,
   host: DEntryAccountHostKey,
   input: DEntryDelegationOrigin,
-  phase: 'issue' | 'dispatch' = 'issue',
 ) {
   const origin = DEntryDelegationOriginSchema.parse(input);
   const [row] = await tx<{ workspace_id: string; login_session_id: string }[]>`
@@ -64,9 +63,9 @@ export async function requireDEntryDelegationIssuer(
       and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
       and q.vm_id=${host.vmId} and q.source='prompt'
       and q.native_message_id is not null
-      and (${phase === 'dispatch'} or (q.state='running' and r.state='running'
+      and q.state='running' and r.state='running'
         and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
-        and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}))
+        and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
       and i.owner_id=q.person_id and i.organization_id=q.organization_id
       and i.workspace_id=q.workspace_id and i.archived_at is null
       and a.user_id=q.person_id and a.organization_id=q.organization_id

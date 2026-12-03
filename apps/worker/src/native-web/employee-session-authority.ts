@@ -112,8 +112,12 @@ export function createEmployeeSessionAuthority(
       target: DEntryEmployeeSessionTarget,
       signal: AbortSignal,
       reuseNativeSessionId?: string,
+      delegatedOperationId?: string,
     ) {
-      if (target.cwd !== '/work/employees/' + target.employeeInstanceId)
+      if (
+        target.cwd !== '/work/employees/' + target.employeeInstanceId ||
+        (delegatedOperationId && delegatedOperationId !== target.threadId)
+      )
         return deny();
       const plan = await withAuthority(
         context,
@@ -127,6 +131,11 @@ export function createEmployeeSessionAuthority(
             if (
               reuseNativeSessionId !== undefined &&
               existing.binding.nativeSessionId !== reuseNativeSessionId
+            )
+              return deny();
+            if (
+              delegatedOperationId &&
+              existing.binding.nativeSessionId !== delegatedOperationId
             )
               return deny();
             return { kind: 'existing', existing } as const;
@@ -149,6 +158,7 @@ export function createEmployeeSessionAuthority(
             tx,
             target,
             snapshot,
+            delegatedOperationId,
           );
           if (!operationId) return deny();
           return { kind: 'create', snapshot, operationId } as const;
@@ -183,9 +193,10 @@ export function createEmployeeSessionAuthority(
           () => {
             dispatched = true;
           },
+          delegatedOperationId,
         )
         .catch(async (error: unknown) => {
-          if (!dispatched)
+          if (!dispatched && !delegatedOperationId)
             await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
           throw error;
         });
@@ -252,9 +263,6 @@ export function createEmployeeSessionAuthority(
           currentContext(): Promise<RequestContext>;
         },
       ) => Promise<T>,
-      beforeSend?: Parameters<
-        typeof withDEntryEmployeeSessionAuthority<void>
-      >[4],
     ) {
       const { binding, preset } = await read(
         context,
@@ -270,7 +278,6 @@ export function createEmployeeSessionAuthority(
         target,
         signal,
         async (tx, current, active) => {
-          if (beforeSend) await beforeSend(tx, current, active);
           await gate.assertPreset(binding, active);
           active.throwIfAborted();
           return send(binding.nativeSessionId, active, {

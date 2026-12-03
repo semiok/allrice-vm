@@ -5,7 +5,7 @@ import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
-import { DEntryDelegationToolName } from '@allrice/contracts';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];

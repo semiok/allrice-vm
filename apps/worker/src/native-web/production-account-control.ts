@@ -1,7 +1,7 @@
 import {
   readTeamTaskPluginGrant,
   TeamTaskPluginConflict,
-  withTeamTaskSessionRead,
+  lockTeamTaskSession,
 } from '@allrice/database/team-task-plugin';
 import {
   createHash,
@@ -213,7 +213,6 @@ export function withAccountTeamDelegationAuthority<T>(
     messageId: string;
     grantEpoch: string;
     preferenceRevision: number;
-    operation: 'list' | 'delegate';
   },
   signal: AbortSignal,
   readPreference: (signal: AbortSignal) => Promise<unknown>,
@@ -227,31 +226,27 @@ export function withAccountTeamDelegationAuthority<T>(
     ) => Promise<void>,
   ) => Promise<T>,
 ) {
-  const {
-    host,
-    id,
-    callId,
-    messageId,
-    grantEpoch,
-    preferenceRevision,
-    operation,
-  } = input;
-  return withTeamTaskSessionRead(host, id, signal, async () => {
-    const requireGrant = async (
-      tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
-      binding: DEntryEmployeeSessionBinding,
-    ) => {
-      await assertDEntryA2WriteOpen(tx, binding);
-      if (
-        (await readTeamTaskPluginGrant(
-          tx,
-          binding,
-          operation === 'delegate',
-        )) !== grantEpoch
-      )
-        throw denied();
-    };
-    const issuer = await getDatabase().begin(async (tx) => {
+  const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
+  const requireGrant = async (
+    tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+    binding: DEntryEmployeeSessionBinding,
+  ) => {
+    // The same transaction that writes A4 holds the shared session fence.
+    // A lost database connection rolls back both the fence and the write.
+    if (!(await lockTeamTaskSession(tx, host, id)))
+      throw new TeamTaskPluginConflict();
+    await assertDEntryA2WriteOpen(tx, binding);
+    if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
+      throw denied();
+    const preference = z
+      .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+      .parse(await readPreference(signal));
+    if (!preference.enabled || preference.revision !== preferenceRevision)
+      throw denied();
+    signal.throwIfAborted();
+  };
+  return getDatabase()
+    .begin(async (tx) => {
       await tx`set local lock_timeout = '500ms'`;
       await tx`set local statement_timeout = '1500ms'`;
       await assertDEntryAccountHostWriter(tx, host, true);
@@ -267,20 +262,8 @@ export function withAccountTeamDelegationAuthority<T>(
       const current = await requireDEntryDelegationIssuer(tx, host, proof);
       await requireGrant(tx, current.binding);
       return { ...current, proof };
-    });
-    // The caller holds the shared session fence, so the same native
-    // preference cannot switch off between this proof and queue admission.
-    const preference = z
-      .strictObject({
-        enabled: z.boolean(),
-        revision: z.int().nonnegative(),
-      })
-      .parse(await readPreference(signal));
-    if (!preference.enabled || preference.revision !== preferenceRevision)
-      throw denied();
-    signal.throwIfAborted();
-    return issue(issuer, requireGrant);
-  });
+    })
+    .then((issuer) => issue(issuer, requireGrant));
 }
 
 export async function readCurrentAccountGuestSessionOrigin(
@@ -337,6 +320,14 @@ export async function readAccountGuestSession(input: {
       session.parentNativeSessionId !== null
     )
       return { binding, peerEmployeeIds, vocational: [] };
+    // These managed tools require a directly adopted human prompt. A queued
+    // colleague turn uses its own narrower authority and must not advertise them.
+    const [delegated] = await tx`select id from allrice_d_entry_task_queue
+      where person_id=${session.personId} and organization_id=${session.organizationId}
+        and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
+        and source='delegation' and state in ('dispatching','running','recovering','uncertain')
+      limit 1`;
+    if (delegated) return { binding, peerEmployeeIds, vocational: [] };
     const { skills } = await readActiveOfficialSkills(
       // The authenticated Host already proved the native session. Project
       // the owner's enabled tools without fabricating a browser login.
@@ -747,7 +738,6 @@ export function createProductionStageAAccountControl(input: {
         messageId,
         grantEpoch,
         preferenceRevision,
-        operation: request.operation,
       },
       signal,
       (active) =>
@@ -820,6 +810,8 @@ export function createProductionStageAAccountControl(input: {
             cwd: '/work/employees/' + selection.employeeInstanceId,
           },
           signal,
+          undefined,
+          operationId,
         );
         const task = await taskRuntime(entry, guest, owner).enqueueDelegation(
           root.nativeSessionId,
@@ -1923,12 +1915,11 @@ export function createProductionStageAAccountControl(input: {
       const attempt = task.attempt;
       if (
         task.source === 'delegation' &&
-        (task.state === 'uncertain' || task.state === 'dispatching') &&
+        (task.state === 'uncertain' ||
+          task.state === 'dispatching' ||
+          task.state === 'recovering') &&
         attempt?.operation === 'dispatch' &&
-        !attempt.messageId &&
-        attempt.generation === entry.host.generation &&
-        attempt.leaseEpoch === entry.host.leaseEpoch &&
-        attempt.instanceId === entry.host.instanceId
+        !attempt.messageId
       ) {
         await taskOrigin(entry, task, true);
         const recovered = inboxFacts
@@ -2363,14 +2354,18 @@ export function createProductionStageAAccountControl(input: {
                 await assertDEntryAccountHostWriter(tx, entry.host, true);
                 active.throwIfAborted();
                 stage = 'accepted-prompt';
-                const task = await readLockedDEntryTaskModelAdmission(
-                  tx,
-                  entry.host,
-                  origin.binding,
-                  'prompt',
-                  wanted.messageId,
-                  wanted.cursor,
-                );
+                const readAdmission = (source: 'prompt' | 'delegation') =>
+                  readLockedDEntryTaskModelAdmission(
+                    tx,
+                    entry.host,
+                    origin.binding,
+                    source,
+                    wanted.messageId,
+                    wanted.cursor,
+                  );
+                const task =
+                  (await readAdmission('prompt')) ??
+                  (await readAdmission('delegation'));
                 if (
                   !task?.login_session_id ||
                   task.request_id !== wanted.requestId
@@ -2390,7 +2385,17 @@ export function createProductionStageAAccountControl(input: {
                   {
                     address: origin.binding,
                     host: entry.host,
-                    source: { kind: 'human', context },
+                    source:
+                      task.source === 'delegation'
+                        ? {
+                            kind: 'delegation',
+                            issuer: DEntryDelegationOriginSchema.parse(
+                              task.input.delegation,
+                            ),
+                            loginSessionId: task.login_session_id,
+                            executionId: task.id,
+                          }
+                        : { kind: 'human', context },
                   },
                   active,
                   async (scope, locked, checked) => {

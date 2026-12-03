@@ -62,6 +62,18 @@ export async function readStageAAccountGuestFiles(
       contents: '{"type":"module"}',
       mode: 0o600,
     },
+    ...(hostDirectory
+      ? [
+          {
+            path: directory + '/account-delegation-wire.js',
+            contents: await readFile(
+              require.resolve('@allrice/contracts/d-entry-delegation-tool'),
+              'utf8',
+            ),
+            mode: 0o600,
+          },
+        ]
+      : []),
     ...(await Promise.all(
       (hostDirectory ? workerModules : []).map(async (name) => ({
         path: directory + '/' + name,

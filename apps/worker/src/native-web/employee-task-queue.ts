@@ -1,4 +1,3 @@
-import { DEntryDelegationOriginSchema } from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
   DEntryIdentity,
@@ -11,7 +10,6 @@ import {
   EmployeeInstanceError,
   IdentityError,
   readDEntryEmployeeSessionOrigin,
-  requireDEntryDelegationIssuer,
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
   type DEntryTaskHost,
@@ -211,18 +209,6 @@ export function createEmployeeTaskDispatcher(input: {
             context: currentContext,
           });
         },
-        task.source === 'delegation'
-          ? async (tx) => {
-              const issuer = await requireDEntryDelegationIssuer(
-                tx,
-                host,
-                DEntryDelegationOriginSchema.parse(task.input.delegation),
-                'dispatch',
-              );
-              if (issuer.context.sessionId !== task.loginSessionId)
-                throw new DataAccessError('authorization_denied');
-            }
-          : undefined,
       );
     }
     const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>
@@ -526,7 +512,9 @@ export function createEmployeeTaskDispatcher(input: {
         if (
           observed.kind === 'accepted' &&
           task.source === 'delegation' &&
-          (task.state === 'uncertain' || task.state === 'dispatching')
+          (task.state === 'uncertain' ||
+            task.state === 'dispatching' ||
+            task.state === 'recovering')
         ) {
           assertWitness(task, observed);
           await queue.recoverDelegationAcceptance(host, task, observed);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 
 export const DEntryTaskActiveLimitSchema = z
@@ -49,27 +50,9 @@ export const DEntryDelegationStatusRequestSchema = z.strictObject({
   id: UuidSchema,
 });
 
-export const DEntryDelegationToolName = 'delegate_to_colleague';
-
-const omittedDelegationOption = z
-  .null()
-  .optional()
-  .transform(() => undefined);
-export const DEntryDelegationToolInputSchema = z.discriminatedUnion(
-  'operation',
-  [
-    z.strictObject({
-      operation: z.literal('list'),
-      employeeInstanceId: omittedDelegationOption,
-      instructions: omittedDelegationOption,
-    }),
-    z.strictObject({
-      operation: z.literal('delegate'),
-      employeeInstanceId: UuidSchema,
-      instructions: z.string().trim().min(1).max(1000),
-    }),
-  ],
-);
+export { DEntryDelegationToolName } from './d-entry-delegation-tool.ts';
+export const DEntryDelegationToolInputSchema =
+  createDEntryDelegationToolInput(z);
 
 export const DEntryDelegationStatusSchema = z.strictObject({
   id: UuidSchema,

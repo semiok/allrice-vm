@@ -191,6 +191,7 @@ export async function claimDEntryEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
   snapshot: DEntryEmployeePresetSnapshot,
+  delegatedOperationId?: string,
 ) {
   const { agentPreset, employeeRevision, employeeVersionId, instructions } =
     snapshot;
@@ -213,12 +214,19 @@ export async function claimDEntryEmployeeSessionRoot(
       and workspace_id=${target.workspaceId} and person_id=${target.personId}
       and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
   if (!material) return deny();
-  const operationId = randomUUID();
+  const operationId = delegatedOperationId ?? randomUUID();
   const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
     (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
     values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
     on conflict (thread_id) do nothing returning thread_id`;
-  return claim ? operationId : null;
+  if (claim) return operationId;
+  if (!delegatedOperationId) return null;
+  const [sameClaim] =
+    await tx`select thread_id from allrice_d_entry_employee_root_claims
+    where thread_id=${target.threadId} and operation_id=${operationId}
+      and vm_id=${target.vmId} and native_workspace_id=${target.nativeWorkspaceId}
+      and preset_id=${agentPreset} for share`;
+  return sameClaim ? operationId : null;
 }
 
 /** The dispatch owner calls this only if its actual native create was never

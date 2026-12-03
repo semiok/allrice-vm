@@ -36,8 +36,7 @@ function nativeFixture() {
     async () => {},
   );
   const create = vi.fn<DEntryEmployeeSessionNativePort['create']>(
-    async ({ workspaceId, agentPreset }) => {
-      const sessionId = randomUUID();
+    async ({ workspaceId, agentPreset, sessionId = randomUUID() }) => {
       sessions.set(sessionId, {
         nativeSessionId: sessionId,
         parentNativeSessionId: null,
@@ -355,6 +354,30 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         n.authority.open(context, host, targetA, signal),
       ).resolves.toEqual(a);
       expect(n.create).toHaveBeenCalledTimes(afterLoss);
+      const delegated = await thread(employeeB, targetB.nativeWorkspaceId);
+      const beforeDelegation = n.sessions.size;
+      const operationId = delegated.threadId;
+      n.create.mockImplementationOnce(async (request) => {
+        await allocate(request);
+        throw Error('native delegation create ACK lost');
+      });
+      const openDelegation = () =>
+        n.authority.open(
+          context,
+          host,
+          delegated,
+          signal,
+          undefined,
+          operationId,
+        );
+      await expect(openDelegation()).rejects.toThrow(
+        'native delegation create ACK lost',
+      );
+      await expect(openDelegation()).resolves.toMatchObject({
+        employeeInstanceId: employeeB.id,
+        nativeSessionId: operationId,
+      });
+      expect(n.sessions.size).toBe(beforeDelegation + 1);
       await revokeSession(login.token);
       await expect(
         n.authority.dispatch(

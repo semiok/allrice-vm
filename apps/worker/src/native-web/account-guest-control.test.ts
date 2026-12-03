@@ -1,4 +1,9 @@
 import { getEventListeners } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   DEntryDelegationToolInputSchema,
@@ -23,6 +28,29 @@ import {
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+
+it('loads the sealed account Guest with the staged files and no Worker packages', async () => {
+  const directory = await mkdtemp(
+    join(tmpdir(), 'allrice-account-guest-seal-'),
+  );
+  try {
+    const files = await readStageAAccountGuestFiles(directory);
+    await Promise.all(
+      files.map(({ path, contents, mode }) =>
+        writeFile(path, contents, { mode }),
+      ),
+    );
+    execFileSync(process.execPath, [
+      '--input-type=module',
+      '--eval',
+      'await import(process.argv[1])',
+      pathToFileURL(join(directory, 'account-guest-control.js')).href,
+    ]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it('allows explicit null list options and requires both actual delegation inputs', () => {
   expect(
@@ -323,6 +351,7 @@ it('accepts only the direct native tool call in the current human turn', () => {
   expect(nativeDelegationIssuer(log(events), callId)).toBe(prompt.id);
   const snapshot: SessionEvent = {
     type: 'user/message',
+    surfaceOp: 'append',
     seq: SessionSeq(3),
     time: 3,
     data: createUserMessage({

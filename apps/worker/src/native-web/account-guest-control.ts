@@ -1,8 +1,8 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
-  DEntryDelegationToolInputSchema,
+  createDEntryDelegationToolInput,
   DEntryDelegationToolName,
-} from '@allrice/contracts';
+} from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
@@ -1012,6 +1012,7 @@ export async function apply(ctx: Context, config: Configuration) {
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
+  const delegationInput = createDEntryDelegationToolInput(z);
   const delegationTool = (
     grantEpoch: string,
     preferenceRevision: number,
@@ -1042,7 +1043,7 @@ export async function apply(ctx: Context, config: Configuration) {
         });
         return Error('D_ENTRY_DELEGATION_' + reason);
       };
-      const parsed = DEntryDelegationToolInputSchema.safeParse(args);
+      const parsed = delegationInput.safeParse(args);
       if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
       const request = parsed.data;
       const origin = agent && (await readSession(agent.id, signal));
@@ -1080,9 +1081,19 @@ export async function apply(ctx: Context, config: Configuration) {
           active,
         ).catch(() => undefined);
         active.throwIfAborted();
-        if (response?.ok) return (await response.json()) as unknown;
+        if (response?.ok) {
+          try {
+            return (await response.json()) as unknown;
+          } catch {
+            active.throwIfAborted();
+            continue;
+          }
+        }
         await response?.body?.cancel();
-        if (response && response.status < 500) throw refuse('AUTHORITY_DENIED');
+        if (response && response.status < 500) {
+          if (attempt === 0) throw refuse('AUTHORITY_DENIED');
+          break;
+        }
       }
       ctx.logger.warn('Account delegation unconfirmed', {
         stage: 'guest-tool',
