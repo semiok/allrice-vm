@@ -127,16 +127,16 @@ export async function prepareAccountTeamReturn(
       ]),
     })
     .parse(task.input.request);
-  const prefix = teamReturnInstruction + '\n';
   const text = turn.content[0].text;
-  if (!text.startsWith(prefix) || task.attempt?.operation !== 'dispatch')
+  const payloadStart = text.indexOf('\n') + 1;
+  if (payloadStart === 0 || task.attempt?.operation !== 'dispatch')
     throw denied();
   const report = z
     .object({
       originatingRunId: z.uuid(),
       reports: z.array(z.looseObject({ delegationId: z.uuid().optional() })),
     })
-    .parse(JSON.parse(text.slice(prefix.length)));
+    .parse(JSON.parse(text.slice(payloadStart)));
   const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
   const described = report.reports.flatMap(({ delegationId }) =>
     delegationId ? [delegationId] : [],
@@ -162,5 +162,5 @@ export async function prepareAccountTeamReturn(
     returning id`;
   if (!updated) throw denied();
   signal.throwIfAborted();
-  return prefix + JSON.stringify(report);
+  return teamReturnInstruction + '\n' + JSON.stringify(report);
 }

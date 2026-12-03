@@ -1170,7 +1170,10 @@ export function createProductionStageAAccountControl(input: {
       // This is an internal snapshot for a later authorized write. Leave
       // the Host and member rows unlocked while preparing the report.
       await assertExact(entry, signal, true);
-      return getDatabase().begin('repeatable read read only', readStatus);
+      return getDatabase().begin(
+        'isolation level repeatable read read only',
+        readStatus,
+      );
     }
     const row = await read();
     let result: string | null = null;
