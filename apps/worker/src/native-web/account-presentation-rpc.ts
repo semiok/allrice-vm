@@ -15,6 +15,8 @@ import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 
+export const accountRpcFailures = new WeakMap<Response, unknown>();
+
 export const accountThemeMutationArgs = z.strictObject({
   ns: z.literal('ui-theme'),
   ops: z.tuple([

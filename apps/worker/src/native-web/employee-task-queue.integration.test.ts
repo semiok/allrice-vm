@@ -1,17 +1,39 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { ServerResponse, type IncomingMessage } from 'node:http';
-import { Readable } from 'node:stream';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+  withTeamTaskSessionMutation,
+} from '@allrice/database/team-task-plugin';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer, ServerResponse, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import type {
+  DEntryEmployeeSessionBinding,
+  DEntryGoalCloseReceipt,
+  DEntryGoalMutationReceipt,
+  DEntryGoalRoundReceipt,
+} from '@allrice/contracts';
+import {
+  brandMediaRelease,
+  DEntryGoalMutationSchema,
+  DEntryGoalScopeSchema,
+} from '@allrice/contracts';
+import {
+  addEmployeeInstanceModule,
+  assertDEntryAccountHostWriter,
   authenticateSession,
+  commandBrandMediaUser,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   listChatSessions,
   openDEntryAccountThread,
+  pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryAccountModelPool,
+  requireEmployeePanelsAccess,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
@@ -21,29 +43,49 @@ import {
   createEmployeeInstance,
   createSession,
   DataAccessError,
+  DEntryAccountHostLeaseBusy,
+  dEntryGoalRunId,
   dEntryReleasePolicyKey,
   dEntryDelegationDeliveryIds,
+  ensureGeneralEmployeeInstance,
+  finishDEntryA2Write,
+  recordDEntryA2Write,
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
+  withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
+  type DEntryGoalActivation,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
+import {
+  createAssistantMessage,
+  createToolResultMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createEveryScheduleRecord,
   renderRecurringReminderBatchFraming,
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+} from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createAccountGoalGuestFixture } from '../../test/account-goal-guest.fixture.js';
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
@@ -54,6 +96,18 @@ import {
   createAccountTaskRuntime,
   retryableAccountQueueConnection,
 } from './account-task-runtime.js';
+import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
+import {
+  createDEntryAccountWorkbenchHandlers,
+  type DEntryAccountDocument,
+} from '../d-entry/account-workbench-http.js';
+import { runAccountTeamTaskControl } from './account-team-task-control.js';
+import { nativeInboxFacts } from './account-guest-control.js';
+import { createAccountGoalRuntime } from './account-goal-runtime.js';
+import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
+import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
+import { createAccountTaskObserver } from './account-task-observer.js';
+import { readNativeProfileActivity } from './activity.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -118,7 +172,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 30_000);
 
-  async function setup() {
+  async function setup({
+    productionFence = false,
+    historicalEmployee = false,
+  } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
     selections.push({ organizationId: f.org, personId: f.user });
@@ -179,22 +236,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
     const sessionAuthority = createEmployeeSessionAuthority(sessionNative);
-    async function makeEmployee(name: string) {
-      const employee = await createEmployeeInstance(context!, {
-        expectedOwnerId: f.user,
-        workspaceId: f.workspace,
-        requestId: randomUUID(),
-        profile: { name },
-      });
+    async function makeEmployee(name: string, instanceId?: string) {
+      const employeeId =
+        instanceId ??
+        (
+          await createEmployeeInstance(context!, {
+            expectedOwnerId: f.user,
+            workspaceId: f.workspace,
+            requestId: randomUUID(),
+            profile: { name },
+          })
+        ).id;
       const workspace = randomUUID();
-      const cwd = '/work/employees/' + employee.id;
+      const cwd = '/work/employees/' + employeeId;
       paths.set(workspace, cwd);
       return async () => {
         const thread = await createChatSession(
           context!,
           {
             workspaceId: f.workspace,
-            employeeInstanceId: employee.id,
+            employeeInstanceId: employeeId,
             title: 'queue fixture',
           },
           { executionGeneration: '4.0' },
@@ -207,7 +268,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             personId: host.personId,
             organizationId: host.organizationId,
             workspaceId: f.workspace,
-            employeeInstanceId: employee.id,
+            employeeInstanceId: employeeId,
             nativeWorkspaceId: workspace,
             cwd,
             threadId: thread.id,
@@ -216,17 +277,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       };
     }
-    const employeeA = await makeEmployee('Queue A');
+    if (historicalEmployee)
+      await ensureGeneralEmployeeInstance(db, f.assignment);
+    const employeeA = await makeEmployee(
+      'Queue A',
+      historicalEmployee ? f.assignment : undefined,
+    );
     const employeeB = await makeEmployee('Queue B');
     await db`insert into person_virtual_machines
       (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
       values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
+    const jobId = randomUUID();
     await db`insert into allrice_d_entry_account_hosts
       (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
       values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
-        ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+        ${host.generation},'running',${jobId},clock_timestamp())`;
     const hostStore = createDEntryAccountHostStore(db);
     const journal =
       vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
@@ -245,7 +312,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       },
     };
-    const queue = createDEntryTaskQueue(db, fence);
+    const queue = createDEntryTaskQueue(
+      db,
+      productionFence ? hostStore : fence,
+    );
     const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) =>
       acceptance(task),
     );
@@ -259,8 +329,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const worker = (
       lease = host,
       dispatch = sessionAuthority.dispatch,
-      taskAuthority = fence,
-      taskQueue = createDEntryTaskQueue(db, taskAuthority),
+      onUncertainDispatch?: Parameters<
+        typeof createEmployeeTaskDispatcher
+      >[0]['onUncertainDispatch'],
+      taskQueue = queue,
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -269,6 +341,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
+        onUncertainDispatch,
         recoveryAuthority: {
           async withCurrent(
             _host,
@@ -332,9 +405,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       sessionNative,
       context,
       initial,
+      jobId,
       login,
       a,
       b,
+      historicalRunId: f.rootRunId,
       employeeA,
       prompt,
       submitScheduled,
@@ -370,6 +445,813 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  function goalRequest(requestId: string = randomUUID()) {
+    return {
+      requestId,
+      mutation: {
+        operation: 'create' as const,
+        objective: '逐条检查验收记录并报告差异',
+        maxGoalRounds: 2,
+      },
+    };
+  }
+
+  function goalMutation(
+    activation: DEntryGoalActivation,
+  ): DEntryGoalMutationReceipt {
+    return {
+      scope: activation.scope,
+      operation: 'create',
+      goalId: 'goal-' + randomUUID(),
+      revision: 1,
+      maxRounds: 2,
+      nextRound: 1,
+      receiptId: randomUUID(),
+      mutationCursor: 5,
+    };
+  }
+
+  function goalRound(
+    mutation: DEntryGoalMutationReceipt,
+    round: number,
+  ): DEntryGoalRoundReceipt {
+    const { scope, goalId, revision } = mutation;
+    const ref = { goalId, revision, round };
+    return {
+      ...ref,
+      scope,
+      receiptId: randomUUID(),
+      messageId: randomUUID(),
+      cursor: 10 * round + 2,
+      nativeTurn: round,
+      nativeTurnStartSequence: 10 * round,
+      runId: dEntryGoalRunId(scope, ref),
+    };
+  }
+
+  it.each([
+    { reason: { kind: 'completed' }, state: 'succeeded' },
+    { reason: { kind: 'aborted', reason: { kind: 'user' } }, state: 'failed' },
+  ] as const)(
+    'settles the first native /goal as $state after a $reason.kind turn',
+    async ({ reason, state }) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const objective =
+        'Return the Goal settlement marker and complete the Goal';
+      const line = '/goal ' + objective;
+      let guestFixture:
+        Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
+      const runtime: ReturnType<typeof createAccountGoalRuntime> =
+        createAccountGoalRuntime({
+          host,
+          queue,
+          lifetime: signal,
+          async invoke(command, args, active) {
+            const scope = DEntryGoalScopeSchema.parse(
+              Reflect.get(args, 'scope'),
+            );
+            if (command === 'goal-mutate') {
+              guestFixture = await createAccountGoalGuestFixture(
+                {
+                  authorize: (request, current) =>
+                    runtime.authorize(request.scope, request.mutation, current),
+                  authorizeRound: runtime.authorizeRound,
+                  recordMutation: (receipt, current) =>
+                    runtime.recordMutation(receipt.scope, receipt, current),
+                },
+                true,
+                { scope, binding: f.a },
+              );
+              const mutation = DEntryGoalMutationSchema.parse(
+                Reflect.get(args, 'mutation'),
+              );
+              expect(args).toMatchObject({ scope, mutation, line });
+              return guestFixture.guest.mutate(
+                { scope, mutation, line },
+                active,
+              );
+            }
+            if (command === 'goal-close' && guestFixture) {
+              expect(args).toEqual({ scope, disposition: 'natural' });
+              return guestFixture.guest.close({
+                scope,
+                disposition: 'natural',
+              });
+            }
+            throw Error(`Unexpected Goal command ${command}`);
+          },
+        });
+
+      try {
+        expect(await queue.readHostActivity(host)).toEqual({
+          active: 0,
+          queued: 0,
+          uncertain: 0,
+        });
+        expect(
+          await runtime.mutate(
+            f.context,
+            f.a,
+            randomUUID(),
+            { operation: 'create', objective },
+            signal,
+            line,
+          ),
+        ).toMatchObject({ result: { kind: 'success' } });
+        if (!guestFixture) throw Error('Goal Guest was not started');
+        const { agent, ctx, lifecycle, native, session } = guestFixture;
+        const goal = ctx.goals.get(agent)!;
+        lifecycle.status = 'running';
+        session.append('turn/start', { turn: 1 });
+        const message = createUserMessage({
+          content: [{ type: 'text', text: goal.objective }],
+          source: {
+            kind: 'goal',
+            goalId: goal.id,
+            revision: goal.revision,
+            round: 1,
+          },
+        });
+        native.emit('agent/inbox/claimed', { message, turn: 1 });
+        await ctx.agents.withInitiator(agent, () =>
+          ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
+        );
+        expect(
+          await native.waterfall(
+            'agent/pre-step',
+            { messages: [message], turn: 1, step: 1, signal },
+            async () => ({ kind: 'enter', messages: [message] }),
+          ),
+        ).toMatchObject({ kind: 'enter' });
+        const input = session.append('user/message', message, {
+          surfaceOp: 'append',
+        });
+        const result = await ctx.agents.withInitiator(agent, () =>
+          ctx.tools.execute({
+            agent,
+            name: 'update_goal',
+            callId: ToolCallId(randomUUID()),
+            arguments: {
+              goal_id: goal.id,
+              revision: goal.revision,
+              action: 'complete',
+            },
+            signal,
+          }),
+        );
+        expect(result.isError).toBe(false);
+        const marker = 'GOAL_COMPLETED_' + randomUUID();
+        const reply = createAssistantMessage({
+          content: [{ type: 'text', text: marker }],
+          source: { provider: 'openai-codex', model: 'fixture' },
+        });
+        session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 2,
+            message: reply,
+            stream: [],
+            ...(reason.kind === 'aborted' && { interrupted: true as const }),
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append('turn/end', { turn: 1, reason });
+        lifecycle.status = 'idle';
+        expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
+        const [activation] = await queue.listGoalActivations(host);
+        await runtime.observe(signal, true);
+
+        const [row] = await db`
+        select source,state,native_receipt_id,native_message_id,native_cursor,claim_id
+        from allrice_d_entry_task_queue
+        where id=${guestFixture.scope.executionId}`;
+        expect(row).toEqual({
+          source: 'goal',
+          state,
+          native_receipt_id: expect.any(String),
+          native_message_id: message.id,
+          native_cursor: String(input.seq),
+          claim_id: null,
+        });
+        const joined = await guestFixture.guest.close({
+          scope: guestFixture.scope,
+          disposition: 'natural',
+        });
+        expect(joined?.receipt.completion).toEqual(
+          state === 'succeeded'
+            ? { goalId: goal.id, revision: goal.revision + 1, nativeTurn: 1 }
+            : undefined,
+        );
+        expect(
+          await queue.settleGoal(host, activation!, joined!.receipt, 'natural'),
+        ).toBe('settled');
+        expect(session.snapshotEvents()).toContainEqual(
+          expect.objectContaining({
+            type: 'assistant/message',
+            data: expect.objectContaining({ message: reply }),
+          }),
+        );
+      } finally {
+        await guestFixture?.ctx.fiber.dispose();
+      }
+    },
+  );
+
+  it('Goal arms one exact slot, binds native rounds and denies new attempts on an earlier round', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    await queue.configureAccount(host.personId, 1);
+    const submitted = goalRequest();
+    const reserve = () =>
+      queue.reserveGoal(host, f.context, f.a, submitted, signal);
+    const reserved = (await Promise.all([reserve(), reserve()])).filter(
+      (value) => value !== null,
+    );
+    expect(reserved).toHaveLength(1);
+    const activation = reserved[0]!;
+    expect(activation.scope.loginSessionId).toBe(f.context.sessionId);
+    expect(activation.scope.host).toEqual(host);
+    expect(activation.request).toEqual(submitted.mutation);
+    expect(activation.state).toBe('dispatching');
+    expect(
+      await queue.readGoalActivationCurrent(host, activation, signal),
+    ).toBe(true);
+    expect(
+      await queue.reserveGoal(host, f.context, f.b, goalRequest(), signal),
+    ).toBeNull();
+    expect((await queue.read(f.context)).tasks).toEqual([]);
+    expect(
+      await db`select stage from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ stage: 'dispatching' }]);
+
+    const mutation = goalMutation(activation);
+    const first = goalRound(mutation, 1);
+    const second = goalRound(mutation, 2);
+    expect(await queue.recordGoalRound(host, activation, first)).toBe(false);
+    expect(
+      await queue.recordGoalMutation(host, activation, {
+        ...mutation,
+        maxRounds: 3,
+      }),
+    ).toBe(false);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
+    expect(await queue.recordGoalRound(host, activation, first)).toBe(true);
+
+    const nativeInstanceId = (await f.hostStore.read(host.personId))!.jobId!;
+    const attempt = {
+      ...first,
+      nativeAttemptId: randomUUID(),
+      nativeAttemptCursor: first.cursor,
+      nativeInstanceId,
+    };
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        { ...attempt, nativeInstanceId: randomUUID() },
+        signal,
+      ),
+    ).toBe(false);
+    expect(await queue.recordGoalModelAttempt(host, f.a, attempt, signal)).toBe(
+      true,
+    );
+    expect((await queue.readGoalModelAdmission(host, f.a, attempt))?.id).toBe(
+      activation.scope.executionId,
+    );
+    expect(
+      await queue.readGoalModelAdmission(host, f.a, {
+        ...attempt,
+        nativeAttemptCursor: first.cursor + 1,
+      }),
+    ).toBeNull();
+
+    expect(await queue.recordGoalRound(host, activation, second)).toBe(true);
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        { ...attempt, nativeAttemptId: randomUUID() },
+        signal,
+      ),
+    ).toBe(false);
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        {
+          ...second,
+          nativeAttemptId: attempt.nativeAttemptId,
+          nativeAttemptCursor: second.cursor,
+          nativeInstanceId,
+        },
+        signal,
+      ),
+    ).toBe(false);
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        {
+          ...second,
+          nativeAttemptId: randomUUID(),
+          nativeAttemptCursor: second.cursor,
+          nativeInstanceId,
+        },
+        signal,
+      ),
+    ).toBe(true);
+    expect(await queue.readHostActivity(host)).toEqual({
+      active: 1,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(
+      await db`select message_id,cursor from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ message_id: first.messageId, cursor: String(first.cursor) }]);
+
+    expect(await queue.fenceGoalClose(host, activation)).toBe(true);
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'accepted', receipts: [first, second] },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(
+      await queue.settleGoal(host, activation, {
+        ...close,
+        acceptance: {
+          kind: 'accepted',
+          receipts: [{ ...first, receiptId: randomUUID() }, second],
+        },
+      }),
+    ).toBe('unverified');
+    expect(
+      await queue.settleGoal(host, activation, {
+        ...close,
+        completion: {
+          goalId: mutation.goalId,
+          revision: mutation.revision + 1,
+          nativeTurn: first.nativeTurn,
+        },
+      }),
+    ).toBe('unverified');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(await reserve()).toBeNull();
+  });
+
+  it('distinguishes a temporary physical lease from withdrawal of a Goal activation', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    );
+    if (!activation) throw Error('fixture_goal_reservation');
+
+    const mutation = goalMutation(activation);
+    const leaseOwner = randomUUID();
+    const { db } = isolated;
+    await db`update person_virtual_machines set lease_owner=${leaseOwner},
+      lease_expires_at=clock_timestamp()+interval '1 minute'
+      where person_id=${host.personId}`;
+    try {
+      await expect(
+        queue.readGoalActivationCurrent(host, activation, signal),
+      ).rejects.toBeInstanceOf(DEntryAccountHostLeaseBusy);
+      await expect(
+        queue.recordGoalMutation(host, activation, mutation, signal),
+      ).rejects.toBeInstanceOf(DEntryAccountHostLeaseBusy);
+    } finally {
+      await db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+        where person_id=${host.personId} and lease_owner=${leaseOwner}`;
+    }
+
+    await expect(
+      queue.readGoalActivationCurrent(host, activation, signal),
+    ).resolves.toBe(true);
+    await expect(
+      queue.recordGoalMutation(host, activation, mutation, signal),
+    ).resolves.toBe(true);
+    await revokeSession(f.login.token);
+    await expect(
+      queue.readGoalActivationCurrent(host, activation, signal),
+    ).resolves.toBe(false);
+  });
+
+  it('Goal preserves an exact mutation receipt after login revocation and settles only explicit no-input join', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    await queue.assertGoalActivationCurrent(host, activation, signal);
+    const mutation = goalMutation(activation);
+    await revokeSession(f.login.token);
+    expect(
+      await queue.readGoalActivationCurrent(host, activation, signal),
+    ).toBe(false);
+    await expect(
+      queue.assertGoalActivationCurrent(host, activation, signal),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(await queue.fenceGoalClose(host, activation)).toBe(true);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    expect(
+      await queue.recordGoalRound(host, activation, goalRound(mutation, 1)),
+    ).toBe(false);
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'none' },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(
+      await queue.settleGoal(host, activation, { ...close, mutation: null }),
+    ).toBe('unverified');
+    expect(await f.state(activation.scope.executionId)).toBe('uncertain');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(
+      await isolated.db`select stage,message_id from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ stage: 'finished', message_id: null }]);
+
+    const login = await createSession(host.personId);
+    const current = (await authenticateSession(login.token, {
+      organizationId: host.organizationId,
+      workspaceId: f.a.workspaceId,
+    }))!;
+    const resumed = (await queue.reserveGoal(
+      host,
+      current,
+      f.a,
+      {
+        requestId: randomUUID(),
+        mutation: { operation: 'resume', goalId: mutation.goalId, revision: 1 },
+      },
+      signal,
+    ))!;
+    expect(
+      await queue.recordGoalMutation(host, resumed, {
+        ...mutation,
+        scope: resumed.scope,
+        operation: 'resume',
+      }),
+    ).toBe(false);
+    await queue.fenceGoalClose(host, resumed);
+    expect(
+      await queue.settleGoal(host, resumed, {
+        scope: resumed.scope,
+        mutation: null,
+        acceptance: { kind: 'none' },
+        join: { receiptId: randomUUID(), joined: true },
+      }),
+    ).toBe('settled');
+  });
+
+  it.each([false, true])(
+    'Goal keeps the close outcome and slot until A2 and A5 are settled (complete: %s)',
+    async (complete) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const activation = (await queue.reserveGoal(
+        host,
+        f.context,
+        f.a,
+        goalRequest(),
+        signal,
+      ))!;
+      const mutation = goalMutation(activation);
+      const first = goalRound(mutation, 1);
+      const second = goalRound(mutation, 2);
+      await queue.recordGoalMutation(host, activation, mutation);
+      await queue.recordGoalRound(host, activation, first);
+      const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+      const operationId = randomUUID();
+      await f.hostStore.withWriter(host, ({ tx }) =>
+        recordDEntryA2Write(tx, host, jobId, f.a, operationId),
+      );
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${first.runId},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${first.runId},${db.json({ employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId } })})`;
+      await queue.fenceGoalClose(host, activation);
+      expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
+      const close: DEntryGoalCloseReceipt = {
+        scope: activation.scope,
+        mutation,
+        acceptance: { kind: 'accepted', receipts: [first, second] },
+        join: { receiptId: randomUUID(), joined: true },
+        ...(complete && {
+          completion: {
+            goalId: mutation.goalId,
+            revision: mutation.revision + 1,
+            nativeTurn: second.nativeTurn,
+          },
+        }),
+      };
+      expect(await queue.settleGoal(host, activation, close)).toBe('pending');
+      expect((await queue.listGoalActivations(host))[0]?.rounds).toEqual([
+        first,
+        second,
+      ]);
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+      await db`update allrice_runs set state='succeeded' where id=${first.runId}`;
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+      await db.begin((tx) =>
+        finishDEntryA2Write(tx, host, jobId, f.a.nativeSessionId, operationId),
+      );
+      expect(await queue.settleRetiredGoals(host, signal)).toBe(1);
+      expect(await queue.readHostActivity(host)).toEqual({
+        active: 0,
+        queued: 0,
+        uncertain: 0,
+      });
+      expect(await f.state(activation.scope.executionId)).toBe(
+        complete ? 'succeeded' : 'failed',
+      );
+    },
+  );
+
+  it('Goal holds unknown predecessor work and uses exact A3 job join to settle without replay', async () => {
+    const unknown = await setup();
+    const { db } = isolated;
+    const unknownQueue = createDEntryTaskQueue(db, unknown.hostStore);
+    await unknownQueue.configureAccount(unknown.initial.personId, 1);
+    const uncertain = (await unknownQueue.reserveGoal(
+      unknown.initial,
+      unknown.context,
+      unknown.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const later = await unknown.takeover(true);
+    expect(await unknownQueue.recoverNext(later)).toBeNull();
+    expect(await unknownQueue.settleRetiredGoals(later, signal)).toBe(0);
+    expect(
+      await unknownQueue.reserveGoal(
+        later,
+        unknown.context,
+        unknown.b,
+        goalRequest(),
+        signal,
+      ),
+    ).toBeNull();
+    expect(
+      (
+        await unknownQueue.listGoalActivations(later, {
+          previousGenerations: true,
+        })
+      )[0]?.scope,
+    ).toEqual(uncertain.scope);
+
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const original = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+    const receiptId = randomUUID();
+    const proof = { kind: 'job-joined' as const, host, jobId, receiptId };
+    expect(
+      await f.hostStore.confirmStopped({ ...proof, jobId: randomUUID() }),
+    ).toBe(false);
+    expect(await f.hostStore.confirmStopped(proof)).toBe(true);
+    const successor = await f.hostStore.reserve(host);
+    expect(successor.kind).toBe('launch');
+    const key = successor.record.key;
+    await f.hostStore.registerJob(key, randomUUID());
+    const candidates = await f.hostStore.readRecoveryCandidates(key);
+    expect(candidates.map((candidate) => candidate.executionId)).toEqual([
+      original.scope.executionId,
+    ]);
+    await f.hostStore.recordRecovery(key, candidates[0]!, {
+      state: 'needs-reconciliation',
+    });
+    await f.hostStore.publishReady(key);
+    expect(await queue.recoverNext(key)).toBeNull();
+    expect(await queue.settleRetiredGoals(key, signal)).toBe(1);
+    expect(
+      await db`select generation,stage,recovery,recovery_generation from allrice_d_entry_account_execution_fences
+      where execution_id=${original.scope.executionId}`,
+    ).toEqual([
+      {
+        generation: host.generation,
+        stage: 'finished',
+        recovery: 'finished',
+        recovery_generation: key.generation,
+      },
+    ]);
+    expect(
+      await queue.reserveGoal(
+        key,
+        f.context,
+        f.a,
+        goalRequest(original.requestId),
+        signal,
+      ),
+    ).toBeNull();
+    expect(
+      await queue.reserveGoal(key, f.context, f.a, goalRequest(), signal),
+    ).not.toBeNull();
+  });
+
+  it.each(['exact', 'missing', 'other organization'] as const)(
+    'Goal physical-stop recovery after epoch advancement requires an %s terminal audit',
+    async (evidence) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const goal = (await queue.reserveGoal(
+        host,
+        f.context,
+        f.a,
+        goalRequest(),
+        signal,
+      ))!;
+      const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+      const write = randomUUID();
+      await f.hostStore.withWriter(host, ({ tx }) =>
+        recordDEntryA2Write(tx, host, jobId, f.a, write),
+      );
+      const auditId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set phase='stopped',
+          stopped_at=clock_timestamp(), egress_receipt=null
+          where person_id=${host.personId}`;
+        if (evidence !== 'missing') {
+          await tx`insert into person_vm_audit
+            (vm_id,person_id,organization_id,lease_epoch,request_id,action,result)
+            values (${host.vmId},${host.personId},
+              ${evidence === 'exact' ? host.organizationId : randomUUID()},
+              ${host.leaseEpoch},${auditId},'stop.owner-joined','succeeded')`;
+        }
+      });
+      const proof = {
+        kind: 'vm-stopped' as const,
+        host,
+        receiptId: auditId,
+      };
+      const nextVm = {
+        ...host,
+        instanceId: randomUUID(),
+        leaseEpoch: host.leaseEpoch + 1,
+      };
+      await db`update person_virtual_machines set phase='running',
+        instance_id=${nextVm.instanceId}, lease_epoch=${nextVm.leaseEpoch},
+        stopped_at=null, egress_receipt='{}' where person_id=${host.personId}`;
+
+      expect(
+        await f.hostStore.confirmStopped({
+          ...proof,
+          host: { ...host, instanceId: nextVm.instanceId },
+        }),
+      ).toBe(false);
+      expect((await f.hostStore.read(host.personId))?.phase).toBe('running');
+      expect(
+        await f.hostStore.confirmStopped({ ...proof, receiptId: randomUUID() }),
+      ).toBe(false);
+      const observed = await f.hostStore.readPhysicalStop(host);
+      if (evidence === 'exact') {
+        expect(observed).toEqual(proof);
+        expect(await f.hostStore.confirmStopped(observed!)).toBe(true);
+      } else {
+        expect(observed).toBeNull();
+        expect(await f.hostStore.confirmStopped(proof)).toBe(false);
+        expect((await f.hostStore.read(host.personId))?.phase).toBe('running');
+      }
+      const [row] =
+        await db`select input->'retired' as retired from allrice_d_entry_task_queue
+        where id=${goal.scope.executionId}`;
+      const [a2] =
+        await db`select completion_kind,stop_receipt from allrice_d_entry_a2_write_operations
+        where operation_id=${write}`;
+      if (evidence === 'exact') {
+        expect(row?.retired).toEqual({
+          generation: host.generation,
+          vmId: host.vmId,
+          instanceId: host.instanceId,
+          leaseEpoch: host.leaseEpoch,
+          kind: 'vm-stopped',
+          jobId,
+          receiptId: auditId,
+        });
+        expect(a2).toEqual({
+          completion_kind: 'vm-stopped',
+          stop_receipt: auditId,
+        });
+      } else {
+        expect(row?.retired).toBeNull();
+        expect(a2).toEqual({ completion_kind: null, stop_receipt: null });
+        return;
+      }
+      const successor = await f.hostStore.reserve(nextVm);
+      expect(successor.kind).toBe('launch');
+      const next = successor.record.key;
+      await f.hostStore.registerJob(next, randomUUID());
+      const [original] = await f.hostStore.readRecoveryCandidates(next);
+      expect(original?.executionId).toBe(goal.scope.executionId);
+      await f.hostStore.recordRecovery(next, original!, {
+        state: 'needs-reconciliation',
+      });
+      await f.hostStore.publishReady(next);
+      expect(await queue.settleRetiredGoals(next, signal)).toBe(1);
+      expect(await f.hostStore.confirmStopped(proof)).toBe(false);
+      expect((await f.hostStore.read(host.personId))?.key).toEqual(next);
+    },
+  );
+
+  it('Goal preserves the exact pause intent when the Worker loses its Guest call', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const mutation = goalMutation(activation);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    const pause = {
+      expected: { id: mutation.goalId, revision: mutation.revision },
+      line: '/goal pause',
+    };
+    expect(
+      await queue.fenceGoalClose(host, activation, {
+        ...pause,
+        expected: { ...pause.expected, revision: pause.expected.revision + 1 },
+      }),
+    ).toBe(false);
+    expect(await queue.fenceGoalClose(host, activation, pause)).toBe(true);
+
+    const reloaded = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const [ticket] = await reloaded.listGoalActivations(host);
+    expect(ticket).toMatchObject({
+      state: 'uncertain',
+      pause: { ...pause, scope: activation.scope },
+    });
+    expect(await reloaded.fenceGoalClose(host, ticket!)).toBe(false);
+    expect(
+      await reloaded.fenceGoalClose(host, ticket!, {
+        ...pause,
+        line: '/goal stop',
+      }),
+    ).toBe(false);
+    expect(await reloaded.fenceGoalClose(host, ticket!, pause)).toBe(true);
+
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'none' },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(await reloaded.settleGoal(host, ticket!, close, 'revoke')).toBe(
+      'unverified',
+    );
+    expect(await f.state(activation.scope.executionId)).toBe('uncertain');
+    expect(await reloaded.settleGoal(host, ticket!, close, 'pause')).toBe(
+      'settled',
+    );
+  });
 
   it('keeps A4 capacity and the A3 fence until the original and delegated A5 effects settle', async () => {
     const f = await setup();
@@ -495,6 +1377,302 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
+
+  it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
+    const f = await setup({ productionFence: true });
+    const { db } = isolated;
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const worker = f.worker();
+    const root = SessionId(f.a.nativeSessionId);
+    const events: SessionEvent[] = [];
+    const cursor = () => ({
+      seq: SessionSeq(events.length),
+      time: events.length,
+    });
+    const nextTurn = ['memory', 'skill', 'memory', 'workspace', 'memory'];
+    const tickets = [];
+    for (const tool of nextTurn.slice(0, 4))
+      tickets.push(await f.prompt(f.a, randomUUID(), tool));
+
+    const pageTerminal = randomUUID();
+    const childWrite = randomUUID();
+    const childSessionId = await f.hostStore.withWriter(
+      f.initial,
+      async ({ tx }) => {
+        const child = await pinDEntryEmployeeSession(tx, {
+          ...f.a,
+          parentNativeSessionId: f.a.nativeSessionId,
+          nativeSessionId: randomUUID(),
+        });
+        await recordDEntryA2Write(
+          tx,
+          f.initial,
+          f.jobId,
+          f.a,
+          pageTerminal,
+          'page-terminal',
+        );
+        await recordDEntryA2Write(tx, f.initial, f.jobId, child, childWrite);
+        return child.nativeSessionId;
+      },
+    );
+    let pageHeld = true;
+    const reads: Parameters<typeof readNativeProfileActivity>[0] = {
+      holdsTerminal: (sessions) =>
+        pageHeld && (sessions === undefined || sessions.has(root)),
+      sessions: async () => [
+        {
+          sessionId: root,
+          agentAvailable: true,
+          updatedAt: events.length,
+          running: false,
+          blank: false,
+        },
+      ],
+      jobs: async () => ({ type: 'rows', jobs: [] }),
+      projections: async () => ({
+        kind: 'sequenced',
+        asOfSeq: events.length,
+        values: { inbox: { 'next-turn': [], 'next-step': [] } },
+      }),
+      goal: async () => undefined,
+    };
+    f.send.mockImplementation(async (task) => {
+      const turn = f.send.mock.calls.length;
+      const message = createUserMessage({
+        content: [{ type: 'text', text: nextTurn[turn - 1]! }],
+        source: { kind: 'user', rpcId: task.requestId as SessionRequestId },
+      });
+      const accepted = cursor();
+      events.push({
+        ...accepted,
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: [message] },
+      });
+      events.push({ ...cursor(), type: 'turn/start', data: { turn } });
+      events.push({
+        ...cursor(),
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: message,
+      });
+      const callId = ToolCallId(randomUUID());
+      const name = nextTurn[turn - 1]!;
+      events.push({
+        ...cursor(),
+        type: 'tool/call',
+        data: { turn, step: 1, callId, name, arguments: '{}' },
+      });
+      events.push({
+        ...cursor(),
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: {
+          turn,
+          step: 1,
+          message: createToolResultMessage({
+            callId,
+            isError: false,
+            content: [{ type: 'text', text: 'fixture tool result' }],
+          }),
+        },
+      });
+      return {
+        ...acceptance(task),
+        messageId: message.id,
+        cursor: accepted.seq,
+      };
+    });
+    const readActivity = vi.fn(
+      (root: string, active: AbortSignal, purpose?: 'task-settlement') =>
+        readNativeProfileActivity(reads, active, SessionId(root), purpose),
+    );
+    function observer(host: typeof f.initial) {
+      return createAccountTaskObserver({
+        host,
+        readInbox: async (_root, wanted) =>
+          nativeInboxFacts(
+            { events, inheritedEventCount: SessionLogOffset(0) },
+            wanted,
+          ),
+        readCheckpoint: async () => null,
+        readTeam: async () => ({ busy: false, revision: 0 }),
+        readActivity,
+      });
+    }
+    f.observe.mockImplementation(observer(f.initial));
+
+    function closeTurn(turn: number) {
+      events.push({
+        ...cursor(),
+        type: 'turn/end',
+        data: { turn, reason: { kind: 'completed' } },
+      });
+    }
+    function joinWrite(nativeSessionId: string, operationId: string) {
+      return db.begin((tx) =>
+        finishDEntryA2Write(
+          tx,
+          f.initial,
+          f.jobId,
+          nativeSessionId,
+          operationId,
+        ),
+      );
+    }
+
+    for (const [index, ticket] of tickets.entries()) {
+      expect(await worker.dispatchOne(signal)).toBe(true);
+      expect(f.send.mock.lastCall![0].id).toBe(ticket.id);
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('running');
+      expect(await worker.dispatchOne(signal)).toBe(false);
+
+      closeTurn(index + 1);
+      if (index === 0) {
+        // Even a completed native turn cannot release an unjoined delegated write.
+        await worker.observeRunning(signal);
+        expect(await f.state(ticket.id)).toBe('running');
+        expect(await worker.dispatchOne(signal)).toBe(false);
+        await joinWrite(childSessionId, childWrite);
+      }
+      await worker.observeRunning(signal);
+      expect(await f.state(ticket.id)).toBe('succeeded');
+    }
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(await readNativeProfileActivity(reads, signal, root)).toEqual({
+      complete: false,
+      work: new Set(['job']),
+    });
+
+    const prior = await f.prompt(f.a, randomUUID(), nextTurn[4]);
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    closeTurn(5);
+    const nextHost = await f.takeover(true);
+    const [candidate] = await f.hostStore.readRecoveryCandidates(nextHost);
+    expect(candidate?.executionId).toBe(prior.id);
+    await f.hostStore.recordRecovery(nextHost, candidate!, {
+      state: 'needs-reconciliation',
+    });
+    f.observe.mockImplementation(observer(nextHost));
+    readActivity.mockClear();
+    const next = f.worker(nextHost);
+    expect(await next.recoverOne(signal)).toBe(true);
+    expect(await f.state(prior.id)).toBe('uncertain');
+    expect(readActivity).toHaveBeenLastCalledWith(
+      root,
+      expect.any(AbortSignal),
+      undefined,
+    );
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('uncertain');
+
+    // Adoption must keep both the page guard and its durable old write.
+    pageHeld = false;
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('uncertain');
+    await joinWrite(root, pageTerminal);
+    await next.observeRunning(signal);
+    expect(await f.state(prior.id)).toBe('succeeded');
+    expect(await f.queue.readHostActivity(nextHost)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+  }, 30_000);
+
+  it('settles a witnessed prompt rejection before acceptance while its page terminal stays open', async () => {
+    const f = await setup({ productionFence: true });
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const pageTerminal = randomUUID();
+    await f.hostStore.withWriter(f.initial, ({ tx }) =>
+      recordDEntryA2Write(
+        tx,
+        f.initial,
+        f.jobId,
+        f.a,
+        pageTerminal,
+        'page-terminal',
+      ),
+    );
+    const rejected = await f.prompt(f.a);
+    const other = await f.prompt(f.b);
+    f.send.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: false,
+    }));
+    const worker = f.worker();
+
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await f.state(rejected.id)).toBe('failed');
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send.mock.lastCall![0].id).toBe(other.id);
+    expect(await f.state(other.id)).toBe('running');
+    const [open] = await isolated.db`select finished_at
+      from allrice_d_entry_a2_write_operations where operation_id=${pageTerminal}`;
+    expect(open?.finished_at).toBeNull();
+  });
+
+  it('accepts only login-bound Goal source records and keeps them out of legacy dispatch', async () => {
+    const f = await setup();
+    const task = await f.prompt(f.a);
+    const update = (source: string, session: string | null) => isolated.db`
+      update allrice_d_entry_task_queue
+      set source=${source},login_session_id=${session}
+      where id=${task.id} returning id`;
+    const sessionId = f.context.sessionId!;
+    await expect(update('unsupported', null)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_source_check',
+    });
+    await expect(update('goal', null)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(update('schedule', sessionId)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(update('prompt', null)).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_goal_login_check',
+    });
+    await expect(
+      isolated.db`update allrice_d_entry_task_queue
+        set dispatch_position=position-1 where id=${task.id}`,
+    ).rejects.toMatchObject({
+      code: '23514',
+      constraint_name: 'allrice_d_entry_task_queue_check',
+    });
+    await expect(update('goal', sessionId)).resolves.toEqual([{ id: task.id }]);
+    expect((await f.queue.read(f.context)).tasks).toEqual([]);
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      queued: 0,
+      active: 0,
+      uncertain: 0,
+    });
+    await isolated.db`update allrice_d_entry_task_queue
+      set native_message_id='goal-evidence', native_cursor=9 where id=${task.id}`;
+    expect(await f.queue.readHostActivity(f.initial)).toMatchObject({
+      queued: 1,
+    });
+    const scheduled = await f.submitScheduled(f.a);
+    expect(await f.queue.reserve(f.initial)).toBeNull();
+    await isolated.db`update allrice_d_entry_task_queue
+      set native_message_id=null, native_cursor=null where id=${task.id}`;
+    await expect(f.queue.cancel(f.context, task.id)).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect(await f.queue.reserve(f.initial)).toMatchObject({
+      id: scheduled.id,
+    });
+    expect(await f.state(task.id)).toBe('queued');
+  });
 
   it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
     const f = await setup();
@@ -824,6 +2002,90 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(rows.map((row) => row?.id)).toEqual([original.id, other.id]);
   }, 30_000);
 
+  it('reclaims an exact dispatch arm after its PG commit reply is lost before any native call', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker();
+    const arm = f.queue.arm.bind(f.queue);
+    vi.spyOn(f.queue, 'arm').mockImplementationOnce(async (...args) => {
+      expect(await arm(...args)).not.toBeNull();
+      throw Object.assign(Error('lost arm commit reply'), {
+        code: 'CONNECTION_CLOSED',
+      });
+    });
+
+    await expect(worker.dispatchOne(signal)).rejects.toMatchObject({
+      code: 'CONNECTION_CLOSED',
+    });
+    expect(await f.state(ticket.id)).toBe('dispatching');
+    expect(f.send).not.toHaveBeenCalled();
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${ticket.id}`;
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await f.state(ticket.id)).toBe('running');
+  }, 30_000);
+
+  it('passes current employee and login authority to the inbox even for an old native preset', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    await isolated.db`update allrice_employee_instances set revision=revision+1
+      where id=${f.a.employeeInstanceId}`;
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: ticket.id }),
+      expect.any(AbortSignal),
+      expect.objectContaining({
+        employeeRevision: f.a.preset.employeeRevision + 1,
+        employeeVersionId: f.a.preset.employeeVersionId,
+        context: expect.objectContaining({
+          sessionId: f.context.sessionId,
+          organizationId: f.context.organizationId,
+          actor: f.context.actor,
+          workspaceId: f.context.workspaceId,
+          memberships: expect.arrayContaining([
+            expect.objectContaining({
+              userId: f.context.actor.id,
+              active: true,
+            }),
+          ]),
+        }),
+      }),
+    );
+    expect(await f.state(ticket.id)).toBe('running');
+  }, 30_000);
+
+  it('keeps watching other eligible work after recording an unconfirmed dispatch', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.b);
+    const failure = Error('lost native prompt reply');
+    f.send.mockRejectedValueOnce(failure);
+    const report = vi.fn();
+    const worker = f.worker(undefined, undefined, report);
+
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: first.id }),
+      failure,
+    );
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    await worker.observeRunning(signal);
+    expect(await f.state(first.id)).toBe('uncertain');
+    expect(await f.state(second.id)).toBe('running');
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+      first.id,
+      second.id,
+    ]);
+  }, 30_000);
+
   it('requeues a fenced prior reservation without replaying an ambiguous inbox write', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -845,7 +2107,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const nextHost = await f.takeover(true);
     expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
     const next = f.worker(nextHost);
+    f.observe.mockRejectedValueOnce(Error('Guest read interrupted'));
     await expect(next.recoverOne(signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       current.finish(dispatched, {
@@ -912,22 +2176,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
-  it('releases an unarmed old VM reservation after replacement without replaying it', async () => {
-    const f = await setup();
-    await f.queue.configureAccount(f.initial.personId, 1);
-    const old = await f.prompt(f.a);
-    const oldReservation = await f.queue.reserve(f.initial);
-    expect(oldReservation?.id).toBe(old.id);
-    const replacement = await f.takeover(false, true);
-    expect(replacement.vmId).not.toBe(f.initial.vmId);
-    const next = await f.prompt(await f.employeeA());
-    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
-    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
-    expect(await f.state(old.id)).toBe('failed');
-    await expect(
-      f.queue.arm(f.initial, oldReservation!, 'dispatch'),
-    ).resolves.toBeNull();
-  }, 30_000);
+  it.each(['prompt', 'goal'] as const)(
+    'keeps dispatch available after replacement with an old unarmed %s reservation',
+    async (source) => {
+      const f = await setup();
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const old = await f.prompt(f.a);
+      const oldReservation = await f.queue.reserve(f.initial);
+      expect(oldReservation?.id).toBe(old.id);
+      if (source === 'goal') {
+        await isolated.db`update allrice_d_entry_task_queue
+        set source='goal' where id=${old.id}`;
+        await f.queue.configureAccount(f.initial.personId, 2);
+        const current = await f.prompt(f.b);
+        expect(await f.queue.reserve(f.initial)).toMatchObject({
+          id: current.id,
+        });
+        await f.queue.configureAccount(f.initial.personId, 1);
+        expect(await f.state(old.id)).toBe('reserved');
+        expect(await f.state(current.id)).toBe('queued');
+      }
+      const replacement = await f.takeover(false, true);
+      expect(replacement.vmId).not.toBe(f.initial.vmId);
+      const next = await f.prompt(await f.employeeA());
+      await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
+      expect(await f.state(old.id)).toBe(
+        source === 'goal' ? 'reserved' : 'failed',
+      );
+      await expect(
+        f.queue.arm(f.initial, oldReservation!, 'dispatch'),
+      ).resolves.toBeNull();
+    },
+    30_000,
+  );
 
   it('commits the dispatch marker and execution fence together before original intake', async () => {
     const f = await setup();
@@ -1252,6 +2534,196 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(revokedHuman.id)).toBe('failed');
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
+  it('reads team status while the memory model owns its first-write Host pin', async (t) => {
+    const f = await setup();
+    const { context, a, initial: host } = f;
+    const { db } = isolated;
+    const gate = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    t.onTestFinished(async () => {
+      await db`delete from allrice_settings where scope_type='system'
+        and key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}`;
+    });
+    await gate.openOnce(plan, receipt, async () => receipt);
+    const employee = await requireEmployeePanelsAccess(
+      context,
+      { workspaceId: a.workspaceId, employeeInstanceId: a.employeeInstanceId },
+      db,
+    );
+    const installed = await changeTeamTaskPlugin(
+      context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    // Bound the original writer wait so the HTTP failure can be observed.
+    const writerDb = database.createDedicatedDatabase(db, {
+      max: 1,
+      lockTimeoutMs: 6_000,
+      statementTimeoutMs: 15_000,
+    });
+    t.onTestFinished(() => writerDb.end({ timeout: 1 }));
+    const store = createDEntryAccountHostStore(writerDb, undefined, {
+      requireCutover: true,
+    });
+    const accountId = randomUUID();
+    const endpoint = 'allrice-ant-collab/read';
+    const native = vi.fn(async () => ({ enabled: false, revision: 2 }));
+    const document: DEntryAccountDocument = {
+      scope: {
+        accountId,
+        organizationId: a.organizationId,
+        workspaceId: a.workspaceId,
+      },
+      vmId: a.vmId,
+      personId: a.personId,
+      loginSessionId: context.sessionId,
+      revoked: signal,
+      assertCurrent: async () => {},
+      directory: async () => {
+        throw Error('unexpected directory');
+      },
+      select: async () => {
+        throw Error('unexpected selection');
+      },
+      bundle: async () => {
+        throw Error('unexpected bundle');
+      },
+      mux: async () => {
+        throw Error('unexpected stream');
+      },
+      async rpc(login, request, active) {
+        expect(request.endpoint).toBe(endpoint);
+        const value = await runAccountTeamTaskControl({
+          host,
+          store,
+          context: login,
+          rootSessionId: a.nativeSessionId,
+          state: undefined,
+          signal: active,
+          assertCurrent: async () => {},
+          invoke: native,
+        });
+        return Response.json(value);
+      },
+    };
+    const owner = {
+      lookup: (id: string) => (id === accountId ? document : undefined),
+      bootstrap: async () => {
+        throw Error('unexpected bootstrap');
+      },
+    };
+    const route = createDEntryAccountWorkbenchHandlers(signal, {
+      owner: () => owner,
+      authenticate: authenticateSession,
+      assertOpen: async () => {},
+    });
+    const server = createServer((request, response) => {
+      void route.handle(request, response);
+    });
+    t.onTestFinished(async () => {
+      try {
+        await route.close();
+      } finally {
+        if (server.listening)
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const modelPinned = deferred();
+    const finishModel = deferred();
+    const model = db.begin((tx) =>
+      withDEntryAccountFirstModelDispatch(
+        context,
+        a,
+        signal,
+        async () => {
+          modelPinned.resolve();
+          await finishModel.promise;
+        },
+        tx,
+        () => assertDEntryAccountHostWriter(tx, host, true),
+      ),
+    );
+    const read = () =>
+      fetch(`http://127.0.0.1:${port}/internal/d-entry/account/rpc`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          authorization: 'Bearer ' + f.login.token,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          organizationId: a.organizationId,
+          accountId,
+          endpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: randomUUID(),
+            method: endpoint,
+            payload: { args: { sessionId: a.nativeSessionId } },
+          }),
+        }),
+      });
+    try {
+      await Promise.race([modelPinned.promise, model]);
+      const started = performance.now();
+      const reply = await read();
+      const result: unknown = await reply.json();
+      expect(
+        reply.status,
+        JSON.stringify({
+          elapsedMs: Math.round(performance.now() - started),
+          result,
+        }),
+      ).toBe(200);
+      expect(result).toMatchObject({
+        enabled: false,
+        revision: 2,
+        grantEpoch: expect.any(String),
+      });
+      expect(native).toHaveBeenCalledOnce();
+
+      finishModel.resolve();
+      await model;
+      native.mockImplementationOnce(async () => {
+        await changeTeamTaskPlugin(
+          context,
+          employee,
+          { operation: 'uninstall', revision: installed.revision },
+          signal,
+          db,
+        );
+        return { enabled: true, revision: 3 };
+      });
+      const revoked = await read();
+      const revokedBody: unknown = await revoked.json();
+      expect(revoked.status).toBe(404);
+      expect(revokedBody).toMatchObject({
+        error: { code: 'RESOURCE_NOT_FOUND' },
+      });
+      expect(native).toHaveBeenCalledTimes(2);
+    } finally {
+      finishModel.resolve();
+      await Promise.allSettled([model]);
+    }
+  }, 30_000);
+
   it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async () => {
     const f = await setup();
     const selection = {
@@ -1604,6 +3076,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const freeze = randomUUID();
     const writer = vi.spyOn(store, 'withWriter');
+    writer.mockRejectedValueOnce(
+      Object.assign(Error('temporary PostgreSQL disconnect'), {
+        code: 'CONNECTION_CLOSED',
+      }),
+    );
     await isolated.db`update person_virtual_machines set lease_owner=${freeze},
       lease_expires_at=clock_timestamp()+interval '30 seconds'
       where person_id=${f.initial.personId}`;
@@ -1638,6 +3115,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const attempts = await Promise.allSettled(
           writer.mock.results.map(({ value }) => value),
         );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
+        });
         expect(attempts).toContainEqual({
           status: 'rejected',
           reason: expect.objectContaining({
@@ -1711,6 +3192,77 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
+
+  it('joins a failed account observer before retirement without releasing either native attempt', async () => {
+    const f = await setup();
+    await openModelGate();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const accepted: DEntryTaskClaim[] = [];
+    for (const binding of [f.a, f.b]) {
+      await f.prompt(binding);
+      const reserved = (await f.queue.reserve(f.initial))!;
+      const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+      await f.queue.accepted(f.initial, armed, acceptance(armed));
+      accepted.push(armed);
+    }
+    const entered = deferred();
+    const joined = deferred();
+    const forbidden = async () => {
+      throw Error('unexpected native dispatch');
+    };
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store: f.hostStore,
+      authorizePrompt: forbidden,
+      businessProof: {
+        assertSource: forbidden,
+        assertBuiltinModule: forbidden,
+        assertScheduleAdmission: forbidden,
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: forbidden },
+        nativeInbox: {
+          send: forbidden,
+          resume: forbidden,
+          async observe(task) {
+            if (task.nativeSessionId === f.a.nativeSessionId)
+              return {
+                ...witness(task),
+                attemptId: randomUUID(),
+                kind: 'failed',
+                acceptance: acceptance(task),
+              };
+            entered.resolve();
+            await joined.promise;
+            return { kind: 'unknown' };
+          },
+        },
+      },
+    });
+    try {
+      await entered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(runtime.revoked.aborted).toBe(false);
+      joined.resolve();
+      await expect(runtime.done).rejects.toThrow(
+        'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      );
+      expect(runtime.revoked.reason).toMatchObject({
+        message: 'D_ENTRY_TASK_RECEIPT_MISMATCH',
+      });
+      await expect(runtime.close()).resolves.toBeUndefined();
+      expect(await Promise.all(accepted.map(({ id }) => f.state(id)))).toEqual([
+        'running',
+        'running',
+      ]);
+    } finally {
+      joined.resolve();
+      await Promise.allSettled([runtime.close()]);
+    }
+  });
 
   it('locks the current employee model grant through the first upstream write', async () => {
     const f = await setup();
@@ -1972,7 +3524,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const dispatcher = f.worker(
       f.initial,
       f.sessionAuthority.dispatch,
-      f.hostStore,
+      undefined,
       {
         ...queue,
         uncertain: vi
@@ -2084,6 +3636,282 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       withDEntryBusinessAuthority(request, signal, async () => {}),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
+  it(
+    'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
+    { timeout: 90_000 },
+    async () => {
+      await openModelGate();
+      const f = await setup({
+        productionFence: true,
+        historicalEmployee: true,
+      });
+      const { db } = isolated;
+      const { a: root, context, initial: host, queue } = f;
+      const scope = {
+        workspaceId: root.workspaceId,
+        instanceId: root.employeeInstanceId,
+      };
+      const identity = await requireEmployeePanelsAccess(
+        context,
+        {
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+          threadId: root.threadId,
+        },
+        db,
+      );
+      const { binding: module } = await addEmployeeInstanceModule(
+        context,
+        { ...scope, release: brandMediaRelease, requestId: randomUUID() },
+        db,
+        { identity, signal },
+      );
+      const { result } = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          direction: 'Isolated BrandMedia proof',
+          candidate: {
+            title: 'Owned acceptance marker',
+            summary: 'Synthetic only',
+          },
+          sourceRunId: f.historicalRunId,
+          references: [],
+        },
+        db,
+        { identity, bindingRevision: module.revision, signal },
+      );
+      if (result.kind !== 'topic') throw Error('Missing fixture topic');
+      const reverse = await openBrandMediaControlFixture(
+        host,
+        f.hostStore,
+        db,
+        f.jobId,
+      );
+      let native:
+        Awaited<ReturnType<typeof openBrandMediaNativeFixture>> | undefined;
+      try {
+        const readGrant = (binding: DEntryEmployeeSessionBinding) =>
+          reverse.request('read-brand-media-grant', {
+            id: binding.nativeSessionId,
+          });
+        const offered = await readGrant(root);
+        expect(offered).toMatchObject({
+          status: 200,
+          body: { grant: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) },
+        });
+        const { grant } = offered.body as { grant: string };
+        await expect(readGrant(f.b)).resolves.toEqual({
+          status: 200,
+          body: { grant: null },
+        });
+        await expect(
+          reverse.request('read-session', { id: randomUUID() }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        native = await openBrandMediaNativeFixture({
+          host,
+          context,
+          identity,
+          relay: reverse,
+          sessionId: root.nativeSessionId,
+          title: result.topic.candidate.title,
+          signal: AbortSignal.timeout(75_000),
+        });
+        async function prompt(enabled: boolean) {
+          const requestId = randomUUID();
+          await f.prompt(root, requestId, '请读取当前员工的品牌选题。');
+          const held = await queue.reserve(host);
+          if (!held) throw Error('Missing fixture reservation');
+          const armed = await queue.arm(host, held, 'dispatch');
+          if (!armed?.attempt) throw Error('Missing fixture attempt');
+          const pinned = deferred();
+          const release = deferred();
+          let model: Promise<unknown> | undefined;
+          const proof = await native!
+            .prompt(requestId, enabled, async (messageId, cursor) => {
+              expect(
+                await queue.accepted(host, armed, {
+                  receiptId: messageId,
+                  messageId,
+                  cursor,
+                }),
+              ).toBe(true);
+              if (enabled) {
+                model = db.begin((tx) =>
+                  withDEntryAccountFirstModelDispatch(
+                    context,
+                    root,
+                    signal,
+                    async () => {
+                      pinned.resolve();
+                      await release.promise;
+                    },
+                    tx,
+                    () => assertDEntryAccountHostWriter(tx, host, true),
+                  ),
+                );
+                await Promise.race([pinned.promise, model]);
+              }
+            })
+            .finally(async () => {
+              release.resolve();
+              await model;
+            });
+          const [active] = await queue.readActiveAttempts(host);
+          if (!active) throw Error('Missing accepted native attempt');
+          return { requestId, active, proof };
+        }
+        const { requestId, active, proof } = await prompt(true);
+        const request = {
+          id: root.nativeSessionId,
+          requestId,
+          messageId: proof.messageId,
+          cursor: proof.cursor,
+          read: { grant, input: { view: 'topics' } },
+        };
+        const readNative = () => reverse.request('brand-media', request);
+        const warnings = vi.spyOn(console, 'warn');
+        try {
+          await expect(
+            reverse.request('brand-media', {
+              ...request,
+              requestId: randomUUID(),
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          const rejected = [
+            [
+              { view: 'synthetic-private-view' },
+              'args.read.input.view',
+              'invalid_value',
+            ],
+            [{}, 'args.read.input.view', 'invalid_value'],
+            [null, 'args.read.input', 'invalid_type'],
+            [undefined, 'args.read.input', 'invalid_type'],
+            [
+              { view: 'topics', cursor: { createdAt: null, id: randomUUID() } },
+              'args.read.input.cursor.createdAt',
+              'invalid_type',
+            ],
+            [
+              { view: 'topics', 'synthetic-private-key': null },
+              'args.read.input',
+              'unrecognized_keys',
+            ],
+          ] as const;
+          for (const [input] of rejected)
+            await expect(
+              reverse.request('brand-media', {
+                ...request,
+                read: { grant, input },
+              }),
+            ).rejects.toThrow();
+          await expect(
+            reverse.request('brand-media', { ...request, cursor: null }),
+          ).rejects.toThrow();
+          expect(
+            warnings.mock.calls.filter(
+              ([label]) =>
+                label === '[person-vm] account BrandMedia read rejected',
+            ),
+          ).toEqual([
+            [
+              '[person-vm] account BrandMedia read rejected',
+              { stage: 'accepted-prompt', code: 'authorization_denied' },
+            ],
+            ...rejected.map(([, zodPath, issueCode]) => [
+              '[person-vm] account BrandMedia read rejected',
+              { stage: 'request-schema', zodPath, issueCode },
+            ]),
+            [
+              '[person-vm] account BrandMedia read rejected',
+              {
+                stage: 'request-schema',
+                zodPath: 'args.cursor',
+                issueCode: 'invalid_type',
+              },
+            ],
+          ]);
+        } finally {
+          warnings.mockRestore();
+        }
+        await expect(readNative()).resolves.toMatchObject({
+          status: 200,
+          body: {
+            result: {
+              view: 'topics',
+              items: [
+                {
+                  id: result.topic.id,
+                  candidate: { title: 'Owned acceptance marker' },
+                },
+              ],
+            },
+          },
+        });
+        await expect(
+          reverse.request('brand-media', {
+            ...request,
+            read: {
+              grant,
+              input: {
+                view: 'topics',
+                cursor: {
+                  id: result.topic.id,
+                  createdAt: '2001-01-01T00:00:00Z',
+                },
+              },
+            },
+          }),
+        ).resolves.toMatchObject({
+          status: 200,
+          body: { result: { view: 'topics', items: [] } },
+        });
+        const orphan = randomUUID();
+        await db.begin(async (tx) => {
+          await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+          values (${orphan},${root.organizationId},${root.workspaceId},${root.personId},'succeeded','{}','{}')`;
+          await tx`insert into allrice_brand_media_topics
+          (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+          values (${randomUUID()},${root.organizationId},${root.workspaceId},${root.personId},${root.employeeInstanceId},
+            '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphan})`;
+        });
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+        await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
+        where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
+          and owner_id=${root.personId} and instance_id=${root.employeeInstanceId}
+          and module_id=${brandMediaRelease.moduleId}`;
+        expect(await readGrant(root)).toEqual({
+          status: 200,
+          body: { grant: null },
+        });
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(
+          await queue.terminal(host, active, 'succeeded', randomUUID()),
+        ).toBe(true);
+        const withdrawn = await prompt(false);
+        expect(
+          await queue.terminal(
+            host,
+            withdrawn.active,
+            'succeeded',
+            randomUUID(),
+          ),
+        ).toBe(true);
+      } finally {
+        try {
+          await native?.close();
+        } finally {
+          await reverse.close();
+        }
+      }
+    },
+  );
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
     const f = await setup();
@@ -2108,11 +3936,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nativeInstanceId: randomUUID(),
       revoked: signal,
       readNativeAttemptFor: vi.fn<
-        () => Promise<
-          NonNullable<
-            Awaited<ReturnType<AccountNativeModelGuest['readNativeAttemptFor']>>
-          >
-        >
+        AccountNativeModelGuest['readNativeAttemptFor']
       >(async () => ({
         kind: 'assistant' as const,
         id: randomUUID(),
@@ -2146,14 +3970,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         register: vi.fn(),
       })),
     };
+    const currentModel = vi.fn(async () => ({
+      key: f.initial,
+      guest,
+      sessions: f.sessionNative,
+      readAcceptedMessage: async () => null,
+    }));
     const authorize = createProductionAccountModel({
       runJournalOwners: () => [],
-      currentModel: async () => ({
-        key: f.initial,
-        guest,
-        sessions: f.sessionNative,
-        readAcceptedMessage: async () => null,
-      }),
+      currentModel,
     });
     const selector = {
       sessionId: f.a.nativeSessionId,
@@ -2163,8 +3988,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    const native = await guest.readNativeAttemptFor();
-    if (!native.recipient || !native.prompts[0])
+    const native = await guest.readNativeAttemptFor(
+      login,
+      { kind: 'session', sessionId: SessionId(f.a.nativeSessionId) },
+      signal,
+    );
+    if (!native?.recipient || !native.prompts[0])
       throw Error('Missing original fixture prompt');
     const occurrence = { ...native.prompts[0]!, requestId: 'model-source' };
     guest.readNativeAttemptFor.mockResolvedValue({
@@ -2180,21 +4009,181 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    const wake = {
+      ...native,
+      sourceTurn: 2,
+      delegated: true,
+      inheritedPromptIndexes: [0],
+      prompts: [occurrence],
+    };
+    const adoptedObservation = {
+      request: null,
+      human: {
+        occurrence,
+        kind: 'ordinary-human-message',
+        sequence: 0,
+        digest: 'sha256:' + '1'.repeat(64),
+      },
+      proofState: 'adopted',
+    } as const;
+    guest.readNativeAttemptFor.mockResolvedValue(wake);
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const activeRelay = {
+      ...wake,
+      teamRootRelay: true as const,
+      observation: adoptedObservation,
+    };
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+    // A native relay already adopted by the inbox cannot start another
+    // billable model call after its Team permission disappears.
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const teamEmployee = await requireEmployeePanelsAccess(
+      login,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      isolated.db,
+    );
+    const plugin = await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      isolated.db,
+    );
+    const teamGrantEpoch = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    if (!teamGrantEpoch) throw Error('Missing Team grant after installation');
+    const teamSelector = { ...selector, teamGrantEpoch };
+    const teamWake = await authorize(
+      f.initial,
+      teamSelector,
+      'assistant',
+      signal,
+    );
+    expect(teamWake.execution.runId).not.toBe(task.id);
+    expect(teamWake.context.sessionId).toBe(login.sessionId);
+    expect(teamWake.memoryPrompt).toBeUndefined();
+    expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
+    const writeTeamFrame = vi.fn(async () => {});
+    const dispatchTeamFrame = (tx: TransactionSql, wake = teamWake) =>
+      withDEntryAccountFirstModelDispatch(
+        wake.context,
+        f.a,
+        signal,
+        writeTeamFrame,
+        tx,
+        () => wake.lockAdmission(signal, tx),
+      );
+    guest.readNativeAttemptFor.mockImplementationOnce(
+      async (_context, _address, active, _kind, assertCurrent) => {
+        if (!assertCurrent) throw Error('Missing locked Guest guard');
+        await assertCurrent(active);
+        return activeRelay;
+      },
+    );
+    const ownerReadsBeforeWire = currentModel.mock.calls.length;
+    await isolated.db.begin(dispatchTeamFrame);
+    expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
+
+    const toggleLocked = deferred();
+    const allowToggleClose = deferred();
+    const toggle = withTeamTaskSessionMutation(
+      f.initial,
+      f.a.nativeSessionId,
+      signal,
+      async () => {
+        toggleLocked.resolve();
+        await allowToggleClose.promise;
+        guest.readNativeAttemptFor.mockResolvedValue({
+          ...activeRelay,
+          recipient: 'f'.repeat(43),
+        });
+      },
+    );
+    await Promise.race([toggleLocked.promise, toggle]);
+    try {
+      await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+    } finally {
+      allowToggleClose.resolve();
+      await toggle;
+    }
+    // An ordinary memory receipt can settle after its model recipient closes.
+    await expect(
+      isolated.db.begin((tx) => teamWake.assertAdmission(signal, tx)),
+    ).resolves.toBeUndefined();
+    // Session switch is closed but the installed employee grant still exists.
+    expect(
+      await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
+    ).toBe(teamGrantEpoch);
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...activeRelay,
+      kind: 'compaction',
+    });
+    await expect(
+      authorize(f.initial, teamSelector, 'compaction', signal),
+    ).resolves.toMatchObject({ teamRootRelay: true });
+    guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+
+    const rollbackTeamClaim = Error('restore original Team task claim');
+    await expect(
+      isolated.db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue
+          set claim_id=${randomUUID()} where id=${task.id}`;
+        await expect(dispatchTeamFrame(tx)).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        throw rollbackTeamClaim;
+      }),
+    ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    const disabledTeam = await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'configure',
+        revision: plugin.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: false },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    await expect(
+      authorize(f.initial, teamSelector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+    });
     const admitted = await authorize(f.initial, selector, 'assistant', signal);
     expect(admitted.memoryPrompt).toBeUndefined();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
       prompts: [occurrence],
-      observation: {
-        request: null,
-        human: {
-          occurrence,
-          kind: 'ordinary-human-message',
-          sequence: 0,
-          digest: 'sha256:' + '1'.repeat(64),
-        },
-        proofState: 'adopted',
-      },
+      observation: adoptedObservation,
     });
     const withMemory = await authorize(
       f.initial,
@@ -2203,12 +4192,52 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     expect(withMemory.memoryPrompt).toBeDefined();
+    expect(withMemory.context).toMatchObject({
+      actor: login.actor,
+      sessionId: login.sessionId,
+      workspaceId: f.a.workspaceId,
+      memberships: expect.arrayContaining([
+        expect.objectContaining({
+          userId: login.actor.id,
+          organizationId: f.a.organizationId,
+          active: true,
+        }),
+      ]),
+    });
     expect(guest.accountMemoryPrompt).toHaveBeenCalledExactlyOnceWith(
       occurrence,
       expect.any(AbortSignal),
     );
     expect(admitted.execution.runId).toBe(task.id);
     expect(admitted.context.sessionId).toBe(login.sessionId);
+    const locked = deferred();
+    const release = deferred();
+    const blocker = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_d_entry_task_queue where id=${task.id} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    try {
+      await locked.promise;
+      await expect(admitted.assertAdmission(signal)).rejects.toMatchObject({
+        code: '55P03',
+      });
+      const arriving = expect(
+        authorize(f.initial, selector, 'assistant', signal),
+      ).resolves.toMatchObject({ execution: { runId: task.id } });
+      // Hold past one lock budget while staying within original admission's
+      // acceptance window. The eventual read must still be for this claim.
+      await new Promise<void>((resolve) => setTimeout(resolve, 650));
+      release.resolve();
+      await arriving;
+    } finally {
+      release.resolve();
+      await blocker;
+    }
+    await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
+    const unlockedReads = currentModel.mock.calls.length;
+    await isolated.db.begin((tx) => admitted.assertAdmission(signal, tx));
+    expect(currentModel).toHaveBeenCalledTimes(unlockedReads);
     const binding = await admitted.bind(
       {
         context: admitted.context,
@@ -2233,19 +4262,81 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     await binding.assertCanIssue(signal);
+    await changeTeamTaskPlugin(
+      login,
+      teamEmployee,
+      {
+        operation: 'configure',
+        revision: disabledTeam.revision,
+        employeeChanges: [
+          { employeeId: f.a.employeeInstanceId, enabled: true },
+        ],
+      },
+      signal,
+      isolated.db,
+    );
+    const freshGrant = await isolated.db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    expect(freshGrant).not.toBe(teamGrantEpoch);
+    if (!freshGrant) throw Error('Missing reinstalled Team grant');
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+      observation: adoptedObservation,
+    });
+    const freshWake = await authorize(
+      f.initial,
+      { ...selector, teamGrantEpoch: freshGrant },
+      'assistant',
+      signal,
+    );
     await revokeSession(f.login.token);
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    await expect(
+      isolated.db.begin((tx) => dispatchTeamFrame(tx, freshWake)),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
   it.each(['schedule', 'mixed'] as const)(
     'admits every accepted schedule contributor on one A4 slot for a %s turn',
+    { timeout: 30_000 },
     async (mode) => {
       const f = await setup();
       await openModelGate();
       const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
       await queue.configureAccount(f.initial.personId, 1);
+      let teamGrantEpoch: string | undefined;
+      if (mode === 'schedule') {
+        const employee = await requireEmployeePanelsAccess(
+          f.context,
+          {
+            workspaceId: f.a.workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+          },
+          isolated.db,
+        );
+        await changeTeamTaskPlugin(
+          f.context,
+          employee,
+          {
+            operation: 'install',
+            revision: 0,
+            employeeIds: [f.a.employeeInstanceId],
+          },
+          signal,
+          isolated.db,
+        );
+        teamGrantEpoch =
+          (await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a))) ??
+          undefined;
+        if (!teamGrantEpoch) throw Error('Missing scheduled Team grant');
+      }
       const requestId = 'mixed-source';
       const human =
         mode === 'mixed'
@@ -2307,10 +4398,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const scopeId = randomUUID();
       let nativeTurn = 1;
       let attemptId = randomUUID();
+      const closeSearchProof = vi.fn(async () => {});
       const guest = {
         modelAdapterId: 'd'.repeat(64),
         nativeInstanceId: randomUUID(),
         revoked: lifetime.signal,
+        async observeNativeSearchCallFor() {
+          if (!promptMessage) throw Error('Missing real prompt receipt');
+          return {
+            proof: {
+              sessionId: f.a.nativeSessionId,
+              rootSessionId: f.a.nativeSessionId,
+              callId: 'native-search-call',
+              cursor: 44,
+              turn: 1,
+              claims: [
+                {
+                  messageId: promptMessage.messageId,
+                  sessionId: f.a.nativeSessionId,
+                  requestId,
+                  scopeId,
+                  turn: 1,
+                },
+              ],
+            },
+            signal: lifetime.signal,
+            close: closeSearchProof,
+          };
+        },
         readNativeAttemptFor: vi.fn(async () => ({
           kind: 'assistant' as const,
           id: attemptId,
@@ -2367,6 +4482,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return issue(active);
       };
       const issueCall = vi.fn(async () => 'fixture-reference');
+      const bindSearch =
+        vi.fn<NonNullable<Parameters<Attach>[1]['webSearch']>['bind']>();
       const fallback = { provider: 'deepseek' as const, model: 'fixture' };
       const connectionId = human
         ? (await readPlatformModelSettings(isolated.db)).configuration
@@ -2375,7 +4492,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const selection = connectionId
         ? {
             provider: 'openai-codex',
-            model: 'gpt-6.1-sol',
+            model: 'gpt-6.2-sol',
             reasoningEffort: 'high',
           }
         : fallback;
@@ -2419,10 +4536,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           issueCall,
           confirmTransportStopped: vi.fn(),
           readModelMetadata: vi.fn(),
+          ...(human && {
+            webSearch: { provider: { search: vi.fn() }, bind: bindSearch },
+          }),
           ...(connectionId && {
             scoped: {
               accountModelSelection: { connectionId, reasoningEffort: 'high' },
               allowsAccountSelection: () => true,
+              offersOpenAiSolHigh: () => false,
               accountModelPin: () => undefined,
 
               select: () => fallback,
@@ -2434,6 +4555,81 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       );
 
+      async function verifySearch(
+        nativeSessionId = f.a.nativeSessionId,
+        sustain = false,
+      ) {
+        const service = attached.references?.find(
+          ({ path }) => path === '/v1/web/search',
+        );
+        if (!service?.resolve) throw Error('Missing account search ingress');
+        const bytes = Buffer.from(
+          JSON.stringify({
+            adapterId: guest.modelAdapterId,
+            sessionId: nativeSessionId,
+            ticket: randomUUID(),
+            query: 'Find an IANA reserved domain',
+            maxResults: 2,
+          }),
+        );
+        const request = Object.assign(Readable.from([bytes]), {
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(bytes.length),
+          },
+        }) as IncomingMessage;
+        const resolved = await service.resolve(
+          request,
+          f.initial,
+          signal,
+          () => {},
+        );
+        try {
+          const bound = bindSearch.mock.lastCall!;
+          expect(bound[0]).toBe(resolved.context);
+          expect(bound[0].sessionId).toBe(f.context.sessionId);
+          const checkedAt = performance.now();
+          await bound[3](signal);
+          if (!sustain) return;
+
+          const locked = deferred();
+          const release = deferred();
+          const transient: unknown[] = [];
+          let renewed = 0;
+          const locker = isolated.db.begin(async (tx) => {
+            await tx`select id from allrice_chat_sessions
+              where id=${f.a.threadId} for update`;
+            locked.resolve();
+            await release.promise;
+          });
+          try {
+            await locked.promise;
+            await searchWhileAuthorized(
+              (active) => delay(7_000, undefined, { signal: active }),
+              signal,
+              async (active) => {
+                try {
+                  await bound[3](active);
+                  renewed++;
+                } catch (error) {
+                  if (!active.aborted) transient.push(error);
+                  release.resolve();
+                  throw error;
+                }
+              },
+              checkedAt,
+            );
+            expect(transient).toMatchObject([{ code: '55P03' }]);
+            expect(renewed).toBeGreaterThanOrEqual(5);
+          } finally {
+            release.resolve();
+            await locker;
+          }
+        } finally {
+          await resolved.close?.();
+        }
+      }
+
       async function issue(
         route: { provider: string; model: string } = selection,
       ) {
@@ -2442,6 +4638,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             sessionId: f.a.nativeSessionId,
             adapterId: guest.modelAdapterId,
             recipient: 'e'.repeat(43),
+            ...(teamGrantEpoch && { teamGrantEpoch }),
             provider: route.provider,
             model: route.model,
           }),
@@ -2466,6 +4663,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       try {
         // The first native receipt alone must not open a paid call.
+        if (human) await expect(verifySearch()).rejects.toBeDefined();
         await expect(issue()).rejects.toMatchObject({
           code: 'AUTHORIZATION_DENIED',
         });
@@ -2491,8 +4689,72 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountModelSelection: { connectionId, reasoningEffort: 'high' },
           }),
         });
-        const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
+        const modelCall = reserveNativeModelCall.mock.calls[0]![0];
+        const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        if (human) {
+          await expect(
+            verifySearch(f.a.nativeSessionId, true),
+          ).resolves.toBeUndefined();
+          await expect(verifySearch(f.b.nativeSessionId)).rejects.toMatchObject(
+            { code: 'DENIED' },
+          );
+          expect(closeSearchProof).toHaveBeenCalledTimes(3);
+        }
+        const redeemed = new AbortController();
+        attached.redeem!(modelCall, redeemed.signal);
+        try {
+          const write = vi.fn(async () => {});
+          const grant = (tx: TransactionSql) =>
+            withDEntryAccountFirstModelDispatch(
+              human ? f.context : undefined,
+              f.a,
+              redeemed.signal,
+              write,
+              tx,
+              (locked) =>
+                execution.authority.lockAccountExecution!(
+                  modelCall,
+                  redeemed.signal,
+                  locked,
+                ),
+            );
+          await isolated.db.begin(grant);
+          expect(write).toHaveBeenCalledOnce();
+          if (teamGrantEpoch) {
+            const firstWire = vi.fn(async () => {
+              const key = JSON.stringify([
+                'team-task-session',
+                f.a.organizationId,
+                f.a.personId,
+                f.a.nativeSessionId,
+              ]);
+              const [probe] = await isolated.db<{ acquired: boolean }[]>`
+                select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`;
+              expect(probe?.acquired).toBe(false);
+            });
+            await execution.authority.withScheduledDispatch!(
+              modelCall,
+              redeemed.signal,
+              firstWire,
+            );
+            expect(firstWire).toHaveBeenCalledOnce();
+          }
+          const rollback = Error('restore the exact fixture fence');
+          await expect(
+            isolated.db.begin(async (tx) => {
+              await tx`delete from allrice_d_entry_account_execution_fences
+                where execution_id=${runId}`;
+              await expect(grant(tx)).rejects.toMatchObject({
+                code: 'AUTHORIZATION_DENIED',
+              });
+              throw rollback;
+            }),
+          ).rejects.toBe(rollback);
+          expect(write).toHaveBeenCalledOnce();
+        } finally {
+          redeemed.abort();
+        }
         const found = await queue.readModelAdmission(
           f.initial,
           f.a,

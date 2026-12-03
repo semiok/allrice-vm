@@ -1,5 +1,6 @@
 import {
   DEntryDelegationStatusSchema,
+  accountAntCollabStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
@@ -44,6 +45,14 @@ type ReleasedAssets = {
   bundles: z.infer<typeof publicProfileBundles>;
 };
 
+function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
+  return (
+    a.workspaceId === b.workspaceId &&
+    a.employeeInstanceId === b.employeeInstanceId &&
+    a.threadId === b.threadId
+  );
+}
+
 export function createAccountWorkbenchBrowser(
   bootstrap: AccountBootstrap,
   loginSessionId: string,
@@ -69,8 +78,16 @@ export function createAccountWorkbenchBrowser(
   let reconnectCheck: AbortController | undefined;
   let serverThread: string | undefined = bootstrap.initial.threadId;
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let openingThread: Promise<void> | undefined;
+  let teamReads = new AbortController();
   let catalogFocus:
-    { stop: AbortController; acknowledged: Promise<void> } | undefined;
+    | {
+        selection: DEntrySelectionInput;
+        stop: AbortController;
+        acknowledged: Promise<void>;
+        waiters: number;
+      }
+    | undefined;
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
@@ -100,6 +117,11 @@ export function createAccountWorkbenchBrowser(
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
     if (reply.status === 410) cancel('denied');
+    if (
+      reply.status === 409 &&
+      reply.headers.get('x-allrice-account-renew') === '1'
+    )
+      cancel('renew');
     active.throwIfAborted();
     return reply;
   }
@@ -161,7 +183,11 @@ export function createAccountWorkbenchBrowser(
       const reply = await request('status', { workspaceId }, check.signal);
       check.signal.throwIfAborted();
       if (reply.status === 403) return cancel('denied');
-      if (reply.status === 404) return cancel('renew');
+      if (reply.status === 404) {
+        // This Worker may have restarted and forgotten the document entirely.
+        // Keep the old UI fenced and let the full navigation check authority.
+        return cancel('renew');
+      }
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
@@ -193,18 +219,45 @@ export function createAccountWorkbenchBrowser(
     directory.publish(receipt.directory);
     return receipt.threadId;
   };
+  function onSelectionStarted(caller: AbortSignal) {
+    const navigation = AbortSignal.any([signal, caller]);
+    if (navigation.aborted) return;
+    let finish!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      finish = () => resolve();
+    }).finally(() => {
+      navigation.removeEventListener('abort', finish);
+      if (openingThread === completion) openingThread = undefined;
+    });
+    openingThread = completion;
+    // Keep the old root fenced until the native selection commits or the
+    // navigation is abandoned, including time spent waiting for native lists.
+    navigation.addEventListener('abort', finish, { once: true });
+    teamReads.abort();
+    teamReads = new AbortController();
+  }
   const openThread: EmployeeAccountWorkbenchPort['openThread'] = (
     selection,
     options,
   ) => {
+    options.signal.throwIfAborted();
+    if (!openingThread) onSelectionStarted(options.signal);
     catalogFocus?.stop.abort();
     catalogFocus = undefined;
+    serverThread = undefined;
     return selectThread(selection, options);
   };
   function syncCatalogSelection() {
+    const selection = catalogSelection;
+    if (
+      catalogFocus &&
+      !catalogFocus.stop.signal.aborted &&
+      sameSelection(catalogFocus.selection, selection)
+    )
+      return catalogFocus;
     catalogFocus?.stop.abort();
     const stop = new AbortController();
-    const acknowledged = selectThread(catalogSelection, {
+    const acknowledged = selectThread(selection, {
       create: false,
       signal: stop.signal,
     })
@@ -218,9 +271,58 @@ export function createAccountWorkbenchBrowser(
       .finally(() => {
         if (catalogFocus?.stop === stop) catalogFocus = undefined;
       });
-    catalogFocus = { stop, acknowledged };
+    catalogFocus = { selection, stop, acknowledged, waiters: 0 };
     void acknowledged.catch(() => {});
-    return acknowledged;
+    return catalogFocus;
+  }
+
+  async function waitForAcknowledgement(
+    acknowledged: Promise<void>,
+    caller?: AbortSignal | null,
+  ) {
+    caller?.throwIfAborted();
+    if (!caller) return acknowledged;
+    let stopWaiting!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      stopWaiting = () => reject(caller.reason);
+      caller.addEventListener('abort', stopWaiting, { once: true });
+    });
+    try {
+      await Promise.race([acknowledged, cancelled]);
+    } finally {
+      caller.removeEventListener('abort', stopWaiting);
+    }
+  }
+
+  async function waitForCatalogFocus(
+    focus: NonNullable<typeof catalogFocus>,
+    caller?: AbortSignal | null,
+  ) {
+    focus.waiters++;
+    try {
+      await waitForAcknowledgement(focus.acknowledged, caller);
+    } finally {
+      focus.waiters--;
+    }
+  }
+
+  async function readModelCatalog(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+  ) {
+    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    try {
+      do {
+        while (openingThread)
+          await waitForAcknowledgement(openingThread, active);
+        if (catalogFocus || catalogSelection.threadId !== serverThread)
+          await waitForCatalogFocus(syncCatalogSelection(), active);
+      } while (openingThread);
+    } catch {
+      active.throwIfAborted();
+      return new Response(null, { status: 503 });
+    }
+    return request('rpc', fields, active);
   }
 
   const workbench: EmployeeAccountWorkbenchPort = {
@@ -257,6 +359,77 @@ export function createAccountWorkbenchBrowser(
       const reply = await request('delegation', { id, workspaceId }, caller);
       if (!reply.ok) throw Error('Delegation unavailable');
       return DEntryDelegationStatusSchema.parse(await reply.json());
+    },
+    onSelectionStarted,
+    async antCollab(root, state, caller, beforeDispatch) {
+      const admission = beforeDispatch
+        ? AbortSignal.any([caller, beforeDispatch])
+        : caller;
+      admission.throwIfAborted();
+      if (!sameSelection(root, catalogSelection))
+        throw Error('Session unavailable');
+      while (openingThread)
+        await waitForAcknowledgement(openingThread, admission);
+      admission.throwIfAborted();
+      if (!sameSelection(root, catalogSelection))
+        throw Error('Session unavailable');
+      if (catalogFocus || root.threadId !== serverThread) {
+        const focus = syncCatalogSelection();
+        try {
+          await waitForCatalogFocus(focus, admission);
+        } catch (error) {
+          // A caller timeout can retire a stalled confirmation only once
+          // there is nobody else still waiting for it.
+          if (
+            focus.waiters === 0 &&
+            catalogFocus === focus &&
+            caller.aborted &&
+            error instanceof DOMException &&
+            error.name === 'TimeoutError'
+          )
+            focus.stop.abort();
+          throw error;
+        }
+      }
+      admission.throwIfAborted();
+      if (
+        openingThread ||
+        root.threadId !== serverThread ||
+        !sameSelection(root, catalogSelection)
+      )
+        throw Error('Session unavailable');
+      const endpoint = state
+        ? 'allrice-ant-collab/set'
+        : 'allrice-ant-collab/read';
+      // Retire in-flight reads at navigation start. Writes retain their caller signal.
+      const active = state
+        ? caller
+        : AbortSignal.any([caller, teamReads.signal]);
+      const rpcId = crypto.randomUUID();
+      const reply = await request(
+        'rpc',
+        {
+          endpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method: endpoint,
+            rpcId,
+            payload: {
+              args: {
+                sessionId: root.nativeSessionId,
+                ...(state && { state }),
+              },
+            },
+          }),
+        },
+        active,
+      );
+      if (!reply.ok) throw Error('Ant collaboration unavailable');
+      const wire = await reply.json();
+      active.throwIfAborted();
+      if (wire.rpcId !== rpcId || wire.result?.ok !== true)
+        throw Error('Ant collaboration unavailable');
+      return accountAntCollabStateSchema.parse(wire.result.value);
     },
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
@@ -402,14 +575,8 @@ export function createAccountWorkbenchBrowser(
               ? nameRestoredSession(init.body)
               : init.body,
         };
-        if (
-          endpoint.data === 'session/modelCatalog' &&
-          (catalogFocus || catalogSelection.threadId !== serverThread)
-        )
-          return (catalogFocus?.acknowledged ?? syncCatalogSelection()).then(
-            () => request('rpc', fields, init.signal),
-            () => new Response(null, { status: 503 }),
-          );
+        if (endpoint.data === 'session/modelCatalog')
+          return readModelCatalog(fields, init.signal);
         return request('rpc', fields, init.signal);
       },
       createWebSocket(input) {
@@ -457,6 +624,7 @@ export function createAccountWorkbenchBrowser(
             (event) => {
               if (event.code === 4401) cancel('sign-in');
               else if (event.code === 4403) cancel('denied');
+              else if (event.code === 1012) cancel('renew');
               else if (socket === connecting) void revalidate();
               resolve();
             },

@@ -23,6 +23,19 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
+    request: GenerateOptions;
+    grant?: string;
+  }>;
+  prepareTeamModelRequest?(request: GenerateOptions): Promise<
+    | {
+        request: GenerateOptions;
+        grantEpoch?: string;
+        revoked?: AbortSignal;
+        assertCurrent?(signal: AbortSignal): Promise<void>;
+      }
+    | undefined
+  >;
   /** The authorized native invocation delivers a reference for this call
    * before the adapter sends its first request. The adapter never mints one. */
   resolveCallReference(
@@ -30,6 +43,8 @@ type ManagedGuestModelCall = {
       provider: string;
       model: string;
       sessionId: NonNullable<GenerateOptions['sessionId']>;
+      teamGrantEpoch?: string;
+      brandMediaGrant?: string;
     }>,
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
@@ -190,7 +205,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let reference: string | undefined;
     let recipient: string | undefined;
-    const signal =
+    let signal =
       options.signal && this.managed?.lifetime
         ? AbortSignal.any([options.signal, this.managed.lifetime])
         : options.signal;
@@ -208,7 +223,20 @@ export class GatewayLlmAdapter extends LlmAdapter {
         )
           throw new ModelGatewayError('BINDING_INVALID');
         signal.throwIfAborted();
-        const selection = { provider, model, sessionId };
+        const team = await this.managed.prepareTeamModelRequest?.(options);
+        if (team) options = team.request;
+        if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        const brand =
+          await this.managed.prepareBrandMediaModelRequest?.(options);
+        if (brand) options = brand.request;
+        signal.throwIfAborted();
+        const selection = {
+          provider,
+          model,
+          sessionId,
+          ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(brand?.grant && { brandMediaGrant: brand.grant }),
+        };
         const issued = options.purpose
           ? await this.managed.resolveCallReference(
               selection,
@@ -221,6 +249,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
           release = issued.release;
           recipient = issued.recipient;
         }
+        await team?.assertCurrent?.(signal);
         signal.throwIfAborted();
         if (!isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');

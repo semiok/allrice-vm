@@ -89,7 +89,8 @@ export type AccountBusinessProof = Readonly<{
   /** Authenticated Native Host proof, never parameters supplied by the page
    * or tool payload. For schedule this is the accepted original receipt; for
    * recovery it is the exact A3 replay checkpoint, and for child the real
-   * native parent's accepted occurrence. */
+   * native parent's accepted occurrence. Goal uses the current activation's
+   * exact native input and attempt receipt. */
   assertSource(
     source: DEntryBusinessSource,
     session: DEntryEmployeeSessionBinding,
@@ -184,6 +185,7 @@ export function createProductionDEntryBusiness(input: {
       origin: { session, rootNativeSessionId },
       currentEmployeeRelease,
     } = scope;
+    const goal = request.source.kind === 'goal' ? request.source.receipt : null;
     if (
       !sameVmBinding(call.vm, host) ||
       call.context.actor.type !== 'user' ||
@@ -202,6 +204,20 @@ export function createProductionDEntryBusiness(input: {
       (request.source.kind === 'delegation' &&
         (call.context.sessionId !== request.source.loginSessionId ||
           call.execution.runId !== request.source.executionId)) ||
+      (goal
+        ? call.context.sessionId !== goal.scope.loginSessionId ||
+          call.execution.runId !== goal.runId ||
+          call.native.instanceId !== goal.nativeInstanceId ||
+          call.native.attemptId !== goal.nativeAttemptId ||
+          call.native.attemptTurn !== goal.nativeTurn ||
+          call.native.attemptCursor !== goal.nativeAttemptCursor ||
+          (call.native.attemptKind !== 'assistant' &&
+            call.native.attemptKind !== 'compaction') ||
+          call.native.goal?.messageId !== goal.messageId ||
+          call.native.goal?.receiptId !== goal.receiptId ||
+          call.native.scheduledMessageIds !== undefined ||
+          call.native.scheduledOnly !== undefined
+        : call.native.goal !== undefined) ||
       (request.source.kind === 'schedule' &&
         !call.native.scheduledMessageIds?.includes(request.source.messageId))
     )

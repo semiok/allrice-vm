@@ -1,16 +1,26 @@
-import { unsettledDEntryModelAttempts } from './d-entry-business-authority.ts';
+import {
+  unsettledDEntryModelAttempts,
+  unsettledDEntryToolOperations,
+} from './d-entry-business-authority.ts';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { DEntryNativeDeliveryClaim } from './d-entry-native-delivery.ts';
 import {
+  DEntryGoalRoundReceiptSchema,
   RunStatusSchema,
   UuidSchema,
   hasDEntryPersonRelease,
+  type DEntryAccountHostKey,
   type RequestContext,
 } from '@allrice/contracts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
 import { DataAccessError } from './data.ts';
+import {
+  assertDEntryAccountHostWriter,
+  DEntryAccountHostFenceError,
+} from './d-entry-account-host.ts';
 import { EmployeeInstanceError } from './employees/employee-instances.ts';
 import { IdentityError } from './identity.ts';
 import {
@@ -49,6 +59,14 @@ const prompt = z.discriminatedUnion('source', [
       scheduledMessageIds: z.array(z.string().min(1).max(256)).min(1).max(64),
     })
     .strict(),
+  runSource
+    .extend({
+      source: z.literal('dsh-native-goal'),
+      loginSessionId: UuidSchema,
+      scheduledMessageIds: z.never().optional(),
+      accountGoal: DEntryGoalRoundReceiptSchema,
+    })
+    .strict(),
 ]);
 const attempt = z
   .object({
@@ -70,6 +88,7 @@ const attempt = z
       .max(64)
       .optional(),
     accountScheduleTurn: z.number().int().positive().optional(),
+    goalReceiptId: z.string().min(1).max(256).optional(),
     accountScheduleContributors: z
       .array(
         z
@@ -132,7 +151,7 @@ export async function readDEntryNativeExecution(
       where r.id=${runId} and r.organization_id=${context.organizationId}
         and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.userId}
         and r.execution_spec->>'generation'='4.0'
-        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')`;
+        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')`;
     if (!row) throw new DataAccessError('not_found');
     return {
       state: String(row.state),
@@ -141,6 +160,13 @@ export async function readDEntryNativeExecution(
     };
   };
   const before = await query();
+  if (
+    before.prompt.source === 'dsh-native-goal' &&
+    (!assertAccountOrigin ||
+      before.prompt.accountGoal.runId !== runId ||
+      !matchesRunScope(before.prompt, before.attempt, true))
+  )
+    throw new DataAccessError('authorization_denied');
   if (assertAccountOrigin) {
     if (readScheduledPin) throw new DataAccessError('authorization_denied');
     await assertAccountOrigin(signal);
@@ -202,11 +228,13 @@ export async function readDEntryNativeRunSnapshot(
       and r.workspace_id=${workspaceId} and r.owner_id=${context.actor.id}
       and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
   `;
   if (!row) return undefined;
   const source = prompt.parse(row.execution_spec);
   const { threadId, employeeInstanceId, employeeRelease } = source;
+  if (source.source === 'dsh-native-goal' && !row.account_attributed)
+    return undefined;
   if (row.account_attributed && !row.account_matches) return undefined;
   const selection = { workspaceId, threadId, employeeInstanceId };
   const current = await (
@@ -336,6 +364,32 @@ function matchesRunScope(
   )
     return false;
   const root = execution.sessionId === run.rootSessionId;
+  if (run.source === 'dsh-native-goal') {
+    const round = run.accountGoal;
+    return (
+      accountAttributed &&
+      root &&
+      execution.parentSessionId === null &&
+      execution.kind !== 'session-title' &&
+      execution.turn === round.nativeTurn &&
+      execution.cursor >= round.cursor &&
+      execution.goalReceiptId === round.receiptId &&
+      execution.contributingRequestIds.length === 1 &&
+      execution.scheduledMessageIds === undefined &&
+      !execution.recoveredAccount &&
+      !execution.accountDelegated &&
+      round.nativeTurnStartSequence < round.cursor &&
+      round.messageId === run.nativeRequestId &&
+      round.scope.nativeSessionId === run.rootSessionId &&
+      round.scope.employeeInstanceId === run.employeeInstanceId &&
+      round.scope.loginSessionId === run.loginSessionId &&
+      round.scope.host.personId === run.personId &&
+      round.scope.host.vmId === run.vmId &&
+      round.scope.host.instanceId === execution.vmInstanceId &&
+      round.scope.host.leaseEpoch === execution.leaseEpoch
+    );
+  }
+  if (execution.goalReceiptId !== undefined) return false;
   if (run.source !== 'dsh-native-delegation')
     return root && execution.parentSessionId === null;
   return (
@@ -561,7 +615,7 @@ export async function nextRetainedDEntryNativeRunJournalOwner(
     join allrice_runs r on r.organization_id=t.organization_id and r.workspace_id=t.workspace_id
       and r.owner_id=t.owner_id and r.state='running' and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
       and r.execution_spec->>'employeeInstanceId'=i.id::text
       and r.execution_spec->>'employeeRelease'=i.employee_version_id::text
       and r.execution_spec->>'vmId'=v.vm_id::text
@@ -590,6 +644,205 @@ export async function nextRetainedDEntryNativeRunJournalOwner(
 }
 
 type ScanCursor = { runId: string; sequence: number };
+
+export type DEntryRetiredGoalJournalReader = Readonly<{
+  host: DEntryAccountHostKey;
+  jobId: string;
+}>;
+
+/** The original Job is gone, but the current account Guest retains its sealed
+ * journal on the same work disk. The original round and attempt stay on A4. */
+function retiredGoalRunRows(sql: JournalSql) {
+  return sql`
+    from allrice_runs r
+    join allrice_run_events e on e.run_id=r.id and e.event_type='step.started'
+      and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
+    join allrice_d_entry_business_run_origins b on b.run_id=r.id
+      and b.origin#>>'{source,kind}'='goal'
+      and b.origin#>'{source,round}'=r.execution_spec->'accountGoal'
+    join allrice_d_entry_task_queue q on q.id::text=r.execution_spec#>>'{accountGoal,scope,executionId}'
+      and q.source='goal' and q.organization_id=r.organization_id and q.workspace_id=r.workspace_id
+      and q.person_id=r.owner_id and q.thread_id::text=r.execution_spec->>'threadId'
+      and q.vm_id::text=r.execution_spec->>'vmId'
+      and q.employee_instance_id::text=r.execution_spec->>'employeeInstanceId'
+      and q.native_session_id=e.payload->>'sessionId'
+      and q.native_attempt_id::text=r.execution_spec#>>'{accountGoal,scope,attemptId}'
+      and q.native_operation='dispatch'
+      and q.native_generation::text=r.execution_spec#>>'{accountGoal,scope,host,generation}'
+      and q.native_epoch::text=e.payload->>'leaseEpoch'
+      and q.native_instance_id::text=e.payload->>'vmInstanceId'
+      and q.login_session_id::text=r.execution_spec#>>'{accountGoal,scope,loginSessionId}'
+      and q.claim_generation=q.native_generation and q.claim_id=q.native_attempt_id
+      and q.claim_instance_id=q.native_instance_id and q.claim_epoch=q.native_epoch
+      and q.state in ('running','uncertain')
+      and q.input#>>'{retired,kind}' in ('job-joined','vm-stopped')
+      and q.input#>>'{retired,jobId}'=e.payload->>'nativeInstanceId'
+      and q.input#>>'{retired,generation}'=q.native_generation::text
+      and q.input#>>'{retired,instanceId}'=q.native_instance_id::text
+      and q.input#>>'{retired,leaseEpoch}'=q.native_epoch::text
+      and q.input#>>'{retired,vmId}'=q.vm_id::text
+      and nullif(q.input#>>'{retired,receiptId}','') is not null
+      and q.input#>'{goal,rounds}' @> jsonb_build_array(r.execution_spec->'accountGoal')
+      and q.input#>'{goal,modelAttempts}' @> jsonb_build_array(jsonb_build_object(
+        'round',r.execution_spec#>'{accountGoal,round}',
+        'nativeAttemptId',e.payload->>'attemptId',
+        'nativeAttemptCursor',e.payload->'cursor',
+        'nativeInstanceId',e.payload->>'nativeInstanceId'))
+    join allrice_d_entry_account_execution_fences f
+      on f.execution_id=q.id and f.organization_id=q.organization_id and f.person_id=q.person_id
+      and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+      and f.generation=q.native_generation and f.superseded_by is null
+      and f.stage in ('accepted','streaming','effect-unknown')
+      and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+    join person_virtual_machines v on v.person_id=q.person_id and v.organization_id=q.organization_id and v.vm_id=q.vm_id
+    join allrice_chat_sessions t on t.id=q.thread_id
+      and t.organization_id=q.organization_id and t.workspace_id=q.workspace_id and t.owner_id=q.person_id
+    join allrice_d_entry_account_hosts h on h.person_id=q.person_id and h.organization_id=q.organization_id
+      and h.vm_id=v.vm_id and h.lease_epoch=v.lease_epoch and h.instance_id=v.instance_id
+      and h.generation<>q.native_generation and h.job_id<>e.payload->>'nativeInstanceId' and h.phase='running'
+    where r.state='running' and r.visibility='private' and r.execution_spec->>'generation'='4.0'
+      and r.execution_spec->>'source'='dsh-native-goal' and e.payload->>'source'='dsh-native-attempt'
+      and v.phase='running' and v.disk_retained and v.native_created and v.lease_owner is null
+      and ${accountRunRootScope(sql, true)}
+  `;
+}
+
+/** Locate exact retired work independently of which employees the new Guest
+ * has already opened. These candidates confer no execution authority. */
+export async function listDEntryRetiredGoalRunCandidates(after?: ScanCursor) {
+  const sql = getDatabase();
+  const limit = 16;
+  const rows = await sql<
+    {
+      run_id: string;
+      execution_id: string;
+      sequence: number;
+      organization_id: string;
+      workspace_id: string;
+      person_id: string;
+      vm_id: string;
+      instance_id: string;
+      lease_epoch: string | number;
+      prompt: unknown;
+      attempt: unknown;
+    }[]
+  >`
+    select r.id as run_id,e.id as execution_id,e.sequence,q.organization_id,q.workspace_id,q.person_id,
+      v.vm_id,v.instance_id,v.lease_epoch,r.execution_spec as prompt,e.payload as attempt
+    ${retiredGoalRunRows(sql)}
+    ${after ? sql`and (r.id,e.sequence) > (${after.runId}::uuid,${after.sequence}::integer)` : sql``}
+    order by r.id,e.sequence limit ${limit}`;
+  const candidates = rows.flatMap((row) => {
+    const run = prompt.safeParse(row.prompt);
+    const step = attempt.safeParse(row.attempt);
+    if (
+      !run.success ||
+      run.data.source !== 'dsh-native-goal' ||
+      !step.success ||
+      run.data.accountGoal.runId !== row.run_id ||
+      run.data.accountGoal.scope.host.organizationId !== row.organization_id ||
+      !matchesRunScope(run.data, step.data, true)
+    )
+      return [];
+    return [
+      {
+        candidate: {
+          runId: row.run_id,
+          executionId: row.execution_id,
+          organizationId: row.organization_id,
+          workspaceId: row.workspace_id,
+          ownerId: row.person_id,
+          accountAttributed: true,
+          prompt: run.data,
+          attempt: step.data,
+        } satisfies DEntryNativeRunCandidate,
+        owner: {
+          organizationId: row.organization_id,
+          workspaceId: row.workspace_id,
+          personId: row.person_id,
+          vmId: row.vm_id,
+          vmInstanceId: row.instance_id,
+          leaseEpoch: Number(row.lease_epoch),
+          employeeInstanceId: run.data.employeeInstanceId,
+          employeeRelease: run.data.employeeRelease,
+        } satisfies DEntryNativeRunJournalOwner,
+      },
+    ];
+  });
+  const last = rows.at(-1);
+  return {
+    candidates,
+    next:
+      last && rows.length === limit
+        ? { runId: last.run_id, sequence: last.sequence }
+        : undefined,
+  };
+}
+
+async function checkRetiredGoalJournal(
+  sql: JournalSql,
+  candidate: DEntryNativeRunCandidate,
+  owner: DEntryNativeRunJournalOwner,
+  reader: DEntryRetiredGoalJournalReader,
+  signal: AbortSignal,
+  lock = false,
+) {
+  signal.throwIfAborted();
+  if (
+    candidate.prompt.source !== 'dsh-native-goal' ||
+    candidate.prompt.accountGoal.runId !== candidate.runId ||
+    candidate.prompt.accountGoal.scope.host.organizationId !==
+      owner.organizationId ||
+    candidate.workspaceId !== owner.workspaceId ||
+    candidate.ownerId !== owner.personId ||
+    reader.host.organizationId !== owner.organizationId ||
+    reader.host.personId !== owner.personId ||
+    reader.host.vmId !== owner.vmId ||
+    reader.host.instanceId !== owner.vmInstanceId ||
+    reader.host.leaseEpoch !== owner.leaseEpoch ||
+    !belongsToRetainedDisk(candidate.attempt, owner) ||
+    !matchesRunScope(
+      candidate.prompt,
+      candidate.attempt,
+      candidate.accountAttributed,
+    )
+  )
+    return false;
+  if (lock) {
+    try {
+      await assertDEntryAccountHostWriter(sql as TransactionSql, reader.host);
+    } catch (error) {
+      if (error instanceof DEntryAccountHostFenceError) return false;
+      throw error;
+    }
+  }
+  const [row] = await sql`select q.id
+    ${retiredGoalRunRows(sql)}
+    and r.id=${candidate.runId} and e.id=${candidate.executionId}
+    and q.person_id=${owner.personId} and q.organization_id=${owner.organizationId} and q.workspace_id=${owner.workspaceId}
+    and q.employee_instance_id=${owner.employeeInstanceId}
+    and r.execution_spec=${sql.json(candidate.prompt)} and e.payload=${sql.json(candidate.attempt)}
+    and h.generation=${reader.host.generation} and h.job_id=${reader.jobId}
+    and not ${unsettledDEntryModelAttempts(sql as TransactionSql, { ...owner, runId: candidate.runId, retiredGoal: true })}
+    ${lock ? sql`for share of q,f,b` : sql``}`;
+  signal.throwIfAborted();
+  return !!row;
+}
+
+export function isDEntryRetiredGoalJournalCurrent(
+  candidate: DEntryNativeRunCandidate,
+  owner: DEntryNativeRunJournalOwner,
+  reader: DEntryRetiredGoalJournalReader,
+  signal: AbortSignal,
+) {
+  return checkRetiredGoalJournal(
+    getDatabase(),
+    candidate,
+    owner,
+    reader,
+    signal,
+  );
+}
 
 /** Host-only enumeration for the authenticated owner of the retained disk.
  * Step instance, adapter and native job are the original execution's facts. */
@@ -638,11 +891,11 @@ export async function listDEntryNativeRunCandidates(
         vmId: owner.vmId,
         employeeInstanceId: owner.employeeInstanceId,
       })}
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and (r.execution_spec->>'source'<>'dsh-native-schedule' or b.run_id is not null)
+          ? sql`and (r.execution_spec->>'source' not in ('dsh-native-schedule','dsh-native-goal') or b.run_id is not null)
             and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
@@ -665,6 +918,10 @@ export async function listDEntryNativeRunCandidates(
       !source.success ||
       !step.success ||
       source.data.personId !== row.owner_id ||
+      (source.data.source === 'dsh-native-goal' &&
+        (source.data.accountGoal.runId !== row.run_id ||
+          source.data.accountGoal.scope.host.organizationId !==
+            row.organization_id)) ||
       !(delivery
         ? isDeliveryAttempt(source.data, step.data, row.account_attributed)
         : matchesRunScope(source.data, step.data, row.account_attributed)) ||
@@ -717,16 +974,17 @@ async function checkCurrentRunJournal(
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
-  // A current local owner may close its own previously admitted scheduled
-  // Run after membership revocation. Retained disk reads keep their gate.
-  const localScheduleTerminal =
+  // A current local owner may settle a previously admitted native wake
+  // after membership revocation. Retained disk reads keep their gate.
+  const localWakeTerminal =
     terminal &&
     !leaseOwner &&
     (prompt.source === 'dsh-native-schedule' ||
+      prompt.source === 'dsh-native-goal' ||
       candidate.attempt.scheduledMessageIds) &&
     candidate.attempt.vmInstanceId === owner.vmInstanceId &&
     candidate.attempt.leaseEpoch === owner.leaseEpoch;
-  if ((lock || leaseOwner) && !localScheduleTerminal) {
+  if ((lock || leaseOwner) && !localWakeTerminal) {
     const [profile] = await sql`
       select i.id from (${retainedJournalProfile(sql, lock)}) i
       where i.id=${owner.employeeInstanceId}
@@ -752,14 +1010,9 @@ export function isDEntryNativeRunJournalCurrent(
   owner: DEntryNativeRunJournalOwner,
   signal: AbortSignal,
   leaseOwner?: string,
+  sql = getDatabase(),
 ) {
-  return checkCurrentRunJournal(
-    getDatabase(),
-    candidate,
-    owner,
-    signal,
-    leaseOwner,
-  );
+  return checkCurrentRunJournal(sql, candidate, owner, signal, leaseOwner);
 }
 
 /** Live present uses the original login or an authorized schedule occurrence.
@@ -838,6 +1091,16 @@ export async function assertDEntryNativeDeliveryRun(
       and r.owner_id=${ownerId} and r.state='running' and r.visibility='private'
       and r.execution_spec=${tx.json(prompt)} and e.event_type='step.started'
       and e.payload=${tx.json(attempt)}
+      ${
+        prompt.source === 'dsh-native-goal'
+          ? tx`and exists (
+        select 1 from allrice_d_entry_business_run_origins b
+        where b.run_id=r.id and b.origin#>>'{source,kind}'='goal'
+          and b.origin#>'{source,round}'=${tx.json(prompt.accountGoal)}
+        for share
+      )`
+          : tx``
+      }
     for share of r,e`;
   if (!row) throw new DataAccessError('not_found');
   signal.throwIfAborted();
@@ -859,13 +1122,25 @@ export async function publishDEntryNativeRunTerminal(
   candidate: DEntryNativeRunCandidate,
   terminal: DEntryNativeTurnEnd,
   signal: AbortSignal,
-  authority: { owner: DEntryNativeRunJournalOwner; leaseOwner?: string },
+  authority: {
+    owner: DEntryNativeRunJournalOwner;
+    leaseOwner?: string;
+    retiredGoalReader?: DEntryRetiredGoalJournalReader;
+  },
+  sql = getDatabase(),
 ) {
   const end = DEntryNativeTurnEndSchema.parse(terminal);
   const { runId, executionId, organizationId, workspaceId, ownerId } =
     candidate;
   if (
     candidate.prompt.personId !== ownerId ||
+    (candidate.prompt.source === 'dsh-native-goal' &&
+      candidate.prompt.accountGoal.runId !== runId) ||
+    (authority.retiredGoalReader
+      ? authority.leaseOwner !== undefined || end.reason === 'interrupted'
+      : candidate.prompt.source === 'dsh-native-goal' &&
+        (candidate.attempt.vmInstanceId !== authority.owner.vmInstanceId ||
+          candidate.attempt.leaseEpoch !== authority.owner.leaseEpoch)) ||
     !matchesRunScope(
       candidate.prompt,
       candidate.attempt,
@@ -880,29 +1155,51 @@ export async function publishDEntryNativeRunTerminal(
     return false;
   signal.throwIfAborted();
   const { state, event } = outcomes[end.reason];
-  return getDatabase().begin(async (tx) => {
-    if (
-      !(await checkCurrentRunJournal(
-        tx,
-        candidate,
-        authority.owner,
-        signal,
-        authority.leaseOwner,
-        true,
-        true,
-      ))
-    )
-      return false;
-    const [row] = await tx`
-      update allrice_runs r set state=${state},
-        completed_at=${end.occurredAt},updated_at=clock_timestamp()
+  return sql.begin(async (tx) => {
+    const current = authority.retiredGoalReader
+      ? await checkRetiredGoalJournal(
+          tx,
+          candidate,
+          authority.owner,
+          authority.retiredGoalReader,
+          signal,
+          true,
+        )
+      : await checkCurrentRunJournal(
+          tx,
+          candidate,
+          authority.owner,
+          signal,
+          authority.leaseOwner,
+          true,
+          true,
+        );
+    if (!current) return false;
+    // Wait for any operation's admission/read lock first. A subsequent SQL
+    // statement must see a newly committed operation before closing the Run.
+    const [currentRun] = await tx`
+      select r.id from allrice_runs r
       where r.id=${runId} and r.organization_id=${organizationId}
         and r.workspace_id=${workspaceId} and r.owner_id=${ownerId}
         and r.visibility='private' and r.state='running'
         and r.execution_spec=${tx.json(candidate.prompt)}
+      for no key update`;
+    if (!currentRun) return false;
+    const continuing =
+      state === 'succeeded' ? await continuingProjectServiceIds(tx, runId) : [];
+    const [row] = await tx`
+      update allrice_runs r set state=${state},
+        completed_at=${end.occurredAt},updated_at=clock_timestamp()
+      where r.id=${runId}
+        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId }, continuing)}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
-        ) or not ${unsettledDEntryModelAttempts(tx, { organizationId, personId: ownerId, runId })})
+        ) or not ${unsettledDEntryModelAttempts(tx, {
+          organizationId,
+          personId: ownerId,
+          runId,
+          retiredGoal: authority.retiredGoalReader !== undefined,
+        })})
         and exists (
           select 1 from allrice_run_events e
           where e.id=${executionId} and e.run_id=r.id and e.event_type='step.started'

@@ -20,6 +20,7 @@ import {
   type DshGatewayRoute,
   type GatewayFetchClassification,
 } from '@allrice/model-gateway';
+import { accountAuthorityTemporarilyUnavailable } from '../d-entry/account-stream-authority.js';
 import {
   createProductionModelImages,
   type ReadProductionModelImage,
@@ -168,11 +169,14 @@ async function openCodexGeneration(
     const active = AbortSignal.any([signal, revoked]);
     active.throwIfAborted();
     const record = await host.credentials.describeRecord(credential);
+    active.throwIfAborted();
+    // A known missing grant must retire this generation even if the SQL
+    // subscription lookup would have encountered a transient failure.
+    if (!record.configured || record.kind !== 'grant')
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
     const current = await readSelectedSubscription(connectionId, active);
     active.throwIfAborted();
     if (
-      !record.configured ||
-      record.kind !== 'grant' ||
       current.slot !== selection.slot ||
       current.revision !== selection.revision
     )
@@ -291,8 +295,6 @@ export async function createProductionCodexRuntime(
       active.throwIfAborted();
       try {
         if (generation && !generation.revoked.aborted) {
-          // A failed read invalidates exactly the generation whose current
-          // authority could not be established. A later request may reopen.
           await generation.assertCurrent(active);
           return generation;
         }
@@ -310,7 +312,14 @@ export async function createProductionCodexRuntime(
         active.throwIfAborted();
         return generation;
       } catch (error) {
-        if (active.aborted && !revoked.aborted) throw error;
+        // A transient read failure still blocks this check. Retiring here
+        // would abort every admitted call using the same subscription before
+        // its delivery observer can obtain a fresh proof.
+        if (
+          !revoked.aborted &&
+          (active.aborted || accountAuthorityTemporarilyUnavailable(error))
+        )
+          throw error;
         if (generation) {
           // Revocation is synchronous. A stream in this very check may own
           // the old generation until its native HTTP/credential work joins.
@@ -473,6 +482,20 @@ export async function createProductionCodexRuntime(
       signal?.throwIfAborted();
       selected.revoked.throwIfAborted();
       return selected.revoked;
+    },
+    async readSearchSlot(signal: AbortSignal) {
+      const selected = await current(signal);
+      signal.throwIfAborted();
+      selected.revoked.throwIfAborted();
+      return {
+        slot: selected.selection.slot,
+        model,
+        revoked: selected.revoked,
+        async assertCurrent(active: AbortSignal) {
+          if ((await current(active)) !== selected)
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      };
     },
     transport: {
       ...transport,

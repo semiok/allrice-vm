@@ -164,6 +164,11 @@ export const RuntimeCommandBindingSchema = z
   })
   .strict();
 
+const runtimePolicyPin = z.strictObject({
+  snapshotId: UuidSchema,
+  digest: ChecksumSchema,
+});
+
 export const RuntimeActionBindingSchema = z
   .object({
     task: RuntimeTaskRefSchema,
@@ -171,9 +176,10 @@ export const RuntimeActionBindingSchema = z
     requestedBy: z
       .object({ type: z.enum(['user', 'service']), id: UuidSchema })
       .strict(),
-    policy: z
-      .object({ snapshotId: UuidSchema, digest: ChecksumSchema })
-      .strict(),
+    policy: z.union([
+      runtimePolicyPin.extend({ source: z.never().optional() }),
+      runtimePolicyPin.extend({ source: z.literal('d-entry-a5') }),
+    ]),
     execution: RuntimeExecutionScopeSchema,
     action: z.string().trim().min(1).max(160),
     inputDigest: ChecksumSchema,

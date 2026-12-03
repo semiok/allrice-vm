@@ -42,6 +42,13 @@ import {
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
+
+export class AccountWorkbenchHostLost extends PersonVmError {
+  constructor() {
+    super('LEASE_LOST');
+  }
+}
 
 export type StageAAccountGuestControl = Readonly<{
   host: DEntryAccountHostKey;
@@ -197,11 +204,19 @@ export function createStageAAccountRuntime(input: {
         instanceId: row.instanceId,
       }) ||
       row.phase !== 'running' ||
-      (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) ||
       !row.diskRetained ||
       !row.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
+    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) {
+      if (
+        row.egressReceipt &&
+        row.leaseExpiresAt &&
+        Date.parse(row.leaseExpiresAt) > Date.now()
+      )
+        throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('LEASE_LOST');
+    }
     signal.throwIfAborted();
   }
 
@@ -651,16 +666,48 @@ export function createStageAAccountRuntime(input: {
     return joined;
   }
 
-  async function runningControl(binding: PersonVmBinding, signal: AbortSignal) {
+  async function runningControl(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    expected?: { host: DEntryAccountHostKey; jobId: string },
+  ) {
     if (requireCutover) await assertDEntryCutoverOpen('account');
-    await assertPhysical(binding, signal);
+    let busy: AccountAuthorityLeaseBusy | undefined;
+    try {
+      await assertPhysical(binding, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        expected &&
+        error instanceof PersonVmError &&
+        error.code === 'LEASE_LOST'
+      )
+        throw new AccountWorkbenchHostLost();
+      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+      busy = error;
+    }
     const row = await store.read(binding.personId);
+    signal.throwIfAborted();
+    const stopping =
+      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+    if (
+      expected &&
+      (!row ||
+        !sameDEntryAccountHost(row.key, expected.host) ||
+        row.jobId !== expected.jobId ||
+        (row.phase !== 'running' && !stopping))
+    )
+      throw new AccountWorkbenchHostLost();
+    // Idle can commit between the physical read and this Host read.
+    if (expected && (busy || stopping))
+      throw busy ?? new AccountAuthorityLeaseBusy();
     if (
       !row?.jobId ||
       row.phase !== 'running' ||
       !sameDEntryAccountVm(row.key, binding)
     )
       return unavailable();
+    if (busy) throw busy;
     const port = await exactControl(row.key, row.jobId, signal);
     return port ?? unavailable();
   }

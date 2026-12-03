@@ -18,6 +18,8 @@ export function dEntryNativeRunJournalSelection({
   attempt,
   prompt,
 }: DEntryNativeRunCandidate) {
+  const goal =
+    prompt.source === 'dsh-native-goal' ? prompt.accountGoal : undefined;
   return {
     sessionId: attempt.sessionId,
     nativeRequestId: prompt.nativeRequestId,
@@ -27,6 +29,18 @@ export function dEntryNativeRunJournalSelection({
     delegated: prompt.source === 'dsh-native-delegation',
     ...(prompt.source === 'dsh-native-schedule' && {
       scheduledMessageIds: prompt.scheduledMessageIds,
+    }),
+    ...(goal && {
+      goal: {
+        goalId: goal.goalId,
+        revision: goal.revision,
+        round: goal.round,
+        messageId: goal.messageId,
+        cursor: goal.cursor,
+        nativeTurn: goal.nativeTurn,
+        nativeTurnStartSequence: goal.nativeTurnStartSequence,
+      },
+      nativeAttemptId: attempt.attemptId,
     }),
     parentSessionId: attempt.parentSessionId,
     ...(attempt.sessionId === prompt.rootSessionId &&

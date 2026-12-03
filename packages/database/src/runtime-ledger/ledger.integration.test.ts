@@ -11,6 +11,7 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  cancelDEntryToolOperationsForSkill,
   createRuntimeOperationLedger,
   runtimeLedgerInputDigest,
 } from './ledger.ts';
@@ -18,8 +19,18 @@ import type {
   CreateRuntimeOperationInput,
   RuntimeLedgerAdmission,
   RuntimeLedgerLease,
+  RuntimeLedgerTransaction,
 } from './types.ts';
 import { ensureRuntimeOperationRoot } from './root-service.ts';
+import {
+  hasUnfinishedDEntryHostToolOperations,
+  unsettledDEntryToolOperations,
+} from '../d-entry-business-authority.ts';
+import {
+  dEntryToolOperationClaim,
+  type DEntryToolOperationClaim,
+} from '../d-entry-tool-operation-claim.ts';
+import { pinDEntryToolOperationFixture } from '../d-entry-tool-operation.fixture.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -39,7 +50,7 @@ const allow: RuntimeLedgerAdmission = async () => {};
 const ledger = () =>
   createRuntimeOperationLedger({ database: db, admission: allow });
 
-async function fixture(capacity = 10) {
+async function fixture(capacity = 10, chatSessionId: string | null = null) {
   const ids = {
     organizationId: randomUUID(),
     workspaceId: randomUUID(),
@@ -60,7 +71,7 @@ async function fixture(capacity = 10) {
       workspaceId: ids.workspaceId,
       projectId: null,
     },
-    chatSessionId: null,
+    chatSessionId,
     runId: ids.runId,
     rootRunId: ids.runId,
     parentRunId: null,
@@ -233,6 +244,645 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
         admission: undefined as unknown as RuntimeLedgerAdmission,
       }),
     ).toThrow('unavailable');
+  });
+
+  it('scopes A5 operation sources to one immutable Run call across all five inputs', async () => {
+    const { ids } = await fixture();
+    const { organizationId, workspaceId, runId, userId, targetId } = ids;
+    const legacy = (await fixture()).ids;
+    const jobId = randomUUID();
+    const callId = randomUUID();
+    const foreignCall = randomUUID();
+    const unrelatedEvent = randomUUID();
+    const worker = randomUUID();
+    const lease = randomUUID();
+    const grant = randomUUID();
+    const task = randomUUID();
+    const operation = randomUUID();
+    const empty = db.json({});
+    const proof = db.json({
+      source: 'dsh-native-tool-operation-v1',
+      kind: 'claim',
+      callKey: digest,
+      operationId: operation,
+    });
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    await db`update allrice_runs set execution_spec='{"generation":"4.0"}'
+      where id in (${runId},${legacy.runId})`;
+    const host = { organizationId, personId: userId, vmId: randomUUID() };
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${runId},${db.json({ employee: { session: { vmId: host.vmId } } })}), (${legacy.runId},'{}')`;
+    await db`insert into allrice_run_events
+      (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values (${callId},${organizationId},${workspaceId},${runId},0,'harness.native',${proof}),
+        (${unrelatedEvent},${organizationId},${workspaceId},${runId},1,'step.started','{}'),
+        (${foreignCall},${legacy.organizationId},${legacy.workspaceId},${legacy.runId},0,'harness.native',${proof})`;
+    await db`insert into allrice_jobs
+      (id,organization_id,workspace_id,owner_id,run_id,idempotency_key,payload,timeout_at)
+      values (${jobId},${organizationId},${workspaceId},${userId},${runId},${randomUUID()},'{}',${deadline})`;
+    await db`insert into allrice_cloud_execution_grants
+      (id,organization_id,workspace_id,owner_id,target_id,version,profile)
+      values (${grant},${organizationId},${workspaceId},${userId},${targetId},1,'{}')`;
+    await db`insert into allrice_browser_control_grants
+      (id,organization_id,workspace_id,owner_id,target_id,version,profile)
+      values (${grant},${organizationId},${workspaceId},${userId},${targetId},1,'{}')`;
+    await db`insert into allrice_managed_browser_tasks
+      (id,organization_id,workspace_id,run_id,target_id,job_id,job_attempt,tool_call_id,start_url,allowed_domains)
+      values (${task},${organizationId},${workspaceId},${runId},${targetId},${jobId},1,${task},'https://example.test','[]')`;
+
+    const tenant = {
+      organization_id: organizationId,
+      workspace_id: workspaceId,
+      run_id: runId,
+    };
+    const owner = { owner_id: userId, worker_id: worker };
+    const attempt = { job_attempt: 1, job_lease_token: lease };
+    const browser = { session_id: randomUUID(), profile: empty };
+    const outstanding = () =>
+      db.begin(async (tx) => {
+        const [fact] = await tx<{ outstanding: boolean }[]>`
+        select ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId })} as outstanding`;
+        return fact!.outstanding;
+      });
+    const inputs = [
+      [
+        'allrice_cloud_execution_inputs',
+        () => ({
+          ...owner,
+          operation_id: randomUUID(),
+          grant_id: grant,
+          binding: empty,
+          payload: empty,
+        }),
+        { job_lease_token: lease },
+      ],
+      [
+        'allrice_managed_browser_tasks',
+        () => ({
+          id: randomUUID(),
+          target_id: targetId,
+          tool_call_id: randomUUID(),
+          start_url: 'https://example.test',
+          allowed_domains: db.json([]),
+        }),
+        { job_attempt: 1 },
+      ],
+      [
+        'allrice_browser_workspaces',
+        () => ({
+          ...owner,
+          ...browser,
+          id: randomUUID(),
+          task_id: task,
+          grant_id: grant,
+          grant_version: 1,
+          profile_id: randomUUID(),
+          execution_context: empty,
+          expires_at: deadline,
+        }),
+        attempt,
+      ],
+      [
+        'allrice_task_resource_waits',
+        () => ({
+          id: randomUUID(),
+          worker_id: worker,
+          call_id: randomUUID(),
+          state: 'waiting',
+          reason: 'fair_queue',
+        }),
+        { lease_token: lease },
+      ],
+      [
+        'allrice_static_browser_verifications',
+        () => ({
+          ...owner,
+          session_id: browser.session_id,
+          id: randomUUID(),
+          attempt_id: randomUUID(),
+          call_id: randomUUID(),
+          request_digest: digest,
+          target: empty,
+          plan: empty,
+          execution_context: empty,
+          location: 'cloud',
+          execution_reason: 'synthetic',
+          target_id: targetId,
+          parent_grant_id: grant,
+          parent_grant_version: 1,
+          deadline_at: deadline,
+        }),
+        attempt,
+      ],
+    ] as const;
+
+    for (const [table, fields, jobFields] of inputs) {
+      const insert = (source: Record<string, string | number>) =>
+        db`insert into ${db(table)} ${db({ ...tenant, ...fields(), ...source })}`;
+      const exactOperation: Record<string, string> =
+        table === 'allrice_cloud_execution_inputs' ||
+        table === 'allrice_task_resource_waits'
+          ? { operation_id: operation }
+          : {};
+      await insert({ job_id: jobId, ...jobFields });
+      await expect(insert({})).rejects.toMatchObject({ code: '23514' });
+      await expect(
+        insert({ a5_call_id: unrelatedEvent }),
+      ).rejects.toMatchObject({
+        code: '23503',
+      });
+      await expect(insert({ a5_call_id: foreignCall })).rejects.toMatchObject({
+        code: '23503',
+      });
+      await expect(
+        insert({
+          a5_call_id: callId,
+          job_id: jobId,
+          ...jobFields,
+          ...exactOperation,
+        }),
+      ).rejects.toMatchObject({ code: '23514' });
+      await db`update allrice_runs set state='canceled' where id=${runId}`;
+      await expect(
+        insert({ a5_call_id: callId, ...exactOperation }),
+      ).rejects.toThrow(
+        'A5 native tool operation claim is missing or Run has ended',
+      );
+      await db`update allrice_runs set state='running' where id=${runId}`;
+      await insert({ a5_call_id: callId, ...exactOperation });
+      await expect(
+        insert({ a5_call_id: callId, ...exactOperation }),
+      ).rejects.toMatchObject({
+        code: '23505',
+      });
+      expect(await outstanding()).toBe(
+        table !== 'allrice_cloud_execution_inputs',
+      );
+      expect(await hasUnfinishedDEntryHostToolOperations(host, db)).toBe(
+        table !== 'allrice_cloud_execution_inputs',
+      );
+      expect(
+        await hasUnfinishedDEntryHostToolOperations(
+          { ...host, vmId: randomUUID() },
+          db,
+        ),
+      ).toBe(false);
+      await db`update allrice_runs set state='canceled' where id=${runId}`;
+      switch (table) {
+        case 'allrice_managed_browser_tasks':
+          await db`update allrice_managed_browser_tasks set status='canceled',completed_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_browser_workspaces':
+          await db`update allrice_browser_workspaces set state='closed',desired_control='closed',stopped_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_task_resource_waits':
+          await db`update allrice_task_resource_waits set state='unknown',finished_at=clock_timestamp()
+            where a5_call_id=${callId}`;
+          expect(await outstanding()).toBe(true);
+          await db`update allrice_task_resource_waits set state='canceled'
+            where a5_call_id=${callId}`;
+          break;
+        case 'allrice_static_browser_verifications':
+          await db`update allrice_static_browser_verifications set state='failed',completed_at=clock_timestamp(),execution_failure='{}'
+            where a5_call_id=${callId}`;
+          break;
+      }
+      expect(await outstanding()).toBe(false);
+      expect(await hasUnfinishedDEntryHostToolOperations(host, db)).toBe(false);
+      await db`update allrice_runs set state='running' where id=${runId}`;
+    }
+    await expect(
+      db`update allrice_run_events set payload='{}' where id=${callId}`,
+    ).rejects.toThrow('A5 native tool claims are insert-only');
+    await expect(
+      db`insert into allrice_cloud_execution_inputs
+        (operation_id,organization_id,workspace_id,owner_id,run_id,grant_id,worker_id,a5_call_id,binding,payload)
+        values(${operation},${organizationId},${workspaceId},${legacy.userId},
+          ${runId},${grant},${worker},${callId},'{}','{}')`,
+    ).rejects.toMatchObject({ code: '23503' });
+  });
+
+  it('cancels only the selected A5 operation and joins issued work before releasing it', async () => {
+    const f = await fixture(10, randomUUID());
+    const makeA5 = async (
+      occurrence?: NonNullable<
+        Parameters<typeof pinDEntryToolOperationFixture>[2]
+      >['occurrence'],
+    ) => {
+      const input = f.make();
+      const claim = await pinDEntryToolOperationFixture(
+        db,
+        input.snapshot.binding,
+        { occurrence },
+      );
+      return {
+        ...input,
+        dEntrySource: { claim, async registerBackendInputs() {} },
+      };
+    };
+    const active = await makeA5();
+    const planned = await makeA5();
+    const { dEntrySource, ...withoutClaim } = active;
+    await expect(ledger().createOperation(withoutClaim)).rejects.toThrow(
+      'scope_mismatch',
+    );
+    const sibling = f.make();
+    const lease = await dispatch(active);
+    await ledger().createOperation(planned);
+    const siblingReady = await ledger().createOperation(sibling);
+    const activeId = active.snapshot.binding.attempt.operationId;
+    const plannedId = planned.snapshot.binding.attempt.operationId;
+    const siblingId = sibling.snapshot.binding.attempt.operationId;
+    const duplicateClaim = await makeA5({
+      nativeSessionId: dEntrySource.claim.session.nativeSessionId,
+      turn: dEntrySource.claim.turn,
+      callId: dEntrySource.claim.callId,
+    });
+    await expect(
+      ledger().createOperation(duplicateClaim),
+    ).rejects.toMatchObject({
+      code: '23505',
+    });
+    const cancel = (id: string) =>
+      ledger().cancelDEntryOperation(f.scope, id, randomUUID());
+    expect((await cancel(activeId)).status).toBe('cancel_requested');
+    expect((await cancel(plannedId)).status).toBe('canceled');
+    await expect(cancel(siblingId)).rejects.toThrow('scope_mismatch');
+    expect((await ledger().readOperation(f.scope, siblingId)).status).toBe(
+      siblingReady.status,
+    );
+    expect(
+      (await ledger().readBudget(f.scope, f.ids.runId)).budgets[0]?.reserved,
+    ).toBe(2);
+    const stop = receipt(lease, {
+      type: 'operation.stopped',
+      effects: 'none',
+      evidence: {
+        id: randomUUID(),
+        recordedAt: new Date().toISOString(),
+        digest,
+      },
+    });
+    expect((await ledger().recordReceipt(stop)).snapshot.status).toBe(
+      'canceled',
+    );
+    await expect(
+      ledger().dispatch({
+        scope: f.scope,
+        operationId: siblingId,
+        leaseOwner: randomUUID(),
+        leaseMs: 60_000,
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it('atomically consumes only an observed tool call declared for that native attempt', async () => {
+    const threadId = randomUUID();
+    const f = await fixture(10, threadId);
+    const { runId, organizationId, workspaceId, userId } = f.ids;
+    const input = f.make();
+    const { binding } = input.snapshot;
+    const nativeSessionId = randomUUID();
+    const callId = randomUUID();
+    const attemptId = randomUUID();
+    const executionId = randomUUID();
+    const witnessId = randomUUID();
+    const snapshotId = randomUUID();
+    const turn = 3;
+    const cursor = 8;
+    const tool = 'cloud.process.execute';
+    const operationId = binding.attempt.operationId;
+    binding.attempt.generation = 1;
+    const proof: DEntryToolOperationClaim = {
+      source: 'dsh-native-tool-operation-v1',
+      kind: 'claim',
+      callKey: runtimeLedgerInputDigest([nativeSessionId, turn, callId]),
+      operationId,
+      operationDigest: runtimeLedgerInputDigest({ ...binding, policy: null }),
+      session: {
+        organizationId,
+        workspaceId,
+        personId: userId,
+        threadId,
+        nativeSessionId,
+        employeeInstanceId: randomUUID(),
+        vmId: randomUUID(),
+        parentNativeSessionId: null,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employee',
+        preset: {
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+          agentPreset: 'sealed-employee',
+        },
+      },
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+      taskId: randomUUID(),
+      taskClaimId: randomUUID(),
+      loginSessionId: randomUUID(),
+      executionId,
+      attemptId,
+      callId,
+      turn,
+      cursor,
+      assistantSequence: 10,
+      callSequence: 11,
+      witnessId,
+      tool,
+      toolVersion: digest,
+      toolSchemaDigest: digest,
+      argumentsDigest: digest,
+      skillPins: [{ id: randomUUID(), revision: digest }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const witness = {
+      source: proof.source,
+      kind: 'witness',
+      executionId,
+      nativeSessionId,
+      attemptId,
+      turn,
+      cursor,
+      assistantSequence: 10,
+      callSequence: 11,
+      callId,
+      tool,
+      toolVersion: digest,
+      toolSchemaDigest: digest,
+      argumentsDigest: digest,
+    };
+    const request = {
+      source: 'dsh-native-execution-evidence-v1',
+      kind: 'request',
+      b: runId,
+      executionId,
+      nativeAttemptId: attemptId,
+      nativeCursor: cursor,
+      turn,
+      managedTools: { [tool]: { version: digest, schemaDigest: digest } },
+    };
+    await db`update allrice_runs set execution_spec='{"generation":"4.0"}' where id=${runId}`;
+    await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
+    await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values(${randomUUID()},${organizationId},${workspaceId},${runId},0,'harness.native',${db.json(request)}),
+        (${witnessId},${organizationId},${workspaceId},${runId},1,'harness.native',${db.json(witness)})`;
+    let deny = true;
+    const governed = createRuntimeOperationLedger({
+      database: db,
+      async admission() {
+        if (deny) throw Error('fixture denied admission');
+      },
+    });
+    async function create(
+      claim: DEntryToolOperationClaim,
+      transaction?: RuntimeLedgerTransaction,
+    ) {
+      binding.policy = {
+        source: 'd-entry-a5',
+        snapshotId,
+        digest: runtimeLedgerInputDigest(claim),
+      };
+      return governed.createOperation(
+        {
+          ...input,
+          dEntrySource: {
+            claim,
+            async registerBackendInputs(tx) {
+              await tx`insert into allrice_task_resource_waits
+              (id,organization_id,workspace_id,run_id,worker_id,call_id,operation_id,a5_call_id,state,reason)
+              values(${randomUUID()},${organizationId},${workspaceId},${runId},
+                ${randomUUID()},${callId},${operationId},${snapshotId},'waiting','fair_queue')`;
+            },
+          },
+        },
+        transaction,
+      );
+    }
+    await expect(
+      create({
+        ...proof,
+        toolSchemaDigest: runtimeLedgerInputDigest('different'),
+      }),
+    ).rejects.toThrow('d_entry_tool_authority_unavailable');
+    await db.begin(async (tx) => {
+      await expect(create(proof, tx)).rejects.toThrow(
+        'fixture denied admission',
+      );
+      expect(
+        await tx`select id from allrice_run_events where id=${snapshotId}`,
+      ).toHaveLength(0);
+    });
+    expect(
+      await db`select id from allrice_run_events where id=${snapshotId}`,
+    ).toHaveLength(0);
+    expect(
+      await db`select id from allrice_task_resource_waits where a5_call_id=${snapshotId}`,
+    ).toHaveLength(0);
+    deny = false;
+    await expect(
+      db.begin(async (tx) => {
+        expect((await create(proof, tx)).status).toBe('ready');
+        expect(
+          await tx`select id from allrice_run_events where id=${snapshotId}`,
+        ).toHaveLength(1);
+        expect(
+          await db`select id from allrice_run_events where id=${snapshotId}`,
+        ).toHaveLength(0);
+        throw Error('fixture rollback after creation');
+      }),
+    ).rejects.toThrow('fixture rollback after creation');
+    expect(
+      await db`select id from allrice_runtime_operations where id=${operationId}`,
+    ).toHaveLength(0);
+    expect((await create(proof)).status).toBe('ready');
+    expect((await create(proof)).status).toBe('ready');
+    deny = true;
+    await expect(create(proof)).rejects.toThrow('fixture denied admission');
+    expect(
+      await db`select id from allrice_run_events where id=${snapshotId}`,
+    ).toHaveLength(1);
+    expect(
+      await db`select id from allrice_task_resource_waits where a5_call_id=${snapshotId}`,
+    ).toHaveLength(1);
+  });
+
+  it('requires the same persisted browser input on A5 operation replay', async () => {
+    const thread = randomUUID();
+    const f = await fixture(10, thread);
+    const { organizationId, workspaceId, runId, userId, targetId } = f.ids;
+    const input = f.make();
+    const { binding } = input.snapshot;
+    const operation = binding.attempt.operationId;
+    const browserWorkspace = randomUUID();
+    const profile = randomUUID();
+    const payload = {
+      version: 1,
+      workspaceId: browserWorkspace,
+      profileId: profile,
+      actor: 'agent',
+      fence: 1,
+      observationId: null,
+      action: { type: 'observe' },
+    } as const;
+    binding.execution = {
+      ...binding.execution,
+      targetKind: 'rice_bridge',
+      deviceId: randomUUID(),
+    };
+    binding.action = 'local.browser.observe';
+    binding.inputDigest = runtimeLedgerInputDigest(payload);
+    await db`update allrice_execution_targets set kind='rice_bridge' where id=${targetId}`;
+    await db`insert into allrice_d_entry_business_run_origins(run_id,origin) values(${runId},'{}')`;
+    const grant = binding.execution.grantId;
+    await db`insert into allrice_browser_control_grants
+      (id,organization_id,workspace_id,owner_id,target_id,version,profile,transport)
+      values(${grant},${organizationId},${workspaceId},${userId},${targetId},1,'{}','local')`;
+    const claim = await pinDEntryToolOperationFixture(db, binding, {
+      tool: 'browser.run',
+    });
+    const governed = {
+      ...input,
+      localBrowserPayload: payload,
+      dEntrySource: {
+        claim,
+        async registerBackendInputs(tx: RuntimeLedgerTransaction) {
+          await tx`insert into allrice_browser_workspaces
+            (id,organization_id,workspace_id,owner_id,run_id,session_id,worker_id,
+              grant_id,grant_version,profile_id,profile,execution_context,expires_at,a5_call_id,transport)
+            values(${browserWorkspace},${organizationId},${workspaceId},${userId},${runId},${thread},
+              ${randomUUID()},${grant},1,${profile},'{}','{}',clock_timestamp()+interval '1 minute',
+              ${binding.policy.snapshotId},'local')`;
+          await tx`insert into allrice_browser_operation_inputs
+            (operation_id,browser_workspace_id,binding,payload)
+            values(${operation},${browserWorkspace},${tx.json(binding)},${tx.json(payload)})`;
+        },
+      },
+    };
+    expect((await ledger().createOperation(governed)).status).toBe('ready');
+    expect((await ledger().createOperation(governed)).status).toBe('ready');
+    await db`delete from allrice_browser_operation_inputs where operation_id=${operation}`;
+    await expect(ledger().createOperation(governed)).rejects.toThrow(
+      'scope_mismatch',
+    );
+  });
+
+  it('revokes only operations that lost their last pinned Skill in the selected employee', async () => {
+    const f = await fixture(10, randomUUID());
+    const first = randomUUID();
+    const sibling = randomUUID();
+    const removed = randomUUID();
+    const retained = randomUUID();
+    const tool = 'workspace.document.read';
+    async function createOperation(
+      employeeInstanceId: string,
+      skillIds: string[],
+    ) {
+      const input = f.make();
+      const { binding } = input.snapshot;
+      const claim = await pinDEntryToolOperationFixture(db, binding, {
+        tool,
+        employeeInstanceId,
+        skillIds,
+      });
+      await ledger().createOperation({
+        ...input,
+        dEntrySource: { claim, async registerBackendInputs() {} },
+      });
+      return binding.attempt.operationId;
+    }
+    const active = await createOperation(first, [removed]);
+    await expect(
+      db`delete from allrice_run_events where id=(
+        select (initial_snapshot#>>'{binding,policy,snapshotId}')::uuid
+        from allrice_runtime_operations where id=${active}
+      )`,
+    ).rejects.toMatchObject({ code: '23503' });
+    const queued = await createOperation(first, [removed]);
+    const shared = await createOperation(first, [removed, retained]);
+    const other = await createOperation(sibling, [removed]);
+    const unrelated = await createOperation(first, [retained]);
+    const lease = await ledger().dispatch({
+      scope: f.scope,
+      operationId: active,
+      leaseOwner: randomUUID(),
+      leaseMs: 60_000,
+    });
+    const revoke = (
+      skillId: string,
+      employee: { workspaceId: string; instanceId: string } | undefined,
+      kept: string | null,
+    ) =>
+      db.begin(async (tx) => {
+        await cancelDEntryToolOperationsForSkill(
+          tx,
+          {
+            organizationId: f.ids.organizationId,
+            personId: f.ids.userId,
+            ...(employee && { employee }),
+            skillId,
+            requestId: randomUUID(),
+          },
+          async ({ claim }) =>
+            dEntryToolOperationClaim
+              .parse(claim)
+              .skillPins.some(({ id }) => id === kept),
+        );
+      });
+    let unlock!: () => void;
+    let announce!: () => void;
+    const locked = new Promise<void>((resolve) => (announce = resolve));
+    const released = new Promise<void>((resolve) => (unlock = resolve));
+    const held = db.begin(async (tx) => {
+      await tx`select root_run_id from allrice_runtime_roots
+        where root_run_id=${f.ids.runId} for update`;
+      announce();
+      await released;
+    });
+    const employee = { workspaceId: f.ids.workspaceId, instanceId: first };
+    try {
+      await locked;
+      await expect(revoke(removed, employee, retained)).rejects.toMatchObject({
+        code: '55P03',
+      });
+    } finally {
+      unlock();
+      await held;
+    }
+    await revoke(removed, employee, retained);
+    const status = async (id: string) =>
+      (await ledger().readOperation(f.scope, id)).status;
+    expect(await status(active)).toBe('cancel_requested');
+    expect(await status(queued)).toBe('canceled');
+    expect(await status(shared)).toBe('ready');
+    expect(await status(other)).toBe('ready');
+    expect(await status(unrelated)).toBe('ready');
+
+    await revoke(removed, undefined, retained);
+    expect(await status(shared)).toBe('ready');
+    expect(await status(other)).toBe('canceled');
+    await revoke(retained, employee, null);
+    expect(await status(shared)).toBe('canceled');
+    expect(await status(unrelated)).toBe('canceled');
+    expect(await status(active)).toBe('cancel_requested');
+    expect(
+      (
+        await ledger().recordReceipt(
+          receipt(lease, {
+            type: 'operation.stopped',
+            effects: 'none',
+            evidence: {
+              id: randomUUID(),
+              recordedAt: new Date().toISOString(),
+              digest,
+            },
+          }),
+        )
+      ).snapshot.status,
+    ).toBe('canceled');
   });
 
   it('stores immutable root configuration and rejects changing an existing root budget', async () => {

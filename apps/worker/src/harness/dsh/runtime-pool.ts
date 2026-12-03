@@ -989,6 +989,7 @@ export class DshRuntimePool {
       taskProgress: !!input.input.progress,
       nativeAccounting: !!input.input.nativeAccounting,
       contentGuard: !!input.input.contentGuard,
+      brandMedia: input.input.contentGuard?.brandMedia === true,
       personalContentScenes: !!input.input.contentGuard?.personalScenes,
       ...(input.input.contentGuard?.nativeContextKey &&
       input.input.contentGuard.nativeContextKey !==
@@ -1126,6 +1127,9 @@ export class DshRuntimePool {
         ? {}
         : { ALLRICE_ASK_USER_TIMEOUT: String(questionTimeout) }),
       ...(input.input.progress ? { ALLRICE_PROGRESS_GUARD_ENABLED: '1' } : {}),
+      ...(input.input.contentGuard?.brandMedia
+        ? { ALLRICE_BRAND_MEDIA_AUTHORITY: '1' }
+        : {}),
       ...(input.input.progress &&
       input.input.executionEnvironment.ALLRICE_MAINTENANCE_OUTPUT_TOKENS
         ? {

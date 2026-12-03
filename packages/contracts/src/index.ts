@@ -103,6 +103,7 @@ export * from './local-mcp.ts';
 export * from './sse.ts';
 export * from './storage.ts';
 export * from './tool-manifest.ts';
+export * from './vocational-managed-tools.ts';
 export * from './user-questions.ts';
 export * from './workspace.ts';
 export * from './workflows.ts';
@@ -219,6 +220,7 @@ export * from './d-entry.ts';
 export * from './d-entry-employee-session.ts';
 export * from './d-entry-account-workbench.ts';
 export * from './d-entry-task-queue.ts';
+export * from './d-entry-goal.ts';
 export * from './host-history.ts';
 export {
   PlatformPersonVmPolicySchema,
@@ -230,3 +232,5 @@ export * from './employee-memory-port.ts';
 export * from './employee-file-mention.ts';
 
 export * from './d-entry-account-host.ts';
+
+export * from './vocational-skills.ts';

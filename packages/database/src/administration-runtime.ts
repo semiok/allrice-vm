@@ -81,7 +81,7 @@ async function nativeAdminTimeline(
     where r.organization_id=${scope.organizationId} and r.workspace_id=${scope.workspaceId}
       and r.owner_id=${scope.ownerId} and r.execution_spec->>'threadId'=${sessionId}
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
     order by r.created_at desc, r.id desc limit 100
   `;
   const turns = [...rows].reverse().map((row) => ({

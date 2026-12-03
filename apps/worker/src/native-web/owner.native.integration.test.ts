@@ -10,6 +10,8 @@ import {
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { brandMediaTools } from '@allrice/contracts';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
@@ -39,8 +41,13 @@ import {
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
 import { openNativeWebOwner } from './owner.js';
+import { withAccountPromptScope } from './account-prompt-scope.js';
+import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import { readGuestSearch } from '../person-vm/production-web-search.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
+import * as SkillSource from './skill-source.js';
 import {
   waitForPromptFact,
   type NativePromptObservation,
@@ -168,12 +175,11 @@ async function attachCliWaitRecovery(
   return sandbox.launch({ executable: 'fixture-retained', args: [] });
 }
 
-async function openPromptScope(
+function promptIssue(
   f: Awaited<ReturnType<typeof setup>>,
   sessionId: string,
-  signal: AbortSignal,
-) {
-  const issue: DEntryPrincipalIssue = {
+): DEntryPrincipalIssue {
+  return {
     scopeId: randomUUID(),
     access: 'execute',
     identity: {
@@ -188,6 +194,14 @@ async function openPromptScope(
       rootBindingRef: 'manual-test-no-sql-permit',
     },
   };
+}
+
+async function openPromptScope(
+  f: Awaited<ReturnType<typeof setup>>,
+  sessionId: string,
+  signal: AbortSignal,
+) {
+  const issue = promptIssue(f, sessionId);
   const activity = f.owner.acquirePrincipal(issue, signal, f.context);
   return { activity, issue, scope: await activity.run(signal) };
 }
@@ -212,7 +226,1027 @@ function observeSinglePrompt(signal: AbortSignal) {
 }
 
 it.skipIf(!cli)(
-  'reattaches a lost account connection to the same native Host and original session',
+  'runs the managed web_search definition in a genuine rc.2 account Host',
+  { tags: [tag], timeout: 45_000 },
+  async () => {
+    const signal = AbortSignal.timeout(40_000);
+    const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    const firstModelStarted = deferred();
+    const releaseFirstModel = deferred();
+    const completed = deferred();
+    void completed.promise.catch(() => {});
+    const capability = randomBytes(32).toString('base64url');
+    const requestId = randomUUID();
+    const callId = randomUUID();
+    const query = 'IANA reserved example domains';
+    const url = 'https://www.iana.org/domains/reserved';
+    const references = new Map<string, number>();
+    let attempts = 0;
+    const observed = vi.fn();
+    const server = createServer((request, response) => {
+      void (async () => {
+        const f = await ready.promise;
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url === '/v1/web/search') {
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(query);
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof).toMatchObject({
+              callId,
+              sessionId: wanted.sessionId,
+              rootSessionId: wanted.sessionId,
+              claims: [{ requestId, sessionId: wanted.sessionId }],
+              cursor: expect.any(Number),
+            });
+            expect(watch.proof.cursor).toBeGreaterThan(0);
+            await expect(
+              f.owner.observeNativeSearchCallFor(f.context, wanted, signal),
+            ).rejects.toBeDefined();
+            observed();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(
+              JSON.stringify({
+                sources: [{ url, title: 'IANA domains' }],
+                truncated: false,
+              }),
+            );
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          references.set(
+            reference,
+            request.url === '/v1/reference' ? ++attempts : 0,
+          );
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const step = references.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        expect(step).toBeDefined();
+        if (step === 1) {
+          firstModelStarted.resolve();
+          await waitForPromptFact(releaseFirstModel.promise, signal);
+        }
+        if (step === 2) {
+          const payload = Buffer.concat(bytes).toString('utf8');
+          expect(payload).toContain('"name":"web_search"');
+          expect(payload).not.toContain('"name":"web_fetch"');
+        }
+        if (step === 3) {
+          expect(Buffer.concat(bytes).toString('utf8')).toContain(url);
+          completed.resolve();
+        }
+        const chunk =
+          step === 2
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: callId,
+                name: 'web_search',
+                argumentsDelta: JSON.stringify({ queries: [query] }),
+              }
+            : { type: 'text-delta', index: 0, text: 'IANA citation checked.' };
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            chunk,
+            {
+              type: 'finish',
+              reason: { kind: step === 2 ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((value) => JSON.stringify(value) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        completed.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(async () => {
+      releaseFirstModel.resolve();
+      await closeServer(server);
+    });
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        webSearchEnabled: true,
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    async function enqueue(
+      principal: Awaited<ReturnType<typeof openPromptScope>>,
+      id: string,
+      content: string,
+    ) {
+      expect(
+        await principal.scope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: principal.issue.scopeId,
+            args: NATIVE_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  requestId: id,
+                  content: [{ type: 'text', text: content }],
+                  mode: 'queue',
+                },
+              }),
+          },
+          signal,
+        ),
+      ).toMatchObject({ value: { accepted: true } });
+    }
+    const first = await openPromptScope(f, sessionId, signal);
+    await enqueue(
+      first,
+      randomUUID(),
+      'Keep this turn active until I queue another prompt.',
+    ).catch((error: unknown) => {
+      throw Error('Search fixture could not send the initial turn', {
+        cause: error,
+      });
+    });
+    await waitForPromptFact(firstModelStarted.promise, signal);
+    await first.activity.close();
+    const second = await openPromptScope(f, sessionId, signal);
+    // Match the accepted A4 task lifetime. Memory is disabled in this Host.
+    const proof = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: second.issue.scopeId,
+      },
+      f.owner.revoked,
+    );
+    let phase = 'start accepted prompt observation';
+    try {
+      await waitForPromptFact(proof.ready, signal);
+      phase = 'queue the search prompt';
+      await enqueue(
+        second,
+        requestId,
+        'Search the web to confirm the IANA reserved example domains.',
+      );
+      phase = 'read accepted inbox insertion';
+      expect(await proof.readInsertedMessageId(signal)).toBeTruthy();
+      phase = 'close the accepted prompt scope';
+      await second.activity.close();
+      // The queued prompt cannot be claimed until this prior turn ends.
+      releaseFirstModel.resolve();
+      phase = 'read the search citation in the next model request';
+      await waitForPromptFact(completed.promise, signal);
+      expect(observed).toHaveBeenCalledOnce();
+      phase = 'join the native prompt observation';
+      await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
+        'ended',
+      );
+    } catch (error) {
+      throw Error('Search fixture failed to ' + phase, { cause: error });
+    } finally {
+      releaseFirstModel.resolve();
+      await proof.close();
+    }
+  },
+);
+
+it.skipIf(!cli)(
+  'uses the account vocational registry and owner carrier for all seven rc.2 Skills and removes disabled tools',
+  { tags: [tag], timeout: 90_000 },
+  async () => {
+    const signal = AbortSignal.timeout(85_000);
+    const ready = deferred<Awaited<ReturnType<typeof setup>>>();
+    type Transport = ReturnType<typeof NativeTransport.nativeWebTransport>;
+    const captured: Transport[] = [];
+    const createTransport = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = createTransport(...args);
+        captured.push(transport);
+        return transport;
+      },
+    );
+    const attachments = new Map([
+      ['invoices.csv', 'invoice_id,amount,currency\nINV-01,25.50,CNY\n'],
+      [
+        'payments.csv',
+        'payment_id,invoice_id,amount,currency\nPAY-01,INV-01,20.25,CNY\n',
+      ],
+      ['notes.pdf', '%PDF-1.4\nFixture attachment.\n'],
+      ['app.py', 'print(42)\n'],
+      ['pyproject.toml', '[project]\nname = "fixture"\nversion = "0.0.1"\n'],
+      ['uv.lock', 'version = 1\n'],
+      ['report.tsv', 'row\tvalue\n1\t42\n'],
+      ['index.html', '<main>fixture</main>'],
+      ['layout.css', 'main { display: block }'],
+      ['view.tsx', 'export const View = () => <main />;'],
+      ['Makefile', 'check:\n\ttrue\n'],
+    ]);
+    let expectFiles = false;
+    let readFiles = false;
+
+    const failure = deferred<never>();
+    void failure.promise.catch(() => {});
+    const capability = randomBytes(32).toString('base64url');
+    const catalog = JSON.parse(
+      await readFile(
+        new URL(
+          '../../../../skills/vocational/managed-catalog.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ) as { skills: { name: string; requiredToolRefs: string[] }[] };
+    const testArguments = new Map<string, unknown>([
+      ['wechat.article.search', { query: 'open science' }],
+      ['wechat.article.read', { url: 'https://mp.weixin.qq.com/s/example' }],
+      ['browser.workspace', { command: 'profiles' }],
+      ['browser.run', { url: 'https://example.org/' }],
+      ['workspace.document.read', { objectId: randomUUID() }],
+      [
+        'workspace.skill.read',
+        { skill: 'scientific-analysis', path: 'references/workflow.md' },
+      ],
+      ['python.execute', { script: 'print(2)' }],
+      [
+        'workspace.export.create',
+        { format: 'text', fileName: 'report.txt', content: '2' },
+      ],
+      ['cloud.process.execute', { script: 'console.log(2)' }],
+      [
+        'workspace.reconciliation.export',
+        { artifactId: randomUUID(), fileName: 'result.xlsx' },
+      ],
+      ['market.quote', { symbol: 'AAPL' }],
+      ['market.history', { symbol: 'AAPL' }],
+      [
+        'workspace.project',
+        { action: 'open', files: [{ path: 'README.md', text: 'isolated' }] },
+      ],
+    ]);
+    expect(catalog.skills).toHaveLength(7);
+    expect(
+      new Set(
+        catalog.skills.flatMap(({ requiredToolRefs }) => requiredToolRefs),
+      ),
+    ).toEqual(new Set(testArguments.keys()));
+    type Offer = {
+      name: string;
+      ref: string;
+      version: string;
+      callId: string;
+      args: unknown;
+    };
+    const wire = new Map<string, { offers: Offer[]; tools: string[] }>();
+    const selected = { sessionId: '', refs: [] as string[], offered: false };
+    const witnesses = new Map<string, string>();
+    const arrived = new Set<string>();
+    const server = createServer((request, response) => {
+      void (async () => {
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const payload = Buffer.concat(bytes).toString('utf8');
+        const body = JSON.parse(payload);
+        if (request.url === '/fixture-vocational-grants') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              tools: body.id === selected.sessionId ? selected.refs : [],
+            }),
+          );
+          return;
+        }
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          const expected =
+            request.url === '/v1/reference' &&
+            body.sessionId === selected.sessionId
+              ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
+              : [];
+          const offers =
+            expected.length && !selected.offered
+              ? expected.map(({ name, ref, version }) => ({
+                  name,
+                  ref,
+                  version,
+                  callId: randomUUID(),
+                  args: testArguments.get(ref),
+                }))
+              : [];
+          if (offers.length) {
+            selected.offered = true;
+            const f = await ready.promise;
+            const attempt = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(body.sessionId) },
+              signal,
+            );
+            expect(attempt?.recipient).toBe(body.recipient);
+            expect(attempt?.observation?.vocationalToolVersions).toEqual(
+              expect.arrayContaining(
+                expected.map(({ name, version }) => ({ name, version })),
+              ),
+            );
+            const [occurrence] = attempt!.prompts;
+            if (expectFiles) {
+              expect(attempt?.observation?.vocationalFiles).toBe(true);
+              expect(attempt?.observation?.memoryToolVersions).toBeNull();
+              const proof = {
+                recipient: body.recipient,
+                nativeAttemptId: attempt!.id,
+                cursor: attempt!.cursor,
+                turn: occurrence!.turn,
+                occurrence: occurrence!,
+                fileScope: 'all' as const,
+              };
+              await expect(
+                f.owner.readVocationalFilesFor(
+                  f.context,
+                  {
+                    ...proof,
+                    occurrence: {
+                      ...proof.occurrence,
+                      messageId: randomUUID(),
+                    },
+                  },
+                  signal,
+                ),
+              ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+              const files = await f.owner.readVocationalFilesFor(
+                f.context,
+                proof,
+                signal,
+              );
+              expect(
+                files.map(({ name, data }) => [
+                  name,
+                  Buffer.from(data, 'base64').toString('utf8'),
+                ]),
+              ).toEqual([...attachments]);
+              const csvOnly = await f.owner.readVocationalFilesFor(
+                f.context,
+                { ...proof, fileScope: 'csv' },
+                signal,
+              );
+              expect(csvOnly.map(({ name }) => name)).toEqual([
+                'invoices.csv',
+                'payments.csv',
+              ]);
+              readFiles = true;
+            }
+
+            const observer = await f.owner.accountMemoryPrompt(
+              occurrence!,
+              signal,
+            );
+            expect(observer).not.toBeNull();
+            observer!.register(attempt!.id, async (fact, active, data) => {
+              try {
+                active.throwIfAborted();
+                const offer = offers.find(
+                  ({ callId }) => callId === fact.callId,
+                )!;
+                expect(offer).toBeDefined();
+                expect(fact).toMatchObject({
+                  name: offer.name,
+                  executionSessionRef: selected.sessionId,
+                  dispatch: { kind: 'sealed-handler', version: offer.version },
+                });
+                expect(fact.sequence).toBeGreaterThan(fact.assistantSequence);
+                expect(data?.value).toEqual(offer.args);
+                expect(witnesses.has(offer.callId)).toBe(false);
+                witnesses.set(offer.callId, offer.ref);
+                return { outcome: 'result', text: 'voc-qa:' + offer.callId };
+              } catch (error) {
+                failure.reject(error);
+                throw error;
+              }
+            });
+          }
+          const reference = randomBytes(32).toString('base64url');
+          wire.set(reference, {
+            offers,
+            tools: expected.map(({ name }) => name).sort(),
+          });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
+        );
+        const entry = wire.get(reference);
+        wire.delete(reference);
+        expect(entry).toBeDefined();
+        const tools = (body.tools ?? [])
+          .map(({ name }: { name: string }) => name)
+          .filter((name: string) =>
+            name.startsWith('mcp__allrice__vocational_'),
+          )
+          .sort();
+        expect(tools).toEqual(entry!.tools);
+        for (const id of witnesses.keys())
+          if (payload.includes('voc-qa:' + id)) arrived.add(id);
+        const { offers } = entry!;
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            ...(offers.length
+              ? offers.map(({ callId, name, args }, index) => ({
+                  type: 'tool-call-delta',
+                  index,
+                  id: callId,
+                  name,
+                  argumentsDelta: JSON.stringify(args),
+                }))
+              : [{ type: 'text-delta', index: 0, text: 'Done.' }]),
+            {
+              type: 'finish',
+              reason: { kind: offers.length ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((frame) => JSON.stringify(frame) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        failure.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        vocationalTools,
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    selected.sessionId = root.value.sessionId;
+    async function invoke(id: string, receipts: string[] = [], image?: string) {
+      const sessionId = selected.sessionId;
+      const issue = promptIssue(f, sessionId);
+      const dispatch = new AbortController();
+      const active = AbortSignal.any([signal, dispatch.signal]);
+      const receipt = await withAccountPromptScope(
+        f.owner,
+        issue,
+        f.context,
+        id,
+        { memory: false, vocational: true },
+        active,
+        async (scope, proof) => {
+          await scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId: id,
+                    content: [
+                      {
+                        type: 'text',
+                        text: 'Use the currently enabled vocational Skill.',
+                      },
+                      ...receipts.map((receiptId) => ({
+                        type: 'file',
+                        receiptId,
+                      })),
+                      ...(image
+                        ? [
+                            {
+                              type: 'image',
+                              mediaType: 'image/png',
+                              data: image,
+                            },
+                          ]
+                        : []),
+                    ],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            active,
+          );
+          expect(await proof.readInsertedMessageId(active)).toBeTruthy();
+          return { kind: 'accepted', settled: proof.settled };
+        },
+      );
+      dispatch.abort();
+      await expect(
+        Promise.race([receipt.settled, failure.promise]),
+      ).resolves.toBe('ended');
+    }
+    for (const { requiredToolRefs } of catalog.skills) {
+      selected.refs = requiredToolRefs;
+      selected.offered = false;
+      const previous = witnesses.size;
+      await invoke(randomUUID());
+      expect(witnesses.size - previous).toBe(requiredToolRefs.length);
+      expect(arrived.size).toBe(witnesses.size);
+    }
+    expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
+    const transport = captured.at(-1)!;
+    const receipts = [];
+    for (const [name, contents] of attachments) {
+      const uploaded = await transport.uploadAccountAttachment(
+        '3'.repeat(64),
+        {
+          name,
+          sessionId: selected.sessionId,
+          operationId: randomUUID(),
+        },
+        async function* () {
+          yield Buffer.from(contents);
+        },
+        signal,
+      );
+      receipts.push(uploaded.value.receiptId);
+    }
+    selected.refs = catalog.skills.find(
+      ({ name }) => name === 'business-reconciliation',
+    )!.requiredToolRefs;
+    selected.offered = false;
+    expectFiles = true;
+    await invoke(
+      randomUUID(),
+      receipts,
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    );
+    expect(readFiles).toBe(true);
+    expectFiles = false;
+
+    selected.refs = [];
+    selected.offered = false;
+    await invoke(randomUUID());
+    expect(selected.offered).toBe(false);
+    // Join the retained prompt principal while the Host and fixture transport
+    // still run. Generic afterEach closes fixture resources in parallel.
+    await f.owner.close();
+  },
+);
+
+it.skipIf(!cli)(
+  'forwards BrandMedia with managed search and the Goal profile, then revokes it in the same native session',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const signal = AbortSignal.timeout(55_000);
+    const capability = randomBytes(32).toString('base64url');
+    const wire = brandMediaTools[0].dshWireName;
+    const vocational = vocationalTools.find(
+      ({ ref }) => ref === 'wechat.article.search',
+    )!;
+    const { skillName } = accountBrandMediaDescriptor;
+    const grant = 'sha256:' + 'a'.repeat(64);
+    const marker = 'synthetic-owned-brand-topic';
+    const guideTitle = '品牌自媒体使用说明';
+    const answer = deferred();
+    const ready = deferred<Awaited<ReturnType<typeof setupNativeWebFixture>>>();
+    const references = new Map<
+      string,
+      { assistant: boolean; grant?: string }
+    >();
+    const reads = vi.fn();
+    const grants = vi.fn();
+    const searches = vi.fn();
+    const vocationalDispatch = vi.fn();
+    const forbiddenCallId = 'unannounced-vocational';
+    let enabled = true;
+    let step = 0;
+    void answer.promise.catch(() => {});
+    const server = createServer((request, response) => {
+      void (async () => {
+        if (request.url === '/v1/web/search') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          const wanted = await readGuestSearch(request, signal);
+          expect(wanted.query).toBe(marker);
+          const f = await ready.promise;
+          const watch = await f.owner.observeNativeSearchCallFor(
+            f.context,
+            wanted,
+            signal,
+          );
+          try {
+            expect(watch.proof.brandMediaGrant).toBe(grant);
+            searches();
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ sources: [], truncated: false }));
+          } finally {
+            await watch.close();
+          }
+          return;
+        }
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        function json(value: unknown) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(value));
+        }
+        if (request.url === '/fixture-vocational-grants') {
+          json({ tools: [vocational.ref] });
+          return;
+        }
+        if (request.url === '/v1/account-control') {
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          if (body.command === 'read-brand-media-grant') {
+            grants();
+            json({ grant: enabled ? grant : null });
+            return;
+          }
+          expect(body.command).toBe('brand-media');
+          expect(enabled).toBe(true);
+          expect(body.args.read).toMatchObject({
+            grant,
+            input: { view: 'topics' },
+          });
+          reads();
+          json({
+            result: {
+              view: 'topics',
+              items: [{ title: marker }],
+              nextCursor: null,
+            },
+          });
+          return;
+        }
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          if (request.url === '/v1/reference' && step === 3) {
+            const f = await ready.promise;
+            const attempt = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(body.sessionId) },
+              signal,
+            );
+            expect(attempt?.recipient).toBe(body.recipient);
+            const [occurrence] = attempt!.prompts;
+            const observer = await f.owner.accountMemoryPrompt(
+              occurrence!,
+              signal,
+            );
+            expect(observer).not.toBeNull();
+            observer!.register(attempt!.id, async () => {
+              vocationalDispatch();
+              return {
+                outcome: 'result',
+                text: 'unexpected vocational dispatch',
+              };
+            });
+          }
+          references.set(reference, {
+            assistant: request.url === '/v1/reference',
+            grant: body.brandMediaGrant,
+          });
+          json({ reference });
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
+        );
+        const issued = references.get(reference);
+        if (!issued) throw Error('Missing synthetic reference receipt');
+        const respond = (chunk: unknown, kind: 'stop' | 'tool-calls') => {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            [chunk, { type: 'finish', reason: { kind } }]
+              .map((value) => JSON.stringify(value) + '\n')
+              .join(''),
+          );
+        };
+        if (!issued.assistant) {
+          expect(issued.grant).toBeUndefined();
+          respond(
+            { type: 'text-delta', index: 0, text: 'Fixture title' },
+            'stop',
+          );
+          return;
+        }
+        step++;
+        expect(
+          issued.grant,
+          'assistant step ' +
+            step +
+            ' after ' +
+            grants.mock.calls.length +
+            ' grant reads',
+        ).toBe(enabled ? grant : undefined);
+        expect(body.tools).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: 'web_search' }),
+          ]),
+        );
+        const vocationalTool = expect.objectContaining({
+          name: vocational.name,
+        });
+        if (step === 1 || !enabled)
+          expect(body.tools).toEqual(expect.arrayContaining([vocationalTool]));
+        else
+          expect(body.tools).not.toEqual(
+            expect.arrayContaining([vocationalTool]),
+          );
+        const projected = JSON.stringify(body);
+        const skills = body.messages.flatMap(
+          ({
+            source,
+          }: {
+            source?: { kind: string; entries?: { name: string }[] };
+          }) =>
+            source?.kind === 'skill-catalog'
+              ? (source.entries ?? []).map(({ name }) => name)
+              : [],
+        );
+        if (enabled) {
+          expect(body.tools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ name: wire }),
+              expect.objectContaining({ name: 'skill' }),
+            ]),
+          );
+          if (step === 2) expect(projected).toContain(guideTitle);
+          if (step === 3) expect(projected).toContain(marker);
+        } else {
+          expect(projected).not.toContain(wire);
+          expect(projected).not.toContain(marker);
+          expect(projected).not.toContain(guideTitle);
+          expect(projected).not.toContain('allrice:brand-media');
+          expect(skills).not.toContain(skillName);
+        }
+        if (step === 5) expect(projected).toContain(forbiddenCallId);
+        const tool = step <= 4;
+        const chunk = tool
+          ? {
+              type: 'tool-call-delta',
+              index: 0,
+              id: step === 4 ? forbiddenCallId : 'call-0',
+              name:
+                step === 1
+                  ? 'skill'
+                  : step === 2
+                    ? wire
+                    : step === 3
+                      ? 'web_search'
+                      : vocational.name,
+              argumentsDelta:
+                step === 1
+                  ? JSON.stringify({ name: skillName })
+                  : step === 2
+                    ? '{"view":"topics"}'
+                    : step === 3
+                      ? JSON.stringify({ queries: [marker] })
+                      : JSON.stringify({ query: marker }),
+            }
+          : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+        respond(chunk, tool ? 'tool-calls' : 'stop');
+        if (!enabled) answer.resolve();
+      })().catch((error: unknown) => {
+        answer.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      {
+        accountHost: true,
+        accountBrandMedia: 'synthetic',
+        accountGoalEnabled: true,
+        startupTimeoutMs: 20_000,
+      },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+        webSearchEnabled: true,
+        vocationalTools: [vocational],
+      },
+    );
+    ready.resolve(f);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    async function prompt(text: string) {
+      const requestId = randomUUID();
+      const principal = await openPromptScope(f, sessionId, signal);
+      const proof = f.owner.observeAccountPrompt(
+        {
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId,
+          scopeId: principal.issue.scopeId,
+        },
+        f.owner.revoked,
+        false,
+        true,
+      );
+      try {
+        await waitForPromptFact(proof.ready, signal);
+        expect(
+          await principal.scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: principal.issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId,
+                    content: [{ type: 'text', text }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).toMatchObject({ value: { accepted: true } });
+        await Promise.race([
+          waitForPromptFact(proof.settled, signal),
+          answer.promise,
+        ]);
+        await expect(waitForPromptFact(proof.settled, signal)).resolves.toBe(
+          'ended',
+        );
+      } finally {
+        await proof.close();
+        await principal.activity.close();
+      }
+    }
+    await prompt('看看品牌自媒体选题。');
+    expect(step).toBe(5);
+    expect(reads).toHaveBeenCalledOnce();
+    expect(searches).toHaveBeenCalledOnce();
+    expect(vocationalDispatch).not.toHaveBeenCalled();
+    enabled = false;
+    await prompt('接下来整理今天的待办。');
+    expect(step).toBe(6);
+    expect(reads).toHaveBeenCalledOnce();
+  },
+);
+
+it.skipIf(!cli)(
+  'keeps the real rc.2 account control WebSocket and its PTY through delayed heartbeat replies',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const firstDelayedPong = latch();
+    const pendingPongs: (() => void)[] = [];
+    let delayPongs = false;
+    const create = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = create(...args);
+        return {
+          ...transport,
+          createWebSocket(url) {
+            const wire = transport.createWebSocket(url);
+            const socket = wire as unknown as WebSocket;
+            const pong = socket.pong.bind(socket);
+            vi.spyOn(socket, 'pong').mockImplementation((...args) => {
+              if (!delayPongs) return pong(...args);
+              pendingPongs.push(() => pong(...args));
+              firstDelayedPong.resolve();
+            });
+            return wire;
+          },
+        };
+      },
+    );
+    const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+      accountHost: true,
+    });
+    const signal = AbortSignal.timeout(45_000);
+    const { value } = await f.owner.createRootFor(f.context, {}, signal);
+    const scopeId = randomUUID();
+    const terminal = f.owner.acquirePrincipal(
+      {
+        scopeId,
+        access: 'page',
+        terminalOwner: true,
+        identity: {
+          ...f.principalProfile,
+          organizationId: f.context.organizationId,
+          personId: f.owner.binding.personId,
+          threadId: null,
+        },
+      },
+      signal,
+      f.context,
+    );
+    cleanup.push(() => terminal.close());
+    try {
+      const page = await terminal.run(signal);
+      const agentId = value.sessionId;
+      const id = randomUUID();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/create',
+            args: { agentId, request: { id, cols: 80, rows: 24 } },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { id, state: 'running' } });
+      delayPongs = true;
+      await waitForPromptFact(firstDelayedPong.promise, signal);
+      // rc.2 terminates after two unanswered intervals. Time the delay
+      // from a real Ping so it exceeds the old 10 s window in every phase.
+      await delay(11_500, undefined, { signal });
+      expect(f.owner.controlReady()).toBe(true);
+      expect(f.owner.revoked.aborted).toBe(false);
+      delayPongs = false;
+      for (const send of pendingPongs.splice(0)) send();
+      await expect(
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'terminal/list',
+            args: { sessionId: agentId },
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: [{ id, state: 'running' }] });
+      expect(f.child.exitCode).toBeNull();
+    } finally {
+      delayPongs = false;
+      pendingPongs.length = 0;
+      await terminal.close();
+    }
+  },
+);
+
+it.skipIf(!cli)(
+  'reattaches the exact running account Host after a lost carrier with an open PTY',
   { tags: [tag], timeout: 30000 },
   async () => {
     const disconnect: (() => void)[] = [];
@@ -224,7 +1258,7 @@ it.skipIf(!cli)(
           ...transport,
           createWebSocket(url) {
             const socket = transport.createWebSocket(url);
-            disconnect.push(() => socket.close());
+            disconnect.push(() => (socket as unknown as WebSocket).terminate());
             return socket;
           },
         };
@@ -232,10 +1266,40 @@ it.skipIf(!cli)(
     );
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
       accountHost: true,
+      terminalIdleTimeoutMs: 4_000,
     });
     const signal = AbortSignal.timeout(15000);
-    await f.owner.createRootFor(f.context, {}, signal);
+    const created = await f.owner.createRootFor(f.context, {}, signal);
+    const sessionId = created.value.sessionId;
     const original = await f.owner.readSessions(signal);
+    const issue = {
+      scopeId: randomUUID(),
+      access: 'page' as const,
+      terminalOwner: true as const,
+      identity: {
+        ...f.principalProfile,
+        organizationId: f.context.organizationId,
+        personId: f.owner.binding.personId,
+        threadId: null,
+      },
+    };
+    const terminal = f.owner.acquirePrincipal(issue, signal, f.context);
+    const page = await terminal.run(signal);
+    const terminalId = randomUUID();
+    await expect(
+      page.invokePage(
+        {
+          kind: 'page',
+          scopeId: issue.scopeId,
+          endpoint: 'terminal/create',
+          args: {
+            agentId: sessionId,
+            request: { id: terminalId, cols: 80, rows: 24 },
+          },
+        },
+        signal,
+      ),
+    ).resolves.toMatchObject({ value: { id: terminalId, state: 'running' } });
     const scope = {
       ...f.scope,
       async launch(...[, , own]: Parameters<PersonVmBootstrapScope['launch']>) {
@@ -258,7 +1322,32 @@ it.skipIf(!cli)(
       const revoked = once(owner.revoked, 'abort', { signal });
       disconnect.splice(0).forEach((close) => close());
       await revoked;
-      await owner.releaseLostAccountCarrier(owner.binding);
+      if (generation === 0) {
+        await expect(
+          owner.releaseLostAccountCarrier({
+            ...owner.binding,
+            instanceId: randomUUID(),
+          }),
+        ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+      }
+      await expect
+        .poll(
+          async () => {
+            try {
+              await owner.releaseLostAccountCarrier(owner.binding);
+              return 'reconciled';
+            } catch (error) {
+              if (
+                !(error instanceof PersonVmError) ||
+                error.code !== 'RUNTIME_NOT_READY'
+              )
+                throw error;
+              return 'waiting for terminal join';
+            }
+          },
+          { timeout: 8_000 },
+        )
+        .toBe('reconciled');
       expect(f.child.exitCode).toBeNull();
       expect(f.kills()).toBe(0);
 
@@ -324,6 +1413,169 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
+  'loads a managed Skill when the rc.2 account model calls its native skill tool',
+  { tags: [tag], timeout: 45000 },
+  async () => {
+    const signal = AbortSignal.timeout(35000);
+    const evidence = deferred();
+    const releaseModel = deferred();
+    void evidence.promise.catch(() => {});
+    const name = 'fixture-vocational-skill';
+    const revision = 'fixture-package-version';
+    const content = 'Use the verified primary filing before quoting a figure.';
+    const read = vi.fn<
+      NonNullable<ReturnType<typeof SkillSource.nativeWebSkillSource>>['read']
+    >(async (request) => {
+      if (request.kind === 'list')
+        return {
+          kind: 'catalog',
+          entries: [
+            {
+              name,
+              revision,
+              description: 'Read a primary filing.',
+              userInvocable: true,
+              modelInvocable: true,
+            },
+          ],
+        };
+      return request.name === name && request.revision === revision
+        ? { kind: 'body', content }
+        : { kind: 'unavailable' };
+    });
+    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
+      read,
+      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
+    });
+    let assistants = 0;
+    const server = createServer((request, response) => {
+      void (async () => {
+        const bytes: Buffer[] = [];
+        for await (const chunk of request) bytes.push(Buffer.from(chunk));
+        const payload = JSON.parse(Buffer.concat(bytes).toString('utf8'));
+        if (request.url?.startsWith('/v1/reference')) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference: 'r'.repeat(43) }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const assistant = payload.purpose !== 'session-title';
+        const first = assistant && ++assistants === 1;
+        if (first)
+          expect(payload.tools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ name: 'skill' }),
+            ]),
+          );
+        if (assistant && !first) {
+          expect(JSON.stringify(payload.messages)).toContain(content);
+          evidence.resolve();
+          await releaseModel.promise;
+        }
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            first
+              ? {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: randomUUID(),
+                  name: 'skill',
+                  argumentsDelta: JSON.stringify({ name }),
+                }
+              : {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Primary filing checked.',
+                },
+            { type: 'finish', reason: { kind: first ? 'tool-calls' : 'stop' } },
+          ]
+            .map((chunk) => JSON.stringify(chunk) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        evidence.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(async () => {
+      releaseModel.resolve();
+      await closeServer(server);
+    });
+    const model = 'account-skill-fixture';
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        origin,
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model,
+        modelInfo: { provider: 'openai-codex', id: model, name: model },
+      },
+    );
+    const {
+      value: { sessionId },
+    } = await f.owner.createRootFor(f.context, {}, signal);
+    const { activity, issue, scope } = await openPromptScope(
+      f,
+      sessionId,
+      signal,
+    );
+    cleanup.push(() => activity.close());
+    const requestId = randomUUID();
+    const observer = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: issue.scopeId,
+      },
+      signal,
+      true,
+    );
+    await observer.ready;
+    expect(
+      await scope.invoke(
+        {
+          endpoint: 'session/prompt',
+          scopeId: issue.scopeId,
+          args: NATIVE_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                sessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: 'Check the primary filing.' }],
+              },
+            }),
+        },
+        signal,
+      ),
+    ).toMatchObject({ endpoint: 'session/prompt', value: { accepted: true } });
+    await waitForPromptFact(evidence.promise, signal);
+    try {
+      await activity.close();
+    } finally {
+      releaseModel.resolve();
+    }
+    await expect(waitForPromptFact(observer.settled, signal)).resolves.toBe(
+      'ended',
+    );
+    expect(read).toHaveBeenCalledWith(
+      { kind: 'body', name, revision, offset: 0 },
+      expect.any(AbortSignal),
+    );
+  },
+);
+
+it.skipIf(!cli)(
   'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence',
   { tags: [tag], timeout: 45000 },
   async () => {
@@ -343,6 +1595,12 @@ it.skipIf(!cli)(
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
+        if (request.url === '/fixture/brand-media-grant') {
+          request.resume();
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify('sha256:' + 'a'.repeat(64)));
+          return;
+        }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         const input: Buffer[] = [];
         for await (const chunk of request) input.push(Buffer.from(chunk));
@@ -444,7 +1702,11 @@ it.skipIf(!cli)(
       roots,
       cleanup,
       undefined,
-      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        accountHost: true,
+        nativeMemoryEnabled: true,
+        accountBrandMedia: 'synthetic',
+      },
       {
         ...route,
         origin,

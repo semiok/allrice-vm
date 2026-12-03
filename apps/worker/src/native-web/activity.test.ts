@@ -93,6 +93,23 @@ describe('public DSH activity sightings', () => {
     });
   });
 
+  it('settles a finished root with an open browser PTY while retaining stop and recovery guards', async () => {
+    const holdsTerminal = vi.fn(() => true);
+    const reconcileTerminals = vi.fn(async () => {});
+    const sample = reads({ holdsTerminal, reconcileTerminals });
+    const scope = root.sessionId;
+    await expect(
+      readNativeProfileActivity(sample, signal, scope, 'task-settlement'),
+    ).resolves.toEqual({ work: new Set(), complete: true });
+    expect(reconcileTerminals).not.toHaveBeenCalled();
+    for (const guardedScope of [scope, undefined]) {
+      await expect(
+        readNativeProfileActivity(sample, signal, guardedScope),
+      ).resolves.toEqual({ work: new Set(['job']), complete: false });
+    }
+    expect(reconcileTerminals).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a root slot for new or unclassifiable descendants', async () => {
     const child: SessionSummary = {
       ...root,

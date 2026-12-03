@@ -34,6 +34,7 @@ import {
   personNativeWebRoster,
 } from './composition.js';
 import * as NativeLaunch from './launch.js';
+import { nativeWebBundlePatches } from './search-tools.js';
 const { dEntryNativePublicUrl } = NativeLaunch;
 const { open, prepareRoster } = vi.hoisted(() => ({
   open: vi.fn(),
@@ -2299,10 +2300,32 @@ it('stages the existing governed Bash overlay for every employee from the same p
       file.path.endsWith('/owner.patch.json'),
     );
     expect(patches).toHaveLength(f.web.receipt.endpoints.length);
-    const privacyIds = ['session-log-deepseek', 'ui-settings-session-log'];
+    const disabledIds = [
+      'session-log-deepseek',
+      'ui-settings-session-log',
+      'goal',
+      'command-goal',
+      'tool-goal',
+      'goal-round-driver',
+      'ui-goal',
+    ];
+    const governedSkillPlugins = expect.arrayContaining([
+      expect.objectContaining({ id: 'skill-filesystem', disabled: true }),
+      expect.objectContaining({ id: 'tool-skill' }),
+    ]);
+    // The sealed minimal preset does not have a Goal or filesystem Skill plugin.
+    const nativeMinimal = composeEntries(nativeWebBundlePatches()).find(
+      ({ id }) => id === 'preset-minimal',
+    );
+    expect(nativeMinimal?.config?.plugins).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: '@deepseek-ai/dsh-persona' }),
+      ]),
+    );
     for (const patch of patches) {
-      const overlay = JSON.parse(patch.contents);
-      const privacy = privacyIds.map((id) => ({ id, disabled: true }));
+      const overlay = JSON.parse(patch.contents) as ReturnType<
+        typeof composeEntries
+      >;
       expect(overlay).toMatchObject([
         { id: 'web-runtime' },
         {
@@ -2332,17 +2355,16 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           ],
         },
-        ...['preset-standard', 'preset-ptc', 'preset-cordis'].map((id) => ({
+        ...[
+          'preset-standard',
+          'preset-ptc',
+          'preset-minimal',
+          'preset-cordis',
+        ].map((id) => ({
           id,
-          config: {
-            plugins: expect.arrayContaining([
-              expect.objectContaining({
-                id: 'skill-filesystem',
-                disabled: true,
-              }),
-              expect.objectContaining({ id: 'tool-skill' }),
-            ]),
-          },
+          ...(id !== 'preset-minimal' && {
+            config: { plugins: governedSkillPlugins },
+          }),
         })),
         {
           id: 'sandbox-policy',
@@ -2362,12 +2384,15 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           },
         },
-        ...privacy,
+        ...disabledIds.map((id) => ({ id, disabled: true })),
       ]);
+      expect(overlay.find(({ id }) => id === 'preset-minimal')?.config).toEqual(
+        nativeMinimal?.config,
+      );
       const composed = composeEntries([
         [
           {
-            insert: privacyIds.map((id) => ({
+            insert: disabledIds.map((id) => ({
               id,
               name: `test-${id}`,
               disabled: false,
@@ -2377,7 +2402,7 @@ it('stages the existing governed Bash overlay for every employee from the same p
         ],
         overlay,
       ]);
-      for (const id of privacyIds)
+      for (const id of disabledIds)
         expect(composed.find((entry) => entry.id === id)?.disabled, id).toBe(
           true,
         );

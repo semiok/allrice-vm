@@ -1,31 +1,76 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DEntryDelegationOriginSchema,
+  DEntryGoalCloseReceiptSchema,
+  DEntryGoalModelReceiptSchema,
+  DEntryGoalMutationReceiptSchema,
+  DEntryGoalMutationSchema,
+  DEntryGoalRoundReceiptSchema,
+  DEntryGoalScopeSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
   DEntryTaskQueueViewSchema,
   UuidSchema,
   type DEntryAccountHostKey,
+  sameDEntryAccountHost,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryGoalCloseReceipt,
+  type DEntryGoalModelReceipt,
+  type DEntryGoalMutation,
+  type DEntryGoalMutationReceipt,
+  type DEntryGoalRoundReceipt,
+  type DEntryGoalScope,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
   type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  readCurrentPersonVmWakeEmployee,
+  readPersonVmWakeRoster,
+} from './capabilities/person-vm-scheduled-wake.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryA2WriteOpen,
+  hasUnfinishedDEntryA2Writes,
+  hasUnfinishedDEntryTaskWrites,
+} from './d-entry-a2-write-revocation.ts';
+import {
+  assertDEntryAccountHostWriter,
+  DEntryAccountHostLeaseBusy,
+} from './d-entry-account-host.ts';
 import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
+import {
+  appendsGoalRound,
+  closedGoalEvidence,
+  goalEvidence,
+  goalPauseIntent,
+  goalRetirement,
+  matchesGoalMutation,
+  newGoalEvidence,
+  sameGoalScope,
+  splitGoalAttempt,
+  type DEntryGoalPauseIntent,
+  type GoalEvidence,
+} from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
 import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+
+export {
+  dEntryGoalRoundFromModelReceipt,
+  dEntryGoalRunId,
+  type DEntryGoalPauseIntent,
+} from './d-entry-goal-evidence.ts';
 
 type Source = DEntryTaskSource;
 type Row = {
@@ -44,6 +89,8 @@ type Row = {
   input: DEntryTaskEnqueue['input'];
   state: DEntryTaskQueueState;
   claim_id: string | null;
+  claim_instance_id: string | null;
+  claim_epoch: string | null;
   claim_generation: string | null;
   native_attempt_id: string | null;
   native_operation: 'dispatch' | 'resume' | null;
@@ -116,6 +163,7 @@ export interface DEntryTaskHostAuthority {
   withWriter<T>(
     host: DEntryTaskHost,
     operation: (writer: DEntryTaskHostWriter) => Promise<T>,
+    assertCommit?: () => void,
   ): Promise<T>;
 }
 
@@ -137,6 +185,18 @@ export type DEntryTaskNoAcceptance = Readonly<{
   receiptId: string | null;
 }>;
 
+/** The original Goal activation remains the owner even after Host rollover. */
+export type DEntryGoalActivation = Readonly<{
+  scope: DEntryGoalScope;
+  requestId: string;
+  request: DEntryGoalMutation;
+  state: DEntryTaskQueueState;
+  mutation: DEntryGoalMutationReceipt | null;
+  rounds: readonly DEntryGoalRoundReceipt[];
+  pause: DEntryGoalPauseIntent | null;
+}>;
+export type DEntryGoalSettlement = 'settled' | 'pending' | 'unverified';
+
 export type DEntryTaskClaim = Ticket &
   DEntryEmployeeSessionAddress &
   Readonly<{
@@ -153,6 +213,21 @@ export type DEntryTaskClaim = Ticket &
     noAcceptance: DEntryTaskNoAcceptance | null;
     checkpoint: DEntryTaskCheckpoint | null;
   }>;
+
+/** Only an ordinary dispatch still owned by its original Host can settle
+ * independently of a browser PTY. Adoption changes the claim, not the attempt. */
+export function isCurrentDEntryPromptDispatch(
+  host: DEntryTaskHost,
+  task: DEntryTaskClaim,
+): boolean {
+  return (
+    task.source === 'prompt' &&
+    task.state === 'running' &&
+    task.generation === host.generation &&
+    task.attempt?.operation === 'dispatch' &&
+    sameDEntryAccountHost(host, { ...task, ...task.attempt })
+  );
+}
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
@@ -308,6 +383,14 @@ async function lockQuota(tx: TransactionSql, personId: string) {
   return row?.active_limit ?? null;
 }
 
+// After replacement, an unarmed old-VM reservation in this organization
+// can never write. Keep the record for the eventual Goal owner to reconcile.
+function countsAgainstQuota(tx: TransactionSql, host: DEntryTaskHost) {
+  return tx`not (source='goal' and state='reserved'
+    and native_attempt_id is null and native_message_id is null and checkpoint is null
+    and organization_id=${host.organizationId} and vm_id<>${host.vmId})`;
+}
+
 async function currentStopLease(
   tx: TransactionSql,
   host: DEntryTaskHost,
@@ -322,7 +405,7 @@ async function currentStopLease(
 }
 
 function visible(tx: TransactionSql, context: RequestContext) {
-  return tx`q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+  return tx`q.source<>'goal' and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
     and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
     and exists (select 1 from allrice_memberships m
       where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active
@@ -354,7 +437,7 @@ export async function readLockedDEntryTaskModelAdmission(
   tx: Sql | TransactionSql,
   host: DEntryTaskHost,
   binding: DEntryEmployeeSessionBinding,
-  source: Source,
+  source: Exclude<Source, 'goal'>,
   messageId: string,
   cursor: number,
 ) {
@@ -378,6 +461,321 @@ export async function readLockedDEntryTaskModelAdmission(
   return row ?? null;
 }
 
+function goalScope(row: Row) {
+  if (row.source !== 'goal' || row.native_operation !== 'dispatch') return null;
+  const scope = DEntryGoalScopeSchema.safeParse({
+    host: {
+      personId: row.person_id,
+      organizationId: row.organization_id,
+      vmId: row.vm_id,
+      instanceId: row.native_instance_id,
+      leaseEpoch: Number(row.native_epoch),
+      generation: row.native_generation,
+    },
+    nativeSessionId: row.native_session_id,
+    employeeInstanceId: row.employee_instance_id,
+    loginSessionId: row.login_session_id,
+    executionId: row.id,
+    attemptId: row.native_attempt_id,
+  });
+  return scope.data ?? null;
+}
+
+function goalActivation(row: Row): DEntryGoalActivation | null {
+  const scope = goalScope(row);
+  const evidence = goalEvidence.safeParse(row.input.goal).data;
+  return scope && evidence
+    ? {
+        scope,
+        requestId: row.request_id,
+        request: evidence.request,
+        state: row.state,
+        mutation: evidence.mutation,
+        rounds: evidence.rounds,
+        pause:
+          evidence.pause && sameGoalScope(evidence.pause.scope, scope)
+            ? evidence.pause
+            : null,
+      }
+    : null;
+}
+
+function exactGoalScope(tx: TransactionSql, scope: DEntryGoalScope) {
+  const { host } = scope;
+  return tx`q.id=${scope.executionId} and q.source='goal'
+    and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+    and q.vm_id=${host.vmId} and q.native_session_id=${scope.nativeSessionId}
+    and q.employee_instance_id=${scope.employeeInstanceId} and q.login_session_id=${scope.loginSessionId}
+    and q.native_attempt_id=${scope.attemptId} and q.native_operation='dispatch'
+    and q.native_instance_id=${host.instanceId} and q.native_epoch=${host.leaseEpoch}
+    and q.native_generation=${host.generation}`;
+}
+
+function exactGoalClaim(tx: TransactionSql, scope: DEntryGoalScope) {
+  return tx`q.claim_id=${scope.attemptId} and q.claim_generation=${scope.host.generation}
+    and q.claim_instance_id=${scope.host.instanceId} and q.claim_epoch=${scope.host.leaseEpoch}`;
+}
+
+async function lockGoal(tx: TransactionSql, scope: DEntryGoalScope) {
+  const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
+    where ${exactGoalScope(tx, scope)} and ${exactGoalClaim(tx, scope)}
+      and q.state in ${tx(active)} for update`;
+  return row ?? null;
+}
+
+async function writeGoalEvidence(
+  tx: TransactionSql,
+  id: string,
+  evidence: GoalEvidence,
+) {
+  await tx`update allrice_d_entry_task_queue
+    set input=jsonb_set(input, '{goal}', ${tx.json(evidence)}), updated_at=clock_timestamp()
+    where id=${id}`;
+}
+
+async function assertGoalLogin(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  binding: DEntryEmployeeSessionBinding,
+  loginSessionId: string,
+) {
+  if (
+    binding.parentNativeSessionId !== null ||
+    binding.personId !== host.personId ||
+    binding.organizationId !== host.organizationId ||
+    binding.vmId !== host.vmId
+  )
+    return deny();
+  await tx`set local lock_timeout = '500ms'`;
+  await tx`set local statement_timeout = '1500ms'`;
+  const context = {
+    actor: { type: 'user', id: host.personId } as const,
+    organizationId: host.organizationId,
+    workspaceId: binding.workspaceId,
+    sessionId: loginSessionId,
+  };
+  if (!(await readContentPrincipal(context, tx, true))?.writable) return deny();
+  const employee = await readCurrentPersonVmWakeEmployee(
+    tx,
+    host,
+    binding.employeeInstanceId,
+  );
+  if (
+    employee?.workspaceId !== binding.workspaceId ||
+    !(await readPersonVmWakeRoster(tx, host, [employee], 'dispatch'))
+  )
+    return deny();
+  const [thread] = await tx`select id from allrice_chat_sessions
+    where id=${binding.threadId} and organization_id=${binding.organizationId}
+      and workspace_id=${binding.workspaceId} and owner_id=${binding.personId}
+      and employee_instance_id=${binding.employeeInstanceId}
+      and archived_at is null and visibility='private' and execution_generation='4.0'
+    for share`;
+  if (!thread) return deny();
+  await assertDEntryA2WriteOpen(tx, binding);
+}
+
+function hasGoalFirstAcceptance(row: Row, evidence: GoalEvidence) {
+  const first = evidence.rounds[0];
+  return (
+    row.native_receipt_id === (first?.receiptId ?? null) &&
+    row.native_message_id === (first?.messageId ?? null) &&
+    (row.native_cursor === null ? null : Number(row.native_cursor)) ===
+      (first?.cursor ?? null)
+  );
+}
+
+async function readGoalModelRow(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  binding: DEntryEmployeeSessionBinding,
+  receipt: DEntryGoalModelReceipt,
+  lockForRecord = false,
+) {
+  const { scope } = receipt;
+  if (
+    !sameDEntryAccountHost(host, scope.host) ||
+    binding.parentNativeSessionId !== null ||
+    binding.personId !== host.personId ||
+    binding.organizationId !== host.organizationId ||
+    binding.vmId !== host.vmId ||
+    scope.nativeSessionId !== binding.nativeSessionId ||
+    scope.employeeInstanceId !== binding.employeeInstanceId ||
+    receipt.nativeAttemptCursor < receipt.cursor
+  )
+    return null;
+  const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
+    join allrice_d_entry_account_execution_fences f
+      on f.person_id=q.person_id and f.organization_id=q.organization_id
+      and f.execution_id=q.id and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+      and f.generation=q.claim_generation and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+    join allrice_d_entry_account_hosts h
+      on h.person_id=q.person_id and h.organization_id=q.organization_id
+      and h.vm_id=q.vm_id and h.generation=q.claim_generation
+      and h.instance_id=q.claim_instance_id and h.lease_epoch=q.claim_epoch
+    where ${exactGoalScope(tx, scope)} and ${exactGoalClaim(tx, scope)}
+      and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
+      and q.state='running' and f.stage in ('accepted','streaming') and f.superseded_by is null
+      and h.phase='running' and h.job_id=${receipt.nativeInstanceId}
+    ${lockForRecord ? tx`for update of q for share of f,h` : tx`for share of q,f,h`}`;
+  const evidence = row && goalEvidence.safeParse(row.input.goal).data;
+  if (
+    !row ||
+    !evidence ||
+    evidence.close ||
+    !hasGoalFirstAcceptance(row, evidence)
+  )
+    return null;
+  const { round, attempt } = splitGoalAttempt(receipt);
+  if (!isDeepStrictEqual(evidence.rounds.at(-1), round)) return null;
+  const recorded = evidence.modelAttempts.find(
+    (entry) => entry.nativeAttemptId === attempt.nativeAttemptId,
+  );
+  if (recorded ? !isDeepStrictEqual(recorded, attempt) : !lockForRecord)
+    return null;
+  await assertGoalLogin(tx, host, binding, scope.loginSessionId);
+  return { row, evidence, attempt, recorded };
+}
+
+/** Match the durable receipt for this exact native attempt in the A5 transaction. */
+export async function readLockedDEntryGoalModelAdmission(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  binding: DEntryEmployeeSessionBinding,
+  proof: DEntryGoalModelReceipt,
+  requireCutover = false,
+) {
+  const receipt = DEntryGoalModelReceiptSchema.parse(proof);
+  await assertDEntryAccountHostWriter(tx, host, requireCutover);
+  const current = await readGoalModelRow(tx, host, binding, receipt);
+  return current ? claim(current.row) : null;
+}
+
+async function currentGoal(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  scope: DEntryGoalScope,
+) {
+  if (!sameDEntryAccountHost(host, scope.host)) return null;
+  const row = await lockGoal(tx, scope);
+  if (!row || (row.state !== 'dispatching' && row.state !== 'running'))
+    return null;
+  const evidence = goalEvidence.safeParse(row.input.goal).data;
+  if (!evidence || evidence.close || !hasGoalFirstAcceptance(row, evidence))
+    return null;
+  const [fence] =
+    await tx`select execution_id from allrice_d_entry_account_execution_fences
+    where person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and generation=${host.generation}
+      and execution_id=${scope.executionId} and native_session_id=${scope.nativeSessionId}
+      and superseded_by is null
+      and stage in ${tx(row.state === 'dispatching' ? ['dispatching'] : ['accepted', 'streaming'])}
+      and message_id is not distinct from ${row.native_message_id}
+      and cursor is not distinct from ${row.native_cursor}::bigint
+    for share`;
+  if (!fence) return null;
+  await assertGoalRowLogin(tx, host, scope, row);
+  return { row, evidence };
+}
+
+async function assertGoalRowLogin(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  scope: DEntryGoalScope,
+  row: Row,
+) {
+  const origin = await readDEntryEmployeeSessionOrigin(
+    { ...host, nativeSessionId: scope.nativeSessionId },
+    tx,
+  );
+  if (
+    !origin ||
+    origin.binding.workspaceId !== row.workspace_id ||
+    origin.binding.employeeInstanceId !== row.employee_instance_id ||
+    origin.binding.threadId !== row.thread_id
+  )
+    return deny();
+  await assertGoalLogin(tx, host, origin.binding, scope.loginSessionId);
+}
+
+function hasGoalRetirement(row: Row, scope: DEntryGoalScope) {
+  const proof = goalRetirement.safeParse(row.input.retired).data;
+  return Boolean(
+    proof &&
+    proof.generation === scope.host.generation &&
+    proof.vmId === scope.host.vmId &&
+    proof.instanceId === scope.host.instanceId &&
+    proof.leaseEpoch === scope.host.leaseEpoch,
+  );
+}
+
+/** The current writer can retire the original fence with positive scope-bound
+ * evidence. The claim and native attempt never move to the successor. */
+async function settleGoalEvidence(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  row: Row,
+  scope: DEntryGoalScope,
+  evidence: GoalEvidence | null,
+): Promise<Exclude<DEntryGoalSettlement, 'unverified'> | null> {
+  const first = evidence?.rounds[0];
+  const root = {
+    ...scope.host,
+    nativeSessionId: row.native_session_id,
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+  };
+  const release =
+    !(await hasUnsettledDEntryRootEffects(tx, root)) &&
+    !(await hasUnfinishedDEntryA2Writes(scope.host, tx));
+  const receiptId = first?.receiptId ?? row.native_receipt_id;
+  const messageId = first?.messageId ?? row.native_message_id;
+  const cursor = first?.cursor ?? row.native_cursor;
+  const oldGeneration = scope.host.generation !== host.generation;
+  const [fence] = await tx`update allrice_d_entry_account_execution_fences
+    set stage=${release ? 'finished' : 'effect-unknown'},
+      message_id=${messageId}, cursor=${cursor}
+      ${
+        release && oldGeneration
+          ? tx`, recovery='finished', recovery_generation=${host.generation}, recovery_cursor=null`
+          : tx``
+      }
+    where person_id=${root.personId} and organization_id=${root.organizationId}
+      and vm_id=${root.vmId} and native_session_id=${root.nativeSessionId}
+      and execution_id=${scope.executionId} and generation=${scope.host.generation}
+      and superseded_by is null and stage in ('dispatching','accepted','streaming','effect-unknown')
+      and message_id is not distinct from ${row.native_message_id}
+      and cursor is not distinct from ${row.native_cursor}::bigint
+    returning execution_id`;
+  if (!fence) {
+    // A purged A1 root cascades the original A3 fence. Its exact retired
+    // address can account for the absence when positive Goal close also exists.
+    const [purged] =
+      await tx`select 1 from allrice_d_entry_retired_session_addresses a
+      where a.person_id=${root.personId} and a.organization_id=${root.organizationId}
+        and a.vm_id=${root.vmId} and a.native_session_id=${root.nativeSessionId}
+        and a.workspace_id=${root.workspaceId} and a.employee_instance_id=${row.employee_instance_id}
+        and not exists (select 1 from allrice_d_entry_account_execution_fences
+          where person_id=a.person_id and execution_id=${scope.executionId})
+        and not exists (select 1 from allrice_d_entry_employee_sessions
+          where vm_id=a.vm_id and native_session_id=a.native_session_id)`;
+    if (!purged) return null;
+  }
+  const outcome = evidence?.close?.completion ? 'succeeded' : 'failed';
+  await tx`update allrice_d_entry_task_queue set state=${release ? outcome : 'uncertain'},
+    ${
+      release
+        ? tx`claim_id=null, claim_generation=null, claim_epoch=null, claim_instance_id=null,
+        no_acceptance_retryable=null, no_acceptance_receipt=null,`
+        : tx``
+    }
+    ${evidence ? tx`input=jsonb_set(input, '{goal}', ${tx.json(evidence)}),` : tx``}
+    native_receipt_id=${receiptId}, native_message_id=${messageId}, native_cursor=${cursor},
+    updated_at=clock_timestamp()
+    where id=${scope.executionId}`;
+  return release ? 'settled' : 'pending';
+}
+
 export function createDEntryTaskQueue(
   db = getDatabase(),
   authority?: DEntryTaskHostAuthority,
@@ -393,17 +791,27 @@ export function createDEntryTaskQueue(
   async function hostTransaction<T>(
     host: DEntryTaskHost,
     fn: (writer: DEntryTaskHostWriter, limit: number) => Promise<T>,
+    options?: { assertCommit?: () => void; reportLeaseBusy?: true },
   ) {
     if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
     try {
-      return await authority.withWriter(host, async (writer) => {
-        const limit = await lockQuota(writer.tx, host.personId);
-        if (limit === null) return null;
-        const result = await fn(writer, limit);
-        if (result) writer.touch();
-        return result;
-      });
+      return await authority.withWriter(
+        host,
+        async (writer) => {
+          const limit = await lockQuota(writer.tx, host.personId);
+          if (limit === null) return null;
+          const result = await fn(writer, limit);
+          if (result) writer.touch();
+          return result;
+        },
+        options?.assertCommit,
+      );
     } catch (error) {
+      if (
+        options?.reportLeaseBusy &&
+        error instanceof DEntryAccountHostLeaseBusy
+      )
+        throw error;
       if (
         error instanceof Error &&
         error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
@@ -416,7 +824,7 @@ export function createDEntryTaskQueue(
   async function enqueue(
     address: DEntryEmployeeSessionAddress,
     submitted: DEntryTaskEnqueue,
-    source: Source,
+    source: Exclude<Source, 'goal'>,
     authorize: (
       tx: TransactionSql,
       binding: DEntryEmployeeSessionBinding,
@@ -525,20 +933,40 @@ export function createDEntryTaskQueue(
         where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
+          and source<>'goal'
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
       if (!previous) return null;
-      if (
-        options.confirmExternalEffects &&
-        (await hasUnsettledDEntryRootEffects(tx, {
-          ...host,
-          nativeSessionId: previous.native_session_id,
-          workspaceId: previous.workspace_id,
-          threadId: previous.thread_id,
-        }))
-      )
-        return null;
+      if (options.confirmExternalEffects) {
+        const current = claim(previous);
+        // A witnessed rejection before the inbox could accept this input
+        // owns no namespace work. Preserve the existing failure settlement
+        // even while the same Session independently has an open page PTY.
+        const rejectedBeforeAcceptance =
+          to === 'failed' &&
+          !options.acceptance &&
+          previous.native_message_id === null &&
+          current.noAcceptance?.retryable === false &&
+          current.noAcceptance.receiptId === options.receiptId;
+        if (
+          (await hasUnsettledDEntryRootEffects(
+            tx,
+            current,
+            to === 'succeeded' &&
+              previous.source === 'prompt' &&
+              previous.state === 'running',
+          )) ||
+          (!rejectedBeforeAcceptance &&
+            (await hasUnfinishedDEntryTaskWrites(
+              tx,
+              host,
+              current,
+              isCurrentDEntryPromptDispatch(host, current),
+            )))
+        )
+          return null;
+      }
       if (
         options.acceptance &&
         previous.native_message_id &&
@@ -599,13 +1027,452 @@ export function createDEntryTaskQueue(
   }
 
   return {
+    /** Commit exactly one A4 slot and its A3 fence before the Guest can mutate. */
+    async reserveGoal(
+      host: DEntryTaskHost,
+      context: RequestContext,
+      address: DEntryEmployeeSessionAddress,
+      submitted: { requestId: string; mutation: DEntryGoalMutation },
+      signal: AbortSignal,
+    ): Promise<DEntryGoalActivation | null> {
+      if (
+        !authority ||
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== host.personId ||
+        context.organizationId !== host.organizationId ||
+        address.personId !== host.personId ||
+        address.organizationId !== host.organizationId ||
+        address.vmId !== host.vmId
+      )
+        return deny();
+      const loginSessionId = context.sessionId;
+      const { requestId } = DEntryTaskEnqueueSchema.parse({
+        requestId: submitted.requestId,
+        input: {},
+      });
+      const mutation = DEntryGoalMutationSchema.parse(submitted.mutation);
+      signal.throwIfAborted();
+      return authority.withWriter(host, async (writer) => {
+        const { tx } = writer;
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        const origin = await readDEntryEmployeeSessionOrigin(address, tx);
+        if (
+          !origin ||
+          (context.workspaceId !== null &&
+            context.workspaceId !== origin.binding.workspaceId)
+        )
+          return deny();
+        const { binding } = origin;
+        await assertGoalLogin(tx, host, binding, loginSessionId);
+        await tx`insert into allrice_d_entry_task_quotas(person_id)
+          values (${host.personId}) on conflict (person_id) do nothing`;
+        const limit = await lockQuota(tx, host.personId);
+        const [capacity] = await tx<{ used: number; busy: boolean }[]>`
+          select count(*) filter (where state in ${tx(active)})::int as used,
+            coalesce(bool_or(vm_id=${host.vmId}
+              and native_session_id=${binding.nativeSessionId}), false) as busy
+          from allrice_d_entry_task_queue
+          where person_id=${host.personId} and ${countsAgainstQuota(tx, host)}
+            and (state in ${tx(active)} or (state='queued' and (source<>'goal'
+              or native_attempt_id is not null or native_message_id is not null or checkpoint is not null)))`;
+        if (
+          limit === null ||
+          !capacity ||
+          capacity.used >= limit ||
+          capacity.busy
+        )
+          return null;
+        // A repeated request may observe the old activation, but it cannot arm
+        // a second mutation, even after its original activation has finished.
+        const [duplicate] = await tx`select id from allrice_d_entry_task_queue
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and source='goal' and request_id=${requestId}`;
+        if (duplicate) return null;
+        const [quota] = await tx<{ next_position: string }[]>`
+          update allrice_d_entry_task_quotas set next_position=next_position+1
+          where person_id=${host.personId} returning next_position`;
+        if (!quota) return deny();
+        const id = randomUUID();
+        signal.throwIfAborted();
+        const [row] = await tx<Row[]>`insert into allrice_d_entry_task_queue
+          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,
+           vm_id,native_session_id,source,request_id,login_session_id,input,state,
+           claim_id,claim_instance_id,claim_epoch,claim_generation,native_attempt_id,
+           native_operation,native_instance_id,native_epoch,native_generation)
+          values (${host.personId},${quota.next_position},${quota.next_position},
+            ${host.organizationId},${binding.workspaceId},${binding.employeeInstanceId},
+            ${binding.threadId},${host.vmId},${binding.nativeSessionId},'goal',
+            ${requestId},${loginSessionId},${tx.json({ goal: newGoalEvidence(mutation) })},'dispatching',
+            ${id},${host.instanceId},${host.leaseEpoch},${host.generation},
+            ${id},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})
+          returning *`;
+        const activation = row && goalActivation(row);
+        if (!activation) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+        await advance(writer, { ...row, state: 'reserved' }, row);
+        signal.throwIfAborted();
+        writer.touch();
+        return activation;
+      });
+    },
+
+    /** Recheck the original login before issuing its single-use native permit. */
+    async assertGoalActivationCurrent(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      const allowed = await hostTransaction(host, async ({ tx }) => {
+        const current = await currentGoal(tx, host, activation.scope);
+        signal.throwIfAborted();
+        return (
+          current?.row.state === 'dispatching' && !current.evidence.mutation
+        );
+      });
+      if (!allowed) return deny();
+    },
+
+    async readGoalActivationCurrent(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      signal: AbortSignal,
+    ) {
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      signal.throwIfAborted();
+      try {
+        const current = await authority.withWriter(host, ({ tx }) =>
+          currentGoal(tx, host, activation.scope),
+        );
+        signal.throwIfAborted();
+        return Boolean(current);
+      } catch (error) {
+        // A temporary physical lease is no evidence that the Goal was revoked.
+        // Let the observer leave this activation alone until its next read.
+        if (error instanceof DEntryAccountHostLeaseBusy) throw error;
+        if (
+          (error instanceof Error &&
+            error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE') ||
+          (error instanceof DataAccessError &&
+            error.code === 'authorization_denied')
+        )
+          return false;
+        throw error;
+      }
+    },
+
+    async recordGoalMutation(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      proof: DEntryGoalMutationReceipt,
+      signal?: AbortSignal,
+    ) {
+      const receipt = DEntryGoalMutationReceiptSchema.parse(proof);
+      if (
+        !sameGoalScope(receipt.scope, activation.scope) ||
+        !sameDEntryAccountHost(host, receipt.scope.host)
+      )
+        return false;
+      signal?.throwIfAborted();
+      return Boolean(
+        await hostTransaction(
+          host,
+          async ({ tx }) => {
+            // A mutation may have committed immediately before the login was
+            // revoked. This receipt alone cannot authorize a Goal input or model.
+            const row = await lockGoal(tx, receipt.scope);
+            const evidence = row && goalEvidence.safeParse(row.input.goal).data;
+            if (
+              !row ||
+              !evidence ||
+              !matchesGoalMutation(receipt.scope, evidence.request, receipt)
+            )
+              return false;
+            signal?.throwIfAborted();
+            if (evidence.mutation)
+              return isDeepStrictEqual(evidence.mutation, receipt);
+            if (evidence.close) return false;
+            await writeGoalEvidence(tx, row.id, {
+              ...evidence,
+              mutation: receipt,
+            });
+            signal?.throwIfAborted();
+            return true;
+          },
+          { reportLeaseBusy: true },
+        ),
+      );
+    },
+
+    /** First input mirrors a native acceptance onto A3. Later rounds keep
+     * that anchor and the original A4 slot. */
+    async recordGoalRound(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      proof: DEntryGoalRoundReceipt,
+      signal?: AbortSignal,
+    ) {
+      const receipt = DEntryGoalRoundReceiptSchema.parse(proof);
+      if (!sameGoalScope(receipt.scope, activation.scope)) return false;
+      signal?.throwIfAborted();
+      return Boolean(
+        await hostTransaction(host, async (writer) => {
+          const { tx } = writer;
+          const current = await currentGoal(tx, host, receipt.scope);
+          if (!current?.evidence.mutation) return false;
+          const { row, evidence } = current;
+          const prior = evidence.rounds.find(
+            (round) => round.round === receipt.round,
+          );
+          if (prior) return isDeepStrictEqual(prior, receipt);
+          if (
+            !appendsGoalRound(
+              current.evidence.mutation,
+              evidence.rounds,
+              receipt,
+            )
+          )
+            return false;
+          signal?.throwIfAborted();
+          const updated = {
+            ...evidence,
+            rounds: [...evidence.rounds, receipt],
+          };
+          if (evidence.rounds.length) {
+            await writeGoalEvidence(tx, row.id, updated);
+            return true;
+          }
+          const [accepted] = await tx<Row[]>`
+          update allrice_d_entry_task_queue set state='running',
+            input=jsonb_set(input, '{goal}', ${tx.json(updated)}),
+            native_receipt_id=${receipt.receiptId}, native_message_id=${receipt.messageId},
+            native_cursor=${receipt.cursor}, updated_at=clock_timestamp()
+          where id=${row.id} returning *`;
+          if (!accepted) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+          await advance(writer, row, accepted, null, receipt);
+          return true;
+        }),
+      );
+    },
+
+    async recordGoalModelAttempt(
+      host: DEntryTaskHost,
+      binding: DEntryEmployeeSessionBinding,
+      proof: DEntryGoalModelReceipt,
+      signal: AbortSignal,
+    ) {
+      const receipt = DEntryGoalModelReceiptSchema.parse(proof);
+      signal.throwIfAborted();
+      return Boolean(
+        await hostTransaction(host, async ({ tx }) => {
+          const current = await readGoalModelRow(
+            tx,
+            host,
+            binding,
+            receipt,
+            true,
+          );
+          if (!current) return false;
+          signal.throwIfAborted();
+          if (!current.recorded) {
+            await writeGoalEvidence(tx, current.row.id, {
+              ...current.evidence,
+              modelAttempts: [
+                ...current.evidence.modelAttempts,
+                current.attempt,
+              ],
+            });
+          }
+          return true;
+        }),
+      );
+    },
+
+    readGoalModelAdmission(
+      host: DEntryTaskHost,
+      binding: DEntryEmployeeSessionBinding,
+      receipt: DEntryGoalModelReceipt,
+      tx?: TransactionSql,
+    ) {
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      const read = (sql: TransactionSql) =>
+        readLockedDEntryGoalModelAdmission(
+          sql,
+          host,
+          binding,
+          receipt,
+          options.requireCutover,
+        );
+      return tx ? read(tx) : transaction(read);
+    },
+
+    /** Disable further admission while the original Guest joins out of band. */
+    async fenceGoalClose(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      pause?: Omit<DEntryGoalPauseIntent, 'scope'>,
+      requireMissingMutation = false,
+      intentSignal?: AbortSignal,
+    ) {
+      const { scope } = activation;
+      if (!sameDEntryAccountHost(host, scope.host)) return false;
+      const intent = pause && goalPauseIntent.parse({ ...pause, scope });
+      intentSignal?.throwIfAborted();
+      return Boolean(
+        await hostTransaction(
+          host,
+          async (writer) => {
+            const { tx } = writer;
+            const row = await lockGoal(tx, scope);
+            if (!row) return false;
+            const evidence = goalEvidence.safeParse(row.input.goal).data;
+            if (requireMissingMutation && (!evidence || evidence.mutation))
+              return false;
+            if (evidence?.pause)
+              return isDeepStrictEqual(evidence.pause, intent);
+            if (row.state === 'uncertain') return !intent;
+            if (intent) {
+              if (
+                (row.state !== 'dispatching' && row.state !== 'running') ||
+                !evidence ||
+                evidence.close ||
+                evidence.mutation?.goalId !== intent.expected.id ||
+                evidence.mutation.revision !== intent.expected.revision
+              )
+                return false;
+              await assertGoalRowLogin(tx, host, scope, row);
+            }
+            intentSignal?.throwIfAborted();
+            const [fenced] = await tx<Row[]>`
+          update allrice_d_entry_task_queue set state='uncertain', updated_at=clock_timestamp()
+            ${
+              intent && evidence
+                ? tx`, input=jsonb_set(input, '{goal}', ${tx.json({ ...evidence, pause: intent })})`
+                : tx``
+            }
+          where id=${row.id} returning *`;
+            if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+            await advance(writer, row, fenced);
+            intentSignal?.throwIfAborted();
+            return true;
+          },
+          { assertCommit: () => intentSignal?.throwIfAborted() },
+        ),
+      );
+    },
+
+    listGoalActivations(
+      host: DEntryTaskHost,
+      filters: { nativeSessionId?: string; previousGenerations?: boolean } = {},
+      transaction?: TransactionSql,
+    ) {
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      const list = async (tx: TransactionSql) => {
+        const rows = await tx<Row[]>`
+          select * from allrice_d_entry_task_queue
+          where source='goal' and person_id=${host.personId} and organization_id=${host.organizationId}
+            and state in ${tx(active)} and native_attempt_id is not null
+            ${filters.previousGenerations ? tx`` : tx`and claim_generation=${host.generation} and vm_id=${host.vmId}`}
+            ${filters.nativeSessionId === undefined ? tx`` : tx`and native_session_id=${filters.nativeSessionId}`}
+          order by position`;
+        return rows.flatMap((row) => {
+          const activation = goalActivation(row);
+          return activation ? [activation] : [];
+        });
+      };
+      return transaction
+        ? list(transaction)
+        : authority.withWriter(host, ({ tx }) => list(tx));
+    },
+
+    /** Preserve a positive close while business effects settle. A later
+     * observer can finish the same activation even if the Guest has exited. */
+    async settleGoal(
+      host: DEntryTaskHost,
+      activation: DEntryGoalActivation,
+      proof: DEntryGoalCloseReceipt,
+      disposition?: 'natural' | 'pause' | 'revoke',
+    ): Promise<DEntryGoalSettlement> {
+      const receipt = DEntryGoalCloseReceiptSchema.parse(proof);
+      const { scope } = receipt;
+      if (
+        !sameGoalScope(scope, activation.scope) ||
+        host.personId !== scope.host.personId ||
+        host.organizationId !== scope.host.organizationId
+      )
+        return 'unverified';
+      const result = await hostTransaction(host, async ({ tx }) => {
+        const row = await lockGoal(tx, scope);
+        if (!row) {
+          const [finished] = await tx`
+            select q.id from allrice_d_entry_task_queue q
+            where ${exactGoalScope(tx, scope)} and q.state in ('succeeded','failed')
+              and (${disposition === 'pause'} or jsonb_typeof(q.input->'goal'->'pause') is distinct from 'object')
+              and q.input->'goal'->'close'=${tx.json(receipt)}`;
+          return finished ? ('settled' as const) : null;
+        }
+        const evidence = goalEvidence.safeParse(row.input.goal).data;
+        if (
+          !evidence ||
+          !hasGoalFirstAcceptance(row, evidence) ||
+          (evidence.pause && disposition !== 'pause')
+        )
+          return null;
+        const closed = closedGoalEvidence(scope, evidence, receipt);
+        return closed ? settleGoalEvidence(tx, host, row, scope, closed) : null;
+      });
+      return result ?? 'unverified';
+    },
+
+    /** A current writer may release original slots with durable positive
+     * family-join or A3 job/VM retirement evidence after A2 and A5 settle. */
+    async settleRetiredGoals(host: DEntryTaskHost, signal: AbortSignal) {
+      signal.throwIfAborted();
+      const settled = await hostTransaction(host, async ({ tx }) => {
+        const rows = await tx<Row[]>`
+          select q.* from allrice_d_entry_task_queue q
+          where q.source='goal' and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+            and q.state in ${tx(active)} and q.native_attempt_id is not null
+            and (q.input ? 'retired' or jsonb_typeof(q.input->'goal'->'close')='object')
+          order by q.position for update`;
+        let released = 0;
+        for (const row of rows) {
+          signal.throwIfAborted();
+          const scope = goalScope(row);
+          if (
+            !scope ||
+            row.claim_id !== scope.attemptId ||
+            row.claim_generation !== scope.host.generation ||
+            row.claim_instance_id !== scope.host.instanceId ||
+            Number(row.claim_epoch) !== scope.host.leaseEpoch
+          )
+            continue;
+          const evidence = goalEvidence.safeParse(row.input.goal).data;
+          const closed =
+            evidence?.close && hasGoalFirstAcceptance(row, evidence)
+              ? closedGoalEvidence(scope, evidence, evidence.close)
+              : null;
+          if (!closed && !hasGoalRetirement(row, scope)) continue;
+          if (
+            (await settleGoalEvidence(tx, host, row, scope, closed)) ===
+            'settled'
+          )
+            released += 1;
+        }
+        signal.throwIfAborted();
+        return released;
+      });
+      return settled ?? 0;
+    },
+
     /** Resolve a billable attempt only from the current A4 acceptance and its
      * matching A3 fence. A reservation, unacknowledged dispatch or recovered
      * old generation is not an admission. */
     async readModelAdmission(
       host: DEntryTaskHost,
       binding: DEntryEmployeeSessionBinding,
-      source: Source,
+      source: Exclude<Source, 'goal'>,
       messageId: string,
       cursor: number,
       transaction?: TransactionSql,
@@ -631,6 +1498,8 @@ export function createDEntryTaskQueue(
       return transaction
         ? read(transaction)
         : db.begin(async (tx) => {
+            await tx`select set_config('lock_timeout', '500ms', true),
+              set_config('statement_timeout', '1500ms', true)`;
             await assertDEntryAccountHostWriter(
               tx,
               host,
@@ -686,7 +1555,7 @@ export function createDEntryTaskQueue(
           count(*)::integer as used, coalesce(bool_or(vm_id=${host.vmId}
             and native_session_id=${binding.nativeSessionId}),false) as busy
           from allrice_d_entry_task_queue where person_id=${host.personId}
-            and state in ${tx(active)}`;
+            and state in ${tx(active)} and ${countsAgainstQuota(tx, host)}`;
         if (!count || count.used >= limit || count.busy) return deny();
         const [quota] = await tx<{ next_position: string }[]>`
           update allrice_d_entry_task_quotas set next_position=next_position+1
@@ -736,13 +1605,14 @@ export function createDEntryTaskQueue(
             { count: number }[]
           >`select count(*)::integer as count
             from allrice_d_entry_task_queue where person_id=${id}
-              and state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}`;
+              and (state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}
+                or (source='goal' and state='reserved'))`;
           const keep = Math.max(0, limit - (alreadyArmed?.count ?? 0));
           await tx`update allrice_d_entry_task_queue set state='queued',
             claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null,
             updated_at=clock_timestamp()
             where id in (select id from allrice_d_entry_task_queue where person_id=${id}
-              and state='reserved' order by position offset ${keep})`;
+              and source<>'goal' and state='reserved' order by position offset ${keep})`;
         }
         await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
       });
@@ -794,6 +1664,10 @@ export function createDEntryTaskQueue(
       address: DEntryEmployeeSessionAddress,
       input: DEntryTaskEnqueue,
       signal: AbortSignal,
+      authorizeIssuer?: (
+        tx: TransactionSql,
+        issuer: DEntryEmployeeSessionBinding,
+      ) => Promise<void>,
     ) {
       const origin = DEntryDelegationOriginSchema.parse(input.input.delegation);
       return enqueue(
@@ -803,6 +1677,7 @@ export function createDEntryTaskQueue(
         async (tx, binding) => {
           await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
           const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
+          await authorizeIssuer?.(tx, issuer.binding);
           if (
             binding.vmId !== host.vmId ||
             binding.organizationId !== host.organizationId ||
@@ -892,11 +1767,12 @@ export function createDEntryTaskQueue(
           claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
           updated_at=clock_timestamp()
           where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id<>${host.vmId} and state in ('queued','reserved')`;
+            and vm_id<>${host.vmId} and source<>'goal' and state in ('queued','reserved')`;
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
-          from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}`;
+          from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
+            and ${countsAgainstQuota(tx, host)}`;
         const newClaim = randomUUID();
         if (count && count.used < limit) {
           const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
@@ -906,11 +1782,14 @@ export function createDEntryTaskQueue(
             where id=(
               select q.id from allrice_d_entry_task_queue q
               where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-                and q.vm_id=${host.vmId} and q.state='queued' and q.eligible_at<=clock_timestamp()
+                and q.vm_id=${host.vmId} and q.source<>'goal'
+                and q.state='queued' and q.eligible_at<=clock_timestamp()
                 and not exists (select 1 from allrice_d_entry_task_queue incoming
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
                     and (incoming.state in ${tx(active)}
-                      or (incoming.state='queued' and incoming.position<q.position)))
+                      or (incoming.state='queued' and incoming.position<q.position
+                        and (incoming.source<>'goal' or incoming.native_message_id is not null
+                          or incoming.checkpoint is not null))))
               order by q.dispatch_position limit 1
             ) returning *`;
           if (next) return claim(next);
@@ -921,7 +1800,8 @@ export function createDEntryTaskQueue(
           set claim_id=${newClaim},updated_at=clock_timestamp()
           where id=(select id from allrice_d_entry_task_queue
             where person_id=${host.personId} and organization_id=${host.organizationId}
-              and vm_id=${host.vmId} and claim_generation=${host.generation} and state='reserved'
+              and vm_id=${host.vmId} and source<>'goal'
+              and claim_generation=${host.generation} and state='reserved'
             order by position limit 1) returning *`;
         return reserved ? claim(reserved) : null;
       });
@@ -955,7 +1835,7 @@ export function createDEntryTaskQueue(
           where id=${ticket.id} and person_id=${host.personId}
             and organization_id=${host.organizationId} and vm_id=${host.vmId}
             and claim_generation=${host.generation} and claim_id=${ticket.claimId}
-            and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
+            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
           return Boolean(result);
@@ -975,7 +1855,7 @@ export function createDEntryTaskQueue(
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
+            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
             and no_acceptance_retryable is not null order by dispatch_position limit 1`;
         return row ? claim(row) : null;
       });
@@ -1114,6 +1994,7 @@ export function createDEntryTaskQueue(
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and state in ${tx(active)} and claim_generation<>${host.generation}
+            and source<>'goal'
           order by position limit 1`;
         if (!row) return null;
         if (row.state === 'reserved') {
@@ -1138,7 +2019,7 @@ export function createDEntryTaskQueue(
         const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and state in ${tx(active)} and native_attempt_id is not null
+            and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
           order by position`;
         return rows.map(claim);
       });
@@ -1157,7 +2038,7 @@ export function createDEntryTaskQueue(
         >`select * from allrice_d_entry_task_queue
           where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
-            and claim_generation=${host.generation}
+            and claim_generation=${host.generation} and source<>'goal'
             and (state='uncertain'
               or (state in ('dispatching','recovering') and no_acceptance_retryable is not null)
               ${
@@ -1184,7 +2065,9 @@ export function createDEntryTaskQueue(
         const [row] = await tx<
           { queued: number; active: number; uncertain: number }[]
         >`
-          select (count(*) filter (where state='queued'))::integer as queued,
+          select (count(*) filter (where state='queued'
+              and (source<>'goal' or native_attempt_id is not null
+                or native_message_id is not null or checkpoint is not null)))::integer as queued,
             (count(*) filter (where state in ${tx(active)}))::integer as active,
             (count(*) filter (where state='uncertain'))::integer as uncertain
           from allrice_d_entry_task_queue where person_id=${host.personId}
@@ -1302,8 +2185,10 @@ export function createDEntryTaskQueue(
         if (!row) throw new DataAccessError('not_found');
         if (row.state === 'cancelled') return 'cancelled' as const;
         if (row.state !== 'queued') return 'already_started' as const;
-        await tx`update allrice_d_entry_task_queue set state='cancelled', updated_at=clock_timestamp()
-          where id=${taskId} and state='queued'`;
+        const [cancelled] =
+          await tx`update allrice_d_entry_task_queue set state='cancelled', updated_at=clock_timestamp()
+          where id=${taskId} and source<>'goal' and state='queued' returning id`;
+        if (!cancelled) throw new DataAccessError('not_found');
         return 'cancelled' as const;
       });
     },

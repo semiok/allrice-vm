@@ -2,17 +2,23 @@ import { createHash } from 'node:crypto';
 
 import {
   createToolBrokerExportObject,
+  assertLegacyToolBrokerExportAvailable,
   registerToolBrokerExport,
   publishWorkbenchArtifact,
   publishWorkbenchChangesetProposal,
   workbenchEnabled,
   ArtifactPublicationRollbackError,
   ArtifactPublicationParentError,
+  getDatabase,
+  publishDEntryNativeData,
+  stageDEntryNativeData,
+  type DEntryDataAction,
 } from '@allrice/database';
 import {
   ChangesetProposalSchema,
   DeliveryFormatSchema,
   NativeOfficeExportSchema,
+  UuidSchema,
   assessOfficeFormulaCaches,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
@@ -29,6 +35,64 @@ import { generateDeliverable } from '../../deliverable-generator.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
 import { stringValue, textValue } from '../input-values.js';
 import type { RiceToolHandler, RiceToolHandlerContext } from '../types.js';
+import { z } from 'zod';
+
+export const dEntryWorkspaceExportArguments = z.strictObject({
+  content: z.string().min(1).max(200_000),
+  fileName: z.string().trim().min(1).max(120),
+  format: z.enum([
+    'text',
+    'markdown',
+    'html',
+    'json',
+    'docx',
+    'xlsx',
+    'pptx',
+    'pdf',
+  ]),
+  parentObjectId: UuidSchema.optional(),
+  changeSummary: z.string().max(2_000).optional(),
+});
+
+export async function exportDEntryWorkspaceData(
+  authority: DEntryDataAction,
+  storageRoot: string,
+  db = getDatabase(),
+) {
+  const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
+  authority.signal.throwIfAborted();
+  const rendered = await generateDeliverable(args);
+  const fileName = Array.from(args.fileName, (c) =>
+    c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
+  ).join('');
+  const content = {
+    ...rendered,
+    ...args,
+    fileName: fileName.toLowerCase().endsWith(rendered.extension)
+      ? fileName
+      : fileName + rendered.extension,
+  };
+  const storage = new LocalStorageAdapter(storageRoot);
+  await stageDEntryNativeData(
+    authority,
+    'workspace.export.create',
+    storage,
+    [{ content }],
+    db,
+  );
+  return db.begin((tx) =>
+    publishDEntryNativeData(
+      tx,
+      authority,
+      'workspace.export.create',
+      storage,
+      async () => content,
+      undefined,
+      undefined,
+      true,
+    ),
+  );
+}
 
 function requiresOfficeQuality(request: string | undefined, format: string) {
   return (request ?? '')
@@ -64,6 +128,7 @@ export async function createControlledWorkspaceExport(
     );
   }
   const format = DeliveryFormatSchema.parse(stringValue(args.format, 'format'));
+  const canPublishWorkbench = Boolean(input.sessionId && workbenchEnabled());
   const hasPython = args.python !== undefined;
   const hasOfficePdf = args.officePdf !== undefined;
   if (args.location !== undefined && !hasPython && !hasOfficePdf)
@@ -99,10 +164,7 @@ export async function createControlledWorkspaceExport(
       'officePdf 原文件转换只能交付 PDF 格式。',
       false,
     );
-  if (
-    hasOfficePdf &&
-    (!input.sessionId || !input.call.id || !workbenchEnabled())
-  )
+  if (hasOfficePdf && (!canPublishWorkbench || !input.call.id))
     throw new HandlerError(
       'OFFICE_PDF_PUBLICATION_UNAVAILABLE',
       '原文件转 PDF 需要当前对话的正式成果发布通道，未读取或转换原文件。',
@@ -134,6 +196,10 @@ export async function createControlledWorkspaceExport(
   }
   input.signal?.throwIfAborted();
   const requestedFileName = stringValue(args.fileName, 'fileName');
+  if (!canPublishWorkbench) {
+    await assertLegacyToolBrokerExportAvailable(input.context);
+    input.signal?.throwIfAborted();
+  }
   const generated = hasOfficePdf
     ? await generateOfficePdfExport(
         input,
@@ -289,7 +355,7 @@ export async function createControlledWorkspaceExport(
       'Changeset 提案需要启用工作台、当前会话和 JSON 格式；不会直接修改文件。',
       false,
     );
-  if (workbenchEnabled() && input.sessionId) {
+  if (input.sessionId && workbenchEnabled()) {
     if (kind !== 'document' && kind !== 'plan' && kind !== 'changeset')
       throw new HandlerError(
         'TOOL_INPUT_INVALID',
@@ -440,6 +506,8 @@ export async function createControlledWorkspaceExport(
       '当前对话的正式成果发布通道已不可用，转换结果未发布。',
       false,
     );
+  if (canPublishWorkbench)
+    await assertLegacyToolBrokerExportAvailable(input.context);
   const object = createToolBrokerExportObject({
     context: input.context,
     mediaType: generated.mediaType,

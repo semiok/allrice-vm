@@ -7,6 +7,73 @@ import {
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { RepositoryCiInspector } from './publisher.js';
 type ObjectRow = Record<string, unknown>;
+export const legacyCiShardJobs = [
+  'pr-scope',
+  'tenant-workbench-browser / layout',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / mixed',
+  'tenant-workbench-browser / postgres',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / business',
+] as const;
+export const previousCiShardJobs = [
+  'pr-scope',
+  'ci-build-inputs',
+  'validate / static',
+  'validate / native',
+  'validate / unit-1',
+  'validate / unit-2',
+  'validate / unit-3',
+  'tenant-workbench-browser / layout-a',
+  'tenant-workbench-browser / layout-b',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / companions',
+  'tenant-workbench-browser / mixed',
+  'tenant-workbench-browser / tenant-admin',
+  'tenant-workbench-browser / postgres',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / business',
+] as const;
+export const preSplitCiShardJobs = [
+  'pr-scope',
+  'ci-build-inputs',
+  'ci-test-plan',
+  'validate / static',
+  'validate / native',
+  'validate / unit',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / postgres',
+  'tenant-workbench-browser / postgres-b',
+  'tenant-workbench-browser / layout-a',
+  'tenant-workbench-browser / layout-b',
+  'tenant-workbench-browser / tenant-admin',
+  'tenant-workbench-browser / mixed',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / dispatch-b',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / business',
+] as const;
+export const ciShardJobs = preSplitCiShardJobs.flatMap<string>((job) =>
+  job === 'tenant-workbench-browser / standalone'
+    ? ([
+        'tenant-workbench-browser / standalone-a',
+        'tenant-workbench-browser / standalone-b',
+      ] as const)
+    : [job],
+);
+const preSplitBrowserPartition =
+  'Verify complete browser and PostgreSQL partitions';
+const partitionSteps = {
+  validate: 'Verify complete validate partitions',
+  'tenant-workbench-browser':
+    'Verify complete browser partitions including both standalone shards',
+  'developer-bootstrap': 'Verify complete bootstrap partitions',
+};
 function row(value: unknown): ObjectRow {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw Error('CI_REMOTE_IDENTITY');
@@ -16,6 +83,14 @@ function number(value: unknown) {
   if (!Number.isSafeInteger(value) || Number(value) < 1)
     throw Error('CI_REMOTE_IDENTITY');
   return Number(value);
+}
+function successfulStep(job: ObjectRow, name: string) {
+  return (
+    Array.isArray(job.steps) &&
+    job.steps.some(
+      (step) => row(step).name === name && row(step).conclusion === 'success',
+    )
+  );
 }
 function validRun(
   run: ObjectRow,
@@ -83,17 +158,51 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
       observation.workflowRunId,
       observation.runAttempt,
     );
+    // Old releases have the four original jobs. Sharded releases still issue
+    // exactly four gate receipts and must also account for every shard.
+    const names = new Set(jobs.map((job) => job.name));
+    const sharded = jobs.some(
+      (job) =>
+        Array.isArray(job.steps) &&
+        job.steps.some((step) =>
+          [
+            'Require successful integration shards',
+            'Require successful validate shards',
+            'Verify complete browser partitions',
+            preSplitBrowserPartition,
+            ...Object.values(partitionSteps),
+          ].includes(String(row(step).name)),
+        ),
+    );
+    const auxiliary = [
+      ciShardJobs,
+      preSplitCiShardJobs,
+      previousCiShardJobs,
+      legacyCiShardJobs,
+      [],
+    ].find((plan) => {
+      const expected = [...repositoryRequiredChecks, ...plan];
+      return (
+        (plan.length > 0 || !sharded) &&
+        jobs.length === expected.length &&
+        names.size === expected.length &&
+        expected.every((name) => names.has(name))
+      );
+    });
     if (
-      jobs.length !== 4 ||
-      new Set(jobs.map((j) => j.name)).size !== 4 ||
+      !auxiliary ||
+      new Set(jobs.map((job) => number(job.id))).size !== jobs.length ||
       jobs.some(
-        (j) =>
-          !repositoryRequiredChecks.includes(
-            j.name as (typeof repositoryRequiredChecks)[number],
-          ),
+        (job) =>
+          job.run_id !== observation.workflowRunId ||
+          job.run_attempt !== observation.runAttempt ||
+          job.head_sha !== metadata.commit,
       )
     )
       return result();
+    const shardJobs = jobs.filter((job) =>
+      auxiliary.some((name) => name === job.name),
+    );
     observation.checks = repositoryRequiredChecks.map((name) => {
       const j = jobs.find((j) => j.name === name)!;
       return {
@@ -115,38 +224,82 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     });
     if (
       run.status !== 'completed' ||
-      observation.checks.some((c) => c.conclusion === 'pending')
+      observation.checks.some((c) => c.conclusion === 'pending') ||
+      shardJobs.some((job) => job.status !== 'completed')
     ) {
       observation.state = 'pending';
       return result();
     }
     if (
       run.conclusion !== 'success' ||
-      observation.checks.some((c) => c.conclusion !== 'success')
+      observation.checks.some((c) => c.conclusion !== 'success') ||
+      shardJobs.some((job) => job.conclusion !== 'success')
     ) {
       observation.state = 'failed';
       return result();
     }
-    for (const job of jobs) {
-      if (
-        !Array.isArray(job.steps) ||
-        !job.steps.some(
-          (s) =>
-            row(s).name === 'Record complete original CI gate' &&
-            row(s).conclusion === 'success',
-        )
-      )
-        return result();
-      if (
-        job.name === 'validate' &&
-        !job.steps.some(
-          (s) =>
-            row(s).name === 'Build all workspace production packages' &&
-            row(s).conclusion === 'success',
-        )
-      )
+    for (const name of repositoryRequiredChecks) {
+      const job = jobs.find((job) => job.name === name)!;
+      if (!successfulStep(job, 'Record complete original CI gate'))
         return result();
     }
+    const validate = jobs.find((job) => job.name === 'validate')!;
+    const workspace = jobs.find((job) => job.name === 'ci-build-inputs');
+    const sharedBuild =
+      auxiliary === ciShardJobs || auxiliary === preSplitCiShardJobs;
+    if (sharedBuild) {
+      const web = jobs.find(
+        (job) => job.name === 'tenant-workbench-browser / mixed',
+      )!;
+      if (
+        !successfulStep(
+          workspace!,
+          'Build workspace production dependencies',
+        ) ||
+        !successfulStep(
+          workspace!,
+          'Verify workspace build source before archiving',
+        ) ||
+        !successfulStep(web, 'Build production Web package') ||
+        !successfulStep(web, 'Inventory actual production build outputs')
+      )
+        return result();
+    } else if (auxiliary === previousCiShardJobs) {
+      if (
+        !successfulStep(
+          workspace!,
+          'Build all workspace production packages',
+        ) ||
+        !successfulStep(
+          workspace!,
+          'Inventory actual production build outputs',
+        ) ||
+        !successfulStep(validate, 'Require successful validate shards')
+      )
+        return result();
+    } else if (
+      !successfulStep(validate, 'Build all workspace production packages')
+    ) {
+      return result();
+    }
+    if (
+      sharedBuild &&
+      (!successfulStep(
+        jobs.find((job) => job.name === 'ci-test-plan')!,
+        'Check environment-aware integration collection',
+      ) ||
+        Object.entries(partitionSteps).some(
+          ([gate, step]) =>
+            !successfulStep(
+              jobs.find((job) => job.name === gate)!,
+              gate === 'tenant-workbench-browser' &&
+                auxiliary === preSplitCiShardJobs
+                ? preSplitBrowserPartition
+                : step,
+            ),
+        ))
+    )
+      return result();
     const artifacts = await github.workflowArtifacts(observation.workflowRunId),
       evidence = [];
     for (const name of repositoryRequiredChecks) {

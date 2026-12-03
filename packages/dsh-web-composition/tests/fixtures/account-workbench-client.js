@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
       'workspaces',
       'sidebarRight',
       'connection',
+      'conversation',
     ],
     apply(ctx) {
       const React = require('react');
@@ -33,6 +34,12 @@ window.__ModuleLoader__.load({
       );
       ctx.effect(() => {
         const selections = [];
+        const visibleInput = () => {
+          const mounted = ctx.sidebarRight.mounted.getSnapshot();
+          const binding = mounted && ctx.sessions.binding(mounted);
+          if (!binding) throw Error('Could not resolve the visible composer');
+          return ctx.conversation.input.for(binding.ctx);
+        };
         const off = sidebar.subscribe(() => {
           const activeId = sidebar.getSnapshot()?.tree.activeId;
           if (activeId && activeId !== selections.at(-1)?.threadId)
@@ -52,6 +59,22 @@ window.__ModuleLoader__.load({
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          clearDraft: () => visibleInput().setDraft(''),
+          seedDraftReference(label) {
+            const input = visibleInput();
+            const { draft, draftRev } = input.state.getSnapshot();
+            const end = draft.length;
+            return input.insertReference(
+              {
+                source: 'account-fixture',
+                ref: 'guide-existing-reference',
+                appearance: 'session',
+                label,
+                clipboardText: '@' + label,
+              },
+              { start: end, end, draftRev },
+            );
+          },
           openMain: () => ctx.layout.selectPanel(id),
           openFiles() {
             const target = ctx.sidebarRight.commandTarget(
@@ -69,6 +92,38 @@ window.__ModuleLoader__.load({
           },
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
+          },
+          nextSelectionRpc(probeRpc = true) {
+            const selection = ctx.get('allriceEmployeeAccountSelection');
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            if (!selection || !port?.antCollab)
+              throw Error('Account selection fixture is missing');
+            const previous = selection.getSnapshot()?.root.target.threadId;
+            return new Promise((resolve) => {
+              const off = selection.subscribe(() => {
+                const current = selection.getSnapshot();
+                if (!current || current.root.target.threadId === previous)
+                  return;
+                off();
+                const { target } = current.root;
+                const result = {
+                  threadId: target.threadId,
+                  nativeSessionId: target.nativeSessionId,
+                  urlThreadId: new window.URL(
+                    window.location.href,
+                  ).searchParams.get('threadId'),
+                };
+                if (!probeRpc) {
+                  resolve({ ...result, outcome: 'committed' });
+                  return;
+                }
+                // Start the production RPC inside the notification itself.
+                port.antCollab(target, undefined, current.signal).then(
+                  () => resolve({ ...result, outcome: 'ok' }),
+                  (error) => resolve({ ...result, outcome: String(error) }),
+                );
+              });
+            });
           },
         };
         return () => {

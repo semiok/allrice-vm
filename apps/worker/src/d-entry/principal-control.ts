@@ -49,8 +49,12 @@ function deferred<T>() {
 }
 type FollowDelivery = {
   stop: AbortController;
-  check?: ReturnType<typeof deferred<void>>;
+  check?: ReturnType<typeof deferred<FollowTiming>>;
 };
+type FollowTiming = Pick<
+  Extract<ScopeFrame, { type: 'follow-delivery-confirmed' }>,
+  'validForMs' | 'processedForMs'
+>;
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
 type TerminalIdentity = { key: string; agentId: string; id: string };
 type TerminalHold = {
@@ -688,7 +692,7 @@ export function createDEntryPrincipalControl(
                   return false;
                 }
                 if (frame.type === 'follow-delivery-confirmed' && published) {
-                  follows.get(frame.followId)?.check?.resolve();
+                  follows.get(frame.followId)?.check?.resolve(frame);
                   return false;
                 }
                 if (frame.type === 'follow-revoked' && published) {
@@ -884,6 +888,7 @@ export function createDEntryPrincipalControl(
                 'allricePrincipal/streamScoped'
               ].invoke(root.remote, { call }, input.carrier);
               const current = AbortSignal.any([business, active]);
+              const failed = new AbortController();
               const child = new Relay(
                 handle,
                 issue.scopeId,
@@ -892,6 +897,7 @@ export function createDEntryPrincipalControl(
                   'allricePrincipal/streamScoped'
                 ].result.create(),
                 (frame) => {
+                  if (frame.type === 'page-error') failed.abort(frame.error);
                   if (!current.aborted && frame.type === 'item')
                     observed?.item(frame);
                   return true;
@@ -908,14 +914,16 @@ export function createDEntryPrincipalControl(
                   children.delete(child);
                   current.removeEventListener('abort', cancelled);
                 },
-                () => {
+                (error: unknown) => {
                   current.removeEventListener('abort', cancelled);
+                  failed.abort(error);
                 },
               );
               if (current.aborted) cancelled();
               let taken = false;
               let buffered = false;
               return {
+                failed: failed.signal,
                 isBuffered: () => buffered,
                 close: () => child.close(),
                 send(command: DEntryPageInput) {
@@ -986,29 +994,43 @@ export function createDEntryPrincipalControl(
                   stop,
                 };
                 const child = stream(call, current);
+                const delivery = AbortSignal.any([current, child.failed]);
                 const finishCheck = () => {
-                  follow?.check?.reject(current.reason ?? unknown());
+                  follow?.check?.reject(delivery.reason ?? unknown());
                 };
                 const confirm = async () => {
-                  current.throwIfAborted();
+                  delivery.throwIfAborted();
                   if (!follow || !followId || follow.check) throw unknown();
-                  const check = deferred<void>();
+                  const check = deferred<FollowTiming>();
+                  const sentAt = performance.now();
                   follow.check = check;
                   try {
                     handle.send({ type: 'confirm-follow-delivery', followId });
-                    await check.promise;
+                    const { validForMs, processedForMs = 0 } =
+                      await check.promise;
+                    // Deduct both transit legs. The Guest's measured work
+                    // predates the reported remaining window.
+                    const elapsed = performance.now() - sentAt;
+                    const processed = Math.max(
+                      0,
+                      Math.min(processedForMs, elapsed),
+                    );
+                    return validForMs === undefined
+                      ? undefined
+                      : sentAt + processed + validForMs;
                   } finally {
                     follow.check = undefined;
                   }
                 };
                 if (followId && follow) {
                   follows.set(followId, follow);
-                  current.addEventListener('abort', finishCheck, {
+                  delivery.addEventListener('abort', finishCheck, {
                     once: true,
                   });
                 }
                 return {
                   revoked: follow?.stop.signal,
+                  failed: child.failed,
                   confirmDelivery:
                     follow && followId
                       ? (waitedForAuthority) =>
@@ -1036,7 +1058,7 @@ export function createDEntryPrincipalControl(
                       if (failure) throw failure;
                     } finally {
                       if (followId) follows.delete(followId);
-                      current.removeEventListener('abort', finishCheck);
+                      delivery.removeEventListener('abort', finishCheck);
                       finishCheck();
                     }
                   },

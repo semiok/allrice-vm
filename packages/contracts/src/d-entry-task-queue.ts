@@ -29,6 +29,7 @@ export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
 export const DEntryTaskSourceSchema = z.enum([
   'prompt',
   'schedule',
+  'goal',
   'delegation',
 ]);
 export type DEntryTaskSource = z.infer<typeof DEntryTaskSourceSchema>;
@@ -50,6 +51,26 @@ export const DEntryDelegationStatusRequestSchema = z.strictObject({
 
 export const DEntryDelegationToolName = 'delegate_to_colleague';
 
+const omittedDelegationOption = z
+  .null()
+  .optional()
+  .transform(() => undefined);
+export const DEntryDelegationToolInputSchema = z.discriminatedUnion(
+  'operation',
+  [
+    z.strictObject({
+      operation: z.literal('list'),
+      employeeInstanceId: omittedDelegationOption,
+      instructions: omittedDelegationOption,
+    }),
+    z.strictObject({
+      operation: z.literal('delegate'),
+      employeeInstanceId: UuidSchema,
+      instructions: z.string().trim().min(1).max(1000),
+    }),
+  ],
+);
+
 export const DEntryDelegationStatusSchema = z.strictObject({
   id: UuidSchema,
   state: DEntryTaskQueueStateSchema,
@@ -70,7 +91,7 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       workspaceId: UuidSchema,
       employeeInstanceId: UuidSchema,
       threadId: UuidSchema,
-      source: DEntryTaskSourceSchema,
+      source: DEntryTaskSourceSchema.exclude(['goal']),
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
     }),

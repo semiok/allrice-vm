@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import {
   createLaunchEnvironmentSnapshot,
   DSH_LAUNCH_ENVIRONMENT_KEY,
@@ -25,12 +26,23 @@ import {
 // Only exact models verified for this opt-in Responses capability.
 const openAiSearchModels = new Set(['gpt-4.1-mini', 'gpt-6.2-astra']);
 
+// Kept even when the paid route is disabled so native history can be sized.
+export const accountOpenAiSolHighModelInfo = {
+  provider: ACCOUNT_OPENAI_SOL_HIGH.provider,
+  id: ACCOUNT_OPENAI_SOL_HIGH.model,
+  name: ACCOUNT_OPENAI_SOL_HIGH.label,
+  context: { contextWindow: 1_050_000 },
+  inputModalities: ['text', 'image'],
+  defaultMaxTokens: 128_000,
+} as const satisfies LlmResolvedModelInfo;
+
 export type ManagedApiRoute =
   | Readonly<{
       provider: 'openai';
       model: string;
       protocol: 'responses';
       search?: boolean;
+      accountSolHigh?: true;
     }>
   | Readonly<{
       provider: 'deepseek';
@@ -51,6 +63,10 @@ export async function createProductionOpenAiRuntime(
   const protocol = configured?.protocol ?? 'responses';
   const model = configured?.model ?? process.env.ALLRICE_DSH_OPENAI_MODEL;
   const legacySearchModel = process.env.ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL;
+  const accountSolHigh =
+    configured?.provider === 'openai' &&
+    configured.accountSolHigh === true &&
+    model === ACCOUNT_OPENAI_SOL_HIGH.model;
   const search = configured
     ? configured.search === true
     : legacySearchModel !== undefined && legacySearchModel === model;
@@ -65,7 +81,7 @@ export async function createProductionOpenAiRuntime(
       (protocol !== 'responses' ||
         (provider === 'deepseek'
           ? model !== 'deepseek-v4-pro'
-          : !openAiSearchModels.has(model))))
+          : !(accountSolHigh || openAiSearchModels.has(model)))))
   )
     throw new ModelGatewayError('BINDING_INVALID');
   const keyName =
@@ -126,10 +142,13 @@ export async function createProductionOpenAiRuntime(
   }
   function checkCurrent(signal?: AbortSignal) {
     signal?.throwIfAborted();
-    if (!credential || readKey() !== credential)
+    if (!credentialCurrent())
       stop.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
     revoked.throwIfAborted();
     return revoked;
+  }
+  function credentialCurrent() {
+    return Boolean(credential && readKey() === credential);
   }
   async function assertCurrent(signal?: AbortSignal) {
     return checkCurrent(signal);
@@ -184,6 +203,16 @@ export async function createProductionOpenAiRuntime(
                       },
                     }
                   : {}),
+                ...(accountSolHigh
+                  ? {
+                      name: accountOpenAiSolHighModelInfo.name,
+                      contextWindow:
+                        accountOpenAiSolHighModelInfo.context.contextWindow,
+                      maxTokens: accountOpenAiSolHighModelInfo.defaultMaxTokens,
+                      input: [...accountOpenAiSolHighModelInfo.inputModalities],
+                      reasoningEfforts: { high: 'high' },
+                    }
+                  : {}),
               },
             ],
           },
@@ -232,6 +261,7 @@ export async function createProductionOpenAiRuntime(
       route,
       llm,
       revoked,
+      credentialCurrent,
       assertCurrent,
       close,
       async readCatalogModelMetadata(signal: AbortSignal) {

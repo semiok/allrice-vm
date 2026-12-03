@@ -2,7 +2,10 @@ import { constants, open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
-import { PLATFORM_WORK_MODELS } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  PLATFORM_WORK_MODELS,
+} from '@allrice/contracts';
 import {
   createDshGatewayProvider,
   ModelGatewayError,
@@ -15,7 +18,10 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { z } from 'zod';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
 import type { ReadProductionModelImage } from './production-model-images.js';
-import { createProductionOpenAiRuntime } from './production-openai-runtime.js';
+import {
+  accountOpenAiSolHighModelInfo,
+  createProductionOpenAiRuntime,
+} from './production-openai-runtime.js';
 
 const model = z
   .string()
@@ -73,6 +79,16 @@ const routesSchema = z
           .strict(),
       )
       .max(512),
+    openAiSolHigh: z
+      .array(
+        z.strictObject({
+          organizationId: z.string().uuid(),
+          personId: z.string().uuid(),
+        }),
+      )
+      .min(1)
+      .max(512)
+      .optional(),
   })
   .strict();
 
@@ -108,6 +124,12 @@ function readConfig() {
   if (source.length <= 256 * 1024) {
     try {
       const config = routesSchema.parse(JSON.parse(source));
+      const official = config.routes.find(
+        (route) =>
+          route.provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
+          route.model === ACCOUNT_OPENAI_SOL_HIGH.model &&
+          route.search === true,
+      );
       for (const route of config.routes) rejectCredentialText(route.model);
       for (const rule of config.rules) {
         if (rule.sessionId) rejectCredentialText(rule.sessionId);
@@ -117,8 +139,10 @@ function readConfig() {
         new Set(config.routes.map(({ id }) => id)).size !==
           config.routes.length ||
         config.routes.some(({ id }) => id === 'default') ||
+        Boolean(config.openAiSolHigh) !== Boolean(official) ||
         config.rules.some(
           (rule) =>
+            rule.route === official?.id ||
             !config.routes.some(({ id }) => id === rule.route) ||
             (rule.attempt !== undefined &&
               rule.attempt !== 'assistant' &&
@@ -135,7 +159,7 @@ function readConfig() {
         )
       )
         throw new Error();
-      return config;
+      return { ...config, officialRouteId: official?.id };
     } catch {
       // The original input might contain mistakenly pasted secrets.
     }
@@ -170,7 +194,7 @@ export async function createProductionModelRouting(
   lifetime: AbortSignal,
   ownerId: string,
   readModelImage: ReadProductionModelImage,
-  accountHost = false,
+  { accountHost = false, accountCodexSearch = false } = {},
 ) {
   const config = readConfig();
   const revocationPath = process.env.ALLRICE_DSH_MODEL_REVOCATIONS_FILE;
@@ -178,7 +202,10 @@ export async function createProductionModelRouting(
     throw new ModelGatewayError('BINDING_INVALID');
   const defaultProvider =
     process.env.ALLRICE_DSH_MODEL_PROVIDER ?? 'openai-codex';
-  if (defaultProvider !== 'openai-codex' && defaultProvider !== 'openai')
+  if (
+    (defaultProvider !== 'openai-codex' && defaultProvider !== 'openai') ||
+    (config?.officialRouteId && defaultProvider !== 'openai-codex')
+  )
     throw new ModelGatewayError('BINDING_INVALID');
   const defaultModel = process.env.ALLRICE_DSH_OPENAI_MODEL;
   if (defaultProvider === 'openai' && defaultModel)
@@ -204,6 +231,8 @@ export async function createProductionModelRouting(
     ['default', fallback.route],
   ]);
   const retired = new Set<Runtime>();
+  let searchOnly:
+    Awaited<ReturnType<typeof createProductionCodexRuntime>> | undefined;
   const watchStop = new AbortController();
   let watching: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
@@ -211,6 +240,7 @@ export async function createProductionModelRouting(
     watchStop.abort();
     return (closing ??= Promise.allSettled([
       ...runtimes.map((runtime) => runtime.close()),
+      searchOnly?.close(),
       watching,
     ]).then((results) => {
       const failures = results.flatMap((result) =>
@@ -235,7 +265,9 @@ export async function createProductionModelRouting(
             lifetime,
             ownerId,
             readModelImage,
-            route,
+            route.provider === 'openai' && route.id === config?.officialRouteId
+              ? { ...route, accountSolHigh: true }
+              : route,
           ));
       runtimes.push(runtime);
       definitions.set(route.id, {
@@ -261,6 +293,17 @@ export async function createProductionModelRouting(
         );
       }
     }
+    // A conversation's scoped route cannot choose the platform search slot.
+    if (accountCodexSearch && !('readSearchSlot' in fallback))
+      searchOnly = await createProductionCodexRuntime(
+        lifetime,
+        ownerId + ':web-search',
+      );
+    const accountSearch = accountCodexSearch
+      ? 'readSearchSlot' in fallback
+        ? fallback
+        : searchOnly
+      : undefined;
     function rulesFor(binding: VmOwner) {
       return (config?.rules ?? [])
         .filter(
@@ -393,13 +436,40 @@ export async function createProductionModelRouting(
         (!pin || pin.provider === 'openai-codex')
       );
     }
+    const api = ACCOUNT_OPENAI_SOL_HIGH;
+    const official = config?.openAiSolHigh && runtimeFor(api);
+    function offersOpenAiSolHigh(binding: VmOwner) {
+      return Boolean(
+        accountModelSelection &&
+        official &&
+        !retired.has(official) &&
+        !official.revoked.aborted &&
+        'credentialCurrent' in official &&
+        official.credentialCurrent() &&
+        config?.openAiSolHigh?.some(
+          ({ organizationId, personId }) =>
+            organizationId === binding.organizationId &&
+            personId === binding.personId,
+        ),
+      );
+    }
     function matches(call: ModelCallBinding) {
-      if (call.accountModelSelection)
+      const choice = call.accountModelSelection;
+      if (choice) {
+        if (!allowsAccountSelection(call.vm, call.native)) return false;
+        if (call.provider === api.provider)
+          return (
+            sameModelRoute(api, call) &&
+            offersOpenAiSolHigh(call.vm) &&
+            !accountModelPin(call.vm, call.native) &&
+            choice.connectionId === api.connectionId &&
+            choice.reasoningEffort === api.reasoningEffort
+          );
         return (
-          allowsAccountSelection(call.vm, call.native) &&
           call.provider === 'openai-codex' &&
           runtimes.some(({ route }) => sameModelRoute(route, call))
         );
+      }
       return sameModelRoute(select(call.vm, call.native), call);
     }
     function rootRoute(binding: VmOwner, rootNativeSessionId?: string) {
@@ -420,6 +490,8 @@ export async function createProductionModelRouting(
       close,
       scoped: config !== undefined || accountModelSelection !== undefined,
       accountModelSelection,
+      offersOpenAiSolHigh,
+      readAccountSearchSlot: accountSearch?.readSearchSlot,
       allowsAccountSelection,
       accountModelPin,
       matches,
@@ -445,8 +517,9 @@ export async function createProductionModelRouting(
         const runtime = authorisedRuntime(call);
         if (
           selected &&
-          (!('connectionId' in runtime) ||
-            runtime.connectionId !== selected.connectionId)
+          ('connectionId' in runtime
+            ? runtime.connectionId
+            : api.connectionId) !== selected.connectionId
         )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         signal.throwIfAborted();
@@ -469,6 +542,7 @@ export async function createProductionModelRouting(
                   historicalModels.some(
                     ({ id }) => id === runtime.route.model,
                   )) ||
+                  (runtime === official && offersOpenAiSolHigh(binding)) ||
                   rules.some((rule) => sameModelRoute(rule, runtime.route))),
             )
             .map(async (runtime) => ({
@@ -488,7 +562,9 @@ export async function createProductionModelRouting(
         };
         return {
           defaultModelInfo: modelInfo,
-          historicalModels,
+          historicalModels: accountModelSelection
+            ? [...historicalModels, accountOpenAiSolHighModelInfo]
+            : historicalModels,
           rules,
           models,
           compaction: maintenance('compaction'),

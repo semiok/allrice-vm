@@ -155,6 +155,7 @@ function fixture({
       task: { scope, runId, rootRunId: runId, chatSessionId: randomUUID() },
       attempt,
       requestedBy: { type: 'user', id: owner },
+      policy: { snapshotId: randomUUID(), digest: 'sha256:' + 'd'.repeat(64) },
       execution: { targetKind: 'cloud_sandbox' },
     };
   type Ledger = ReturnType<typeof DatabaseModule.createCloudOperationLedger>;
@@ -251,73 +252,134 @@ function fixture({
     }),
   };
   const queries: string[] = [];
-  const database = Object.assign(
-    vi.fn(async (strings: TemplateStringsArray) => {
-      const query = strings.join('?').replace(/\s+/g, ' ');
-      queries.push(query);
-      if (query.startsWith('select a.operation_id,a.lease_token,o.snapshot'))
-        return journal.cleanup_confirmed_at
-          ? []
-          : [
-              {
-                operation_id: operationId,
-                lease_token: journal.lease_token,
-                snapshot: { binding, status: state.status },
-                payload: structuredClone(payload),
-                outcome: structuredClone(journal.outcome),
-              },
-            ];
-      if (
-        query.startsWith(
-          'update allrice_cloud_execution_attempts set outcome=coalesce',
-        )
-      )
-        return [];
-      if (
-        query.startsWith(
-          'select lease_token,container_id,outcome,cleanup_confirmed_at',
-        )
-      )
-        return [{ ...journal, outcome: structuredClone(journal.outcome) }];
-      if (query.includes('as published')) {
-        if (state.proofError) throw state.proofError;
-        return [
+  const recoveryProjection = Symbol('interrupted cloud attempts');
+  let sourceMatchesAfterLock = true;
+  const readRecoveryRows = (sourceMatches = true) =>
+    journal.cleanup_confirmed_at
+      ? []
+      : [
           {
+            operation_id: operationId,
+            lease_token: journal.lease_token,
+            container_id: journal.container_id,
+            source_matches: sourceMatches,
+            snapshot: { binding, status: state.status },
+            payload: structuredClone(payload),
             outcome: structuredClone(journal.outcome),
-            artifacts: structuredClone(journal.artifacts),
-            published: journal.published,
           },
         ];
-      }
-      if (query.startsWith('select r.accounting_id'))
-        return [structuredClone(meter)];
+  const readQuery = (strings: TemplateStringsArray) =>
+    strings.join('?').replace(/\s+/g, ' ').trim();
+  async function executeDatabaseQuery(query: string, values: unknown[]) {
+    if (
+      query === '? order by a.created_at limit 20' &&
+      values[0] === recoveryProjection
+    )
+      return readRecoveryRows();
+    if (
+      query.startsWith(
+        'update allrice_cloud_execution_attempts set outcome=coalesce',
+      )
+    )
+      return [];
+    if (
+      query.startsWith(
+        'select lease_token,container_id,outcome,cleanup_confirmed_at',
+      )
+    )
+      return [{ ...journal, outcome: structuredClone(journal.outcome) }];
+    if (query.includes('as published')) {
+      if (state.proofError) throw state.proofError;
+      return [
+        {
+          outcome: structuredClone(journal.outcome),
+          artifacts: structuredClone(journal.artifacts),
+          published: journal.published,
+        },
+      ];
+    }
+    if (query.startsWith('select r.accounting_id'))
+      return [structuredClone(meter)];
+    const ordinaryCleanup =
+      query ===
+      'update allrice_cloud_execution_attempts set cleanup_confirmed_at=clock_timestamp() where operation_id=? and cleanup_confirmed_at is null';
+    const recoveryCleanup =
+      query ===
+      'update allrice_cloud_execution_attempts set cleanup_confirmed_at=coalesce(cleanup_confirmed_at,clock_timestamp()) where operation_id=? and lease_token=? returning operation_id';
+    if (ordinaryCleanup || recoveryCleanup) {
+      if (values[0] !== operationId) return [];
+      if (ordinaryCleanup && journal.cleanup_confirmed_at) return [];
+      if (recoveryCleanup && values[1] !== journal.lease_token) return [];
+      journal.cleanup_confirmed_at = new Date();
+      if (state.confirmError) throw state.confirmError;
+      return recoveryCleanup ? [{ operation_id: operationId }] : [];
+    }
+    throw Error(
+      'Unexpected SQL in isolated executor test: ' + query.slice(0, 100),
+    );
+  }
+  const queryDatabase = vi.fn(
+    (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = readQuery(strings);
+      queries.push(query);
       if (
         query.startsWith(
-          'update allrice_cloud_execution_attempts set cleanup_confirmed_at',
+          'select a.operation_id,a.lease_token,a.container_id,o.snapshot',
         )
-      ) {
-        journal.cleanup_confirmed_at = new Date();
-        if (state.confirmError) throw state.confirmError;
-        return [];
-      }
-      throw Error(
-        'Unexpected SQL in isolated executor test: ' + query.slice(0, 100),
-      );
-    }),
-    {
-      json: (x: unknown) => x,
-      reserve: vi.fn(async () =>
-        Object.assign(
-          vi.fn(async (strings: TemplateStringsArray) =>
-            strings.join('?').includes('pg_try_advisory_lock')
-              ? [{ locked: true }]
-              : [],
-          ),
-          { release: vi.fn() },
-        ),
-      ),
+      )
+        return recoveryProjection;
+      return executeDatabaseQuery(query, values);
     },
   );
+  const database = Object.assign(queryDatabase, {
+    json: (x: unknown) => x,
+    begin: vi.fn(async (run: (tx: typeof queryDatabase) => Promise<unknown>) =>
+      run(queryDatabase),
+    ),
+    reserve: vi.fn(async () => {
+      let locked = false;
+      let released = false;
+      return Object.assign(
+        vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (released) throw Error('Recovery connection already released');
+          const query = readQuery(strings);
+          if (
+            !locked &&
+            query === 'select pg_try_advisory_lock(15,hashtext(?)) as locked' &&
+            values[0] === operationId
+          ) {
+            locked = true;
+            return [{ locked: true }];
+          }
+          if (
+            locked &&
+            query === 'select * from (?) orphan where operation_id=?' &&
+            values[0] === recoveryProjection &&
+            values[1] === operationId
+          )
+            return readRecoveryRows(sourceMatchesAfterLock);
+          if (
+            locked &&
+            query === 'select pg_advisory_unlock(15,hashtext(?))' &&
+            values[0] === operationId
+          ) {
+            locked = false;
+            return [];
+          }
+          throw Error(
+            'Unexpected SQL on isolated recovery connection: ' + query,
+          );
+        }),
+        {
+          release: vi.fn(() => {
+            if (locked)
+              throw Error('Released recovery connection still locked');
+            released = true;
+          }),
+        },
+      );
+    }),
+  });
   const unexpected = vi.fn(async () => {
     throw Error(
       'No script, inspect, stop or collect is allowed on saved outcome replay',
@@ -383,6 +445,9 @@ function fixture({
   return {
     run,
     recover,
+    changeRecoverySource: () => {
+      sourceMatchesAfterLock = false;
+    },
     reject,
     journal,
     outcome,
@@ -791,5 +856,15 @@ describe('cold recovery of sealed publication rejection', () => {
     expect(await f.recover()).toEqual({ recovered: 1, failed: 0 });
     expect(f.ledger.settleUsage).not.toHaveBeenCalled();
     expect(f.backend.execute).not.toHaveBeenCalled();
+  });
+  it('leaves physical state untouched when the source changes before the locked read', async () => {
+    const f = fixture();
+    f.state.status = 'failed';
+    f.changeRecoverySource();
+    expect(await f.recover()).toEqual({ recovered: 0, failed: 1 });
+    expect(f.backend.inspect).not.toHaveBeenCalled();
+    expect(f.backend.cleanup).not.toHaveBeenCalled();
+    expect(f.ledger.settleUsage).not.toHaveBeenCalled();
+    expect(f.journal.cleanup_confirmed_at).toBeNull();
   });
 });

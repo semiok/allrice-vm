@@ -13,7 +13,7 @@ import {
   type DEntryAccountVm,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
@@ -109,6 +109,10 @@ export class DEntryAccountHostFenceError extends Error {
   }
 }
 
+export class DEntryAccountHostLeaseBusy extends DEntryAccountHostFenceError {
+  override readonly name = 'DEntryAccountHostLeaseBusy';
+}
+
 function denied(): never {
   throw new DEntryAccountHostFenceError();
 }
@@ -119,22 +123,42 @@ async function lockCurrentVm(
   freezeOwner: string | null = null,
   evidenceOnly = false,
 ) {
-  const [row] = await tx`select person_id from person_virtual_machines
+  const [row] = await tx<
+    {
+      lease_owner: string | null;
+      lease_live: boolean | null;
+      has_egress: boolean;
+    }[]
+  >`select lease_owner, lease_expires_at > clock_timestamp() as lease_live,
+    egress_receipt is not null as has_egress from person_virtual_machines
     where person_id=${vm.personId} and organization_id=${vm.organizationId}
       and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
       and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
-      and (${evidenceOnly} or (
-        lease_owner is not distinct from ${freezeOwner}::uuid
-        and (lease_owner is null or lease_expires_at > clock_timestamp())
-      ))
     for share`;
   if (!row) denied();
+  if (evidenceOnly) return;
+  if (row.lease_owner !== freezeOwner) {
+    if (freezeOwner === null && row.lease_live && row.has_egress)
+      throw new DEntryAccountHostLeaseBusy();
+    denied();
+  }
+  if (row.lease_owner !== null && !row.lease_live) denied();
 }
+
+export { lockCurrentVm as assertDEntryAccountPhysicalWriter };
 
 async function lockHost(tx: TransactionSql, personId: string) {
   const [row] = await tx<HostRow[]>`select * from allrice_d_entry_account_hosts
     where person_id=${personId} for update`;
   return row && hostRecord(row);
+}
+
+function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
+  return sql`select request_id from person_vm_audit
+    where vm_id=${key.vmId} and person_id=${key.personId} and organization_id=${key.organizationId}
+      and lease_epoch=${key.leaseEpoch} and result='succeeded'
+      and action in ('stop','stop.upgrade','stop.owner-joined','capacity.release')
+    order by id desc limit 1`;
 }
 
 async function exact(
@@ -161,13 +185,21 @@ export async function assertDEntryAccountHostWriter(
   requireCutover = false,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
-  await lockCurrentVm(tx, key);
+  let busy: DEntryAccountHostLeaseBusy | undefined;
+  try {
+    await lockCurrentVm(tx, key);
+  } catch (error) {
+    if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
+    busy = error;
+  }
   const [row] = await tx`select generation from allrice_d_entry_account_hosts
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
-      and phase='running' and job_id is not null for share`;
+      and (phase='running' or (${Boolean(busy)} and phase='stopping'))
+      and job_id is not null for share`;
   if (!row) denied();
+  if (busy) throw busy;
 }
 
 async function canReclaimIdleDispatch(
@@ -481,6 +513,27 @@ function executionWriter(
 
 export type DEntryAccountHostWriter = ReturnType<typeof executionWriter>;
 
+/** Only the provider's exact observed job join or physical stop may
+ * retire a Goal when the old Guest can no longer emit its normal close proof. */
+async function recordJoinedGoalHost(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  kind: 'job-joined' | 'vm-stopped',
+  jobId: string | null,
+  receiptId: string,
+) {
+  const { generation, vmId, instanceId, leaseEpoch } = key;
+  await tx`update allrice_d_entry_task_queue
+    set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
+      updated_at=clock_timestamp()
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${vmId} and claim_generation=${generation}
+      and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
+      and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
+      and (not (input ? 'retired') or
+        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})`;
+}
+
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
@@ -597,6 +650,7 @@ export function createDEntryAccountHostStore(
     async withWriter<T>(
       key: DEntryAccountHostKey,
       operation: (writer: DEntryAccountHostWriter) => Promise<T>,
+      assertCommit?: () => void,
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
         if (options.requireCutover)
@@ -612,6 +666,7 @@ export function createDEntryAccountHostStore(
         if (active)
           await tx`update allrice_d_entry_account_hosts set last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}`;
+        assertCommit?.();
         return value;
       });
       return result as T;
@@ -757,33 +812,68 @@ export function createDEntryAccountHostStore(
             and stop_freeze_owner=${freezeOwner}
           returning person_id`;
         if (!row) denied();
+        if (joined)
+          await recordJoinedGoalHost(
+            tx,
+            key,
+            'job-joined',
+            joined.jobId,
+            joined.receiptId,
+          );
       });
     },
 
     /** Stop proof can outlive its physical lease. It never advances another Host. */
+    async readPhysicalStop(key: DEntryAccountHostKey) {
+      const [row] = await sql<{ receipt_id: string | null }[]>`
+        select case
+          when vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}
+            and vm.phase in ('stopped','cold') and vm.stopped_at is not null
+            and vm.egress_receipt is null
+          then coalesce(host.stop_id,host.generation)
+          when vm.lease_epoch>${key.leaseEpoch}
+            and vm.instance_id is distinct from ${key.instanceId}::uuid
+          then (${terminalVmStopAudit(sql, key)})
+          else null
+        end as receipt_id
+        from person_virtual_machines vm
+        join allrice_d_entry_account_hosts host using (person_id,organization_id,vm_id)
+        where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+          and vm.vm_id=${key.vmId} and host.generation=${key.generation}
+          and host.instance_id=${key.instanceId} and host.lease_epoch=${key.leaseEpoch}`;
+      return row?.receipt_id
+        ? ({
+            kind: 'vm-stopped',
+            host: key,
+            receiptId: row.receipt_id,
+          } as const)
+        : null;
+    },
+
     async confirmStopped(proof: DEntryAccountHostStop) {
       return sql.begin(async (tx) => {
         const key = proof.host;
-        let writeNamespacesStopped = false;
+        let physical:
+          | {
+              exact: boolean;
+              terminal: boolean;
+              advanced: boolean;
+            }
+          | undefined;
         if (proof.kind === 'vm-stopped') {
-          const [physical] = await tx<
-            { phase: string; write_namespaces_stopped: boolean }[]
-          >`select vm.phase, (
-              vm.phase in ('stopped','cold') and vm.stopped_at is not null
-              and vm.egress_receipt is null and exists (
-                select 1 from person_vm_audit a where a.vm_id=vm.vm_id
-                  and a.person_id=vm.person_id and a.organization_id=vm.organization_id
-                  and a.lease_epoch=vm.lease_epoch and a.result='succeeded'
-                  and a.action in ('stop','stop.upgrade','capacity.release')
-              )
-            ) as write_namespaces_stopped
+          [physical] = await tx<NonNullable<typeof physical>[]>`select
+              (vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
+              (vm.phase in ('stopped','cold') and vm.stopped_at is not null
+                and vm.egress_receipt is null) as terminal,
+              (vm.lease_epoch>${key.leaseEpoch} and vm.instance_id is distinct from ${key.instanceId}::uuid) as advanced
             from person_virtual_machines vm
             where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
-              and vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId}
-              and vm.lease_epoch=${key.leaseEpoch} for share of vm`;
-          if (physical?.phase === 'running' || physical?.phase === 'starting')
+              and vm.vm_id=${key.vmId} for share of vm`;
+          if (
+            !physical ||
+            !((physical.exact && physical.terminal) || physical.advanced)
+          )
             return false;
-          writeNamespacesStopped = physical?.write_namespaces_stopped === true;
         }
         const row = await lockHost(tx, proof.host.personId);
         if (!row || !sameDEntryAccountHost(row.key, proof.host)) return false;
@@ -795,8 +885,40 @@ export function createDEntryAccountHostStore(
           (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
         )
           return false;
-        if (writeNamespacesStopped)
-          await settleDEntryA2WritesAfterVmStop(tx, key, proof.receiptId);
+        if (
+          proof.kind === 'vm-stopped' &&
+          physical &&
+          ((physical.exact && physical.terminal) || physical.advanced)
+        ) {
+          // Starting another native instance advances the epoch. The exact old
+          // A3 key binds its instance, while the append-only terminal audit
+          // preserves the old cleanup commit after the physical row advances.
+          const [audit] = await tx<{ request_id: string }[]>`
+            ${terminalVmStopAudit(tx, key)}`;
+          if (physical.advanced && audit?.request_id !== proof.receiptId)
+            return false;
+          if (audit) {
+            const receiptId = physical.exact
+              ? proof.receiptId
+              : audit.request_id;
+            await settleDEntryA2WritesAfterVmStop(tx, key, receiptId);
+            await recordJoinedGoalHost(
+              tx,
+              key,
+              'vm-stopped',
+              row.jobId,
+              receiptId,
+            );
+          }
+        } else if (proof.kind === 'job-joined') {
+          await recordJoinedGoalHost(
+            tx,
+            key,
+            'job-joined',
+            row.jobId,
+            proof.receiptId,
+          );
+        }
         if (row.phase === 'stopped') return true;
         await tx`update allrice_d_entry_account_hosts set phase='stopped',
           stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}

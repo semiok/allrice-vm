@@ -11,6 +11,7 @@ import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
   isNativeForkHeader,
+  readPersistedRunTerminal,
 } from './allrice-native-run-journal.mjs';
 
 import { observeNativeDeliveries } from './allrice-native-delivery-capture.mjs';
@@ -320,6 +321,7 @@ export function readPromptOrigins(
   readDelegated = () => null,
   ownFrom = 0,
   readDirect = () => null,
+  isTeamRelay = () => false,
 ) {
   const prompts = new Map();
   if (purpose === 'session-title') {
@@ -371,45 +373,80 @@ export function readPromptOrigins(
   if (!start) return null;
   const inherited = new Map();
   const scheduled = [];
+  let goal;
   let delegated = false;
   let unclassified = false;
+  let onlyTeamRelays = true;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
     if (event.type !== 'user/message') continue;
-    if (event.data.source?.kind === 'schedule') {
+    const source = event.data.source;
+    if (source?.kind === 'goal') {
+      const { goalId, revision, round } = source;
+      const messageId = event.data.id;
+      if (
+        goal ||
+        typeof goalId !== 'string' ||
+        !goalId ||
+        typeof messageId !== 'string' ||
+        !messageId ||
+        !Number.isSafeInteger(revision) ||
+        revision < 1 ||
+        !Number.isSafeInteger(round) ||
+        round < 1
+      )
+        return null;
+      goal = {
+        goalId,
+        revision,
+        round,
+        messageId,
+        cursor: event.seq,
+        nativeTurn: turn,
+        nativeTurnStartSequence: start.seq,
+      };
+      continue;
+    }
+    if (goal && source?.kind === 'tool-goal' && source.form === 'notice')
+      continue;
+    if (source?.kind === 'schedule') {
       const delivery = readScheduledMessage(event.data);
       if (!delivery || scheduled.length === 64) return null;
       scheduled.push(delivery);
       continue;
     }
-    if (!nativeOriginInput(event.data.source)) {
-      const kind = event.data.source?.kind;
+    if (!nativeOriginInput(source)) {
+      const kind = source?.kind;
       unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
       continue;
     }
-    if (isNativeRpcPrompt(event.data.source)) {
+    if (isNativeRpcPrompt(source)) {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
       collectPrompt(prompts, occurrence);
       continue;
     }
-    const source = readDelegated(event, turn);
-    if (!source?.length) return null;
+    const claims = readDelegated(event, turn);
+    if (!claims?.length) return null;
+    onlyTeamRelays &&= isTeamRelay(event, turn);
     if (!prompts.size) delegated = true;
-    for (const occurrence of source) {
+    for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
       collectPrompt(prompts, occurrence);
     }
   }
   if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
+  if (goal && (prompts.size || scheduled.length || unclassified)) return null;
   return {
     turn,
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
+    ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(scheduled.length > 0 && { scheduled }),
+    ...(goal && { goal }),
   };
 }
 
@@ -445,7 +482,7 @@ async function observePromptOrigins(
       observed.cursor < cursor
     )
       return null;
-    const origin = readPromptOrigins(
+    let origin = readPromptOrigins(
       observed.events,
       cursor,
       turn,
@@ -455,9 +492,27 @@ async function observePromptOrigins(
       observed.inheritedEventCount,
       (event, sourceTurn) =>
         nativePromptOccurrence(live, event.data, sourceTurn),
+      (event, sourceTurn) =>
+        delegations.isTeamRelay(live, event.data, sourceTurn),
     );
+    if (
+      purpose === 'compaction' &&
+      origin &&
+      !origin.prompts.length &&
+      isNativeOrdinaryRoot(header)
+    ) {
+      const waiting = delegations.pendingTeamPrompts(live, turn);
+      if (waiting?.length)
+        origin = {
+          ...origin,
+          prompts: waiting,
+          inherited: waiting,
+          delegated: true,
+          teamRelay: true,
+        };
+    }
     return origin &&
-      (origin.scheduled
+      (origin.scheduled || origin.goal
         ? isNativeOrdinaryRoot(header) &&
           root.id === id &&
           origin.prompts.length <= 64
@@ -467,7 +522,7 @@ async function observePromptOrigins(
           rootSessionId: root.id,
           delegated: !isNativeOrdinaryRoot(header) || origin.delegated,
           request:
-            purpose === 'assistant'
+            purpose === 'assistant' && !origin.goal
               ? observeOriginalRequest(observed, cursor, turn, origin)
               : null,
         }
@@ -483,6 +538,8 @@ const nativeToolBodyClaims = new Map();
 const witnessedNativeTools = new WeakSet();
 const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
+const publishedVocationalTools = new WeakMap();
+const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
@@ -504,6 +561,52 @@ export function withNativeToolEvidence(tool, version) {
   };
   witnessedNativeTools.add(wrapped);
   return wrapped;
+}
+
+function withVocationalToolPublication(tool, version) {
+  if (!isVocationalTool(tool.name) || !/^sha256:[a-f0-9]{64}$/.test(version))
+    throw Error('Invalid native vocational tool registration');
+  const wrapped = {
+    ...tool,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted();
+      const result = await nativeToolBodyClaims.get(exec.token)?.(
+        wrapped,
+        version,
+        args,
+      );
+      exec.signal.throwIfAborted();
+      if (typeof result?.text !== 'string')
+        throw Error('Native vocational call unavailable');
+      return result.text;
+    },
+  };
+  witnessedNativeTools.add(wrapped);
+  publishedVocationalTools.set(wrapped, version);
+  return wrapped;
+}
+
+function readVocationalToolVersions(scope, session, toolSchemas) {
+  const agent = scope.agents.get(session.id);
+  if (
+    !agent ||
+    !isNativeOrdinaryRoot(session.header) ||
+    original(agent.session) !== original(session)
+  )
+    return [];
+  return (toolSchemas ?? []).flatMap((schema) => {
+    if (!isVocationalTool(schema.name)) return [];
+    const definition = original(scope.tools.get(schema.name, agent));
+    const version = publishedVocationalTools.get(definition);
+    if (
+      !version ||
+      schema.description !== definition.description ||
+      schema.deferLoading === true ||
+      !isDeepStrictEqual(schema.parameters, definition.parameters)
+    )
+      throw Error('Native vocational schema is unavailable');
+    return [{ name: schema.name, version }];
+  });
 }
 
 // The future sealed memory registration must use this wrapper around the
@@ -617,22 +720,77 @@ function readMemoryToolVersions(scope, session, toolSchemas, selected) {
   };
 }
 
-function adoptedTextDigest(message) {
+// The rc.2 prompt controller exchanges scoped upload receipts for durable
+// FileAttachmentRef values before the inbox is claimed.
+function adoptedInput(message) {
   const blocks = message.content;
-  if (
-    !Array.isArray(blocks) ||
-    !blocks.length ||
-    blocks.some(
-      (block) => block.type !== 'text' || typeof block.text !== 'string',
+  if (!Array.isArray(blocks) || !blocks.length) return null;
+  const files = [];
+  const parts = [];
+  let textOnly = true;
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(['text', block.text]);
+      continue;
+    }
+    textOnly = false;
+    const ref = block.attachment;
+    if (
+      !ref ||
+      typeof ref.attachmentId !== 'string' ||
+      !/^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) ||
+      !Number.isSafeInteger(ref.bytes) ||
+      ref.bytes < 1
     )
-  )
-    return null;
-  return (
+      return null;
+    const { attachmentId, name, bytes } = ref;
+    if (block.type === 'image') {
+      const { mediaType, width, height, originalDimensions } = ref;
+      if (
+        !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(
+          mediaType,
+        ) ||
+        !Number.isSafeInteger(width) ||
+        !Number.isSafeInteger(height) ||
+        width < 1 ||
+        height < 1
+      )
+        return null;
+      parts.push([
+        'image',
+        attachmentId,
+        bytes,
+        mediaType,
+        width,
+        height,
+        name ?? null,
+        originalDimensions?.width ?? null,
+        originalDimensions?.height ?? null,
+      ]);
+      continue;
+    }
+    if (
+      block.type !== 'file' ||
+      typeof name !== 'string' ||
+      !name ||
+      name.length > 255 ||
+      [...name].some(
+        (character) =>
+          character.charCodeAt(0) < 32 ||
+          character === '/' ||
+          character === '\\',
+      )
+    )
+      return null;
+    files.push(ref);
+    parts.push(['file', attachmentId, name, bytes]);
+  }
+  const digest =
     'sha256:' +
     createHash('sha256')
-      .update(JSON.stringify(blocks.map(({ text }) => text)))
-      .digest('hex')
-  );
+      .update(JSON.stringify(textOnly ? parts.map(([, text]) => text) : parts))
+      .digest('hex');
+  return { digest, textOnly, files };
 }
 
 export function observeOriginalRequest(observed, cursor, turn, origin) {
@@ -683,8 +841,16 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
       continue;
     const occurrence = occurrences.get(event.data.id);
-    const digest = occurrence && adoptedTextDigest(event.data);
-    group.push(digest ? { occurrence, sequence: event.seq, digest } : null);
+    const input = occurrence && adoptedInput(event.data);
+    group.push(
+      input
+        ? {
+            proof: { occurrence, sequence: event.seq, digest: input.digest },
+            textOnly: input.textOnly,
+            files: input.files,
+          }
+        : null,
+    );
     if (occurrence) occurrences.delete(event.data.id);
   }
   if (occurrences.size) return empty;
@@ -692,13 +858,17 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     originalGroup ??= group;
     latestGroup = group;
   }
-  const originalHuman = originalGroup?.length === 1 ? originalGroup[0] : null;
-  const human = latestGroup?.length === 1 ? latestGroup[0] : null;
+  const first = originalGroup?.length === 1 ? originalGroup[0] : null;
+  const originalHuman = first?.textOnly ? first.proof : null;
+  const latest = latestGroup?.length === 1 ? latestGroup[0] : null;
+  const vocationalFiles = latest?.files.length ? latest.files : null;
   return {
     ...empty,
-    human,
-    originalHuman,
+    human: latest?.proof ?? null,
+    vocationalFiles,
+    originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
+      !vocationalFiles &&
       !!originalHuman &&
       originalGroup === latestGroup &&
       !currentTurn.some(
@@ -814,7 +984,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
         if (observer.itemId !== message.id || observer.turn !== undefined)
           continue;
         observer.turn = turn;
-        if (capture?.()) observer.contentDigest = adoptedTextDigest(message);
+        if (capture?.())
+          observer.contentDigest = adoptedInput(message)?.digest ?? null;
         let active = turns.get(session);
         if (!active) turns.set(session, (active = new Map()));
         let claimed = active.get(turn);
@@ -925,7 +1096,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
         }
         return next();
       },
-      { global: true, prepend: true },
+      // Account tool guards run first and can replace the prompt assembly
+      // before continuing the waterfall. Only observe the surviving assembly.
+      { global: true },
     );
     scope.on(
       'agent/assistant-stream',
@@ -1035,6 +1208,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 callId,
                 name,
                 sequence: event.seq,
+                argumentsJson: event.data.arguments,
+                assistantArgumentsJson: blocks[0].arguments,
               },
         );
       },
@@ -1074,10 +1249,64 @@ export function observeNativePrompts(scope, lifetime, capture) {
           exec.signal.aborted ||
           !capture() ||
           !observers.has(observer.id) ||
-          (!publishedMemoryTools.has(wrapped) && observer.handlerRecords >= 7)
+          (!publishedMemoryTools.has(wrapped) &&
+            !publishedVocationalTools.has(wrapped) &&
+            observer.handlerRecords >= 7)
         )
           return false;
         sealedVersion = version;
+        if (publishedVocationalTools.get(wrapped) === version) {
+          const claimed = inboxClaims.get(session);
+          if (
+            claimed?.turn !== attempt.turn ||
+            claimed.messageId !== attempt.human.occurrence.messageId ||
+            !isNativeOrdinaryRoot(session.header)
+          )
+            return false;
+          let originalArgs;
+          try {
+            originalArgs =
+              typeof call.argumentsJson === 'string'
+                ? JSON.parse(call.argumentsJson)
+                : call.argumentsJson;
+          } catch {
+            return false;
+          }
+          try {
+            if (
+              !isDeepStrictEqual(originalArgs, args) ||
+              !isDeepStrictEqual(JSON.parse(call.assistantArgumentsJson), args)
+            )
+              return false;
+          } catch {
+            return false;
+          }
+          return observer
+            .publishMemoryCall(
+              {
+                attemptId: attempt.id,
+                assistantSequence: attempt.assistantSeq,
+                callId: call.callId,
+                name: call.name,
+                sequence: call.sequence,
+                human: attempt.human,
+                executionSessionRef: session.id,
+                executionParentRef: null,
+                dispatch: { kind: 'sealed-handler', version },
+              },
+              exec.signal,
+              { value: args },
+            )
+            .then((result) =>
+              capture() &&
+              observers.has(observer.id) &&
+              attempts.get(session) === attempt &&
+              inboxClaims.get(session) === claimed &&
+              original(scope.tools.get(exec.name, exec.agent)) === wrapped
+                ? result
+                : null,
+            );
+        }
         if (publishedMemoryTools.has(wrapped)) {
           const toolId = wrapped.name.slice('mcp__allrice__'.length);
           const inHost = hostMemoryTools.has(wrapped);
@@ -1100,7 +1329,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
               {
                 attemptId: attempt.id,
                 assistantSequence: attempt.assistantSeq,
-                ...call,
+                callId: call.callId,
+                name: call.name,
+                sequence: call.sequence,
                 human: attempt.human,
                 executionSessionRef: session.id,
                 executionParentRef:
@@ -1144,6 +1375,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       // through the waterfall. Retain only a successful, still-registered call.
       if (
         !publishedMemoryTools.has(definition) &&
+        !publishedVocationalTools.has(definition) &&
         !result.isError &&
         !exec.signal.aborted &&
         capture() &&
@@ -1156,7 +1388,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
         const fact = JSON.stringify({
           attemptId: attempt.id,
           assistantSequence: attempt.assistantSeq,
-          ...call,
+          callId: call.callId,
+          name: call.name,
+          sequence: call.sequence,
           human: attempt.human,
           dispatch: sealedVersion
             ? { kind: 'sealed-handler', version: sealedVersion }
@@ -1241,8 +1475,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
             !result ||
             typeof result.text !== 'string' ||
             (result.outcome !== 'result' && result.outcome !== 'unknown') ||
-            Buffer.byteLength(result.text) > 10_000)) ||
-        !observer.memoryReplies.get(value.ticket)?.(result ?? ref)
+            Buffer.byteLength(result.text) >
+              (observer.memoryReplies.get(value.ticket)?.vocational
+                ? 128_000
+                : 10_000))) ||
+        !observer.memoryReplies.get(value.ticket)?.finish(result ?? ref)
       )
         return notFound();
       return globalThis.Response.json({ accepted: true });
@@ -1279,7 +1516,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
         close = () => {
           if (!observers.delete(id)) return false;
           signal.removeEventListener('abort', abort);
-          for (const finish of observer.memoryReplies.values()) finish(null);
+          for (const { finish } of observer.memoryReplies.values())
+            finish(null);
           group.delete(observer);
           if (group.size === 0) sources.delete(key);
           observer.unclaim?.();
@@ -1298,16 +1536,22 @@ export function observeNativePrompts(scope, lifetime, capture) {
           rememberOutcomeUnknown: false,
           async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
             if (value.memoryCalls !== true) return null;
+            const vocational = isVocationalTool(fact.name);
             const ticket = randomUUID();
             const frame = JSON.stringify({ ticket, fact, argumentsFromTool });
             if (
-              Buffer.byteLength(frame) > (argumentsFromTool ? 24 * 1024 : 2500)
+              Buffer.byteLength(frame) >
+              (vocational
+                ? 8 * 1024 * 1024
+                : argumentsFromTool
+                  ? 24 * 1024
+                  : 2500)
             )
               return null;
             const active = globalThis.AbortSignal.any([
               nativeSignal,
               signal,
-              globalThis.AbortSignal.timeout(30_000),
+              globalThis.AbortSignal.timeout(vocational ? 670_000 : 30_000),
             ]);
             active.throwIfAborted();
             return new Promise((resolve, reject) => {
@@ -1321,7 +1565,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 if (finish(null) && observers.has(id) && !signal.aborted)
                   send('memory-call-cancel ' + ticket);
               };
-              observer.memoryReplies.set(ticket, finish);
+              observer.memoryReplies.set(ticket, { finish, vocational });
               active.addEventListener('abort', cancel, { once: true });
               try {
                 send('memory-call ' + frame);
@@ -1359,6 +1603,12 @@ export function observeNativePrompts(scope, lifetime, capture) {
   };
   return Object.assign(read, {
     attest,
+    hasVocationalClaim(session) {
+      const native = original(session);
+      const claim = native && inboxClaims.get(native);
+      const attempt = native && attempts.get(native);
+      return !!claim?.messageId && claim.turn === attempt?.turn;
+    },
     memoryToolVersions(session, attemptId, toolSchemas) {
       const attempt = attempts.get(original(session));
       return readMemoryToolVersions(
@@ -1379,6 +1629,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const turns = new WeakMap();
   const inboxes = new WeakMap();
   const activations = new Map();
+  let antRevision = 0;
+  const unconfirmedAntRuns = new Map();
+  const antDrainingOwners = new Set();
   const global = { global: true };
 
   function liveAgent(id) {
@@ -1429,18 +1682,54 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return collect(session, turns.get(original(session))?.inputs);
   }
 
-  function claimed(session, message, turn) {
+  function claimedRecord(session, message, turn) {
     const state = turns.get(original(session));
     const record = state?.turn === turn && state.claimed.get(message.id);
     const { source } = message;
     return record &&
+      !record.teamLifetime?.aborted &&
       record.source.kind === source.kind &&
       record.source.form === source.form &&
       record.source.senderSessionId === source.senderSessionId &&
       record.source.rpcId === source.rpcId &&
       record.origin?.root === root(session)
-      ? record.origin
+      ? record
       : null;
+  }
+
+  function claimed(session, message, turn) {
+    return claimedRecord(session, message, turn)?.origin ?? null;
+  }
+
+  function isTeamRelay(session, message, turn) {
+    return claimedRecord(session, message, turn)?.teamRelay === true;
+  }
+
+  function pendingTeamPrompts(session, turn) {
+    const state = turns.get(original(session));
+    if (
+      state?.turn !== turn ||
+      state.firstInput !== 'delegated' ||
+      state.unprovenClaim ||
+      state.inputs.length ||
+      state.directClaims.size
+    )
+      return null;
+    const claims = [...state.claimed.values()];
+    if (
+      !claims.length ||
+      !claims.every(
+        (record) =>
+          record.teamRelay &&
+          record.teamLifetime &&
+          !record.teamLifetime.aborted,
+      )
+    )
+      return null;
+    return collect(
+      session,
+      claims.map(({ origin }) => origin),
+    )?.prompts;
   }
 
   function rootWake(sessionId) {
@@ -1474,7 +1763,22 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const parentId = child?.session.header.parentSession;
       const parent = parentId && liveAgent(parentId);
       if (!parent || !scope.agents.isOwnedBy(id, parent)) return;
-      activations.set(id, { runId, parent, child, inputs: [] });
+      const team = scope.get?.('agentTeams')?.tryMembership(child);
+      const teamMember =
+        team?.role === 'teammate' && original(team.root) === parent;
+      if (teamMember) antRevision++;
+      activations.set(id, {
+        runId,
+        parent,
+        child,
+        inputs: [],
+        team: teamMember,
+        ...(teamMember && {
+          teamLifetime: scope
+            .get?.('allriceAccountGuestReady')
+            ?.teamMountSignal?.(child),
+        }),
+      });
     },
     global,
   );
@@ -1490,17 +1794,51 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   );
   scope.on(
     'subagent/end',
-    ({ id, runId, local }) => {
+    ({ id, runId, local, stopReason, lastAssistantMessage }) => {
       const activation = activations.get(id);
       if (!local || activation?.runId !== runId) return;
       const { notice, parent, child } = activation;
       turns.get(original(child.session))?.stop.abort();
-      if (notice && liveAgent(parent.id) === parent)
+      if (notice && liveAgent(parent.id) === parent) {
         notice.origin = collect(parent.session, activation.inputs);
+        notice.teamRelay = activation.team;
+        notice.teamLifetime = activation.teamLifetime;
+      }
       activations.delete(id);
+      if (activation.team) {
+        antRevision++;
+        // rc.2 also removes the Agent on failed teardown. Its infrastructure
+        // failure edge always carries an empty output, so keep that error
+        // shape outstanding unless the exact native drain confirmed release.
+        activation.confirmedTeamEnd =
+          activation.disposed &&
+          liveAgent(id) !== child &&
+          !(stopReason === 'error' && !lastAssistantMessage?.length);
+        if (!activation.confirmedTeamEnd)
+          unconfirmedAntRuns.set(runId, parent.id);
+      }
     },
     global,
   );
+  function sameNativeTeam(sender, receiver, from, to) {
+    const lead = from?.child === sender ? from.parent : sender;
+    if (
+      (lead !== receiver && (to?.child !== receiver || to.parent !== lead)) ||
+      root(sender.session) !== original(lead.session) ||
+      root(receiver.session) !== original(lead.session)
+    )
+      return false;
+    const teams = scope.get?.('agentTeams');
+    const first = teams?.tryMembership(sender);
+    const second = teams?.tryMembership(receiver);
+    return (
+      first?.role === (sender === lead ? 'lead' : 'teammate') &&
+      second?.role === (receiver === lead ? 'lead' : 'teammate') &&
+      original(first.root) === lead &&
+      original(second.root) === lead
+    );
+  }
+
   scope.on(
     'agent/inbox/inserted',
     ({ agent: subject, message }) => {
@@ -1509,22 +1847,32 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (liveAgent(agent.id) !== agent) return;
       const { source } = message;
       const recipient = activations.get(agent.id);
-      const record = { source, origin: null };
+      const record = { source, origin: null, teamRelay: false };
       if (recipient?.child === agent && !recipient.receivedInput) {
         recipient.receivedInput = true;
-        if (source?.kind === 'user' && source.rpcId === undefined)
+        if (source?.kind === 'user' && source.rpcId === undefined) {
+          record.teamLifetime = recipient.teamLifetime;
           recipient.initial = record;
+        }
       }
       if (source?.kind === 'agent-message' && source.form === 'relay') {
         const sender = liveAgent(source.senderSessionId);
         const senderActivation = activations.get(source.senderSessionId);
-        if (
-          sender &&
-          ((recipient?.child === agent && recipient.parent === sender) ||
+        if (sender) {
+          const account = scope.get?.('allriceAccountGuestReady');
+          record.teamRelay =
+            sameNativeTeam(sender, agent, senderActivation, recipient) &&
+            account?.isAntRelay?.(sender.id, agent.id) === true;
+          if (record.teamRelay)
+            record.teamLifetime = account.teamMountSignal?.(sender);
+          if (
+            record.teamRelay ||
+            (recipient?.child === agent && recipient.parent === sender) ||
             (senderActivation?.child === sender &&
-              senderActivation.parent === agent))
-        )
-          record.origin = currentOrigin(sender.session);
+              senderActivation.parent === agent)
+          )
+            record.origin = currentOrigin(sender.session);
+        }
       } else if (
         source?.kind === 'subagent-settled' &&
         source.form === 'notice'
@@ -1559,13 +1907,17 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
       if (!isNativeOrdinaryRoot(session.header)) return;
+      if (message.source?.kind === 'schedule') state.brandMediaBlocked = true;
       if (readScheduledMessage(message)) {
         state.firstInput ??= 'schedule';
       } else if (nativeOriginInput(message.source)) {
         const direct = nativePromptOccurrence(session, message, turn);
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
-        else if (!record) state.unprovenClaim = true;
+        else {
+          state.brandMediaBlocked = true;
+          if (!record) state.unprovenClaim = true;
+        }
       }
     },
     global,
@@ -1658,11 +2010,124 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         rootSessionId: origin.root.id,
         claims: origin.claims,
         turn: state.turn,
+        cursor: origin.root.seq - 1,
       },
     };
   }
 
-  return { root, claimed, rootWake, searchOrigin };
+  function antOrigin(id) {
+    const agent = liveAgent(id);
+    if (!agent || agent.status !== 'running') return null;
+    const session = original(agent.session);
+    const state = turns.get(session);
+    const origin = currentOrigin(session);
+    const [prompt] = origin?.prompts ?? [];
+    const cursor = origin ? origin.root.seq - 1 : -1;
+    if (
+      !state ||
+      !origin ||
+      origin.prompts.length !== 1 ||
+      !prompt ||
+      prompt.sessionId !== origin.root.id ||
+      prompt.parentSessionId !== undefined ||
+      !Number.isSafeInteger(cursor) ||
+      cursor < 0
+    )
+      return null;
+    return {
+      signal: state.stop.signal,
+      rootSessionId: origin.root.id,
+      requestId: prompt.requestId,
+      messageId: prompt.messageId,
+      cursor,
+    };
+  }
+  function brandMediaOrigin(id, phase) {
+    const agent = liveAgent(id);
+    if (!agent || agent.status !== 'running') return null;
+    const session = original(agent.session);
+    const state = turns.get(session);
+    if (
+      !isNativeOrdinaryRoot(session.header) ||
+      state?.firstInput !== 'prompt' ||
+      state.brandMediaBlocked ||
+      state.directClaims.size !== 1
+    )
+      return null;
+    // rc.2 claims the inbox before prompt assembly. The durable message and
+    // cursor become available only after assembly, before model dispatch.
+    return phase === 'assembly' ? state.stop.signal : antOrigin(id);
+  }
+  function antChildren(lead) {
+    return [...activations.values()]
+      .filter(({ team, parent }) => team && parent.id === lead)
+      .map(({ child }) => child.id);
+  }
+
+  async function drainAntChildren(lead, drain) {
+    if (antDrainingOwners.has(lead)) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    const exact = [...activations.values()].filter(
+      ({ team, parent }) => team && parent.id === lead,
+    );
+    if (!exact.length) return;
+    antDrainingOwners.add(lead);
+    antRevision++;
+    try {
+      await drain(exact.map(({ child }) => child.id));
+      for (const activation of exact) {
+        if (
+          activation.disposed &&
+          activations.get(activation.child.id) !== activation &&
+          liveAgent(activation.child.id) !== activation.child
+        )
+          unconfirmedAntRuns.delete(activation.runId);
+      }
+    } catch (error) {
+      for (const activation of exact) {
+        // A multi-child drain can fail while a different child is confirmed.
+        if (!activation.confirmedTeamEnd)
+          unconfirmedAntRuns.set(activation.runId, lead);
+      }
+      throw error;
+    } finally {
+      antDrainingOwners.delete(lead);
+      antRevision++;
+    }
+  }
+
+  function antBusy(lead) {
+    if (
+      lead === undefined
+        ? antDrainingOwners.size > 0 || unconfirmedAntRuns.size > 0
+        : antDrainingOwners.has(lead) ||
+          [...unconfirmedAntRuns.values()].includes(lead)
+    )
+      return { busy: true, revision: antRevision };
+    for (const activation of activations.values()) {
+      if (
+        activation.team &&
+        (lead === undefined || activation.parent.id === lead)
+      )
+        return { busy: true, revision: antRevision };
+    }
+    return { busy: false, revision: antRevision };
+  }
+
+  return {
+    root,
+    claimed,
+    isTeamRelay,
+    pendingTeamPrompts,
+    turn: (session) => turns.get(original(session))?.turn ?? null,
+    isTeamChild: (id) => activations.get(id)?.team === true,
+    rootWake,
+    searchOrigin,
+    antOrigin,
+    brandMediaOrigin,
+    antBusy,
+    antChildren,
+    drainAntChildren,
+  };
 }
 
 function managedModelRoute(select, rules, fallback, session) {
@@ -2000,6 +2465,17 @@ export function applyNativeWebOwner(
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
+          if (modelAdapter.vocationalTools?.length) {
+            if (!account?.setVocationalTools)
+              throw Error(
+                'Native vocational account registration is unavailable',
+              );
+            const disposeVocational = await account.setVocationalTools(
+              modelAdapter.vocationalTools,
+              withVocationalToolPublication,
+            );
+            scope.on('dispose', disposeVocational);
+          }
           if (modelAdapter.memoryTools !== undefined) {
             const definitions = installNativeMemoryTools(
               scope,
@@ -2011,6 +2487,16 @@ export function applyNativeWebOwner(
             scope,
             modelAdapter.webSearchEnabled ? promptFacts.claimed : undefined,
           );
+          const removeAntProof = ctx
+            .get('allriceAccountGuestReady')
+            ?.setAntProof?.(
+              delegations.antOrigin,
+              delegations.antBusy,
+              delegations.antChildren,
+              delegations.drainAntChildren,
+              delegations.brandMediaOrigin,
+            );
+          if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
             const disposeSearch = await managed.applyManagedSearch(scope, {
@@ -2026,6 +2512,10 @@ export function applyNativeWebOwner(
               id,
               signal,
               delegations.searchOrigin,
+              (agent, input) =>
+                ctx
+                  .get('allriceAccountGuestReady')
+                  ?.brandMediaSearchGrant?.(agent, input),
             );
           }
           const terminalAttestations = createNativeRunTerminalAttestations();
@@ -2159,6 +2649,30 @@ export function applyNativeWebOwner(
                 )
               )
                 return new globalThis.Response(null, { status: 404 });
+              if (value.action === 'read-retired-goal-terminal') {
+                if (
+                  !ctx.get('allriceAccountGuestReady') ||
+                  !value.goal ||
+                  value.purpose === 'session-title'
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const persistence = scope.get('sessionPersistence');
+                const end = await readPersistedRunTerminal(
+                  persistence,
+                  value,
+                  globalThis.AbortSignal.any([request.signal, signal]),
+                  value.goal.nativeTurnStartSequence,
+                );
+                return end &&
+                  end.reason !== 'interrupted' &&
+                  current() &&
+                  original(scope.get('sessionPersistence')) ===
+                    original(persistence)
+                  ? globalThis.Response.json(end, {
+                      headers: { 'cache-control': 'no-store' },
+                    })
+                  : new globalThis.Response(null, { status: 404 });
+              }
               if (value.action === 'read-run-terminal') {
                 const persistence = scope.get('sessionPersistence');
                 const terminal = await terminalAttestations.read(
@@ -2209,7 +2723,17 @@ export function applyNativeWebOwner(
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
                     ...(origin.scheduled && { scheduled: origin.scheduled }),
+                    ...(origin.goal && { goal: origin.goal }),
                     delegated: origin.delegated,
+                    ...(origin.teamRelay &&
+                      origin.rootSessionId === found.session.id && {
+                        teamRootRelay: true,
+                      }),
+                    ...(origin.rootSessionId !== found.session.id &&
+                      (origin.teamRelay ||
+                        delegations.isTeamChild(found.session.id)) && {
+                        teamChild: true,
+                      }),
                     observation: origin.request && {
                       request: origin.request.request,
                       ...promptFacts.attest(
@@ -2222,11 +2746,24 @@ export function applyNativeWebOwner(
                       firstMemoryAttempt:
                         origin.request.firstMemoryAttempt === true,
                       originalHuman: origin.request.originalHuman ?? null,
-                      memoryToolVersions: promptFacts.memoryToolVersions(
-                        found.session,
-                        value.nativeAttemptId,
-                        origin.request.toolSchemas,
-                      ),
+                      ...(origin.request.vocationalFiles && {
+                        vocationalFiles: true,
+                      }),
+                      memoryToolVersions: origin.request.vocationalFiles
+                        ? null
+                        : promptFacts.memoryToolVersions(
+                            found.session,
+                            value.nativeAttemptId,
+                            origin.request.toolSchemas,
+                          ),
+                      ...(modelAdapter.vocationalTools?.length &&
+                        promptFacts.hasVocationalClaim(found.session) && {
+                          vocationalToolVersions: readVocationalToolVersions(
+                            scope,
+                            found.session,
+                            origin.request.toolSchemas,
+                          ),
+                        }),
                     },
                     inheritedPromptIndexes: origin.prompts.flatMap(
                       (prompt, index) =>
@@ -2235,6 +2772,107 @@ export function applyNativeWebOwner(
                   },
                   { headers },
                 );
+              }
+              if (
+                value.action === 'read-adopted-vocational-files' &&
+                value.purpose === 'assistant'
+              ) {
+                if (
+                  value.recipient !== found.recipient ||
+                  !['all', 'document', 'csv'].includes(value.fileScope) ||
+                  !ctx.get('allriceAccountGuestReady')
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const active = globalThis.AbortSignal.any([
+                  found.signal,
+                  request.signal,
+                  signal,
+                ]);
+                const origin = await observePromptOrigins(
+                  scope,
+                  found.session,
+                  value.cursor,
+                  value.turn,
+                  value.purpose,
+                  delegations,
+                  active,
+                );
+                const human = origin?.request?.human;
+                const refs = origin?.request?.vocationalFiles;
+                if (
+                  !refs ||
+                  !human ||
+                  !current() ||
+                  promptFacts.attest(
+                    found.session,
+                    value.nativeAttemptId,
+                    value.cursor,
+                    value.turn,
+                    human,
+                  ).proofState !== 'adopted' ||
+                  !isDeepStrictEqual(human.occurrence, value.occurrence)
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const files = [];
+                const seen = new Set();
+                const maximumBytes = 20 * 1024 * 1024;
+                let remaining = maximumBytes;
+                for (const ref of refs) {
+                  const suffix = ref.name.toLowerCase().split('.').at(-1);
+                  if (
+                    (value.fileScope === 'csv' && suffix !== 'csv') ||
+                    (value.fileScope === 'document' &&
+                      ![
+                        'csv',
+                        'tsv',
+                        'json',
+                        'txt',
+                        'md',
+                        'yaml',
+                        'yml',
+                        'pdf',
+                        'docx',
+                        'xlsx',
+                        'pptx',
+                      ].includes(suffix)) ||
+                    ref.name.length > 124 ||
+                    ref.bytes > remaining ||
+                    seen.has(ref.attachmentId) ||
+                    files.length === 16
+                  )
+                    continue;
+                  seen.add(ref.attachmentId);
+                  remaining -= ref.bytes;
+                  let bytes = 0;
+                  const chunks = [];
+                  for await (const chunk of scope.attachments.readFileStream(
+                    ref,
+                    active,
+                  )) {
+                    active.throwIfAborted();
+                    bytes += chunk.byteLength;
+                    if (bytes > ref.bytes)
+                      return new globalThis.Response(null, { status: 404 });
+                    chunks.push(chunk);
+                  }
+                  const data = Buffer.concat(chunks);
+                  if (
+                    data.byteLength !== ref.bytes ||
+                    'sha256:' +
+                      createHash('sha256').update(data).digest('hex') !==
+                      ref.attachmentId
+                  )
+                    return new globalThis.Response(null, { status: 404 });
+                  files.push({
+                    name: ref.name,
+                    checksum: ref.attachmentId,
+                    data: data.toString('base64'),
+                  });
+                }
+                active.throwIfAborted();
+                return current()
+                  ? globalThis.Response.json(files, { headers })
+                  : new globalThis.Response(null, { status: 404 });
               }
               if (
                 value.action !== 'read-image' ||
@@ -2315,6 +2953,15 @@ export function applyNativeWebOwner(
             models.push(definition);
             groups.set(definition.provider, models);
           }
+          const history = new Map();
+          for (const info of historicalModels ?? []) {
+            const models = history.get(info.provider) ?? [];
+            models.push(info);
+            history.set(info.provider, models);
+            // An adapter with no selectable models can resolve persisted
+            // metadata. Its stream boundary still rejects every request.
+            if (!groups.has(info.provider)) groups.set(info.provider, []);
+          }
           const disposers = [];
           registeredModel = {
             dispose: () => {
@@ -2324,20 +2971,80 @@ export function applyNativeWebOwner(
             id,
           };
           for (const [provider, models] of groups) {
+            const retained = history.get(provider);
+            const metadata = models[0]?.modelInfo ?? retained?.[0];
+            if (!metadata) throw Error('Native managed model metadata missing');
             disposers.push(
               registerManagedGatewayAdapter(scope.llm, {
                 origin,
                 capability,
                 route: {
                   provider,
-                  model: models[0].model,
-                  modelInfo: models[0].modelInfo,
-                  ...(scoped ? { models } : {}),
-                  ...(provider === modelAdapter.provider
-                    ? { historicalModels }
-                    : {}),
+                  model: models[0]?.model ?? metadata.id,
+                  modelInfo: metadata,
+                  ...(scoped || !models.length ? { models } : {}),
+                  ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareBrandMediaModelRequest:
+                    account?.prepareBrandMediaModelRequest,
+                  prepareTeamModelRequest: account?.prepareTeamModelRequest
+                    ? async (request) => {
+                        const session = currentSession(request.sessionId);
+                        const turn = session && delegations.turn(session);
+                        const eligible =
+                          !request.purpose &&
+                          !!session &&
+                          turn != null &&
+                          promptFacts.hasVocationalClaim(session) &&
+                          request.tools?.some(({ name }) =>
+                            isVocationalTool(name),
+                          );
+                        const adopted =
+                          eligible &&
+                          (await observePromptOrigins(
+                            scope,
+                            session,
+                            session.seq - 1,
+                            turn,
+                            'assistant',
+                            delegations,
+                            request.signal ?? signal,
+                          ));
+                        const projected =
+                          (await account.prepareVocationalModelRequest?.(
+                            request,
+                            !!adopted?.request?.human &&
+                              !adopted.delegated &&
+                              !adopted.scheduled?.length &&
+                              !adopted.teamRelay,
+                          )) ?? request;
+                        return (
+                          (await account.prepareTeamModelRequest(
+                            projected,
+                            async (sessionId, proofSignal) => {
+                              if (delegations.isTeamChild(sessionId))
+                                return true;
+                              const session = scope.sessions.get(sessionId);
+                              const turn = session
+                                ? delegations.turn(session)
+                                : null;
+                              if (!session || turn === null) return false;
+                              const origin = await observePromptOrigins(
+                                scope,
+                                session,
+                                session.seq - 1,
+                                turn,
+                                'compaction',
+                                delegations,
+                                proofSignal,
+                              );
+                              return origin?.teamRelay === true;
+                            },
+                          )) ?? { request: projected }
+                        );
+                      }
+                    : undefined,
                 },
               }),
             );

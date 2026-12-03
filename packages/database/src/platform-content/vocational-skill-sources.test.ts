@@ -1,0 +1,138 @@
+import { createFileArchive } from '@allrice/file-archives';
+import { readPersonalSkillArchive } from '@allrice/skill-import';
+import { expect, it } from 'vitest';
+import { skillBytesChecksum } from '../skill-bundles.ts';
+import {
+  readOfficialSkillBody,
+  readOfficialSkillSources,
+} from './vocational-skill-sources.ts';
+
+async function checkImports({
+  skills,
+  read,
+}: Awaited<ReturnType<typeof readOfficialSkillSources>>) {
+  for (const source of skills) {
+    const raw = await read(source.directory + '/SKILL.md');
+    expect(skillBytesChecksum(raw.toString('utf8')), source.name).toBe(
+      source.sourceChecksum,
+    );
+    const resources = await Promise.all(
+      source.resources.map(async ({ path, bytes, checksum }) => {
+        const content = await read(source.directory + '/' + path);
+        expect(content.byteLength, path).toBe(bytes);
+        expect(skillBytesChecksum(content.toString('utf8')), path).toBe(
+          checksum,
+        );
+        return { path, bytes: content };
+      }),
+    );
+    const zip = await createFileArchive([
+      { path: 'SKILL.md', bytes: raw },
+      ...resources,
+    ]);
+    const candidates = await readPersonalSkillArchive(zip);
+    expect(candidates, source.name).toHaveLength(1);
+    const [candidate] = candidates;
+    expect(candidate?.issues, source.name).toEqual([]);
+    expect(candidate?.parsed?.definition.name).toBe(source.name);
+    expect(candidate?.parsed?.definition.checksum).toBe(source.contentChecksum);
+    expect(candidate?.resources).toHaveLength(resources.length);
+    const body = await readOfficialSkillBody(source, read);
+    expect(body.startsWith(candidate!.parsed!.definition.content)).toBe(true);
+  }
+}
+
+it('opens every published vocational package with the actual rc.2 personal Skill importer', async () => {
+  const selected = await readOfficialSkillSources();
+  const { skills } = selected;
+  expect(
+    skills.filter(({ tier }) => tier === 'builtin').map(({ name }) => name),
+  ).toEqual(['office', 'web-research', 'skill-creator']);
+  expect(
+    skills
+      .filter(({ tier }) => tier === 'preinstalled')
+      .map(({ name }) => name),
+  ).toEqual(['doc-coauthoring', 'research-synthesis']);
+  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(20);
+  const brand = skills.find(({ name }) => name === 'brand-topic');
+  expect(brand).toMatchObject({
+    title: '品牌选题',
+    category: '工作流程',
+    tier: 'market',
+    resources: [
+      { path: 'references/brand-brief.md' },
+      { path: 'references/output-contract.md' },
+      { path: 'references/publish-checklist.md' },
+      { path: 'references/retrospective.md' },
+    ],
+  });
+  expect(skills.every(({ requiredToolRefs }) => !requiredToolRefs.length)).toBe(
+    true,
+  );
+  const names = skills.map(({ name }) => name);
+  expect(names).toEqual(
+    expect.arrayContaining(['frontend-design', 'alphaear-stock']),
+  );
+  for (const deferred of [
+    'wechat-research',
+    'browser-research',
+    'scientific-analysis',
+    'operations-review',
+    'business-reconciliation',
+    'market-data',
+    'project-development',
+  ])
+    expect(names).not.toContain(deferred);
+  await checkImports(selected);
+  const brandBody = await readOfficialSkillBody(brand!, selected.read);
+  for (const { path } of brand!.resources)
+    expect(brandBody).toContain(`<skill-resource path="${path}">`);
+}, 15_000);
+
+it('validates all seven real managed packages and requires their complete tool sets', async () => {
+  const toolSets = {
+    'wechat-research': ['wechat.article.search', 'wechat.article.read'],
+    'browser-research': ['browser.workspace', 'browser.run'],
+    'scientific-analysis': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'python.execute',
+      'workspace.export.create',
+    ],
+    'operations-review': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'python.execute',
+      'workspace.export.create',
+    ],
+    'business-reconciliation': [
+      'workspace.document.read',
+      'workspace.skill.read',
+      'cloud.process.execute',
+      'workspace.reconciliation.export',
+    ],
+    'market-data': ['market.quote', 'market.history'],
+    'project-development': ['workspace.project', 'workspace.skill.read'],
+  };
+  const supported = new Set(Object.values(toolSets).flat());
+  expect(supported.size).toBe(13);
+  const enabled = await readOfficialSkillSources(undefined, supported);
+  expect(enabled.skills).toHaveLength(32);
+  const managed = enabled.skills.filter(
+    ({ requiredToolRefs }) => requiredToolRefs.length > 0,
+  );
+  expect(
+    Object.fromEntries(
+      managed.map(({ name, requiredToolRefs }) => [name, requiredToolRefs]),
+    ),
+  ).toEqual(toolSets);
+  await checkImports({ ...enabled, skills: managed });
+
+  supported.delete('workspace.skill.read');
+  const restricted = await readOfficialSkillSources(undefined, supported);
+  expect(
+    restricted.skills
+      .filter(({ requiredToolRefs }) => requiredToolRefs.length > 0)
+      .map(({ name }) => name),
+  ).toEqual(['wechat-research', 'browser-research', 'market-data']);
+}, 15_000);

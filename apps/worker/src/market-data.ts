@@ -30,10 +30,14 @@ function marketSymbol(value: string) {
   return symbol;
 }
 
-async function boundedYahooJson(path: string) {
+async function boundedYahooJson(path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   try {
-    return await requestYahooJson(path);
+    const result = await requestYahooJson(path, signal);
+    signal?.throwIfAborted();
+    return result;
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof HandlerError) throw error;
     const cause = error instanceof Error ? error.cause : undefined;
     const code =
@@ -68,13 +72,14 @@ async function boundedYahooJson(path: string) {
   }
 }
 
-async function requestYahooJson(path: string) {
+async function requestYahooJson(path: string, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(15_000);
   const response = await fetch(new URL(path, yahooOrigin), {
     headers: {
       accept: 'application/json',
       'user-agent': 'AllRice-Market-Data/0.1',
     },
-    signal: AbortSignal.timeout(15_000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const declaredLength = Number(response.headers.get('content-length') ?? 0);
   if (declaredLength > maximumResponseBytes) {
@@ -154,10 +159,14 @@ function exchangeDate(timestamp: number, meta: Record<string, unknown>) {
   return new Date((timestamp + offset) * 1000).toISOString().slice(0, 10);
 }
 
-export async function getMarketQuote(symbolInput: string) {
+export async function getMarketQuote(
+  symbolInput: string,
+  signal?: AbortSignal,
+) {
   const symbol = marketSymbol(symbolInput);
   const response = await boundedYahooJson(
     `/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=5d&events=div%2Csplits`,
+    signal,
   );
   const result = firstChartResult(response);
   const meta = result.meta ?? {};
@@ -275,11 +284,14 @@ const supportedIntervals = new Set([
   '3mo',
 ]);
 
-export async function getMarketHistory(input: {
-  symbol: string;
-  range?: string;
-  interval?: string;
-}) {
+export async function getMarketHistory(
+  input: {
+    symbol: string;
+    range?: string;
+    interval?: string;
+  },
+  signal?: AbortSignal,
+) {
   const symbol = marketSymbol(input.symbol);
   const range = supportedRanges.has(input.range ?? '') ? input.range! : '1mo';
   const interval = supportedIntervals.has(input.interval ?? '')
@@ -287,6 +299,7 @@ export async function getMarketHistory(input: {
     : '1d';
   const response = await boundedYahooJson(
     `/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}&events=div%2Csplits`,
+    signal,
   );
   const result = firstChartResult(response);
   const quote = result.indicators?.quote?.[0] ?? {};

@@ -22,6 +22,7 @@ vi.mock('@allrice/database', async (original) => {
   return {
     ArtifactPublicationRollbackError,
     ArtifactPublicationParentError,
+    assertLegacyToolBrokerExportAvailable: vi.fn(async () => undefined),
     publishWorkbenchArtifact: ports.publish,
     publishWorkbenchChangesetProposal: ports.publish,
     registerToolBrokerExport: ports.register,

@@ -1,22 +1,50 @@
-import { timingSafeEqual } from 'node:crypto';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import {
+  DEntryDelegationToolInputSchema,
+  DEntryDelegationToolName,
+} from '@allrice/contracts';
+import type { z as Zod } from 'zod';
+import { createRequire } from 'node:module';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
   DEntryEmployeeSessionBinding,
+  ACCOUNT_OPENAI_SOL_HIGH,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type * as NativeCommands from '@deepseek-ai/dsh-commands';
+import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { NativeWebModelAdapter } from './launch.js';
+import { isDeepStrictEqual } from 'node:util';
 import {
   accountEmployeePresetTools,
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
+import {
+  createAccountAntCollab,
+  openAccountAntCollabPreferences,
+} from './account-ant-collab.js';
+import type { AntCollabPreference } from './account-ant-collab.js';
+import {
+  accountBrandMediaUnavailable,
+  createAccountBrandMedia,
+  logAccountBrandMediaUnavailable,
+  type AccountBrandMediaDescriptor,
+} from './account-brand-media.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
@@ -30,6 +58,10 @@ import {
   installAccountTerminalBroker,
 } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
+import {
+  installAccountGoalGuest,
+  loadAccountGoalTools,
+} from './account-goal-guest.js';
 import {
   AccountAttachmentFailure,
   attachmentErrorType,
@@ -48,17 +80,24 @@ type WriteCommand =
 export const name = 'allrice-account-guest-control';
 export const inject = [
   'agentPresets',
+  'agentTeams',
+  'storageDomain',
   'agents',
   'attachments',
+  'commands',
   'connection',
   'fileUploads',
+  'goals',
   'sandboxPolicy',
   'sessionController',
+  'sessionPersistence',
   'sessionProjections',
   'sessions',
   'shellEnv',
+  'skills',
   'subprocess',
   'systemPrompt',
+  'subagents',
   'tools',
   'userQuestions',
   'workingDirectory',
@@ -79,10 +118,17 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  openAiSolHigh?: Pick<
+    typeof ACCOUNT_OPENAI_SOL_HIGH,
+    'provider' | 'model' | 'reasoningEffort'
+  >;
+  webSearchEnabled?: true;
+  goalEnabled?: true;
+  brandMedia?: AccountBrandMediaDescriptor;
 };
 
 type AccountModel = {
-  provider: 'openai-codex';
+  provider: 'openai-codex' | 'openai';
   model: string;
   reasoningEffort: string;
 };
@@ -314,11 +360,409 @@ export async function submitAccountWriteReceipt(
   }
 }
 
+export function createAccountVocationalTools(
+  ctx: Context,
+  cliPath: string,
+  lifetime: AbortSignal,
+  readAllowed: (agent: Agent, signal: AbortSignal) => Promise<unknown>,
+) {
+  type Tool = NonNullable<NativeWebModelAdapter['vocationalTools']>[number];
+  const catalog = new Map<string, Tool>();
+  const scopeDisposals = new Set<Promise<void>>();
+  let mountVocational:
+    | ((
+        agent: Agent,
+        tool: Tool,
+      ) => {
+        definition: ToolDefinition;
+        dispose(): void;
+      })
+    | undefined;
+  const vocational = new Map<
+    Agent,
+    Map<string, ReturnType<NonNullable<typeof mountVocational>>>
+  >();
+  function releaseVocational(agent: Agent) {
+    const tools = vocational.get(agent);
+    vocational.delete(agent);
+    for (const tool of tools?.values() ?? []) tool.dispose();
+  }
+  ctx.on('agent/disposed', ({ agent }) => releaseVocational(agent));
+  const vocationalRegistration = {
+    definition(agent: Agent, name: string) {
+      return vocational.get(agent)?.get(name)?.definition;
+    },
+    definitions(agent: Agent) {
+      return [...(vocational.get(agent)?.values() ?? [])].map(
+        ({ definition }) => definition,
+      );
+    },
+    async refresh(agent: Agent, signal: AbortSignal) {
+      if (!mountVocational) return false;
+      let allowed: string[];
+      try {
+        const accessible = await readAllowed(agent, signal);
+        signal.throwIfAborted();
+        if (
+          !Array.isArray(accessible) ||
+          !accessible.every(
+            (ref: unknown): ref is string =>
+              typeof ref === 'string' && catalog.has(ref),
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        allowed = accessible;
+      } catch (error) {
+        releaseVocational(agent);
+        throw error;
+      }
+      const tools = vocational.get(agent) ?? new Map();
+      vocational.set(agent, tools);
+      const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
+      let changed = false;
+      for (const [name, tool] of tools) {
+        if (desired.has(name)) continue;
+        tools.delete(name);
+        tool.dispose();
+        changed = true;
+      }
+      for (const ref of allowed) {
+        const tool = catalog.get(ref)!;
+        if (tools.has(tool.name)) continue;
+        tools.set(tool.name, mountVocational(agent, tool));
+        changed = true;
+      }
+      return changed;
+    },
+  };
+  return {
+    registration: vocationalRegistration,
+    tools: {
+      setVocationalTools(
+        definitions: readonly Tool[],
+        wrap: (definition: ToolDefinition, version: string) => ToolDefinition,
+      ) {
+        if (mountVocational) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        for (const definition of definitions)
+          catalog.set(definition.ref, definition);
+        const cli = createRequire(cliPath);
+        const initialize = async () => {
+          const sdk = createRequire(
+            cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
+          );
+          const toolPackage = createRequire(
+            sdk.resolve('@deepseek-ai/dsh-tools'),
+          );
+          const scopes: typeof NativeScope = await import(
+            pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
+          );
+          lifetime.throwIfAborted();
+          mountVocational = (agent, tool) => {
+            const scope = scopes.createScope(ctx, agent);
+            const definition = wrap(
+              {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+                output: {
+                  schema: { type: 'string' },
+                  render: (_ctx, output) => [
+                    { type: 'text', text: String(output) },
+                  ],
+                },
+                async execute() {
+                  throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+                },
+              },
+              tool.version,
+            );
+            const remove = scope.ctx.tools.register(definition);
+            return {
+              definition,
+              dispose() {
+                remove();
+                const done = scope.dispose();
+                scopeDisposals.add(done);
+                void done
+                  .finally(() => scopeDisposals.delete(done))
+                  .catch(() => {});
+              },
+            };
+          };
+        };
+        return initialize().then(() => async () => {
+          for (const agent of vocational.keys()) releaseVocational(agent);
+          catalog.clear();
+          mountVocational = undefined;
+          await Promise.all(scopeDisposals);
+        });
+      },
+      async prepareVocationalModelRequest(
+        request: GenerateOptions,
+        eligible: boolean,
+      ) {
+        const names = new Set([...catalog.values()].map(({ name }) => name));
+        if (!names.size) return request;
+        const scopes = request.sessionId && ctx.agents.get(request.sessionId);
+        const announced =
+          request.tools?.filter(({ name }) => names.has(name)) ?? [];
+        if (announced.length && !request.purpose && eligible) {
+          if (!scopes || !request.signal)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          await vocationalRegistration.refresh(scopes, request.signal);
+          if (
+            announced.some(({ name, description, parameters }) => {
+              const definition = vocationalRegistration.definition(
+                scopes,
+                name,
+              );
+              return (
+                !definition ||
+                definition.description !== description ||
+                !isDeepStrictEqual(definition.parameters, parameters)
+              );
+            })
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+        const allowed = request.purpose || !eligible ? [] : announced;
+        const keep = ({ name }: { name: string }) => !names.has(name);
+        const messages = request.messages.flatMap(
+          (message): GenerateOptions['messages'] => {
+            if (
+              message.role !== 'developer' ||
+              message.source.kind !== 'tool-registry'
+            )
+              return [message];
+            const content = message.content.filter(
+              (block) =>
+                (block.type !== 'tool-addition' &&
+                  block.type !== 'tool-removal') ||
+                !names.has(block.toolName),
+            );
+            return content.length ? [{ ...message, content }] : [];
+          },
+        );
+        const history = request.toolHistory;
+        return {
+          ...request,
+          messages,
+          ...(request.tools && {
+            tools: [...request.tools.filter(keep), ...allowed],
+          }),
+          ...(history && {
+            toolHistory: {
+              tools: [...history.tools.filter(keep), ...allowed],
+              updates: history.updates
+                .filter(({ messageId }) =>
+                  messages.some(({ id }) => id === messageId),
+                )
+                .map((update) => ({
+                  ...update,
+                  additions: update.additions.filter(keep),
+                })),
+            },
+          }),
+        };
+      },
+    },
+  };
+}
+
+type AccountGuestReverse = Pick<
+  Configuration,
+  'host' | 'secret' | 'reverseOrigin' | 'egressCapability'
+>;
+
+type NativeHumanOrigin = (id: string) => {
+  signal: AbortSignal;
+  rootSessionId: string;
+  requestId: string;
+  messageId: string;
+  cursor: number;
+} | null;
+
+type BrandMediaOrigin = {
+  (id: string, phase: 'assembly'): AbortSignal | null;
+  (id: string, phase: 'dispatch'): ReturnType<NativeHumanOrigin>;
+};
+
+function postAccountGuestControl(
+  config: AccountGuestReverse,
+  command: string,
+  args: object,
+  signal: AbortSignal,
+) {
+  const { host, secret, reverseOrigin, egressCapability } = config;
+  signal.throwIfAborted();
+  return fetch(new URL('/v1/account-control', reverseOrigin), {
+    method: 'POST',
+    redirect: 'error',
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + egressCapability,
+      'x-allrice-account-control': secret,
+    },
+    body: JSON.stringify({ generation: host.generation, command, args }),
+  });
+}
+
+/** Use the same authenticated account-control request as the rest of the
+ * Guest. Native proof identifies the accepted input independently of tool args. */
+export function createAccountGuestBrandMedia(
+  ctx: Context,
+  config: AccountGuestReverse & { brandMedia: AccountBrandMediaDescriptor },
+  lifetime: AbortSignal,
+  getOrigin: () => BrandMediaOrigin | undefined,
+  z: typeof Zod,
+) {
+  function requestOrigin(id: string) {
+    const source = getOrigin()?.(id, 'dispatch');
+    return source?.rootSessionId === id ? source : null;
+  }
+  const grantReceipt = z.strictObject({
+    grant: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/u)
+      .nullable(),
+  });
+  const readReceipt = z.strictObject({ result: z.unknown() });
+  return createAccountBrandMedia(
+    ctx,
+    {
+      input: (agent) => requestOrigin(agent.id)?.messageId,
+      async grant(agent, signal, phase) {
+        const claimed =
+          phase === 'assembly'
+            ? getOrigin()?.(agent.id, 'assembly')
+            : requestOrigin(agent.id)?.signal;
+        if (!claimed) return null;
+        const active = AbortSignal.any([signal, claimed, lifetime]);
+        const response = await postAccountGuestControl(
+          config,
+          'read-brand-media-grant',
+          { id: agent.id },
+          active,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          logAccountBrandMediaUnavailable('grant-http', response.status);
+          return null;
+        }
+        const { grant } = grantReceipt.parse(await response.json());
+        active.throwIfAborted();
+        return grant;
+      },
+      async read(agent, grant, input, signal) {
+        const source = requestOrigin(agent.id);
+        if (!source) throw accountBrandMediaUnavailable('read-origin');
+        const active = AbortSignal.any([signal, source.signal, lifetime]);
+        const response = await postAccountGuestControl(
+          config,
+          'brand-media',
+          {
+            id: agent.id,
+            requestId: source.requestId,
+            messageId: source.messageId,
+            cursor: source.cursor,
+            read: { grant, input },
+          },
+          active,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw accountBrandMediaUnavailable('read-http', response.status);
+        }
+        const value = readReceipt.parse(await response.json());
+        active.throwIfAborted();
+        return value.result;
+      },
+    },
+    lifetime,
+    config.brandMedia,
+  );
+}
+
+export async function readAccountGuestSessionBinding(
+  config: AccountGuestReverse,
+  revoked: AbortSignal,
+  id: string,
+  signal: AbortSignal,
+  peers?: readonly string[],
+  vocational?: true,
+) {
+  // Periodic A2 reads must release their listeners on the Guest lifetime.
+  signal.throwIfAborted();
+  revoked.throwIfAborted();
+  const active = new AbortController();
+  const cancel = () => active.abort(signal.reason);
+  const revoke = () => active.abort(revoked.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  revoked.addEventListener('abort', revoke, { once: true });
+  try {
+    const response = await postAccountGuestControl(
+      config,
+      'read-session',
+      { id, peers, vocational },
+      active.signal,
+    );
+    active.signal.throwIfAborted();
+    if (response.status === 404) return null;
+    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    const {
+      binding,
+      peerEmployeeIds,
+      vocational: tools,
+    } = (await response.json()) as {
+      binding?: DEntryEmployeeSessionBinding;
+      peerEmployeeIds?: unknown;
+      vocational?: unknown;
+    };
+    active.signal.throwIfAborted();
+    if (
+      binding?.nativeSessionId !== id ||
+      !Array.isArray(peerEmployeeIds) ||
+      !peerEmployeeIds.every(
+        (peer: unknown) =>
+          typeof peer === 'string' &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+      )
+    )
+      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    return { binding, peerEmployeeIds, revoked, tools };
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    revoked.removeEventListener('abort', revoke);
+  }
+}
+
+export async function readAccountGuestVocationalTools(
+  config: AccountGuestReverse,
+  revoked: AbortSignal,
+  id: string,
+  signal: AbortSignal,
+  assertBinding?: (binding: DEntryEmployeeSessionBinding) => void,
+) {
+  const session = await readAccountGuestSessionBinding(
+    config,
+    revoked,
+    id,
+    signal,
+    undefined,
+    true,
+  );
+  if (!session || session.binding.parentNativeSessionId !== null)
+    throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  assertBinding?.(session.binding);
+  return session.tools;
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
-  const { host, secret, reverseOrigin, egressCapability } = config;
+  const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
   const attachments = ctx.attachments as AccountAttachmentStore;
@@ -330,9 +774,12 @@ export async function apply(ctx: Context, config: Configuration) {
 
   function reverse(
     command:
-      | 'read-session'
       | 'read-model'
       | 'register-child'
+      | 'authorize-goal'
+      | 'authorize-goal-round'
+      | 'record-goal-mutation'
+      | 'read-ant-collab-grant'
       | 'delegate'
       | WriteCommand,
     args: object,
@@ -342,21 +789,11 @@ export async function apply(ctx: Context, config: Configuration) {
     const active =
       command === 'finish-a2-write' ||
       command === 'finish-attachment' ||
-      command === 'discard-terminal-a2-write'
+      command === 'discard-terminal-a2-write' ||
+      command === 'record-goal-mutation'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
-    active.throwIfAborted();
-    return fetch(new URL('/v1/account-control', reverseOrigin), {
-      method: 'POST',
-      redirect: 'error',
-      signal: active,
-      headers: {
-        'content-type': 'application/json',
-        authorization: 'Bearer ' + egressCapability,
-        'x-allrice-account-control': secret,
-      },
-      body: JSON.stringify({ generation: host.generation, command, args }),
-    });
+    return postAccountGuestControl(config, command, args, active);
   }
 
   async function readModel(id: string, signal?: AbortSignal) {
@@ -373,30 +810,18 @@ export async function apply(ctx: Context, config: Configuration) {
     return selected;
   }
 
-  async function readSession(
+  function readSession(
     id: string,
     signal: AbortSignal,
     peers?: readonly string[],
   ) {
-    const response = await reverse('read-session', { id, peers }, signal);
-    if (response.status === 404) return null;
-    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const { binding, peerEmployeeIds } = (await response.json()) as {
-      binding?: DEntryEmployeeSessionBinding;
-      peerEmployeeIds?: unknown;
-    };
-    signal.throwIfAborted();
-    if (
-      binding?.nativeSessionId !== id ||
-      !Array.isArray(peerEmployeeIds) ||
-      !peerEmployeeIds.every(
-        (peer: unknown) =>
-          typeof peer === 'string' &&
-          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
-      )
-    )
-      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    return { binding, peerEmployeeIds, revoked: closing.signal };
+    return readAccountGuestSessionBinding(
+      config,
+      closing.signal,
+      id,
+      signal,
+      peers,
+    );
   }
 
   async function observeWrite(
@@ -443,6 +868,61 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding;
     },
   });
+  const goal = config.goalEnabled === true ? await enableGoal() : undefined;
+  async function enableGoal() {
+    // rc.2 cannot prove disposal of an external child rolled back before it
+    // publishes its lifecycle events. The sealed account profile uses only
+    // continuable in-process providers for Goal families.
+    const subagents = ctx.get('subagents');
+    if (
+      subagents
+        ?.list()
+        .some((name) => !subagents.getProvider(name)?.prepareContinuable)
+    )
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    const fromCli = createRequire(config.cliPath);
+    const commands: typeof NativeCommands = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
+    );
+    const scope: typeof NativeScope = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-scope')).href
+    );
+    return installAccountGoalGuest(ctx, {
+      host,
+      lifetime: closing.signal,
+      readSession,
+      runLinux: guest.linux.run,
+      parseCommand: commands.parseCommand,
+      carrierKeyOf: scope.carrierKeyOf,
+      tools: await loadAccountGoalTools(ctx, config.cliPath),
+      authorize(args, signal) {
+        return goalControl('authorize-goal', args, signal);
+      },
+      authorizeRound(scope, signal) {
+        return goalControl('authorize-goal-round', { scope }, signal);
+      },
+      recordMutation(receipt, signal) {
+        return goalControl(
+          'record-goal-mutation',
+          { scope: receipt.scope, receipt },
+          signal,
+        );
+      },
+    });
+  }
+  async function goalControl(
+    command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
+    args: object,
+    caller: AbortSignal,
+  ) {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
+    const response = await reverse(command, args, signal);
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    }
+    signal.throwIfAborted();
+  }
   installAccountTerminalBroker(ctx, {
     guest: guest.linux,
     lifetime: closing.signal,
@@ -477,18 +957,66 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
   });
-  const delegationTool: ToolDefinition = {
-    name: 'delegate_to_colleague',
+  const nativeRequire = createRequire(config.cliPath);
+  const teamToolEntry = nativeRequire.resolve(
+    '@deepseek-ai/dsh-experimental-tool-agent-team',
+  );
+  const sdk = createRequire(
+    nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
+  );
+  const toolPackage = createRequire(sdk.resolve('@deepseek-ai/dsh-tools'));
+  const { createScope } = (await import(
+    pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
+  )) as Pick<typeof NativeScope, 'createScope'>;
+  const { joinContextSections } = (await import(
+    pathToFileURL(
+      createRequire(teamToolEntry).resolve('@deepseek-ai/dsh-system-prompt'),
+    ).href
+  )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
+  const { z } = nativeRequire('zod') as { z: typeof Zod };
+  async function readAntGrant(id: string, caller: AbortSignal) {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
+    const response = await reverse('read-ant-collab-grant', { id }, signal);
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 403 || response.status === 404) return null;
+      throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+    }
+    const { epoch } = z
+      .strictObject({ epoch: z.uuid().nullable() })
+      .parse(await response.json());
+    signal.throwIfAborted();
+    return epoch;
+  }
+  const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
+  let preferences = await openPreferences().catch(() => {
+    ctx.logger.warn('Native Team preference storage unavailable');
+    return undefined;
+  });
+  // Reopening the shared file-backed domain and writes must not overlap.
+  const confirmed = new Map(preferences?.table('sessions').entries());
+  let stores = Promise.resolve();
+  function updatePreferences(write: () => Promise<void>) {
+    const result = stores.then(write);
+    stores = result.catch(() => {});
+    return result;
+  }
+  let readAntOrigin: NativeHumanOrigin | undefined;
+  let readBrandMediaOrigin: BrandMediaOrigin | undefined;
+  let readAntBusy:
+    ((lead?: string) => { busy: boolean; revision: number }) | undefined;
+  const delegationTool = (grantEpoch: string): ToolDefinition => ({
+    name: DEntryDelegationToolName,
     description:
-      'List available colleagues or hand a self-contained task to a colleague in a separate conversation. Delegation returns a durable acceptance immediately. Do not wait for the colleague to finish.',
+      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
     parameters: {
       type: 'object',
       required: ['operation'],
       additionalProperties: false,
       properties: {
         operation: { enum: ['list', 'delegate'] },
-        employeeInstanceId: { type: 'string' },
-        instructions: { type: 'string', minLength: 1, maxLength: 1000 },
+        employeeInstanceId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+        instructions: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       },
     },
     output: {
@@ -497,6 +1025,16 @@ export async function apply(ctx: Context, config: Configuration) {
       presentationMeta: (_args, value) => value,
     },
     async execute(args, { agent, callId, parent, signal }) {
+      const refuse = (reason: string) => {
+        ctx.logger.warn('Account delegation refused', {
+          stage: 'guest-tool',
+          reason,
+        });
+        return Error('D_ENTRY_DELEGATION_' + reason);
+      };
+      const parsed = DEntryDelegationToolInputSchema.safeParse(args);
+      if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
+      const request = parsed.data;
       const origin = agent && (await readSession(agent.id, signal));
       if (
         parent ||
@@ -504,77 +1042,142 @@ export async function apply(ctx: Context, config: Configuration) {
         !origin ||
         origin.binding.parentNativeSessionId !== null
       )
-        throw Error('D_ENTRY_DELEGATION_DENIED');
+        throw refuse('SOURCE_DENIED');
       assertNativeEmployeeAgent(ctx, agent, origin.binding);
       const active = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
       const messageId = nativeDelegationIssuer(
         await ctx.sessionController.inspect(agent.id, active),
         callId,
       );
-      if (!messageId) throw Error('D_ENTRY_DELEGATION_DENIED');
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const response = await reverse(
-            'delegate',
-            { id: agent.id, callId, messageId, request: args },
-            active,
-          );
-          if (response.ok) return (await response.json()) as unknown;
-          await response.body?.cancel();
-          if (response.status < 500 && attempt === 0)
-            throw Error('D_ENTRY_DELEGATION_DENIED');
-        } catch (error) {
-          // Caller cancellation has its original meaning. A failed receipt
-          // after a dispatched request may leave work in the durable queue.
-          signal.throwIfAborted();
-          if (
-            error instanceof Error &&
-            error.message === 'D_ENTRY_DELEGATION_DENIED'
-          )
-            throw error;
-        }
-      }
+      const proof = readAntOrigin?.(agent.id);
       if (
-        args &&
-        typeof args === 'object' &&
-        'operation' in args &&
-        args.operation === 'list'
+        !messageId ||
+        proof?.messageId !== messageId ||
+        proof.rootSessionId !== agent.id
       )
-        return {
-          colleaguesUnavailable: true,
-          message: 'Could not read the colleague roster.',
-        };
+        throw refuse('ORIGIN_DENIED');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await reverse(
+          'delegate',
+          { id: agent.id, callId, messageId, grantEpoch, request },
+          active,
+        ).catch(() => undefined);
+        active.throwIfAborted();
+        if (response?.ok) return (await response.json()) as unknown;
+        await response?.body?.cancel();
+        if (response && response.status < 500) throw refuse('AUTHORITY_DENIED');
+      }
+      ctx.logger.warn('Account delegation unconfirmed', {
+        stage: 'guest-tool',
+        reason: 'RECEIPT_UNAVAILABLE',
+      });
+      if (request.operation === 'list')
+        throw Error('D_ENTRY_DELEGATION_ROSTER_UNAVAILABLE');
       return {
         state: 'uncertain',
         message:
           'Could not confirm acceptance. The same task may already be queued. Do not change or resend the task to force another delivery.',
       };
     },
-  };
-  const admitMemoryTools = await installAccountEmployeeTools(ctx, {
-    modules: await loadAccountEmployeeToolModules(config.cliPath),
-    plugins: config.plugins,
-    delegationTool,
-    linux: guest.linux,
-    writes: {
-      register(id, operationId, signal) {
-        return observeWrite('begin-a2-write', id, operationId, signal);
-      },
-      finish(id, operationId) {
-        return submitAccountWriteReceipt(
-          (signal) => observeWrite('finish-a2-write', id, operationId, signal),
-          closing.signal,
-        );
-      },
-    },
-    lifetime: closing.signal,
-    async readCurrent(agent, active) {
-      const current = await readSession(agent.id, active);
-      if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-      assertNativeEmployeeAgent(ctx, agent, current.binding);
-      return current;
-    },
   });
+  const ant = createAccountAntCollab(
+    ctx,
+    { createScope, delegationTool },
+    {
+      get: (id) => (preferences ? confirmed.get(id) : undefined),
+      compareAndSet: (id, expected, state) =>
+        updatePreferences(async () => {
+          if ((confirmed.get(id)?.revision ?? 0) !== expected)
+            throw Error('ANT_COLLAB_REVISION_CHANGED');
+          if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+          await preferences.table('sessions').put(id, state);
+          confirmed.set(id, state);
+        }),
+      reconcile: (id) =>
+        updatePreferences(async () => {
+          await preferences?.close();
+          preferences = undefined;
+          preferences = await openPreferences();
+          const sessions = preferences.table('sessions');
+          const stored = sessions.get(id);
+          if (stored) {
+            await sessions.put(id, stored);
+            confirmed.set(id, stored);
+          } else {
+            confirmed.delete(id);
+          }
+        }),
+    },
+    {
+      signal: closing.signal,
+      readGrant: readAntGrant,
+    },
+  );
+  ctx.on('agent/created', async ({ agent }) => {
+    if (agent.session.header.parentSession === undefined)
+      await ant.restore(agent.id).catch(() => {});
+  });
+  ctx.effect(() => async () => {
+    closing.abort();
+    await ant.close();
+    await preferences?.close();
+  });
+  const vocational = createAccountVocationalTools(
+    ctx,
+    config.cliPath,
+    closing.signal,
+    (agent, signal) =>
+      readAccountGuestVocationalTools(
+        config,
+        closing.signal,
+        agent.id,
+        signal,
+        (binding) => assertNativeEmployeeAgent(ctx, agent, binding),
+      ),
+  );
+  const brandMedia =
+    config.brandMedia &&
+    createAccountGuestBrandMedia(
+      ctx,
+      { ...config, brandMedia: config.brandMedia },
+      closing.signal,
+      () => readBrandMediaOrigin,
+      z,
+    );
+  const { admitMemoryTools, prepareTeamModelRequest, hasManagedWebSearch } =
+    await installAccountEmployeeTools(ctx, {
+      antCollab: ant,
+      brandMedia,
+      joinContextSections,
+      goalDefinition: goal?.toolDefinition,
+      vocational: vocational.registration,
+      modules: await loadAccountEmployeeToolModules(
+        config.cliPath,
+        config.webSearchEnabled,
+      ),
+      plugins: config.plugins,
+      webSearchEnabled: config.webSearchEnabled,
+      linux: goal ? { run: goal.runLinux } : guest.linux,
+      writes: {
+        register(id, operationId, signal) {
+          return observeWrite('begin-a2-write', id, operationId, signal);
+        },
+        finish(id, operationId) {
+          return submitAccountWriteReceipt(
+            (signal) =>
+              observeWrite('finish-a2-write', id, operationId, signal),
+            closing.signal,
+          );
+        },
+      },
+      lifetime: closing.signal,
+      async readCurrent(agent, active) {
+        const current = await readSession(agent.id, active);
+        if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        assertNativeEmployeeAgent(ctx, agent, current.binding);
+        return current;
+      },
+    });
   for (const preset of config.presets)
     await guest.sessions.ensurePreset(preset);
 
@@ -624,13 +1227,71 @@ export async function apply(ctx: Context, config: Configuration) {
   const commands = {
     prove: async () => ({
       host,
+      ...(config.modelSelection &&
+        config.openAiSolHigh && {
+          openAiSolHigh: config.openAiSolHigh,
+        }),
+      ...(goal && { goalEnabled: true }),
+      toolPrompt: accountEmployeeToolPromptProof,
+      ...(hasManagedWebSearch() && {
+        webSearch: accountWebSearchProof,
+      }),
       providers:
+        readAntBusy &&
         hasAccountTerminalProvider(ctx) &&
         typeof (ctx.attachments as AccountAttachmentStore).publish ===
           'function'
           ? accountGuestProviderProof
           : null,
     }),
+    ...(goal && {
+      'goal-mutate': goal.mutate,
+      'goal-close': goal.close,
+      'goal-round': goal.readRound,
+      'goal-command-plan': goal.planCommand,
+      'goal-command-readonly': goal.readCommand,
+      'goal-clear': goal.clear,
+      'goal-read': ({ id }: { id: string }, signal: AbortSignal) =>
+        goal.read(id, signal),
+    }),
+    'ant-busy': async (args: { lead?: string }) => {
+      if (args.lead !== undefined && typeof args.lead !== 'string')
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return readAntBusy(args.lead);
+    },
+    'read-ant-collab': async (
+      args: { id: string; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const epoch = z.uuid().parse(args.grantEpoch);
+      const target = await readSession(args.id, signal);
+      if (!target || target.binding.parentNativeSessionId !== null)
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      await ant.restore(args.id, signal);
+      signal.throwIfAborted();
+      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return ant.read(args.id, epoch);
+    },
+    'set-ant-collab': async (
+      args: { id: string; state: AntCollabPreference; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const target = await readSession(args.id, signal);
+      if (
+        !preferences ||
+        !target ||
+        target.binding.parentNativeSessionId !== null
+      )
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      const state = z
+        .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+        .parse(args.state);
+      signal.throwIfAborted();
+      return ant.set(args.id, state, z.uuid().parse(args.grantEpoch), signal);
+    },
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>
@@ -781,14 +1442,22 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
     'has-attachment-receipts': async (
-      { id, receipts }: { id: string; receipts: string[] },
+      {
+        binding,
+        receipts,
+      }: { binding: DEntryEmployeeSessionBinding; receipts: string[] },
       signal: AbortSignal,
     ) => {
+      const id = binding?.nativeSessionId;
       const sessionId = id as SessionId;
       if (
         typeof id !== 'string' ||
         !id ||
         id.length > 256 ||
+        binding.organizationId !== host.organizationId ||
+        binding.personId !== host.personId ||
+        binding.vmId !== host.vmId ||
+        binding.parentNativeSessionId !== null ||
         !Array.isArray(receipts) ||
         receipts.length > 32 ||
         !receipts.every(
@@ -796,17 +1465,16 @@ export async function apply(ctx: Context, config: Configuration) {
         )
       )
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-      const origin = await readSession(id, signal);
-      if (!origin || origin.binding.parentNativeSessionId !== null)
-        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+      signal.throwIfAborted();
       const live = ctx.agents.get(sessionId);
-      return Boolean(
-        live &&
-        receipts.every((receipt) =>
-          ctx.fileUploads.resolve(
-            live,
-            receipt as Parameters<Context['fileUploads']['resolve']>[1],
-          ),
+      if (!live) return false;
+      // The Worker supplies its current A1 binding over the Host-only
+      // channel. Confirm the exact live agent and that root's receipts here.
+      assertNativeEmployeeAgent(ctx, live, binding);
+      return receipts.every((receipt) =>
+        ctx.fileUploads.resolve(
+          live,
+          receipt as Parameters<Context['fileUploads']['resolve']>[1],
         ),
       );
     },
@@ -844,24 +1512,45 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       return facts;
     },
-    'sync-model': async (args: { id: string }, signal: AbortSignal) => {
-      if (!config.modelSelection || typeof args.id !== 'string' || !args.id)
+    'sync-model': async (
+      args: { id: string; selected: AccountModel },
+      signal: AbortSignal,
+    ) => {
+      const { selected } = args;
+      if (
+        !config.modelSelection ||
+        typeof args.id !== 'string' ||
+        !args.id ||
+        (selected?.provider !== 'openai-codex' &&
+          !(
+            config.openAiSolHigh &&
+            selected?.provider === config.openAiSolHigh.provider &&
+            selected.model === config.openAiSolHigh.model &&
+            selected.reasoningEffort === config.openAiSolHigh.reasoningEffort
+          )) ||
+        typeof selected.model !== 'string' ||
+        !selected.model ||
+        typeof selected.reasoningEffort !== 'string' ||
+        !selected.reasoningEffort
+      )
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      const selected = await readModel(args.id, signal);
       signal.throwIfAborted();
-      if (selected) {
-        const id = args.id as SessionId;
-        // The Worker committed the employee's preference before this private
-        // replay. Native prompt admission and its history see the same choice.
-        await ctx.sessionController.selectModel({ ...selected, sessionId: id });
-        const live = ctx.sessions.get(id);
-        if (
-          !live ||
-          !(await ctx.sessions.flush(live)) ||
-          live !== ctx.sessions.get(id)
-        )
-          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      }
+      const id = args.id as SessionId;
+      // The authenticated Worker supplies the authorized selection. A reverse
+      // model read here would need the VM row the Worker already has fenced.
+      await ctx.sessionController.selectModel({
+        sessionId: id,
+        provider: selected.provider,
+        model: selected.model,
+        reasoningEffort: selected.reasoningEffort,
+      });
+      const live = ctx.sessions.get(id);
+      if (
+        !live ||
+        !(await ctx.sessions.flush(live)) ||
+        live !== ctx.sessions.get(id)
+      )
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
       return null;
     },
   };
@@ -1166,6 +1855,31 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    prepareTeamModelRequest,
+    ...vocational.tools,
+    ...(brandMedia && {
+      prepareBrandMediaModelRequest: (request: GenerateOptions) =>
+        brandMedia.prepare(request, joinContextSections),
+      brandMediaSearchGrant: brandMedia.searchGrant,
+    }),
+    setAntProof(
+      read: NonNullable<typeof readAntOrigin>,
+      busy: NonNullable<typeof readAntBusy>,
+      _children: unknown,
+      _drain: unknown,
+      brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
+    ) {
+      readAntOrigin = read;
+      readAntBusy = busy;
+      readBrandMediaOrigin = brandMediaOrigin;
+      return () => {
+        if (readAntOrigin === read) {
+          readAntOrigin = undefined;
+          readAntBusy = undefined;
+          readBrandMediaOrigin = undefined;
+        }
+      };
+    },
     async deliveryRoot(id: string, signal: AbortSignal) {
       const current = await readSession(id, signal);
       const binding = current?.binding;

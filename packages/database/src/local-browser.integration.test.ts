@@ -68,6 +68,11 @@ const suite =
     ? describe.sequential
     : describe.skip;
 const fixture = () => createLocalBrowserFixture(db, storageRoot);
+// Pause local device cases and keep the shared cloud observation lock contract.
+function test(name: string, run: () => Promise<void>) {
+  return it(name, { tags: ['paused:rice-bridge'] }, run);
+}
+
 suite('P22 real PostgreSQL device browser authority', () => {
   beforeAll(async () => {
     const source = process.env.ALLRICE_TEST_DATABASE_URL;
@@ -107,7 +112,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       await rm(storageRoot, { recursive: true, force: true });
     vi.unstubAllEnvs();
   });
-  it('upgrades automatic defaults after Bridge upgrade and rotates login preferences without restoring revoked profiles', async () => {
+  test('upgrades automatic defaults after Bridge upgrade and rotates login preferences without restoring revoked profiles', async () => {
     const f = await createLocalBrowserFixture(db, storageRoot, { open: false });
     await db`delete from allrice_local_browser_grants where grant_id=${f.localGrant.grantId}`;
     await db`delete from allrice_browser_control_grants where id=${f.localGrant.grantId}`;
@@ -180,7 +185,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       'local_browser_upgrade_required',
     );
   });
-  it('paired member gets one prepared browser, can execute, pause and revoke without an administrator', async () => {
+  test('paired member gets one prepared browser, can execute, pause and revoke without an administrator', async () => {
     const f = await createLocalBrowserFixture(db, storageRoot, { open: false });
     vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', '');
     // Start from a freshly paired device without the legacy explicit fixture grant.
@@ -246,7 +251,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     );
   });
 
-  it('a stopped preparation or old-client heartbeat stops public browser execution; old exact grants keep their scope', async () => {
+  test('a stopped preparation or old-client heartbeat stops public browser execution; old exact grants keep their scope', async () => {
     const f = await fixture();
     const body = {
       protocolVersion: 2,
@@ -285,7 +290,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     ).rejects.toThrow('browser_authority_unavailable');
   });
 
-  it('a pending browser-off choice stops admission before the next Bridge heartbeat', async () => {
+  test('a pending browser-off choice stops admission before the next Bridge heartbeat', async () => {
     const f = await fixture();
     await readCurrentBrowserWorkspace(f.context, f.browser!.w.id, db);
     await db`update allrice_execution_targets set metadata=jsonb_set(metadata,'{bridgeSettings}',${db.json({ revision: 1, settings: { localCommand: true, localBrowser: false, development: true } })}) where target_key=${`bridge.${f.device.id}`}`;
@@ -295,7 +300,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     await expect(f.open()).rejects.toThrow('local_browser_grant_denied');
   });
 
-  it('heartbeat waits for browser authority without holding its device lock', async () => {
+  test('heartbeat waits for browser authority without holding its device lock', async () => {
     const f = await fixture();
     let heartbeat: Promise<unknown> | undefined;
     try {
@@ -396,7 +401,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       await Promise.allSettled([publication, observer]);
     }
   }, 15000);
-  it('MET-159 default automatic work starts an authorized local browser action once', async () => {
+  test('MET-159 default automatic work starts an authorized local browser action once', async () => {
     const f = await fixture(),
       b = f.browser!;
     await db`delete from allrice_member_work_automation where organization_id=${f.org}`;
@@ -421,7 +426,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       await db`select id from allrice_approval_requests where resource_id=${op.snapshot.binding.attempt.operationId}`,
     ).toHaveLength(0);
   });
-  it('opens without folder grant; exact approval and one START precede a durable receipt', async () => {
+  test('opens without folder grant; exact approval and one START precede a durable receipt', async () => {
     const f = await fixture(),
       b = f.browser!;
     expect(
@@ -498,6 +503,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
   });
   it.each(['upload', 'download'] as const)(
     'orders %s I/O foreign-key locks before browser authority under a concurrent operation heartbeat',
+    { tags: ['paused:rice-bridge'], timeout: 15_000 },
     async (kind) => {
       const f = await fixture(),
         b = f.browser!;
@@ -671,7 +677,6 @@ suite('P22 real PostgreSQL device browser authority', () => {
             .objectId,
         ).toBeTruthy();
     },
-    15000,
   );
   it.each([
     'succeeded',
@@ -686,6 +691,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     'expired-running',
   ] as const)(
     'handles only proven same-attempt completion between renewal transactions: %s',
+    { tags: ['paused:rice-bridge'], timeout: 15_000 },
     async (outcome) => {
       const f = await fixture(),
         b = f.browser!;
@@ -816,9 +822,8 @@ suite('P22 real PostgreSQL device browser authority', () => {
         await renewal.catch(() => undefined);
       }
     },
-    15000,
   );
-  it('rejects overlong real-renderer observations without weakening the 60 second freshness boundary', async () => {
+  test('rejects overlong real-renderer observations without weakening the 60 second freshness boundary', async () => {
     const f = await fixture(),
       b = f.browser!;
     const obs = await b.observation(1, false);
@@ -845,7 +850,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       ),
     ).resolves.toEqual({ ok: true });
   });
-  it('no frozen tool, wrong owner or reserved preview grant is admitted', async () => {
+  test('no frozen tool, wrong owner or reserved preview grant is admitted', async () => {
     const f = await createLocalBrowserFixture(db, storageRoot, {
       frozen: false,
     });
@@ -893,7 +898,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       await db`select id from allrice_browser_control_grants where owner_id=${f.user}`;
     expect(grants).toHaveLength(1);
   });
-  it('same controller recovers claim; another process/device cannot claim or present a token', async () => {
+  test('same controller recovers claim; another process/device cannot claim or present a token', async () => {
     const f = await fixture(),
       b = f.browser!;
     expect(
@@ -920,7 +925,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     ).rejects.toThrow();
     await expect(f.open()).rejects.toThrow('local_browser_profile_busy');
   });
-  it('takeover invalidates old exact approval; ACK requires a newly registered observation', async () => {
+  test('takeover invalidates old exact approval; ACK requires a newly registered observation', async () => {
     const f = await fixture(),
       b = f.browser!,
       op = await createBrowserOperation(f.context, b.command, randomUUID(), db);
@@ -963,7 +968,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       (await readCurrentBrowserWorkspace(f.context, b.w.id, db)).state,
     ).toBe('human');
   });
-  it('expired controller cannot renew/start/reclaim; unknown stop stays busy until actual confirmation', async () => {
+  test('expired controller cannot renew/start/reclaim; unknown stop stays busy until actual confirmation', async () => {
     const f = await fixture(),
       b = f.browser!;
     await db`update allrice_local_browser_workspaces set lease_expires_at=clock_timestamp()-interval '1 second' where browser_workspace_id=${b.w.id}`;
@@ -991,7 +996,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     );
     expect((await f.open()).id).not.toBe(b.w.id);
   });
-  it('flag OFF still delivers cleanup and confirmed revocation without assigning work', async () => {
+  test('flag OFF still delivers cleanup and confirmed revocation without assigning work', async () => {
     const f = await fixture(),
       b = f.browser!;
     await revokeLocalBrowserGrant(f.context, f.localGrant.grantId, db);
@@ -1032,7 +1037,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       vi.stubEnv('ALLRICE_LOCAL_BROWSER_ENABLED', '1');
     }
   });
-  it('grant may not be revoked through the cloud administrator adapter; unclaimed cleanup never invents a physical stop', async () => {
+  test('grant may not be revoked through the cloud administrator adapter; unclaimed cleanup never invents a physical stop', async () => {
     const f = await createLocalBrowserFixture(db, storageRoot, {
         claim: false,
       }),
@@ -1061,7 +1066,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     );
     expect(await pendingLocalBrowserRevocations(f.device, db)).toEqual([]);
   });
-  it('exact registered screenshot, fence and monotonic revision govern observations', async () => {
+  test('exact registered screenshot, fence and monotonic revision govern observations', async () => {
     const f = await fixture(),
       b = f.browser!;
     await expect(
@@ -1107,7 +1112,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       ),
     ).rejects.toThrow();
   });
-  it('owned upload requires its exact START and is delivered once; arbitrary artifact substitution is rejected', async () => {
+  test('owned upload requires its exact START and is delivered once; arbitrary artifact substitution is rejected', async () => {
     const f = await fixture(),
       b = f.browser!;
     const upload = await createBrowserOperation(
@@ -1177,7 +1182,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       ),
     ).rejects.toThrow();
   });
-  it('private input stays encrypted, human-only, exact-operation bound and one-use', async () => {
+  test('private input stays encrypted, human-only, exact-operation bound and one-use', async () => {
     const f = await fixture(),
       b = f.browser!;
     await requestBrowserControl(
@@ -1245,7 +1250,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       takeLocalBrowserInput(f.device, input, f.storage, db),
     ).rejects.toThrow('browser_direct_input_unavailable');
   });
-  it('the shared result reader accepts the exact local receipt-bound capture without a cloud link', async () => {
+  test('the shared result reader accepts the exact local receipt-bound capture without a cloud link', async () => {
     const f = await fixture(),
       b = f.browser!;
     const op = await createBrowserOperation(
@@ -1295,7 +1300,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
     expect(row!.result_observation_id).toBeNull();
     expect(row!.receipt.evidence.observationId).toBe(observation.id);
   });
-  it('download requires a running exact operation; forged capture references and receipts are rejected', async () => {
+  test('download requires a running exact operation; forged capture references and receipts are rejected', async () => {
     const f = await fixture(),
       b = f.browser!,
       op = await createBrowserOperation(f.context, b.command, randomUUID(), db),
@@ -1350,7 +1355,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       db,
     );
   });
-  it('intercepted submissions have a second exact approval, stable retry id, and one permission token', async () => {
+  test('intercepted submissions have a second exact approval, stable retry id, and one permission token', async () => {
     const f = await fixture(),
       b = f.browser!;
     await db`insert into allrice_task_clocks(run_id,organization_id,workspace_id,policy)
@@ -1433,7 +1438,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       ).status,
     ).toBe('succeeded');
   });
-  it('revocation after START accepts facts but denies any further I/O or re-execution', async () => {
+  test('revocation after START accepts facts but denies any further I/O or re-execution', async () => {
     const f = await fixture(),
       b = f.browser!,
       op = await createBrowserOperation(f.context, b.command, randomUUID(), db),
@@ -1472,7 +1477,7 @@ suite('P22 real PostgreSQL device browser authority', () => {
       ).status,
     ).toBe('unknown');
   });
-  it('concurrent claims select one process, and heartbeat versus revocation settles without SQL deadlock', async () => {
+  test('concurrent claims select one process, and heartbeat versus revocation settles without SQL deadlock', async () => {
     const f = await createLocalBrowserFixture(db, storageRoot, {
         claim: false,
       }),

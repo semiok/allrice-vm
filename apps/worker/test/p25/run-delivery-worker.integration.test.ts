@@ -192,16 +192,28 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
   let adapter: DshHarnessAdapter | undefined;
   let directory: string | undefined;
   afterEach(async () => {
-    await adapter?.close();
-    await model?.close();
-    await fixture?.close();
-    if (directory) await rm(directory, { recursive: true, force: true });
+    const errors: unknown[] = [];
+    for (const close of [
+      () => adapter?.close(),
+      () => model?.close(),
+      () => fixture?.close(),
+      () => directory && rm(directory, { recursive: true, force: true }),
+    ]) {
+      try {
+        await close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
     fixture = undefined;
     model = undefined;
     adapter = undefined;
     directory = undefined;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1)
+      throw new AggregateError(errors, 'Fixture cleanup failed');
   }, 30000);
 
   async function setup(

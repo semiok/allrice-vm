@@ -162,6 +162,35 @@ export async function hasUnfinishedDEntryA2Writes(
   return Boolean(open);
 }
 
+/** Read alongside A4 release under the same Host writer as A2 registration.
+ * The immutable thread pin includes every delegated Session in the root. */
+export async function hasUnfinishedDEntryTaskWrites(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  root: {
+    workspaceId: string;
+    employeeInstanceId: string;
+    threadId: string;
+    nativeSessionId: string;
+  },
+  allowCurrentPageTerminals: boolean,
+): Promise<boolean> {
+  const [pending] = await tx`select 1 from allrice_d_entry_a2_write_operations w
+    where w.organization_id=${host.organizationId} and w.person_id=${host.personId}
+      and w.vm_id=${host.vmId} and w.workspace_id=${root.workspaceId}
+      and w.employee_instance_id=${root.employeeInstanceId} and w.finished_at is null
+      and (w.native_session_id=${root.nativeSessionId} or exists (
+        select 1 from allrice_d_entry_employee_sessions s
+        where s.vm_id=w.vm_id and s.native_session_id=w.native_session_id and s.thread_id=${root.threadId}
+          and s.organization_id=w.organization_id and s.person_id=w.person_id
+          and s.workspace_id=w.workspace_id and s.employee_instance_id=w.employee_instance_id
+      ))
+      and not (${allowCurrentPageTerminals} and w.page_terminal and w.generation=${host.generation}
+        and w.instance_id=${host.instanceId} and w.lease_epoch=${host.leaseEpoch})
+    limit 1`;
+  return Boolean(pending);
+}
+
 // Serialize reconciliation against the original registration even when its
 // connection reported a failure at COMMIT. This key authorizes no file write.
 export async function lockDEntryA2AttachmentOperation(
@@ -179,6 +208,7 @@ export async function recordDEntryA2Write(
   jobId: string,
   binding: DEntryEmployeeSessionBinding,
   operationId: string,
+  source?: 'page-terminal',
 ): Promise<void> {
   if (
     host.organizationId !== binding.organizationId ||
@@ -198,10 +228,10 @@ export async function recordDEntryA2Write(
   const employeeId = await currentWriteTarget(tx, binding, observedEmployeeId);
   const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
-        vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+        vm_id,instance_id,lease_epoch,generation,job_id,native_session_id,page_terminal)
     select ${operationId},${binding.organizationId},${binding.workspaceId},${binding.personId},
       ${binding.employeeInstanceId},${employeeId},${host.vmId},${host.instanceId},${host.leaseEpoch},
-      ${host.generation},${jobId},${binding.nativeSessionId}
+      ${host.generation},${jobId},${binding.nativeSessionId},${source === 'page-terminal'}
     from allrice_d_entry_account_hosts where ${hostScope(tx, host, jobId)} and phase='running'
     on conflict (operation_id) do nothing returning operation_id`;
   if (!accepted) return denied();

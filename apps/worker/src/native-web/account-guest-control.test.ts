@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   createAssistantMessage,
@@ -12,8 +14,177 @@ import {
   nativeDelegationReceipt,
   nativeDelegationResult,
   nativeInboxFacts,
+  readAccountGuestSessionBinding,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
+import { accountModelAdapterForGuest } from './account-model-selection.js';
+import type { NativeWebModelAdapter } from './launch.js';
+import { requireAccountGuestProviders } from './production-account-control.js';
+
+it.each([
+  'account-attachment-a2-terminal-v2',
+  'account-attachment-a2-terminal-team-v2',
+  'account-attachment-a2-terminal-team-v3',
+  'account-attachment-a2-terminal-team-follow-v4',
+  'account-attachment-a2-terminal-team-follow-v5',
+  'account-attachment-a2-terminal-team-follow-v6',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v6',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v7',
+])(
+  'joins a retained Guest with provider proof %s before replacement',
+  async (providers) => {
+    const active = new AbortController();
+    let confirmStop!: () => void;
+    const stopped = new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    });
+    const stop = vi.fn(() => stopped);
+    await expect(
+      requireAccountGuestProviders(
+        {
+          providers:
+            'account-attachment-a2-terminal-team-follow-goal-profile-v8',
+        },
+        stop,
+        active.signal,
+      ),
+    ).resolves.toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    const settled = vi.fn();
+    const incompatible = requireAccountGuestProviders(
+      { providers },
+      stop,
+      active.signal,
+    ).catch(settled);
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+    confirmStop();
+    await incompatible;
+    expect(settled).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+    );
+  },
+);
+
+it('preserves cancellation after joining an incompatible retained Guest', async () => {
+  const active = new AbortController();
+  const reason = new Error('Authority lost after Guest join');
+  const stop = vi.fn(async () => active.abort(reason));
+
+  await expect(
+    requireAccountGuestProviders(
+      { providers: 'account-attachment-a2-terminal-v2' },
+      stop,
+      active.signal,
+    ),
+  ).rejects.toBe(reason);
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+it('releases account read listeners and preserves the exact Guest or caller abort', async () => {
+  const config = {
+    host: {
+      organizationId: 'organization',
+      personId: 'person',
+      vmId: 'vm',
+      instanceId: 'instance',
+      leaseEpoch: 1,
+      generation: 'generation',
+    },
+    secret: 'fixture',
+    reverseOrigin: 'http://127.0.0.1',
+    egressCapability: 'fixture',
+  };
+  const guest = new AbortController();
+  const caller = new AbortController();
+  const id = 'native-session';
+  const read = (lifetime = guest.signal, request = caller.signal) =>
+    readAccountGuestSessionBinding(config, lifetime, id, request);
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () =>
+      Response.json({ binding: { nativeSessionId: id }, peerEmployeeIds: [] }),
+    );
+  try {
+    for (let index = 0; index < 3; index++) {
+      await expect(read()).resolves.toMatchObject({
+        binding: { nativeSessionId: id },
+        revoked: guest.signal,
+      });
+      expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+    }
+    for (const source of ['guest', 'caller'] as const) {
+      const activeGuest = new AbortController();
+      const activeCaller = new AbortController();
+      const reason = new Error(source);
+      send.mockImplementationOnce(async (...[, init]) => {
+        const active = init?.signal;
+        if (!active) throw Error('Missing active read signal');
+        return new Promise<never>((_, reject) =>
+          active.addEventListener('abort', () => reject(active.reason), {
+            once: true,
+          }),
+        );
+      });
+      const pending = read(activeGuest.signal, activeCaller.signal);
+      expect(getEventListeners(activeGuest.signal, 'abort')).toHaveLength(1);
+      expect(getEventListeners(activeCaller.signal, 'abort')).toHaveLength(1);
+      (source === 'guest' ? activeGuest : activeCaller).abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      expect(getEventListeners(activeGuest.signal, 'abort')).toHaveLength(0);
+      expect(getEventListeners(activeCaller.signal, 'abort')).toHaveLength(0);
+
+      const headersGuest = new AbortController();
+      const headersCaller = new AbortController();
+      const response = Response.json({});
+      const json = vi
+        .spyOn(response, 'json')
+        .mockRejectedValue(
+          new DOMException('The operation was aborted.', 'AbortError'),
+        );
+      send.mockImplementationOnce(async () => {
+        (source === 'guest' ? headersGuest : headersCaller).abort(reason);
+        return response;
+      });
+      await expect(
+        read(headersGuest.signal, headersCaller.signal),
+      ).rejects.toBe(reason);
+      expect(json).not.toHaveBeenCalled();
+      expect(getEventListeners(headersGuest.signal, 'abort')).toHaveLength(0);
+      expect(getEventListeners(headersCaller.signal, 'abort')).toHaveLength(0);
+    }
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('offers Sol High only to a current Guest that proves the staged model contract', () => {
+  let current = true;
+  const adapter = {
+    accountModelSelection: {
+      connectionId: 'codex-connection',
+      openAiSolHigh: () => current,
+    },
+  } as NativeWebModelAdapter;
+  const { provider, model, reasoningEffort } = ACCOUNT_OPENAI_SOL_HIGH;
+  for (const evidence of [
+    {},
+    { openAiSolHigh: { provider, model, reasoningEffort: 'low' } },
+  ]) {
+    expect(
+      accountModelAdapterForGuest(adapter, evidence)?.accountModelSelection,
+    ).toEqual({ connectionId: 'codex-connection' });
+  }
+  const installed = accountModelAdapterForGuest(adapter, {
+    openAiSolHigh: { provider, model, reasoningEffort },
+  });
+  expect(installed?.accountModelSelection?.openAiSolHigh?.()).toBe(true);
+  current = false;
+  expect(installed?.accountModelSelection?.openAiSolHigh?.()).toBe(false);
+});
 
 const prompt = createUserMessage({
   content: [{ type: 'text', text: 'original input' }],

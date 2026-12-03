@@ -21,6 +21,7 @@ import { failJob } from '../../../../packages/database/src/execution/queue.ts';
 import { nativeEventView } from '../../../../apps/worker/src/harness/dsh/event-projector.ts';
 const auth = vi.hoisted(() => ({ context: null as RequestContext | null }));
 vi.mock('../identity/session', () => ({
+  bindRequestContext: () => async () => auth.context,
   getRequestContext: async () => auth.context,
 }));
 vi.mock('./platform-technical-health', () => ({

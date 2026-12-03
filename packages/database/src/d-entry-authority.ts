@@ -13,6 +13,7 @@ import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   dEntryAuthorityChannel,
+  dEntryOfficialSkillChange,
   dEntrySessionTitleChannel,
 } from './d-entry-authority-channel.ts';
 import {
@@ -42,7 +43,10 @@ type Subscription = {
 /** One process-owned notification connection, not a permission cache. The
  * public pg error/end events fence subscribers at disconnect, before reconnect
  * could hide a missed notification. A new request opens a new connection. */
-export function createDEntryAuthorityFeed(databaseUrl: string) {
+export function createDEntryAuthorityFeed(
+  databaseUrl: string,
+  onClosed?: () => void,
+) {
   const listeners = new Set<Subscription>();
   const fences = new Map<string, () => void>();
   const client = new Client({
@@ -54,7 +58,7 @@ export function createDEntryAuthorityFeed(databaseUrl: string) {
   let unavailable: unknown;
   let failed = false;
   let closing: Promise<void> | undefined;
-  const closeConnection = () => (closing ??= client.end());
+  const closeConnection = () => (closing ??= client.end().then(onClosed));
   const lost = (error: unknown) => {
     if (failed) return;
     failed = true;
@@ -174,8 +178,9 @@ function defaultFeed() {
   if (!currentFeed?.available) {
     const url = process.env.DATABASE_URL;
     if (!url) throw Error('DATABASE_URL is required');
-    currentFeed = createDEntryAuthorityFeed(url);
-    feeds.add(currentFeed);
+    const feed: Feed = createDEntryAuthorityFeed(url, () => feeds.delete(feed));
+    currentFeed = feed;
+    feeds.add(feed);
   }
   return currentFeed;
 }
@@ -223,6 +228,7 @@ export async function subscribeDEntryScopedChanges(
   changed: () => void,
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
+  includeOfficialSkillChanges = false,
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -261,6 +267,12 @@ export async function subscribeDEntryScopedChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
+          change.table === dEntryOfficialSkillChange &&
+          (!includeOfficialSkillChanges ||
+            (change.id && change.id !== identity.employeeInstanceId))
+        )
+          return;
+        if (
           threadId &&
           change.table === 'allrice_chat_sessions' &&
           change.id !== threadId
@@ -281,7 +293,21 @@ export async function subscribeDEntryScopedChanges(
   return { close, throughCommit: feed.observeThroughCommit };
 }
 
-export const subscribeDEntrySkillChanges = subscribeDEntryScopedChanges;
+export function subscribeDEntrySkillChanges(
+  ...[identity, loginId, signal, changed, lost]: Parameters<
+    typeof subscribeDEntryScopedChanges
+  >
+) {
+  return subscribeDEntryScopedChanges(
+    identity,
+    loginId,
+    signal,
+    changed,
+    lost,
+    undefined,
+    true,
+  );
+}
 
 export async function closeDEntryAuthorityFeeds() {
   const results = await Promise.allSettled(
@@ -660,6 +686,7 @@ async function watchDEntryAuthority(
           // current SQL decides, including a permission change during setup.
           if (schema && change.schema !== schema) return;
           if (
+            change.table === dEntryOfficialSkillChange ||
             change.table === 'allrice_personal_skill_bindings' ||
             change.table === 'allrice_personal_skill_installations' ||
             change.table === 'allrice_employee_dsh_skill_bindings' ||

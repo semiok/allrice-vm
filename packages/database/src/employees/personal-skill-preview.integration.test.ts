@@ -1,5 +1,9 @@
 import { skillSourceErrorHeader } from '@allrice/contracts';
 import { savePersonalSceneSkill } from './personal-scene-skills.ts';
+import {
+  assertOrdinarySkillSceneName,
+  assertPersonalSceneNamespace,
+} from './personal-scene-names.ts';
 import { sceneSkillFixture } from './employee-scene-skills.fixture.ts';
 import { skillBytesChecksum, skillBundleChecksum } from '../skill-bundles.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,6 +20,7 @@ import {
 } from 'vitest';
 import {
   EmployeeSkillCatalogSchema,
+  OfficialSkillViewSchema,
   PersonalSkillPreviewResponseSchema,
   PersonalSkillConfirmResponseSchema,
   PersonalSkillRemoveResponseSchema,
@@ -25,6 +30,8 @@ import {
 import { createFileArchive, readFileArchive } from '@allrice/file-archives';
 import { SkillPreviewTokens, parsePersonalSkill } from '@allrice/skill-import';
 import * as client from '../core/client.ts';
+import { readActiveOfficialSkills } from './vocational-skill-state.ts';
+import { readOfficialSkillBody } from '../platform-content/vocational-skill-sources.ts';
 import * as data from '../data.ts';
 import * as browserWriter from './personal-skill-browser.ts';
 import * as panelAccess from '../employee-panels-access.ts';
@@ -50,7 +57,10 @@ import {
   createChatSession,
   getEmployeeWorkspace,
 } from '../workspace/service.ts';
-import { createEmployeeInstance } from './employee-instances.ts';
+import {
+  createEmployeeInstance,
+  getEmployeeInstance,
+} from './employee-instances.ts';
 import {
   savePlatformEmployeeDraft,
   assignPublishedPlatformEmployeeToWorkspace,
@@ -88,6 +98,8 @@ const panelConfirmRoute =
   '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/confirm/route.ts';
 const panelDisableRoute =
   '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/[installationId]/route.ts';
+const vocationalRoute =
+  '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route.ts';
 
 suite('browser Skill source preview and confirmation', () => {
   let f: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
@@ -269,6 +281,7 @@ suite('browser Skill source preview and confirmation', () => {
       context?: RequestContext;
       instanceId?: string;
       installationId?: string;
+      vocational?: boolean;
     } = {},
   ) {
     browser.context = options.context ?? s.owner.context;
@@ -278,6 +291,7 @@ suite('browser Skill source preview and confirmation', () => {
     url.pathname = `/api/v1/d-entry/panels/${panelEmployeeInstanceId}/skills/${installationId ?? 'confirm'}`;
     url.searchParams.set('workspaceId', s.owner.workspaceId);
     if (threadId) url.searchParams.set('threadId', threadId);
+    if (options.vocational) url.searchParams.set('vocational', '1');
     const viewerId =
       options.viewerId === undefined ? s.owner.user.id : options.viewerId;
     const request = new Request(url, {
@@ -318,12 +332,13 @@ suite('browser Skill source preview and confirmation', () => {
     s: Awaited<ReturnType<typeof setup>>,
     target?: unknown,
     fileName?: string,
+    bytes?: Uint8Array,
   ) {
     const response = await send(
       s.owner.context,
       s.assigned.id,
       s.owner.workspaceId,
-      await zip(),
+      bytes ?? (await zip()),
       undefined,
       target,
       fileName,
@@ -356,6 +371,497 @@ suite('browser Skill source preview and confirmation', () => {
       )
     ).id;
   }
+
+  it('manages one retained account version through the current 4.0 workbench without granting another person access', async () => {
+    const s = await setup(true);
+    const employee = await createEmployeeInstance(s.owner.context, {
+      workspaceId: s.owner.workspaceId,
+      assignmentId: s.assigned.id,
+      requestId: randomUUID(),
+      profile: { name: 'Vocational skill sibling' },
+    });
+    const threadId = await panelThread(s);
+    const input = await panelPreview(
+      s,
+      undefined,
+      undefined,
+      await createFileArchive([
+        {
+          path: 'SKILL.md',
+          bytes: Buffer.from(
+            sourceText.replace(
+              'Read references/rules.md.',
+              'Prepare the summary.',
+            ),
+          ),
+        },
+      ]),
+    );
+    const { GET, POST } = await import(vocationalRoute);
+    const params = Promise.resolve({ panelEmployeeInstanceId: s.assigned.id });
+    const url = new URL(
+      `https://allrice.test/api/v1/d-entry/panels/${s.assigned.id}/vocational-skills`,
+    );
+    url.searchParams.set('workspaceId', s.owner.workspaceId);
+    url.searchParams.set('threadId', threadId);
+    function request(context: RequestContext, body?: object) {
+      browser.context = context;
+      return new Request(url, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          origin: url.origin,
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    }
+    await setPanelRelease(s.owner.context);
+    try {
+      const unsupported = await panelPreview(s);
+      expect(
+        (await panelWrite(s, threadId, unsupported, { vocational: true }))
+          .status,
+      ).toBe(422);
+      const added = await panelWrite(s, threadId, input, { vocational: true });
+      expect(added.status).toBe(200);
+      const { skill, receipt } = PersonalSkillConfirmResponseSchema.parse(
+        await added.json(),
+      );
+      expect(receipt.accountOnly).toBe(true);
+      expect(skill.bindings).toEqual([]);
+      const enable = {
+        workspaceId: s.owner.workspaceId,
+        installationId: skill.id,
+        expectedRevision: skill.revision,
+        instanceId: employee.id,
+        operation: 'enable',
+        requestId: randomUUID(),
+      };
+      const foreign = await POST(request(s.peer.context, enable), { params });
+      expect([403, 404]).toContain(foreign.status);
+      const enabled = await POST(request(s.owner.context, enable), { params });
+      expect(enabled.status).toBe(200);
+      const result = (await enabled.json()).skill;
+      expect(result.bindings).toEqual([
+        expect.objectContaining({ instanceId: employee.id, enabled: true }),
+      ]);
+      expect(
+        await (await POST(request(s.owner.context, enable), { params })).json(),
+      ).toEqual({ skill: result });
+      const uninstall = await POST(
+        request(s.owner.context, {
+          workspaceId: s.owner.workspaceId,
+          installationId: skill.id,
+          expectedRevision: result.revision,
+          operation: 'uninstall',
+          requestId: randomUUID(),
+        }),
+        { params },
+      );
+      expect(uninstall.status).toBe(200);
+      const removed = (await uninstall.json()).skill;
+      expect(removed.state).toBe('uninstalled');
+      const directory = await GET(request(s.owner.context), { params });
+      expect(directory.status).toBe(200);
+      expect((await directory.json()).library).toEqual([removed]);
+      url.searchParams.delete('threadId');
+      expect((await GET(request(s.owner.context), { params })).status).toBe(
+        200,
+      );
+      expect((await GET(request(s.peer.context), { params })).status).not.toBe(
+        200,
+      );
+      url.searchParams.set('threadId', threadId);
+      const install = {
+        workspaceId: s.owner.workspaceId,
+        installationId: skill.id,
+        expectedRevision: removed.revision,
+        operation: 'install',
+        requestId: randomUUID(),
+      };
+      const restored = await POST(request(s.owner.context, install), {
+        params,
+      });
+      expect(restored.status).toBe(200);
+      const retained = (await restored.json()).skill;
+      expect(retained).toMatchObject({
+        state: 'installed',
+        versionId: skill.versionId,
+      });
+      expect(retained.bindings).toHaveLength(1);
+      expect(
+        retained.bindings.every(
+          (binding: { enabled: boolean }) => !binding.enabled,
+        ),
+      ).toBe(true);
+      await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+      expect(
+        (await POST(request(s.owner.context, install), { params })).status,
+      ).toBe(403);
+      await f.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
+      await setPanelRelease();
+      expect(
+        (await POST(request(s.owner.context, install), { params })).status,
+      ).toBe(403);
+    } finally {
+      await setPanelRelease();
+    }
+  });
+
+  it('installs the shipped official Skill pack and revokes it independently for two employees', async () => {
+    const s = await setup(true);
+    const sibling = await createEmployeeInstance(s.owner.context, {
+      workspaceId: s.owner.workspaceId,
+      assignmentId: s.assigned.id,
+      requestId: randomUUID(),
+      profile: { name: 'Official skills sibling' },
+    });
+    const threadId = await panelThread(s);
+    const params = Promise.resolve({ panelEmployeeInstanceId: s.assigned.id });
+    const url = new URL(
+      'https://allrice.test/api/v1/d-entry/panels/' +
+        s.assigned.id +
+        '/vocational-skills',
+    );
+    url.searchParams.set('workspaceId', s.owner.workspaceId);
+    url.searchParams.set('threadId', threadId);
+    const { GET, POST } = await import(vocationalRoute);
+    const request = (context: RequestContext, body?: object) => {
+      browser.context = context;
+      return new Request(url, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          origin: url.origin,
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+        },
+        body: body && JSON.stringify(body),
+      });
+    };
+    const runContext = { ...s.owner.context, workspaceId: s.owner.workspaceId };
+    const active = (id: string) =>
+      readActiveOfficialSkills(runContext, id, new AbortController().signal);
+    const cutover = {
+      cutoverId: randomUUID(),
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+      generation: '1',
+    };
+    const setCutover = (state: 'new-open' | 'frozen') => f.db`
+      insert into allrice_settings(scope_type,key,value)
+      values ('system','d_entry_account_cutover',${f.db.json({
+        ...cutover,
+        state,
+        ...(state === 'new-open' && { activation: 'b'.repeat(64) }),
+      })})
+      on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+    await setPanelRelease(s.owner.context);
+    try {
+      const legacy = await GET(request(s.owner.context), { params });
+      expect((await legacy.json()).official).toEqual([]);
+      const {
+        result: { skill: existing },
+      } = await installWeb(
+        s,
+        s.assigned.id,
+        await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              '---\nname: skill-creator\ndescription: Existing employee Skill\n---\nKeep this existing private procedure.\n',
+            ),
+          },
+        ]),
+      );
+      const oldWorkflow = sceneSkillFixture();
+      oldWorkflow.body =
+        '## 工作步骤\n1. 核对附件\n## 交付内容\n- 文档\n## 执行细节\n使用本地模板。';
+      const { bundle } = oldWorkflow.skillPackage;
+      bundle.contentChecksum = skillBytesChecksum(oldWorkflow.body);
+      const { checksum: previousChecksum, ...bundleBytes } = bundle;
+      void previousChecksum;
+      bundle.checksum = skillBundleChecksum(bundleBytes);
+      const sceneId = randomUUID();
+      await savePersonalSceneSkill(runContext, s.assigned.id, {
+        workspaceId: s.owner.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        expectedContentRef: null,
+        scene: { id: sceneId, name: '本人协作流程', appliesWhen: '合写文档' },
+        procedure: {
+          kind: 'procedure',
+          title: '本人协作流程',
+          ...oldWorkflow,
+          skillPackage: {
+            ...oldWorkflow.skillPackage,
+            frontmatter: {
+              name: 'doc-coauthoring',
+              description: '使用旧模板合写',
+              whenToUse: '合写文档',
+              metadata: { displayName: '本人协作流程', version: '1.0.0' },
+              invocation: { modelInvocable: true, userInvocable: true },
+            },
+          },
+        },
+        references: [],
+        changeSummary: '保留既有流程样例',
+      });
+      await setCutover('new-open');
+      const response = await GET(request(s.owner.context), { params });
+      expect(response.status).toBe(200);
+      const items = (await response.json()).official.map((o: unknown) =>
+        OfficialSkillViewSchema.parse(o),
+      ) as ReturnType<typeof OfficialSkillViewSchema.parse>[];
+      expect(items).toHaveLength(32);
+      expect(items.filter(({ state }) => state === 'builtin')).toHaveLength(3);
+      expect(items.filter(({ state }) => state === 'installed')).toHaveLength(
+        6,
+      );
+      expect(items.filter(({ state }) => state === 'uninstalled')).toHaveLength(
+        23,
+      );
+      const find = (name: string) =>
+        items.find((skill) => skill.name === name)!;
+      for (const name of [
+        'wechat-research',
+        'browser-research',
+        'scientific-analysis',
+        'operations-review',
+      ])
+        expect(find(name)).toMatchObject({
+          state: 'installed',
+          tier: 'preinstalled',
+        });
+      for (const name of [
+        'business-reconciliation',
+        'market-data',
+        'project-development',
+      ])
+        expect(find(name)).toMatchObject({ state: 'uninstalled' });
+      expect(find('skill-creator')).toMatchObject({
+        state: 'builtin',
+        enabledEmployeeIds: [sibling.id],
+      });
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain('skill-creator');
+      expect(
+        (await active(sibling.id)).skills.map(({ source }) => source.name),
+      ).toContain('skill-creator');
+      const privateBefore = (await listPersonalSkills(s.owner.context)).find(
+        ({ id }) => id === existing.id,
+      );
+      expect(privateBefore?.bindings).toEqual([
+        expect.objectContaining({ instanceId: s.assigned.id, enabled: true }),
+      ]);
+      const input = (
+        item: ReturnType<typeof OfficialSkillViewSchema.parse>,
+        operation: string,
+        instanceId?: string,
+      ) => ({
+        source: 'official',
+        installationId: item.id,
+        expectedRevision: item.revision,
+        requestId: randomUUID(),
+        workspaceId: s.owner.workspaceId,
+        operation,
+        ...(instanceId && { instanceId }),
+      });
+      const perform = async (body: ReturnType<typeof input>) => {
+        const changed = await POST(request(s.owner.context, body), { params });
+        expect(changed.status).toBe(200);
+        return OfficialSkillViewSchema.parse((await changed.json()).official);
+      };
+      const brand = find('brand-topic');
+      expect(brand).toMatchObject({
+        title: '品牌选题',
+        category: '工作流程',
+        tier: 'market',
+        state: 'uninstalled',
+        enabledEmployeeIds: [],
+      });
+      const activeBrand = async (employeeId: string) => {
+        const { skills, read } = await active(employeeId);
+        const pack = skills.find(({ source }) => source.id === brand.id);
+        return pack && readOfficialSkillBody(pack.source, read);
+      };
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+      const brandInstalled = await perform(input(brand, 'install'));
+      expect(brandInstalled).toMatchObject({
+        state: 'installed',
+        enabledEmployeeIds: [],
+      });
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+      const brandEnabled = await perform(
+        input(brandInstalled, 'enable', s.assigned.id),
+      );
+      expect(brandEnabled.enabledEmployeeIds).toEqual([s.assigned.id]);
+      const brandBody = await activeBrand(s.assigned.id);
+      expect(brandBody).toContain('默认给三个彼此不同的方向');
+      expect(brandBody).toContain('发布由用户执行');
+      expect(brandBody).toContain('# 发布前检查与交接');
+      expect(await activeBrand(sibling.id)).toBeUndefined();
+      await perform(input(brandEnabled, 'disable', s.assigned.id));
+      expect(await activeBrand(s.assigned.id)).toBeUndefined();
+
+      expect(
+        (
+          await POST(
+            request(s.owner.context, input(find('office'), 'uninstall')),
+            { params },
+          )
+        ).status,
+      ).toBe(404);
+      expect(find('browser-research').state).toBe('installed');
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain('browser-research');
+      // A preserved Workflow with bundled resources is not a competing native
+      // candidate, but the owner can still maintain its original scene.
+      await expect(
+        assertOrdinarySkillSceneName(
+          f.db,
+          runContext,
+          s.assigned.id,
+          'skill-creator',
+        ),
+      ).resolves.toBeUndefined();
+      const instance = await getEmployeeInstance(runContext, s.assigned.id);
+      await expect(
+        assertPersonalSceneNamespace(
+          f.db,
+          runContext,
+          instance,
+          [{ sceneId, name: 'doc-coauthoring' }],
+          { includeOfficial: true },
+        ),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertPersonalSceneNamespace(
+          f.db,
+          runContext,
+          instance,
+          [{ sceneId: randomUUID(), name: 'doc-coauthoring' }],
+          { includeOfficial: true },
+        ),
+      ).rejects.toMatchObject({ code: 'version_conflict' });
+      const defaults = find('doc-coauthoring');
+      expect(defaults.enabledEmployeeIds).toEqual(
+        expect.arrayContaining([s.assigned.id, sibling.id]),
+      );
+      const activeDefault = async (employeeId: string) =>
+        (await active(employeeId)).skills.find(
+          ({ source }) => source.name === defaults.name,
+        );
+      const primaryPin = (await activeDefault(s.assigned.id))!.revision;
+      const siblingPin = (await activeDefault(sibling.id))!.revision;
+      const disabled = await perform(input(defaults, 'disable', sibling.id));
+      expect(disabled.enabledEmployeeIds).toEqual([s.assigned.id]);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      expect(await activeDefault(sibling.id)).toBeUndefined();
+      const reenabled = await perform(input(disabled, 'enable', sibling.id));
+      expect((await activeDefault(sibling.id))?.revision).not.toBe(siblingPin);
+      expect((await activeDefault(s.assigned.id))?.revision).toBe(primaryPin);
+      await perform(input(reenabled, 'disable', sibling.id));
+      let catalog = await active(sibling.id);
+      expect(catalog.skills.map(({ source }) => source.name)).not.toContain(
+        'doc-coauthoring',
+      );
+
+      const alpha = find('alphaear-stock');
+      const install = input(alpha, 'install');
+      expect([403, 404]).toContain(
+        (await POST(request(s.peer.context, install), { params })).status,
+      );
+      const installed = await perform(install);
+      expect(installed.enabledEmployeeIds).toEqual([]);
+      expect(await perform(install)).toEqual(installed);
+      const privatePreview = await panelPreview(
+        s,
+        undefined,
+        undefined,
+        await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              '---\nname: alphaear-stock\ndescription: Private fixture\n---\nPrivate employee notes.\n',
+            ),
+          },
+        ]),
+      );
+      const privateResponse = await panelWrite(s, threadId, privatePreview, {
+        vocational: true,
+      });
+      expect(privateResponse.status).toBe(200);
+      const { skill: privateSkill } = PersonalSkillConfirmResponseSchema.parse(
+        await privateResponse.json(),
+      );
+      const enablePrivate = (instanceId: string, expectedRevision: number) =>
+        POST(
+          request(s.owner.context, {
+            workspaceId: s.owner.workspaceId,
+            requestId: randomUUID(),
+            installationId: privateSkill.id,
+            expectedRevision,
+            instanceId,
+            operation: 'enable',
+          }),
+          { params },
+        );
+      const privateEnabled = await enablePrivate(
+        s.assigned.id,
+        privateSkill.revision,
+      );
+      expect(privateEnabled.status).toBe(200);
+      const privateRevision = (await privateEnabled.json()).skill.revision;
+      expect(
+        (
+          await POST(
+            request(s.owner.context, input(installed, 'enable', s.assigned.id)),
+            { params },
+          )
+        ).status,
+      ).toBe(409);
+      const enabled = await perform(input(installed, 'enable', sibling.id));
+      expect((await enablePrivate(sibling.id, privateRevision)).status).toBe(
+        409,
+      );
+      catalog = await active(sibling.id);
+      const pack = catalog.skills.find(
+        ({ source }) => source.name === alpha.name,
+      )!;
+      expect(pack).toBeDefined();
+      const body = await readOfficialSkillBody(pack.source, catalog.read);
+      expect(body).toContain('四层研究');
+      expect(body).toContain('references/CYCLICAL_VALUATION.md');
+      expect(
+        (await active(s.assigned.id)).skills.map(({ source }) => source.name),
+      ).not.toContain(alpha.name);
+      const removed = await perform(input(enabled, 'uninstall'));
+      expect(removed.enabledEmployeeIds).toEqual([]);
+      expect(
+        (await active(sibling.id)).skills.map(({ source }) => source.name),
+      ).not.toContain(alpha.name);
+      expect(
+        (await listPersonalSkills(s.owner.context)).map(({ id }) => id).sort(),
+      ).toEqual([existing.id, privateSkill.id].sort());
+      await setCutover('frozen');
+      const frozen = await GET(request(s.owner.context), { params });
+      expect((await frozen.json()).official).toEqual([]);
+      expect(
+        (
+          await POST(request(s.owner.context, input(removed, 'install')), {
+            params,
+          })
+        ).status,
+      ).toBe(403);
+    } finally {
+      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'
+        and value->>'cutoverId'=${cutover.cutoverId}`;
+      await setPanelRelease();
+    }
+  });
 
   it('4.0 rejects cross-origin, stale viewer, wrong generation, and read-only confirmation before Skill writes', async () => {
     const s = await setup(true);

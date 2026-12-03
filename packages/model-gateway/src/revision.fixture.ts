@@ -183,7 +183,9 @@ export async function responsesFixture(
       | 'content_filter'
       | 'failed'
       | 'missing';
-    tools?: boolean;
+    tools?: boolean | ((requestCount: number) => boolean);
+    responseText?: string | ((requestCount: number) => string);
+    toolCall?: { name: string; args: object };
     holdFailedBody?: boolean;
     failuresBeforeSuccess?: number;
     onRequestBody?(body: Buffer, contentEncoding: string | undefined): void;
@@ -203,7 +205,11 @@ export async function responsesFixture(
         Buffer.concat(body),
         request.headers['content-encoding'],
       );
-      requests.push(request.url!);
+      const requestNumber = requests.push(request.url!);
+      const responseText =
+        typeof options.responseText === 'function'
+          ? options.responseText(requestNumber)
+          : (options.responseText ?? 'Synthetic response');
       active++;
       response.once('close', () => {
         active--;
@@ -234,33 +240,36 @@ export async function responsesFixture(
       event('response.output_text.delta', {
         output_index: 0,
         content_index: 0,
-        delta: 'Synthetic response',
+        delta: responseText,
       });
       const completedMessage = {
         ...message,
-        content: [
-          { type: 'output_text', text: 'Synthetic response', annotations: [] },
-        ],
+        content: [{ type: 'output_text', text: responseText, annotations: [] }],
       };
       event('response.output_item.done', {
         output_index: 0,
         item: completedMessage,
       });
       const output: object[] = [completedMessage];
-      if (options.tools) {
+      if (
+        typeof options.tools === 'function'
+          ? options.tools(requestNumber)
+          : options.tools
+      ) {
+        const args = JSON.stringify(options.toolCall?.args ?? { q: 'rice' });
         const item = {
           type: 'function_call',
-          id: 'fc-fixture',
-          call_id: 'call-fixture',
-          name: 'lookup',
+          id: `fc-fixture-${requestNumber}`,
+          call_id: `call-fixture-${requestNumber}`,
+          name: options.toolCall?.name ?? 'lookup',
           arguments: '',
         };
         event('response.output_item.added', { output_index: 1, item });
         event('response.function_call_arguments.delta', {
           output_index: 1,
-          delta: '{"q":"rice"}',
+          delta: args,
         });
-        const complete = { ...item, arguments: '{"q":"rice"}' };
+        const complete = { ...item, arguments: args };
         event('response.output_item.done', { output_index: 1, item: complete });
         output.push(complete);
       }

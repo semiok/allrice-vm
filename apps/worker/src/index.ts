@@ -23,6 +23,7 @@ import {
   claimUnderMemoryGate,
   createMemoryGate,
   memoryGateSettings,
+  waitForVmStartupMemory,
 } from './memory-gate.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
@@ -463,6 +464,8 @@ const personVmHost = startCurrentDEntryPersonVmHost(
   (lane) => {
     const execution = createProductionNativeModelExecution(
       new LocalStorageAdapter(storageRoot),
+      undefined,
+      { workerId, storageRoot },
     );
     return createProductionPersonVmHost({
       lifetime: httpAborter.signal,
@@ -470,6 +473,9 @@ const personVmHost = startCurrentDEntryPersonVmHost(
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
+          accountWebSearchEnabled: execution.accountWebSearchEnabled,
+          waitForStartupMemory: (signal, alreadyReady) =>
+            waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },
       }),
     });

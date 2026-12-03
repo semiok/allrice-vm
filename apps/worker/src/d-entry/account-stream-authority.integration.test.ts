@@ -79,6 +79,8 @@ suite('account stream authority on committed PostgreSQL changes', () => {
           signal.throwIfAborted();
           if (!person || !row?.allowed) throw withdrawn;
         },
+        undefined,
+        { modelDelivery: true },
       );
       let writes = 0;
       const writer = setInterval(() => {

@@ -13,6 +13,7 @@ import {
   assertDEntryAccountHostWriter,
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
@@ -240,7 +241,17 @@ export function createEmployeeSessionAuthority(
       target: DEntryEmployeeSessionTarget,
       nativeSessionId: string,
       signal: AbortSignal,
-      send: (nativeSessionId: string, signal: AbortSignal) => Promise<T>,
+      send: (
+        nativeSessionId: string,
+        signal: AbortSignal,
+        authority: {
+          current: Pick<
+            DEntryIdentity,
+            'employeeRevision' | 'employeeVersionId'
+          >;
+          currentContext(): Promise<RequestContext>;
+        },
+      ) => Promise<T>,
       beforeSend?: Parameters<
         typeof withDEntryEmployeeSessionAuthority<void>
       >[4],
@@ -262,7 +273,11 @@ export function createEmployeeSessionAuthority(
           if (beforeSend) await beforeSend(tx, current, active);
           await gate.assertPreset(binding, active);
           active.throwIfAborted();
-          return send(binding.nativeSessionId, active);
+          return send(binding.nativeSessionId, active, {
+            current,
+            currentContext: () =>
+              readCurrentWorkspaceWriteContext(context, target.workspaceId, tx),
+          });
         },
       );
     },

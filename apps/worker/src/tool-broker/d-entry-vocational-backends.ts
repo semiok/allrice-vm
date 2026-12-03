@@ -1,0 +1,495 @@
+import {
+  createDEntryBrowserRun,
+  createDEntryBrowserAction,
+  createDEntryCloudOperation,
+  DEntryCloudOperationUnsettled,
+  createDEntryReconciliationExport,
+  controlDEntryProjectService,
+  executeDEntryProjectWorkspace,
+  getDatabase,
+  listDEntryBrowserProfiles,
+  publishDEntryNativeData,
+  stageDEntryNativeData,
+  type RenderedDEntryData,
+  readArtifactBytes,
+  readDEntryRunInputFile,
+  readOfficialResource,
+  withDEntryDataAction,
+} from '@allrice/database';
+import {
+  BrowserActionSchema,
+  CloudCommandInputSchema,
+  ProjectWorkspaceCommandSchema,
+  ProjectExecuteInputSchema,
+  ProjectServiceStartInputSchema,
+  ProjectServiceControlInputSchema,
+  UuidSchema,
+} from '@allrice/contracts';
+import { LocalStorageAdapter } from '@allrice/storage';
+import { runManagedBrowserTask } from '../managed-browser.js';
+import { inspectOffice } from '../office/inspect.js';
+import { officeMediaTypes, type OfficeFormat } from '../office/package.js';
+import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
+import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
+import {
+  actDEntryBrowserWorkspace,
+  closeDEntryBrowserWorkspace,
+  openDEntryBrowserWorkspace,
+} from '../browser-control/d-entry-workspace.js';
+import type { startBrowserControlDriver } from '../browser-control/driver.js';
+import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.js';
+import {
+  runCloudCommandOperation,
+  startCloudProjectService,
+  CloudProjectServiceStartError,
+} from '../cloud-runner/executor.js';
+import type { CloudRunnerBackend } from '../cloud-runner/backend.js';
+import { HandlerError } from '../errors.js';
+import { exportDEntryWorkspaceData } from './handlers/delivery.js';
+import { exportDEntryReconciliation } from './handlers/reconciliation.js';
+import { managedBrowserUntrustedContent } from './managed-browser-input.js';
+import { executeResearchTool } from './handlers/research.js';
+import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
+import { z } from 'zod';
+
+export const dEntryPythonArguments = z.strictObject({
+  script: CloudCommandInputSchema.shape.script,
+  inputs: CloudCommandInputSchema.shape.inputs,
+  outputs: CloudCommandInputSchema.shape.outputs,
+  limits: CloudCommandInputSchema.shape.limits,
+  language: z.literal('python').optional(),
+  location: z.enum(['auto', 'cloud']).optional(),
+});
+const [
+  profilesWorkspace,
+  verifyWorkspace,
+  openWorkspace,
+  closeWorkspace,
+  actWorkspace,
+] = BrowserWorkspaceToolInputSchema.options;
+export const dEntryBrowserWorkspaceArguments = z.discriminatedUnion('command', [
+  profilesWorkspace,
+  verifyWorkspace.extend({ location: z.enum(['auto', 'cloud']).optional() }),
+  openWorkspace.extend({
+    location: z.enum(['auto', 'cloud']).optional(),
+    requireLocalInputs: z.literal(false).optional(),
+  }),
+  closeWorkspace,
+  actWorkspace.extend({
+    action: z.union([
+      BrowserActionSchema.options[0],
+      BrowserActionSchema.options[1],
+      BrowserActionSchema.options[2],
+    ]),
+  }),
+]);
+export const dEntryProjectArguments = z.union([
+  ProjectWorkspaceCommandSchema,
+  ProjectServiceControlInputSchema,
+  z
+    .strictObject(ProjectExecuteInputSchema.shape)
+    .omit({ network: true, execution: true })
+    .extend({ location: z.enum(['auto', 'cloud']).optional() }),
+  ProjectServiceStartInputSchema.safeExtend({
+    location: z.enum(['auto', 'cloud']).optional(),
+  }),
+]);
+
+export const dEntryDocumentReadArguments = z.strictObject({
+  objectId: UuidSchema,
+  maxCharacters: z.int().min(1_000).max(24_000).optional(),
+  pages: z.array(z.int().min(1)).min(1).max(10).optional(),
+  includeStructure: z.boolean().optional(),
+  location: z.enum(['auto', 'cloud']).optional(),
+});
+
+type Dispatch = () => Promise<unknown>;
+export function vocationalOperationStatus(operationId: string, status: string) {
+  return {
+    operationId,
+    status,
+    message: '请核对这次操作的回执；结果未确认时请勿重发。',
+  };
+}
+
+/** The Worker authenticates the native occurrence before entering this seam.
+ * The native transaction registers the exact attempt. Its returned closure
+ * may run only after commit and rechecks current authority on the backend. */
+export async function prepareDEntryVocationalBackend(
+  input: Parameters<typeof createDEntryCloudOperation>[0] & {
+    storageRoot: string;
+  },
+  options: {
+    db?: ReturnType<typeof getDatabase>;
+    cloud?: CloudRunnerBackend;
+    browser?: typeof startBrowserControlDriver;
+  } = {},
+): Promise<Dispatch> {
+  const { claim, signal, storageRoot } = input;
+  signal.throwIfAborted();
+  const db = options.db ?? getDatabase();
+  const storage = new LocalStorageAdapter(storageRoot);
+  if (
+    claim.tool === 'wechat.article.search' ||
+    claim.tool === 'wechat.article.read' ||
+    claim.tool === 'market.quote' ||
+    claim.tool === 'market.history'
+  ) {
+    const tool = claim.tool;
+    const args = z.record(z.string(), z.unknown()).parse(input.arguments);
+    const authorize = () =>
+      db.begin((tx) => withDEntryDataAction(tx, input, tool, async () => {}));
+    const record = (
+      outcome: 'succeeded' | 'failed' | 'canceled',
+      itemCount?: number,
+    ) =>
+      db.begin(async (tx) => {
+        const { organizationId, workspaceId, personId } = claim.session;
+        const [run] =
+          await tx`select id from allrice_runs where id=${input.runId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}
+          for no key update`;
+        if (!run) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+        const [saved] =
+          await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+          select ${organizationId},${workspaceId},${input.runId},
+            (select coalesce(max(e.sequence)+1,0) from allrice_run_events e where e.run_id=w.run_id),
+            'harness.native', ${tx.json({
+              source: claim.source,
+              kind: 'research-result',
+              witnessId: claim.witnessId,
+              tool,
+              outcome,
+              itemCount: itemCount ?? null,
+            })}
+          from allrice_run_events w where w.id=${claim.witnessId} and w.run_id=${input.runId}
+            and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
+            and w.event_type='harness.native' and w.payload @> ${tx.json({ source: claim.source, kind: 'witness', tool })}
+          returning id`;
+        if (!saved) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+      });
+    return async () => {
+      await authorize();
+      const result = await executeResearchTool({
+        name: tool,
+        arguments: args,
+        signal,
+      }).catch(async (error: unknown) => {
+        await record(signal.aborted ? 'canceled' : 'failed');
+        throw error;
+      });
+      await record('succeeded', result.itemCount);
+      await authorize();
+      return result.modelContent;
+    };
+  }
+  if (claim.tool === 'workspace.document.read') {
+    const args = dEntryDocumentReadArguments.parse(input.arguments);
+    const authorize = () =>
+      db.begin((tx) =>
+        withDEntryDataAction(tx, input, 'workspace.document.read', () =>
+          readDEntryRunInputFile(tx, input.runId, claim, args),
+        ),
+      );
+    return async () => {
+      const file = await authorize();
+      if (args.pages && file.mediaType !== 'application/pdf')
+        throw new HandlerError(
+          'TOOL_INPUT_INVALID',
+          'pages 仅适用于 PDF 文档',
+          false,
+        );
+      const bytes = await readArtifactBytes(
+        storage,
+        file,
+        maximumDocumentBytes,
+      );
+      signal.throwIfAborted();
+      const limit = args.maxCharacters ?? 24_000;
+      const format = (Object.keys(officeMediaTypes) as OfficeFormat[]).find(
+        (kind) => officeMediaTypes[kind] === file.mediaType,
+      );
+      const parsed =
+        args.includeStructure && format
+          ? await inspectOffice(bytes, format, limit)
+          : await parseDocument({
+              bytes,
+              mediaType: file.mediaType,
+              fileName: file.id,
+              maximumCharacters: limit,
+              pages: args.pages,
+              includeStructure: args.includeStructure,
+            });
+      const current = await authorize();
+      if (current.checksum !== file.checksum)
+        throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
+      return {
+        source: { objectId: file.id, checksum: file.checksum },
+        ...parsed,
+      };
+    };
+  }
+  if (claim.tool === 'workspace.skill.read') {
+    const args = z
+      .strictObject({
+        skill: z.string().min(1).max(128),
+        path: z.string().min(1).max(512),
+      })
+      .parse(input.arguments);
+    return () =>
+      db.begin((tx) =>
+        withDEntryDataAction(
+          tx,
+          input,
+          'workspace.skill.read',
+          async (_task, { skills, readSkillAsset }) => {
+            const skill = skills.find(
+              ({ source }) => source.name === args.skill,
+            );
+            const resource = skill?.source.resources.find(
+              ({ path }) => path === args.path,
+            );
+            if (!skill || !resource || resource.bytes > 64_000)
+              throw new HandlerError(
+                'TOOL_SOURCE_CHANGED',
+                '技能资源不可用',
+                false,
+              );
+            const bytes = await readOfficialResource(
+              skill.source,
+              resource,
+              readSkillAsset,
+            );
+            return {
+              skill: args.skill,
+              path: args.path,
+              checksum: resource.checksum,
+              content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
+            };
+          },
+        ),
+      );
+  }
+  if (claim.tool === 'workspace.export.create')
+    return async () => {
+      const { version, object } = await exportDEntryWorkspaceData(
+        input,
+        storageRoot,
+        db,
+      );
+      return {
+        versionId: version.id,
+        objectId: object.id,
+        checksum: object.checksum,
+        fileName: version.fileName,
+        version: version.version,
+        downloadUrl: `/api/v1/files/${object.id}/download?name=${encodeURIComponent(version.fileName)}`,
+      };
+    };
+  if (claim.tool === 'workspace.reconciliation.export') {
+    const created = await createDEntryReconciliationExport(input, db);
+    return () => exportDEntryReconciliation(created, storageRoot, db);
+  }
+  if (claim.tool === 'browser.run') {
+    const created = await createDEntryBrowserRun(input, db);
+    return async () => {
+      const artifacts: {
+        objectId: string;
+        checksum: string | null;
+        versionId: string;
+      }[] = [];
+      type CaptureFile = {
+        part: 'snapshot' | 'screenshot';
+        content: RenderedDEntryData;
+      };
+      let captures: CaptureFile[] = [];
+      const result = await runDEntryBrowserOperation(
+        created,
+        signal,
+        db,
+        runManagedBrowserTask,
+        {
+          async preparePublication(capture, active) {
+            captures = [
+              {
+                part: 'snapshot',
+                content: {
+                  bytes: capture.contentSnapshot.bytes,
+                  mediaType: 'application/json',
+                  format: 'json',
+                  fileName: 'browser-snapshot.json',
+                },
+              },
+            ];
+            if (capture.screenshot)
+              captures.push({
+                part: 'screenshot',
+                content: {
+                  bytes: capture.screenshot.bytes,
+                  mediaType: 'image/png',
+                  format: 'png',
+                  fileName: 'browser-screenshot.png',
+                },
+              });
+            await stageDEntryNativeData(
+              { ...input, signal: active },
+              'browser.run',
+              storage,
+              captures,
+              db,
+            );
+          },
+          async publish(_result, tx) {
+            for (const { part, content } of captures) {
+              const artifact = await publishDEntryNativeData(
+                tx,
+                input,
+                'browser.run',
+                storage,
+                async () => content,
+                undefined,
+                part,
+                true,
+              );
+              artifacts.push({
+                objectId: artifact.object.id,
+                checksum: artifact.object.checksum,
+                versionId: artifact.version.id,
+              });
+            }
+          },
+        },
+      );
+      if (
+        result.status !== 'succeeded' ||
+        !('result' in result) ||
+        !result.result
+      )
+        return vocationalOperationStatus(result.operationId, result.status);
+      const { finalUrl, title, text, actions, capturedAt } = result.result;
+      const excerpt = text.slice(0, 12_000);
+      const receipt = {
+        operationId: result.operationId,
+        status: 'succeeded',
+        capturedAt,
+        artifacts,
+      };
+      const content = managedBrowserUntrustedContent({
+        url: finalUrl,
+        title,
+        text: excerpt,
+        actions,
+      });
+      return Buffer.byteLength(JSON.stringify(content)) <= 100_000
+        ? {
+            ...receipt,
+            content,
+            contentTruncated: excerpt.length !== text.length,
+          }
+        : { ...receipt, contentTruncated: true };
+    };
+  }
+  if (claim.tool === 'browser.workspace') {
+    const args = dEntryBrowserWorkspaceArguments.parse(input.arguments);
+    if (args.command === 'verify') {
+      const created = await createDEntryBrowserRun(input, db);
+      return () =>
+        verifyDEntryStaticBrowser(created, storage, signal, db, options.cloud);
+    }
+    if (args.command === 'open') {
+      const created = await createDEntryBrowserRun(input, db);
+      return () =>
+        openDEntryBrowserWorkspace(
+          created,
+          storage,
+          signal,
+          db,
+          options.browser,
+        );
+    }
+    if (args.command === 'act') {
+      const created = await createDEntryBrowserAction(input, db);
+      return () => actDEntryBrowserWorkspace(created, input, storage, db);
+    }
+    if (args.command === 'close')
+      return () => closeDEntryBrowserWorkspace(input, db);
+    return () => listDEntryBrowserProfiles(input, db);
+  }
+  if (
+    claim.tool === 'workspace.project' &&
+    ProjectWorkspaceCommandSchema.safeParse(input.arguments).success
+  )
+    return () => executeDEntryProjectWorkspace(input, storage, db);
+  if (
+    claim.tool === 'workspace.project' &&
+    ProjectServiceControlInputSchema.safeParse(input.arguments).success
+  )
+    return () => controlDEntryProjectService(input, storage, db);
+  if (
+    ['cloud.process.execute', 'python.execute', 'workspace.project'].includes(
+      claim.tool,
+    )
+  ) {
+    const created = await createDEntryCloudOperation(
+      { ...input, storage },
+      db,
+    ).catch((error: unknown) => {
+      if (error instanceof DEntryCloudOperationUnsettled) return error;
+      throw error;
+    });
+    if (created instanceof DEntryCloudOperationUnsettled)
+      return () =>
+        Promise.resolve(
+          vocationalOperationStatus(created.operationId, created.status),
+        );
+    if (
+      'kind' in created.payload &&
+      created.payload.arguments.background?.projectService
+    )
+      return async () => {
+        try {
+          return await startCloudProjectService(created, {
+            storage,
+            database: db,
+            signal,
+            ...(options.cloud ? { backend: options.cloud } : {}),
+          });
+        } catch (error) {
+          if (error instanceof CloudProjectServiceStartError)
+            return vocationalOperationStatus(
+              error.operationId,
+              error.result.status,
+            );
+          throw error;
+        }
+      };
+    return async () => {
+      const result = await runCloudCommandOperation(created, {
+        storage,
+        signal,
+        database: db,
+        ...(options.cloud ? { backend: options.cloud } : {}),
+      });
+      signal.throwIfAborted();
+      if (
+        result.status !== 'succeeded' ||
+        !('cleanupConfirmed' in result) ||
+        !result.cleanupConfirmed
+      )
+        return vocationalOperationStatus(
+          result.operationId,
+          result.status === 'succeeded' ? 'unknown' : result.status,
+        );
+      return {
+        operationId: result.operationId,
+        output: result.output,
+        artifacts: result.artifacts,
+      };
+    };
+  }
+  throw new HandlerError(
+    'TOOL_NOT_AVAILABLE',
+    '此技能的受管工具暂不可用。',
+    false,
+  );
+}

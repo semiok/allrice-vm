@@ -9,6 +9,7 @@ export default tseslint.config(
       '**/.local/**',
       '**/dist/**',
       'packages/d-entry-principal/lib/**',
+      'packages/dsh-native-history-source/lib/**',
       '**/coverage/**',
       '**/next-env.d.ts',
     ],

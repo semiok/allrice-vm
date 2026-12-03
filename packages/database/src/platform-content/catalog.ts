@@ -226,10 +226,10 @@ export async function parsePlatformContentCatalog(
   };
 }
 
-export async function loadPlatformContentCatalog(
+export async function createPlatformSkillAssetReader(
   rootDirectory = repositoryRoot,
   signal?: AbortSignal,
-): Promise<PlatformContentCatalog> {
+) {
   signal?.throwIfAborted();
   const canonicalRoot = await realpath(rootDirectory);
   signal?.throwIfAborted();
@@ -238,7 +238,7 @@ export async function loadPlatformContentCatalog(
     throw Error('platform_skill_resource_symlink');
   const skillsRoot = `${directory}${sep}`;
 
-  const readAsset = async (contentFile: string) => {
+  return async (contentFile: string) => {
     signal?.throwIfAborted();
     const absolutePath = resolve(canonicalRoot, contentFile);
     if (!absolutePath.startsWith(skillsRoot)) {
@@ -298,6 +298,13 @@ export async function loadPlatformContentCatalog(
     if (readFailures.length) throw readFailures[0];
     return bytes!;
   };
+}
+
+export async function loadPlatformContentCatalog(
+  rootDirectory = repositoryRoot,
+  signal?: AbortSignal,
+): Promise<PlatformContentCatalog> {
+  const readAsset = await createPlatformSkillAssetReader(rootDirectory, signal);
   const input = JSON.parse(
     (await readAsset('skills/catalog.json')).toString('utf8'),
   ) as unknown;

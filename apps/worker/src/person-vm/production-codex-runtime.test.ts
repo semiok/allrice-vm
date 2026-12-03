@@ -1,9 +1,18 @@
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import type { readPlatformModelSettings } from '@allrice/database';
+import type {
+  DEntryAccountHostLeaseBusy,
+  readPlatformModelSettings,
+} from '@allrice/database';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
-import Llm from '@deepseek-ai/dsh-llm';
+import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
+import Llm, {
+  createAssistantMessage,
+  createToolResultMessage,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm';
 import {
   AttachmentId,
   ImageVariantId,
@@ -12,6 +21,8 @@ import {
 import {
   closeServer,
   deferred,
+  FixtureAdmission,
+  freshCall,
   gatewayFixture,
   listen,
   modelBinding,
@@ -22,12 +33,17 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
-import { openFollowAuthority } from '../d-entry/follow-authority.js';
+import { createProductionModelRouting } from './production-model-routing.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
   statementTimeout: vi.fn(async () => []),
   endSlotRead: vi.fn(async () => {}),
+  subscribe: vi.fn(),
   subscription:
     vi.fn<
       (
@@ -37,7 +53,12 @@ const state = vi.hoisted(() => ({
     >(),
   home: '',
 }));
-vi.mock('@allrice/database', () => ({
+vi.mock('@allrice/database', async (importOriginal) => ({
+  DEntryAccountHostLeaseBusy: (
+    await importOriginal<{
+      DEntryAccountHostLeaseBusy: typeof DEntryAccountHostLeaseBusy;
+    }>()
+  ).DEntryAccountHostLeaseBusy,
   getDatabase: () => ({}),
   createDedicatedDatabase: () => ({
     end: state.endSlotRead,
@@ -51,6 +72,7 @@ vi.mock('@allrice/database', () => ({
             )) as typeof state.subscription),
   }),
   readPlatformModelSettings: state.settings,
+  subscribeDEntryScopedChanges: state.subscribe,
 }));
 vi.mock('../codex-subscription-home.js', () => ({
   codexSubscriptionHome: () => state.home,
@@ -115,6 +137,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   await rm(state.home, { recursive: true, force: true });
 });
@@ -140,6 +163,228 @@ async function saveSyntheticGrant(
     { mode: 0o600 },
   );
 }
+
+it('routes the same root from Codex Sol to official Sol High and back using distinct credentials and call receipts', async () => {
+  const access = [
+    'fixture',
+    Buffer.from(
+      JSON.stringify({
+        'https://api.openai.com/auth': {
+          chatgpt_account_id: 'fixture-account',
+        },
+      }),
+    ).toString('base64url'),
+    'fixture-signature',
+  ].join('.');
+  await saveSyntheticGrant(4102444800000, access);
+  const api = ACCOUNT_OPENAI_SOL_HIGH;
+  const base = modelBinding();
+  const { personId, organizationId } = base.vm;
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'synthetic-official-api');
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
+  const config = {
+    routes: [
+      {
+        id: 'official-sol',
+        provider: api.provider,
+        model: api.model,
+        protocol: 'responses',
+        search: true,
+      },
+    ],
+    rules: [],
+    openAiSolHigh: [{ organizationId, personId }],
+  };
+  const signal = controller().signal;
+  const denyConfig = async (candidate: object) => {
+    vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(candidate));
+    await expect(
+      createProductionModelRouting(signal, 'invalid-route', vi.fn(), {
+        accountHost: true,
+      }),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  };
+  await denyConfig({ ...config, openAiSolHigh: undefined });
+  await denyConfig({
+    ...config,
+    rules: [{ personId, organizationId, route: 'official-sol', scope: 'root' }],
+  });
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
+  await denyConfig(config);
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(config));
+  const routing = await createProductionModelRouting(
+    signal,
+    'dual-sol-fixture',
+    async () => {
+      throw Error('Unexpected fixture image read');
+    },
+    { accountHost: true, accountCodexSearch: true },
+  );
+  const codex = await responsesFixture({
+    codex: true,
+    onRequestBody(body, encoding) {
+      const payload = JSON.parse(
+        (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
+      );
+      expect(payload.tools).toMatchObject([
+        { type: 'function', name: 'lookup' },
+        { type: 'function', name: 'web_search' },
+      ]);
+    },
+  });
+  const openai = await responsesFixture({
+    onRequestBody(bytes) {
+      expect(JSON.parse(bytes.toString())).toMatchObject({
+        model: api.model,
+        reasoning: { effort: 'high' },
+        tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
+      });
+    },
+  });
+  const upstream = {
+    'https://chatgpt.com/backend-api/codex/responses': {
+      url: codex.url,
+      token: access,
+    },
+    'https://api.openai.com/v1/responses': {
+      url: openai.url,
+      token: 'synthetic-official-api',
+    },
+  };
+  const requests: string[] = [];
+  const fetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = input instanceof Request ? input.url : String(input);
+    const target = upstream[href as keyof typeof upstream];
+    if (target && input instanceof Request) {
+      expect(input.headers.get('authorization')).toBe('Bearer ' + target.token);
+      requests.push(href);
+      return fetch(target.url, {
+        ...init,
+        method: input.method,
+        headers: input.headers,
+        signal: input.signal,
+      });
+    }
+    if (new URL(href).hostname !== '127.0.0.1')
+      throw Error('Non-loopback destination');
+    return fetch(input, init);
+  });
+  const fallback = {
+    ...base,
+    provider: routing.fallback.route.provider,
+    model: routing.fallback.route.model,
+    native: { ...base.native, attemptKind: 'assistant' as const },
+    accountModelSelection: routing.accountModelSelection!,
+  };
+  const official = freshCall({
+    ...fallback,
+    provider: api.provider,
+    accountModelSelection: {
+      connectionId: api.connectionId,
+      reasoningEffort: api.reasoningEffort,
+    },
+  });
+  const bindings = [fallback, official, freshCall(fallback)];
+  const gateway = await gatewayFixture({
+    provider: routing.provider,
+    nextBinding: (index) => bindings[index]!,
+    authority: {
+      async assertCall(call, active) {
+        await routing.assertCurrent(call, active);
+      },
+      async authorizeUsage() {
+        throw Error('Unexpected usage query');
+      },
+      async confirmOwnerStopped() {
+        throw Error('Unexpected fixture recovery');
+      },
+    },
+  });
+  try {
+    expect(routing.readAccountSearchSlot).toBeTypeOf('function');
+    expect(routing.rootRoute(base.vm)).toMatchObject({
+      provider: 'openai-codex',
+      model: api.model,
+    });
+    expect(
+      routing.matches({ ...official, accountModelSelection: undefined }),
+    ).toBe(false);
+    const catalog = await routing.guestCatalog(base.vm, signal);
+    expect(catalog?.models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: api.provider, model: api.model }),
+      ]),
+    );
+    const foreign = { ...base.vm, personId: 'unlisted-person' };
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
+    expect(routing.matches({ ...official, vm: foreign })).toBe(false);
+    expect(
+      routing.matches({
+        ...official,
+        native: { ...official.native, parentSessionId: 'parent' },
+      }),
+    ).toBe(false);
+    expect(
+      routing.matches({
+        ...official,
+        accountModelSelection: fallback.accountModelSelection,
+      }),
+    ).toBe(false);
+    for (let i = 0; i < bindings.length; i++) {
+      const input = gateway.input();
+      const chunks = await gateway.collect({
+        ...input,
+        reasoningEffort: ReasoningEffortId('high'),
+        tools: [
+          ...(input.tools ?? []),
+          {
+            name: 'web_search',
+            description: 'Search via the account Host.',
+            parameters: { type: 'object', properties: {} },
+          },
+        ],
+      });
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+    }
+    const [codexUrl, officialUrl] = Object.keys(upstream);
+    expect(requests).toEqual([codexUrl, officialUrl, codexUrl]);
+    expect(
+      [...gateway.store.rows.values()].map((receipt) => [
+        gateway.store.calls.get(receipt.callId)?.binding.provider,
+        gateway.store.calls.get(receipt.callId)?.binding.model,
+        receipt.usage.totalTokens,
+      ]),
+    ).toEqual([
+      ['openai-codex', api.model, 15],
+      ['openai', api.model, 15],
+      ['openai-codex', api.model, 15],
+    ]);
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'new-synthetic-key');
+    expect(routing.offersOpenAiSolHigh(base.vm)).toBe(false);
+    expect(routing.matches(official)).toBe(false);
+    expect(routing.matches(fallback)).toBe(true);
+    const withdrawn = await routing.guestCatalog(base.vm, signal);
+    expect(
+      withdrawn?.models.some(({ provider }) => provider === api.provider),
+    ).toBe(false);
+    expect(withdrawn?.historicalModels).toContainEqual(
+      expect.objectContaining({
+        provider: api.provider,
+        id: api.model,
+        context: { contextWindow: 1_050_000 },
+      }),
+    );
+  } finally {
+    await gateway.close();
+    await Promise.all([routing.close(), codex.close(), openai.close()]);
+  }
+});
 
 it('pins the platform selection to the current Host and reads newer settings for the next Host', async () => {
   await saveSyntheticGrant();
@@ -245,12 +490,20 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     ).toEqual({ kind: 'auth-refresh', protocol: 'opaque' });
     expect(host.route.classify(model, { method: 'GET' })).toBeNull();
     expect(
+      host.route.classify(
+        'https://chatgpt.com/backend-api/codex/alpha/search',
+        { method: 'POST' },
+      ),
+    ).toBeNull();
+    expect(
       host.route.classify(model + '?different=1', { method: 'POST' }),
     ).toBeNull();
     expect(
       host.route.classify(model.replace('https:', 'http:'), { method: 'POST' }),
     ).toBeNull();
     const old = await host.assertCurrent();
+    const slot = await host.readSearchSlot(controller().signal);
+    expect(slot).toMatchObject({ slot: 1, model: 'gpt-6.2-sol', revoked: old });
     state.subscription.mockResolvedValue([{ slot: 2, revision: '3' }]);
     await expect(host.assertCurrent()).rejects.toMatchObject({
       code: 'AUTHORIZATION_DENIED',
@@ -260,6 +513,11 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     const current = await host.assertCurrent();
     expect(current).not.toBe(old);
     expect(current.aborted).toBe(false);
+    await expect(slot.assertCurrent(controller().signal)).rejects.toMatchObject(
+      {
+        code: 'AUTHORIZATION_DENIED',
+      },
+    );
     state.subscription.mockRejectedValueOnce(Error('synthetic SQL failure'));
     await expect(host.assertCurrent()).rejects.toThrow('synthetic SQL failure');
     expect(current.aborted).toBe(true);
@@ -300,6 +558,252 @@ it('does not enable the route without a grant from the managed store', async () 
     await host.close();
   }
 });
+
+it('revokes a missing grant before querying the subscription', async () => {
+  await saveSyntheticGrant();
+  const host = await createProductionCodexRuntime(controller().signal, 'turns');
+  const describe = LocalCredentials.prototype.describeRecord;
+  const lookup = vi.spyOn(LocalCredentials.prototype, 'describeRecord');
+  try {
+    const route = await host.assertCurrent();
+    lookup.mockImplementationOnce(async function (this: LocalCredentials, key) {
+      await this.deleteRecord(key);
+      return describe.call(this, key);
+    });
+    state.subscription.mockClear().mockRejectedValueOnce(
+      Object.assign(Error('fixture subscription read failed'), {
+        code: 'ECONNRESET',
+      }),
+    );
+    await expect(host.assertCurrent()).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(state.subscription).not.toHaveBeenCalled();
+    expect(route.aborted).toBe(true);
+  } finally {
+    lookup.mockRestore();
+    await host.close();
+  }
+});
+
+it.each(['ECONNRESET', '57014'])(
+  'delivers successive tool turns when the settled model call loses a subscription read (%s)',
+  async (code) => {
+    const access = [
+      'fixture',
+      Buffer.from(
+        JSON.stringify({
+          'https://api.openai.com/auth': {
+            chatgpt_account_id: 'fixture-account',
+          },
+        }),
+      ).toString('base64url'),
+      'fixture-signature',
+    ].join('.');
+    await saveSyntheticGrant(4102444800000, access);
+    const toolOutputs: string[][] = [];
+    const upstream = await responsesFixture({
+      codex: true,
+      tools: (callNumber) => callNumber < 3,
+      onRequestBody(body, encoding) {
+        const { input } = JSON.parse(
+          (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
+        ) as { input: { type: string; call_id: string }[] };
+        toolOutputs.push(
+          input
+            .filter(({ type }) => type === 'function_call_output')
+            .map(({ call_id }) => call_id),
+        );
+      },
+    });
+    const nativeFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      input instanceof Request &&
+      input.url === 'https://chatgpt.com/backend-api/codex/responses'
+        ? nativeFetch(upstream.url, {
+            ...init,
+            method: input.method,
+            headers: input.headers,
+            signal: input.signal,
+          })
+        : nativeFetch(input, init),
+    );
+    const host = await createProductionCodexRuntime(
+      controller().signal,
+      'turns',
+    );
+    const route = await host.assertCurrent();
+    const call = modelBinding();
+    const assertCall = (_binding: typeof call, signal: AbortSignal) =>
+      awaitAccountAuthorityRead(signal, async () => {
+        await host.assertCurrent(signal);
+      });
+    state.subscribe.mockImplementation(async () => ({
+      close() {},
+      async throughCommit(signal: AbortSignal) {
+        signal.throwIfAborted();
+      },
+    }));
+    const admission = new FixtureAdmission();
+    const finish = admission.finish.bind(admission);
+    const failure = vi.fn(async () => {
+      throw Object.assign(Error('fixture subscription read failed'), { code });
+    });
+    const renewing = deferred();
+    const renew = deferred();
+    vi.spyOn(admission, 'finish').mockImplementation(async (permit) => {
+      await finish(permit);
+      if (admission.finished.length === 2)
+        state.subscription
+          .mockImplementationOnce(failure)
+          .mockImplementationOnce(async () => {
+            renewing.resolve();
+            await renew.promise;
+            return [{ slot: 1, revision: '1' }];
+          });
+    });
+    const warn = vi.spyOn(console, 'warn');
+    const gateway = await gatewayFixture({
+      binding: { ...call, ...host.route },
+      admission,
+      provider: createDshGatewayProvider(
+        host.llm,
+        host.route,
+        host.transport.fetchOwned,
+        host.transport.beforeDispatch,
+      ),
+      authority: {
+        assertCall,
+        openDelivery(binding) {
+          return {
+            signal: route,
+            async close() {},
+            async deliverTerminal(active, write) {
+              const proof = await openAccountStreamAuthority(
+                {
+                  organizationId: call.vm.organizationId,
+                  workspaceId: 'workspace-fixture',
+                  personId: call.vm.personId,
+                  employeeInstanceId: call.employeeInstanceId,
+                  employeeVersionId: call.employeeRelease,
+                  employeeRevision: 1,
+                  threadId: call.allriceThreadRef,
+                },
+                call.context.sessionId,
+                active,
+                (signal) => assertCall(binding, signal),
+                undefined,
+                { modelDelivery: true },
+              );
+              try {
+                await proof.deliver((guard) => write(guard, proof.signal));
+              } finally {
+                await proof.close();
+              }
+            },
+          };
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    const reader = controller();
+    try {
+      const input = gateway.input(
+        AbortSignal.any([reader.signal, AbortSignal.timeout(6_000)]),
+      );
+      for (const [index, result] of [
+        '记忆工具已记录。',
+        '搜索工具已返回。',
+      ].entries()) {
+        const received: Awaited<ReturnType<typeof gateway.collect>> = [];
+        const stream = (async () => {
+          for await (const frame of gateway.adapter.stream(input))
+            received.push(frame);
+        })();
+        void stream.catch(() => {});
+        if (index === 1) {
+          await Promise.race([
+            renewing.promise,
+            stream.then(() => {
+              throw Error('tool turn ended without a fresh subscription read');
+            }),
+          ]);
+          expect(received.some(({ type }) => type === 'finish')).toBe(false);
+          expect(upstream.requests).toHaveLength(2);
+          expect(gateway.store.rows.size).toBe(2);
+          expect(route.aborted).toBe(false);
+          renew.resolve();
+        }
+        await stream;
+        const terminal = received.at(-1);
+        expect(terminal).toMatchObject({
+          type: 'finish',
+          reason: { kind: 'tool-calls' },
+        });
+        expect(received.filter(({ type }) => type === 'finish')).toHaveLength(
+          1,
+        );
+        const tool = received.find(
+          (frame) =>
+            frame.type === 'block-end' && frame.block.type === 'tool-call',
+        );
+        if (tool?.type !== 'block-end' || tool.block.type !== 'tool-call')
+          throw Error('missing tool call');
+        input.messages.push(
+          createAssistantMessage({
+            content: [tool.block],
+            source: { provider: host.route.provider, model: host.route.model },
+          }),
+          createToolResultMessage({
+            callId: tool.block.id,
+            content: [{ type: 'text', text: result }],
+            isError: false,
+          }),
+        );
+      }
+      expect((await gateway.collect(input)).at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+      expect(toolOutputs).toEqual([
+        [],
+        ['call-fixture-1'],
+        ['call-fixture-1', 'call-fixture-2'],
+      ]);
+      expect(failure).toHaveBeenCalledOnce();
+      expect(await host.assertCurrent()).toBe(route);
+      expect(upstream.requests).toHaveLength(3);
+      expect(admission.finished).toHaveLength(3);
+      expect([...gateway.store.rows.values()]).toEqual(
+        Array.from({ length: 3 }, () =>
+          expect.objectContaining({
+            outcome: 'closed',
+            httpStatus: 200,
+            terminal: 'completed',
+          }),
+        ),
+      );
+      expect(
+        warn.mock.calls.filter(
+          ([message]) =>
+            message === '[model-gateway] request checkpoint failed',
+        ),
+      ).toEqual([]);
+    } finally {
+      reader.abort();
+      renew.resolve();
+      warn.mockRestore();
+      state.subscribe.mockReset();
+      await Promise.all([gateway.close(), upstream.close(), host.close()]);
+    }
+  },
+  15_000,
+);
 
 it('proves both transports stopped while a timed database read is still settling', async () => {
   await saveSyntheticGrant();
@@ -626,12 +1130,18 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
 
 it.each([
   'stream',
+  'stream-renewal-before-fix',
+  'stream-renewal',
   'memory',
+  'memory-slow-first-proof-before-fix',
+  'memory-slow-first-proof',
+  'memory-delayed-delivery',
+  'memory-renewal-under-first-write-lock',
   'memory-logout',
   'memory-logout-settled',
   'memory-logout-notify-delayed',
 ] as const)(
-  'does not expire account delivery while preparing the first real Codex %s request',
+  'keeps account delivery fenced through preparation and authorization renewal for real Codex %s',
   async (kind) => {
     const marker = 'synthetic account memory index';
     const held = deferred();
@@ -639,6 +1149,19 @@ it.each([
     const accountWrite = deferred();
     const releaseAccountWrite = deferred();
     const gateJoined = deferred();
+    const renewing = deferred();
+    const releaseRenewal = deferred();
+    const pendingDelivery = deferred();
+    const wireRolledBack = deferred();
+    const releaseRollback = deferred();
+    const retryWire = kind === 'memory-renewal-under-first-write-lock';
+    const oldRenewal = kind === 'stream-renewal-before-fix';
+    const oldFirstProof = kind === 'memory-slow-first-proof-before-fix';
+    const legacy = oldRenewal || oldFirstProof;
+    const delayedDelivery = kind === 'memory-delayed-delivery';
+    const slowRenewal =
+      kind === 'stream-renewal' || oldRenewal || delayedDelivery;
+    const memory = kind !== 'stream' && (!slowRenewal || delayedDelivery);
     const delayedNotice = kind === 'memory-logout-notify-delayed';
     const revokes =
       kind === 'memory-logout' ||
@@ -646,6 +1169,7 @@ it.each([
       delayedNotice;
     let change: (() => void) | undefined;
     let revoked = false;
+    let wireGrants = 0;
     const access = [
       'fixture',
       Buffer.from(
@@ -665,11 +1189,11 @@ it.each([
           encoding === 'zstd' ? zstdDecompressSync(body) : body
         ).toString();
         expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
-        expect(text.includes(marker)).toBe(kind !== 'stream');
+        expect(text.includes(marker)).toBe(memory);
         // Both direct and context-gated dispatch observe authority before SSE.
         expect(verify).toHaveBeenCalled();
       },
-      ...(revokes && {
+      ...((revokes || slowRenewal) && {
         async beforeSse() {
           held.resolve();
           await releaseResponse.promise;
@@ -705,15 +1229,36 @@ it.each([
       return host.llm.prepareCall(config, signal);
     };
     const stopped = controller();
-    let observed: ReturnType<typeof openFollowAuthority> | undefined;
+    let deliveryLifetime: AbortSignal | undefined;
+    let observed: ReturnType<typeof openAccountStreamAuthority> | undefined;
+    let canDispatch: (() => boolean) | undefined;
+    let checks = 0;
     const verify = vi.fn(async (signal: AbortSignal) => {
       // A follow read cannot finish while this retained Host's proof read is
       // held. The real 950 ms delivery deadline used to abort before intent.
       if (inPreparation) await completePreparation.promise;
+      checks++;
+      if ((slowRenewal || retryWire) && checks === 2) {
+        renewing.resolve();
+        await releaseRenewal.promise;
+      }
+      if ((kind === 'memory-slow-first-proof' || oldFirstProof) && checks === 1)
+        await delay(1_050, undefined, { signal });
       signal.throwIfAborted();
       if (revoked) throw Error('D_ENTRY_AUTHORITY_DISCONNECTED');
     });
     const call = modelBinding();
+    state.subscribe.mockImplementationOnce(
+      async (_identity, _login, _signal, notified: () => void) => {
+        change = notified;
+        return {
+          close() {},
+          async throughCommit(active: AbortSignal) {
+            active.throwIfAborted();
+          },
+        };
+      },
+    );
     const gateway = await gatewayFixture({
       binding: {
         ...call,
@@ -729,9 +1274,23 @@ it.each([
         host.scopeStream,
       ),
       authority: {
-        openDelivery() {
+        openDelivery(_binding, lifetime) {
+          deliveryLifetime = lifetime;
           return {
             signal: stopped.signal,
+            canDispatch() {
+              return canDispatch?.() ?? false;
+            },
+            ...(!legacy && {
+              async deliver(
+                active: AbortSignal,
+                write: (guard: () => void) => Promise<void>,
+              ) {
+                const lease = await observed;
+                if (!lease) throw Error('missing account delivery proof');
+                await lease.deliver(write, active);
+              },
+            }),
             async close() {
               const lease = await observed?.catch(() => undefined);
               await lease?.close();
@@ -739,47 +1298,59 @@ it.each([
           };
         },
         async assertDeliveryObserved(_binding, signal) {
-          observed ??= openFollowAuthority(
+          observed ??= openAccountStreamAuthority(
             {
-              subscribe(listener) {
-                change = listener;
-                return () => {
-                  change = undefined;
-                };
-              },
-              async observeThroughCommit(active) {
-                active.throwIfAborted();
-              },
+              organizationId: call.vm.organizationId,
+              workspaceId: call.context.workspaceId!,
+              personId: call.vm.personId,
+              employeeInstanceId: call.employeeInstanceId,
+              employeeVersionId: call.employeeRelease,
+              employeeRevision: 1,
+              threadId: call.allriceThreadRef,
             },
-            signal,
+            call.context.sessionId,
+            deliveryLifetime!,
             verify,
-            {
-              refreshMs: 650,
-              expiresMs: 950,
-              lost: (error) => stopped.abort(error),
-            },
+            (error) => stopped.abort(error),
+            legacy ? undefined : { modelDelivery: true },
           );
           const lease = await observed;
+          if (slowRenewal && lease.pending()) pendingDelivery.resolve();
           while (lease.pending()) await lease.pending();
+          signal.throwIfAborted();
           lease.assertCurrent();
+          canDispatch = lease.canDispatch;
         },
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
           if (revoked && delayedNotice) throw Error('D_ENTRY_AUTHORITY_CLOSED');
         },
-        ...(revokes && {
-          async withAccountModelDispatch(
-            _binding,
-            _signal,
-            _authority,
-            _effort,
-            dispatch,
-          ) {
-            await dispatch();
+        async withAccountModelDispatch(
+          _binding,
+          _signal,
+          _authority,
+          _effort,
+          dispatch,
+        ) {
+          wireGrants++;
+          if (retryWire && wireGrants === 1) {
             accountWrite.resolve();
             await releaseAccountWrite.promise;
-          },
-        }),
+          }
+          try {
+            await dispatch();
+          } catch (error) {
+            if (retryWire && wireGrants === 1) {
+              wireRolledBack.resolve();
+              await releaseRollback.promise;
+            }
+            throw error;
+          }
+          if (revokes) {
+            accountWrite.resolve();
+            await releaseAccountWrite.promise;
+          }
+        },
         async authorizeUsage() {
           throw Error('unexpected usage request');
         },
@@ -787,7 +1358,7 @@ it.each([
           throw Error('unexpected reconciliation request');
         },
       },
-      ...(kind !== 'stream' && {
+      ...(memory && {
         readTrustedContext: async () => marker,
         async withTrustedContext(_binding, _signal, _authority, dispatch) {
           await dispatch(marker);
@@ -795,7 +1366,12 @@ it.each([
         },
       }),
     });
-    const stream = gateway.collect({
+    const countWrites: (() => number)[] = [];
+    gateway.server.prependListener('request', (_request, response) => {
+      const write = vi.spyOn(response, 'write');
+      countWrites.push(() => write.mock.calls.length);
+    });
+    const output = gateway.adapter.stream({
       ...gateway.input(),
       messages: [
         {
@@ -804,12 +1380,70 @@ it.each([
         },
       ],
     });
+    const received: Awaited<ReturnType<typeof gateway.collect>> = [];
+    const stream = (async () => {
+      for await (const frame of output) received.push(frame);
+      return received;
+    })();
     try {
       await preparing.promise;
       expect(gateway.store.calls.size).toBe(1);
       expect(gateway.store.rows.size).toBe(0);
       await delay(1_050);
       completePreparation.resolve();
+      if (retryWire) {
+        await Promise.race([
+          Promise.all([accountWrite.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before the first grant could renew');
+          }),
+        ]);
+        await delay(425);
+        releaseAccountWrite.resolve();
+        await Promise.race([
+          wireRolledBack.promise,
+          stream.then(() => {
+            throw Error('The stream ended before the first grant rolled back');
+          }),
+        ]);
+        expect(sse.requests).toHaveLength(0);
+        releaseRenewal.resolve();
+        await observed;
+        expect(wireGrants).toBe(1);
+        releaseRollback.resolve();
+      }
+      if (slowRenewal) {
+        await Promise.race([
+          Promise.all([held.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before renewal');
+          }),
+        ]);
+        await delay(delayedDelivery ? 3_250 : 425);
+        if (legacy) {
+          expect(stopped.signal.reason).toMatchObject({
+            message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+          });
+          releaseRenewal.resolve();
+          expect(await stream).not.toContainEqual(
+            expect.objectContaining({ type: 'text-delta' }),
+          );
+          expect([...gateway.store.rows.values()]).toMatchObject([
+            { kind: 'model', dispatchObserved: true, outcome: 'canceled' },
+          ]);
+          return;
+        }
+        releaseResponse.resolve();
+        await Promise.race([
+          pendingDelivery.promise,
+          stream.then(() => {
+            throw Error('The stream ended while delivery was fenced');
+          }),
+        ]);
+        expect(countWrites.map((count) => count())).toEqual([0]);
+        expect(stopped.signal.aborted).toBe(false);
+        releaseRenewal.resolve();
+      }
       if (revokes) {
         await Promise.race([
           Promise.all([held.promise, accountWrite.promise]),
@@ -842,6 +1476,19 @@ it.each([
         return;
       }
       const chunks = await stream;
+      if (oldFirstProof) {
+        expect(stopped.signal.reason).toMatchObject({
+          message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+        });
+        expect(chunks).not.toContainEqual(
+          expect.objectContaining({ type: 'text-delta' }),
+        );
+        expect(sse.requests).toHaveLength(0);
+        expect([...gateway.store.rows.values()]).toMatchObject([
+          { kind: 'model', dispatchObserved: false, outcome: 'canceled' },
+        ]);
+        return;
+      }
       expect(chunks).toContainEqual(
         expect.objectContaining({ type: 'text-delta' }),
       );
@@ -850,6 +1497,7 @@ it.each([
         reason: { kind: 'stop' },
       });
       expect(sse.requests).toHaveLength(1);
+      expect(wireGrants).toBe(retryWire ? 2 : 1);
       expect([...gateway.store.rows.values()]).toMatchObject([
         {
           kind: 'model',
@@ -862,10 +1510,13 @@ it.each([
     } finally {
       completePreparation.resolve();
       releaseAccountWrite.resolve();
+      releaseRenewal.resolve();
+      releaseRollback.resolve();
       releaseResponse.resolve();
       await Promise.allSettled([stream, gateway.close()]);
       await Promise.all([sse.close(), host.close()]);
       vi.unstubAllGlobals();
     }
   },
+  15_000,
 );

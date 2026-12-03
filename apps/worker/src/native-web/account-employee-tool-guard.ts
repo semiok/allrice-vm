@@ -1,5 +1,11 @@
+import { DEntryDelegationToolName } from '@allrice/contracts';
+import {
+  isAccountAntCollabTool,
+  type createAccountAntCollab,
+} from './account-ant-collab.js';
+import type { createAccountBrandMedia } from './account-brand-media.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,21 +23,50 @@ import type {
   ShellExecSpec,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell';
+import type {
+  ContentBlock,
+  ContextFormed,
+  GenerateOptions,
+  ToolSchema,
+} from '@deepseek-ai/dsh-llm';
+import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
+
+// The rc.2 loop publishes this source in the journal. Its entrypoint does
+// not include the declaration for the runtime-context contribution.
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'runtime-context': { kind: 'runtime-context' } & ContextFormed;
+  }
+}
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
 type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 type CordisPlugin = Parameters<Context['plugin']>[0];
 
+type VocationalRegistration = {
+  definition(agent: Agent, name: string): ToolDefinition | undefined;
+  definitions(agent: Agent): readonly ToolDefinition[];
+  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+};
+
+export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v8';
+export const accountWebSearchProof = 'account-managed-web-search-v1';
+
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const scheduleTools = [
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+] as const;
 const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
-  [
-    '@deepseek-ai/dsh-tool-schedule',
-    ['schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete'],
-  ],
+  ['@deepseek-ai/dsh-tool-skill', ['skill']],
+  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
+  ['@deepseek-ai/dsh-tool-web', ['web_search']],
 ] as const;
 type NativeToolPackage = (typeof nativeTools)[number][0];
 
@@ -40,18 +75,38 @@ export function accountEmployeePresetTools(
 ) {
   // The account composition mounts this audited subset once. A preset may
   // still provide context and other capabilities, but cannot shadow this set.
-  return plugins.filter(
-    ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
-  );
+
+  type Group = PresetDefinition['plugins'][number];
+  function hostControls(rows: readonly Group[]): Group[] {
+    return rows
+      .filter(
+        ({ name }) =>
+          !nativeTools.some(([pkg]) => name === pkg) &&
+          // The stock file tools use the preset filesystem, and read
+          // registration also directs the model away from managed Bash.
+          name !== '@deepseek-ai/dsh-tool-fs' &&
+          name !== '@deepseek-ai/dsh-tool-fs-search' &&
+          name !== '@deepseek-ai/dsh-tool-subagent-control' &&
+          name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
+      )
+      .map((row) =>
+        row.name === 'cordis:group' && Array.isArray(row.config)
+          ? { ...row, config: hostControls(row.config) }
+          : row,
+      );
+  }
+  return hostControls(plugins);
 }
 
 export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
+  delegationDepthOf(agent: Agent): number;
   tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
 };
 
 export async function loadAccountEmployeeToolModules(
   cliPath: string,
+  webSearchEnabled = false,
 ): Promise<AccountEmployeeToolModules> {
   const cliRequire = createRequire(cliPath);
   const webRequire = createRequire(
@@ -70,10 +125,20 @@ export async function loadAccountEmployeeToolModules(
   ).default as ShellExecutorClass;
   const tools = new Map<NativeToolPackage, CordisPlugin>();
   for (const [name] of nativeTools) {
+    if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
-  return { shell, tools };
+  // The copied Guest control module has no DSH packages in its ancestors.
+  // Resolve the exact helper used by the sealed native schedule plugin.
+  const scheduleRequire = createRequire(
+    webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
+  );
+  const { delegationDepthOf } = (await import(
+    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
+  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
+  return { shell, tools, delegationDepthOf };
 }
 
 type ShellAuthority = {
@@ -325,17 +390,20 @@ type ReadCurrent = (
 const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
-async function superviseShellAuthority(
+export async function superviseToolAuthority(
   assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
   retiring: AbortController,
+  updateExpiry?: (expiresAt: number) => void,
 ) {
   try {
     while (!signal.aborted) {
       // Count from the start of the previous read. A slow response cannot
       // extend the lease, and a hung renewal still stops the execution.
       const expiresAt = checkedAt + authorityLeaseMs;
+      updateExpiry?.(expiresAt);
+      if (performance.now() >= expiresAt) throw Error(unavailable);
       const expiry = setTimeout(
         () => retiring.abort(Error(unavailable)),
         Math.max(0, expiresAt - performance.now()),
@@ -362,28 +430,391 @@ async function superviseShellAuthority(
 /** Only the sealed account plugin can admit definitions. Check object identity
  * at both native guard and dispatch, and abort a call if a layer shadows its
  * definition while an around-dispatch policy is yielding. */
+function matchesSchema(schema: ToolSchema, definition: ToolDefinition) {
+  return (
+    schema.description === definition.description &&
+    (schema.deferLoading === true) === (definition.deferLoading === true) &&
+    isDeepStrictEqual(schema.parameters, definition.parameters)
+  );
+}
+
+// rc.2 system messages retain whole rendered prompts without section names.
+// Match the complete stock Team policy (with and without interrupt) only in
+// model system input. The journal and user-authored messages are untouched.
+const teamPolicyDigests = new Set([
+  '037bf24c517d841f5f0b8d33498a88b20486e112c635f1fbb58ec02daa62c756',
+  '5bd4afc3ff159a0c3ea7b39e800215b5f3f1be3d5151e19f9729aad363b78580',
+]);
+
+function withoutTeamPolicy(text: string) {
+  const start = 'Agent Teams is available in this session';
+  if (!text.includes(start)) return text;
+  const sections = text.split('\n\n');
+  for (let i = sections.length - 4; i >= 0; i--) {
+    if (sections[i] !== start) continue;
+    const candidate = sections.slice(i, i + 4).join('\n\n');
+    if (
+      teamPolicyDigests.has(
+        createHash('sha256').update(candidate).digest('hex'),
+      )
+    )
+      sections.splice(i, 4);
+  }
+  return sections.join('\n\n');
+}
+
+function projectTeamModelRequest(
+  request: GenerateOptions,
+  active: readonly ToolSchema[],
+  join: typeof joinContextSections,
+) {
+  const keep = ({ name }: ToolSchema) => !isAccountAntCollabTool(name);
+  const stockTeamActive = active.some(
+    ({ name }) => name !== DEntryDelegationToolName,
+  );
+  const latestContext = stockTeamActive
+    ? request.messages.findLast(
+        (message) =>
+          message.role === 'user' &&
+          message.source?.kind === 'runtime-context' &&
+          message.source.form === 'snapshot' &&
+          message.source.sections.some(({ name }) => name === 'team:identity'),
+      )
+    : undefined;
+  const removedUpdates = new Set<string>();
+  const messages = request.messages.flatMap(
+    (message): GenerateOptions['messages'] => {
+      if (
+        message.role === 'user' &&
+        message.id !== undefined &&
+        message.source?.kind === 'runtime-context' &&
+        message.source.form === 'snapshot'
+      ) {
+        const source = message.source;
+        if (
+          message === latestContext ||
+          !source.sections.some(({ name }) => name === 'team:identity')
+        )
+          return [message];
+        const sections = source.sections.filter(
+          ({ name }) => name !== 'team:identity',
+        );
+        return sections.length
+          ? [
+              {
+                ...message,
+                source: { ...source, sections },
+                content: [{ type: 'text', text: join(sections) }],
+              },
+            ]
+          : [];
+      }
+      if (message.role === 'system' && !stockTeamActive) {
+        const content = message.content.flatMap<ContentBlock>((block) => {
+          if (block.type !== 'text') return [block];
+          const text = withoutTeamPolicy(block.text);
+          return text ? [{ ...block, text }] : [];
+        });
+        return content.length ? [{ ...message, content }] : [];
+      }
+      if (
+        message.role !== 'developer' ||
+        message.source.kind !== 'tool-registry'
+      )
+        return [message];
+      const content = message.content.filter(
+        (block) =>
+          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+          !isAccountAntCollabTool(block.toolName),
+      );
+      if (!content.length) removedUpdates.add(message.id);
+      return content.length ? [{ ...message, content }] : [];
+    },
+  );
+  const history = request.toolHistory;
+  return {
+    ...request,
+    messages,
+    ...(request.system &&
+      !stockTeamActive && { system: withoutTeamPolicy(request.system) }),
+    ...(request.tools && { tools: [...request.tools.filter(keep), ...active] }),
+    ...(history && {
+      toolHistory: {
+        tools: [...history.tools.filter(keep), ...active],
+        updates: history.updates
+          .filter(({ messageId }) => !removedUpdates.has(messageId))
+          .map((update) => ({
+            ...update,
+            additions: update.additions.filter(keep),
+          })),
+      },
+    }),
+  };
+}
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
+    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
+    delegationDepthOf(agent: Agent): number;
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'mountGrant'
+      | 'restoreAfterReadFailure'
+      | 'executeTool'
+    >;
+    joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
   },
 ) {
-  function approved(exec: ToolExecution) {
-    const { agent, name } = exec;
-    if (!options || !agent) return null;
-    const definition = ctx.tools.get(name, agent);
-    if (!definition || options.admitted().get(name) !== definition) return null;
-    return { agent, definition };
+  // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
+  // A generated Goal round has no human Team prompt receipt.
+  function goalRound(agent: Agent) {
+    return options?.goalDefinition?.(agent, 'get_goal') !== undefined;
   }
-  ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
+  function approved(agent: ToolExecution['agent'], name: string) {
+    if (!options || !agent) return null;
+    if (name === 'web_search' && options.delegationDepthOf(agent) > 0)
+      return null;
+    const definition = ctx.tools.get(name, agent);
+    if (!definition) return null;
+    if (
+      options.admitted().get(name) === definition ||
+      options.goalDefinition?.(agent, name) === definition ||
+      (!goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0 &&
+        options.vocational?.definition(agent, name) === definition) ||
+      options.brandMedia?.definition(agent, name) === definition
+    )
+      return { agent, definition, ant: false };
+    if (
+      goalRound(agent) ||
+      options.antCollab?.definition(agent, name) !== definition
+    )
+      return null;
+    return { agent, definition, ant: true };
+  }
+  ctx.tools.guard(({ agent, name }) => {
+    if (approved(agent, name)) return;
+    if (name === DEntryDelegationToolName)
+      ctx.logger.warn('Account delegation refused', {
+        stage: 'tool-guard',
+        reason: 'NO_CURRENT_GRANT',
+      });
+    return unavailable;
+  });
   if (!options) return;
+  const assemblies = new WeakMap<
+    AbortSignal,
+    {
+      agent: Agent;
+      epoch: string;
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
+  const dispatches = new WeakMap<
+    AbortSignal,
+    {
+      epoch: string;
+      agent: Agent;
+      tools: ToolSchema[];
+      revoked: AbortSignal;
+      definitions: ReadonlyMap<string, ToolDefinition>;
+    }
+  >();
+  // DSH publishes registered schemas before it runs execution guards. Keep
+  // model-facing tools aligned with the definitions this account can execute.
+  ctx.on(
+    'system-prompt/assemble',
+    async (_assembly, context, next) => {
+      const { agent, scope, signal } = context;
+      if (
+        agent &&
+        !goalRound(agent) &&
+        (await options.brandMedia?.observe(agent, signal))
+      )
+        return ctx.systemPrompt.assemble(context);
+      const active = signal ?? options.lifetime;
+      if (
+        agent &&
+        scope === agent &&
+        !goalRound(agent) &&
+        options.delegationDepthOf(agent) === 0
+      ) {
+        // A lost optional projection hides its tools. The native core and
+        // other account capabilities still use their independent grants.
+        await options.vocational?.refresh(agent, active).catch(() => {
+          active.throwIfAborted();
+          return false;
+        });
+      }
+      const before = agent && options.antCollab?.definitions(agent);
+      // A failed cold restore may recover while the native prompt already
+      // holds a tool snapshot. Reassemble once after the mount is published.
+      if (
+        agent &&
+        !goalRound(agent) &&
+        (await options.antCollab?.restoreAfterReadFailure(
+          agent,
+          signal ?? options.lifetime,
+        ))
+      )
+        return ctx.systemPrompt.assemble(context);
+      const prompt = await next();
+      if (!agent) return { ...prompt, tools: [] };
+      const delegated = options.delegationDepthOf(agent) > 0;
+      const admitted = options.admitted();
+      const live = goalRound(agent)
+        ? undefined
+        : await options.antCollab?.liveGrant(agent, signal ?? options.lifetime);
+      const grant = before === live?.definitions ? live : undefined;
+      const team = grant?.definitions;
+      const known = new Set(prompt.tools.map(({ name }) => name));
+      const additions =
+        scope === agent && !goalRound(agent) && !delegated
+          ? (options.vocational?.definitions(agent) ?? [])
+              .filter(({ name }) => !known.has(name))
+              .map(({ name, description, parameters }) => ({
+                name,
+                description,
+                parameters: structuredClone(parameters),
+              }))
+          : [];
+      if (signal) {
+        if (grant) assemblies.set(signal, { agent, ...grant });
+        else assemblies.delete(signal);
+      }
+      return {
+        ...prompt,
+        ...(options.antCollab &&
+          !team?.size && {
+            sections: prompt.sections.filter(
+              ({ name }) => name !== 'team:policy',
+            ),
+            contexts: prompt.contexts.filter(
+              ({ name }) => name !== 'team:identity',
+            ),
+          }),
+        tools: [...prompt.tools, ...additions].filter((schema) => {
+          if (
+            delegated &&
+            (schema.name === 'web_search' ||
+              scheduleTools.some((name) => name === schema.name))
+          )
+            return false;
+          const managed = admitted.get(schema.name);
+          const vocational =
+            scope === agent && !goalRound(agent) && !delegated
+              ? options.vocational?.definition(agent, schema.name)
+              : undefined;
+          const ant = team?.get(schema.name);
+          const brand = options.brandMedia?.definition(agent, schema.name);
+          const goal =
+            scope === agent
+              ? options.goalDefinition?.(agent, schema.name)
+              : undefined;
+          if (!managed && !ant && !goal && !vocational && !brand) return false;
+          const definition = ctx.tools.get(schema.name, agent);
+          if (
+            !definition ||
+            (definition !== managed &&
+              definition !== ant &&
+              definition !== goal &&
+              definition !== vocational &&
+              definition !== brand)
+          )
+            return false;
+          // The native prompt snapshots schemas before asynchronous listeners
+          // run. A removed shadow must not be published under a trusted name.
+          return matchesSchema(schema, definition);
+        }),
+      };
+    },
+    { global: true, prepend: true },
+  );
+  if (options.antCollab) {
+    const team = options.antCollab;
+    // A request can be delayed or retried after assembly. DSH's logged
+    // request is frozen. Refuse a stale team request before model dispatch.
+    ctx.on(
+      'llm/stream',
+      async function* (request, next) {
+        const candidates = request.tools?.filter((schema) => {
+          if (!isAccountAntCollabTool(schema.name)) return false;
+          const ordinary = options.admitted().get(schema.name);
+          return !ordinary || !matchesSchema(schema, ordinary);
+        });
+        // Native maintenance deliberately replays the last request header.
+        // The managed adapter removes Team from that immutable input.
+        if (
+          !candidates?.length ||
+          (request.purpose && options.joinContextSections)
+        ) {
+          yield* next();
+          return;
+        }
+        if (!request.signal || request.purpose) throw Error(unavailable);
+        const proof = assemblies.get(request.signal);
+        if (
+          !proof ||
+          proof.agent.id !== request.sessionId ||
+          dispatches.has(request.signal)
+        )
+          throw Error(unavailable);
+        const grant = await team.liveGrant(proof.agent, request.signal);
+        if (
+          grant?.epoch !== proof.epoch ||
+          grant.definitions !== proof.definitions
+        )
+          throw Error(unavailable);
+        for (const schema of candidates) {
+          const definition = grant.definitions.get(schema.name);
+          if (
+            !definition ||
+            ctx.tools.get(schema.name, proof.agent) !== definition ||
+            !matchesSchema(schema, definition)
+          )
+            throw Error(unavailable);
+        }
+        dispatches.set(request.signal, {
+          epoch: proof.epoch,
+          agent: proof.agent,
+          tools: candidates,
+          revoked: grant.signal,
+          definitions: proof.definitions,
+        });
+        try {
+          yield* next();
+        } finally {
+          dispatches.delete(request.signal);
+        }
+      },
+      { prepend: true },
+    );
+  }
   ctx.on('tools/execute', async (exec, next) => {
-    const access = approved(exec);
+    const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
     const previous = exec.signal;
+    if (access.ant) {
+      // The rc.2 loop hands this step's signal to its queued tool calls.
+      // A later explicit opt-in must not authorize a prior model's tools.
+      const assembled = assemblies.get(previous);
+      if (
+        assembled?.agent !== access.agent ||
+        assembled.definitions.get(exec.name) !== access.definition
+      )
+        throw Error(unavailable);
+    }
     const retiring = new AbortController();
     const signal = AbortSignal.any([
       previous,
@@ -391,12 +822,19 @@ export function installAccountEmployeeToolGuard(
       options.lifetime,
     ]);
     const unwatch = ctx.on('tools/change', () => {
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         retiring.abort(Error(unavailable));
     });
     try {
       const shell = exec.name === 'bash';
-      const read = shell
+      const vocational =
+        options.vocational?.definition(access.agent, exec.name) ===
+        access.definition;
+      if (vocational)
+        options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+      const observed =
+        shell || access.ant || exec.name === 'web_search' || vocational;
+      const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
       const checkedAt = performance.now();
@@ -407,7 +845,7 @@ export function installAccountEmployeeToolGuard(
       read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
       active.throwIfAborted();
-      if (approved(exec)?.definition !== access.definition)
+      if (approved(exec.agent, exec.name)?.definition !== access.definition)
         throw Error(unavailable);
       const assertCurrent = async (readSignal: AbortSignal) => {
         const fresh = await options.readCurrent(access.agent, readSignal);
@@ -415,14 +853,29 @@ export function installAccountEmployeeToolGuard(
         fresh.revoked.throwIfAborted();
         if (!isDeepStrictEqual(fresh.binding, binding))
           throw Error(unavailable);
+        if (access.ant) {
+          const live = await options.antCollab!.liveDefinitions(
+            access.agent,
+            readSignal,
+          );
+          if (live?.get(exec.name) !== access.definition)
+            throw Error(unavailable);
+        }
+        if (vocational) {
+          options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+          await options.vocational!.refresh(access.agent, readSignal);
+          if (approved(exec.agent, exec.name)?.definition !== access.definition)
+            throw Error(unavailable);
+        }
       };
+      if (vocational) await assertCurrent(read);
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
-      if (shell) {
+      if (observed) {
         if (performance.now() >= checkedAt + authorityLeaseMs)
           throw Error(unavailable);
         const watching = AbortSignal.any([active, joined.signal]);
-        supervision = superviseShellAuthority(
+        supervision = superviseToolAuthority(
           () => assertCurrent(watching),
           checkedAt,
           watching,
@@ -432,16 +885,33 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result;
       try {
-        result = shell
-          ? await options.current.run({ binding, signal: active }, next)
-          : await next();
+        result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
+          ? await options.brandMedia.execute(
+              access.agent,
+              previous,
+              active,
+              next,
+            )
+          : access.ant
+            ? await options.antCollab!.executeTool(
+                access.agent,
+                exec.name,
+                active,
+                async (admitted) => {
+                  exec.signal = admitted;
+                  return next();
+                },
+              )
+            : shell
+              ? await options.current.run({ binding, signal: active }, next)
+              : await next();
       } finally {
         joined.abort();
         await supervision;
       }
       active.throwIfAborted();
       await assertCurrent(
-        shell
+        observed
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
       );
@@ -452,24 +922,98 @@ export function installAccountEmployeeToolGuard(
       unwatch();
     }
   });
+
+  return async function prepareTeamModelRequest(
+    request: GenerateOptions,
+    isTeamCompaction?: (
+      sessionId: string,
+      signal: AbortSignal,
+    ) => Promise<boolean>,
+  ) {
+    if (!options.joinContextSections || !options.antCollab) return;
+    const active =
+      !request.purpose && request.signal && dispatches.get(request.signal);
+    const agent =
+      request.purpose === 'compaction' && request.sessionId
+        ? ctx.agents.get(request.sessionId)
+        : undefined;
+    const grant = agent && options.antCollab.mountGrant(agent);
+    const proof =
+      active ||
+      (agent &&
+        grant &&
+        (await isTeamCompaction?.(
+          agent.id,
+          request.signal ?? options.lifetime,
+        )) && {
+          agent,
+          epoch: grant.epoch,
+          definitions: grant.definitions,
+          revoked: grant.signal,
+        });
+    if (proof && proof.agent.id !== request.sessionId) throw Error(unavailable);
+    const projected = projectTeamModelRequest(
+      request,
+      active ? active.tools : [],
+      options.joinContextSections,
+    );
+    return {
+      request: projected,
+      ...(proof && {
+        grantEpoch: proof.epoch,
+        revoked: proof.revoked,
+        async assertCurrent(signal: AbortSignal) {
+          const current = await options.antCollab!.liveGrant(
+            proof.agent,
+            signal,
+          );
+          if (
+            current?.epoch !== proof.epoch ||
+            current.definitions !== proof.definitions
+          )
+            throw Error(unavailable);
+        },
+      }),
+    };
+  };
 }
 
 export async function installAccountEmployeeTools(
   ctx: Context,
   input: {
     modules: AccountEmployeeToolModules;
+    webSearchEnabled?: boolean;
+    joinContextSections?: typeof joinContextSections;
+    vocational?: VocationalRegistration;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
-    delegationTool?: ToolDefinition;
+    goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
+    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      | 'definition'
+      | 'definitions'
+      | 'liveDefinitions'
+      | 'liveGrant'
+      | 'mountGrant'
+      | 'restoreAfterReadFailure'
+      | 'executeTool'
+    >;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const admitted = new Map<string, ToolDefinition>();
-  installAccountEmployeeToolGuard(ctx, {
+  const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => admitted,
+    brandMedia: input.brandMedia,
+    joinContextSections: input.joinContextSections,
+    goalDefinition: input.goalDefinition,
+    vocational: input.vocational,
+    delegationDepthOf: input.modules.delegationDepthOf,
+    ...(input.antCollab && { antCollab: input.antCollab }),
     readCurrent: input.readCurrent,
     current,
     lifetime: input.lifetime,
@@ -499,7 +1043,9 @@ export async function installAccountEmployeeTools(
             enableRunInBackground: false,
             promoteOnTimeout: false,
           }
-        : source.config,
+        : pkg === '@deepseek-ai/dsh-tool-web'
+          ? { ...source.config, search: true, fetch: false }
+          : source.config,
     );
     for (const name of names) {
       const actual = ctx.tools.get(name);
@@ -511,20 +1057,15 @@ export async function installAccountEmployeeTools(
     });
   }
   for (const [pkg, names] of nativeTools) {
+    if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
+      continue;
     if (pkg === '@deepseek-ai/dsh-tool-schedule') {
       // Its native service follows account-ready publication. Keep rc.2's
       // dynamic service subscription so the dependency cannot deadlock startup.
       ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
     } else await mount(ctx, pkg, names);
   }
-  if (input.delegationTool) {
-    const tool = input.delegationTool;
-    if (ctx.tools.get(tool.name)) throw Error(unavailable);
-    ctx.tools.register(tool);
-    if (ctx.tools.get(tool.name) !== tool) throw Error(unavailable);
-    admitted.set(tool.name, tool);
-  }
-  return function admitMemoryTools(tools: readonly ToolDefinition[]) {
+  function admitMemoryTools(tools: readonly ToolDefinition[]) {
     const names = [
       'mcp__allrice__memory_read',
       'mcp__allrice__memory_remember',
@@ -542,5 +1083,15 @@ export async function installAccountEmployeeTools(
     )
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
+  }
+  return {
+    admitMemoryTools,
+    prepareTeamModelRequest,
+    hasManagedWebSearch() {
+      const definition = admitted.get('web_search');
+      return (
+        definition !== undefined && ctx.tools.get('web_search') === definition
+      );
+    },
   };
 }

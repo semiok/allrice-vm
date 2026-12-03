@@ -49,11 +49,45 @@ export function apply(ctx) {
     async listModels(provider) {
       if (provider === 'openai-codex')
         return [
-          { provider, id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' },
+          {
+            provider,
+            id: 'gpt-6.2-sol',
+            name: 'GPT-6.2 Sol',
+            reasoning: {
+              defaultEffort: 'medium',
+              efforts: [
+                { id: 'low', name: 'Low' },
+                { id: 'medium', name: 'Medium' },
+                { id: 'high', name: 'High' },
+                { id: 'xhigh', name: 'XHigh' },
+              ],
+            },
+          },
           { provider, id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' },
           { provider, id: 'gpt-6-luna', name: 'GPT-6 Luna' },
         ];
+      if (provider === 'openai')
+        return [
+          {
+            provider,
+            id: 'gpt-6.2-sol',
+            name: 'Official Sol fixture',
+            reasoning: {
+              defaultEffort: 'high',
+              efforts: [{ id: 'high', name: 'High' }],
+            },
+          },
+        ];
       return [{ provider, id: 'workbench-model', name: 'Workbench fixture' }];
+    }
+
+    async resolveModel(provider, model, signal) {
+      signal?.throwIfAborted();
+      const models = await this.listModels(provider);
+      return (
+        models.find(({ id }) => id === model) ??
+        super.resolveModel(provider, model, signal)
+      );
     }
 
     async *stream(request) {
@@ -130,7 +164,7 @@ export function apply(ctx) {
 
   ctx.effect(() =>
     ctx.llm.registerAdapter(
-      ['account-workbench-fixture', 'openai-codex'],
+      ['account-workbench-fixture', 'openai-codex', 'openai'],
       new FixtureModel(),
     ),
   );

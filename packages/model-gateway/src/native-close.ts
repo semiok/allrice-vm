@@ -6,20 +6,25 @@ type RequestClose = {
   complete: boolean;
   socket?: Socket;
   settled: Promise<void>;
+  closed: Promise<void>;
   onSettled(): void;
-  onHeaders(): void;
+  onSocketClose(): void;
+  onHeaders(socket: Socket): void;
   onBody(): void;
+  onBodySent(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
-  onHeaders(): void;
+  onHeaders(socket: Socket): void;
   onBody(): void;
+  onBodySent(): void;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
 const create = channel('undici:request:create');
 const headers = channel('undici:client:sendHeaders');
 const bodyChunk = channel('undici:request:bodyChunkSent');
+const bodySent = channel('undici:request:bodySent');
 const trailers = channel('undici:request:trailers');
 
 /** Public Undici diagnostics, pinned by Node 22.23.2. Read only request object
@@ -34,14 +39,24 @@ export function installNativeCloseObserver(): () => void {
     const settled = new Promise<void>((resolve) => {
       onSettled = resolve;
     });
+    let onClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      onClosed = resolve;
+    });
     // Wire admission attaches only to the first native request in this
     // exact fetch. Native close still follows every observed request.
     const entry = {
       complete: false,
       settled,
+      closed,
       onSettled,
+      onSocketClose() {
+        onClosed();
+        onSettled();
+      },
       onHeaders: observation.requests.size ? () => {} : observation.onHeaders,
       onBody: observation.requests.size ? () => {} : observation.onBody,
+      onBodySent: observation.requests.size ? () => {} : observation.onBodySent,
     };
     observation.requests.set(request, entry);
     requests.set(request, entry);
@@ -51,12 +66,15 @@ export function installNativeCloseObserver(): () => void {
     const entry = requests.get(request);
     if (!entry) return;
     entry.socket = socket;
-    entry.onHeaders();
-    if (socket.closed) entry.onSettled();
-    else socket.once('close', entry.onSettled);
+    entry.onHeaders(socket);
+    if (socket.closed) entry.onSocketClose();
+    else socket.once('close', entry.onSocketClose);
   };
   const onBody = (message: unknown) => {
     requests.get((message as { request: object }).request)?.onBody();
+  };
+  const onBodySent = (message: unknown) => {
+    requests.get((message as { request: object }).request)?.onBodySent();
   };
   const onTrailers = (message: unknown) => {
     const entry = requests.get((message as { request: object }).request);
@@ -68,16 +86,21 @@ export function installNativeCloseObserver(): () => void {
   create.subscribe(onCreate);
   headers.subscribe(onHeaders);
   bodyChunk.subscribe(onBody);
+  bodySent.subscribe(onBodySent);
   trailers.subscribe(onTrailers);
   return () => {
     create.unsubscribe(onCreate);
     headers.unsubscribe(onHeaders);
     bodyChunk.unsubscribe(onBody);
+    bodySent.unsubscribe(onBodySent);
     trailers.unsubscribe(onTrailers);
   };
 }
 
-export function observeNativeClose() {
+export function observeNativeClose(
+  assertFirstWrite?: () => void,
+  requireCompleteBody = false,
+) {
   let markReady!: () => void;
   let markWritten!: () => void;
   const headersReady = new Promise<void>((resolve) => {
@@ -87,19 +110,124 @@ export function observeNativeClose() {
     markWritten = resolve;
   });
   let wroteBody = false;
+  let attachedSocket = false;
+  let writeRejected = false;
+  let firstWriteMayHaveFlushed = false;
+  let releaseWriteGuard: (() => void) | undefined;
+  let completeBody!: () => void;
+  let failBody!: (error: unknown) => void;
+  const bodyCompleted = new Promise<void>((resolve, reject) => {
+    completeBody = resolve;
+    failBody = reject;
+  });
+  void bodyCompleted.catch(() => {});
+  let lastWrite: Promise<void> | undefined;
+  const restoreSocket = () => {
+    releaseWriteGuard?.();
+    releaseWriteGuard = undefined;
+  };
   const observation: Observation = {
     requests: new Map(),
-    onHeaders: markReady,
+    onHeaders(socket) {
+      attachedSocket = true;
+      if (assertFirstWrite) {
+        const { write, uncork } = socket;
+        const check = () => {
+          try {
+            assertFirstWrite();
+          } catch (error) {
+            writeRejected = true;
+            socket.destroy(error instanceof Error ? error : undefined);
+            throw error;
+          }
+        };
+        // The pinned HTTP/1 request corks its headers and first payload.
+        // Check both the actual socket write and the handoff on uncork.
+        const guardedWrite: Socket['write'] = (...args: unknown[]) => {
+          check();
+          firstWriteMayHaveFlushed ||= socket.writableCorked === 0;
+          if (!requireCompleteBody) return Reflect.apply(write, socket, args);
+          const previous =
+            typeof args.at(-1) === 'function' ? args.pop() : undefined;
+          let complete!: () => void;
+          let fail!: (error: unknown) => void;
+          lastWrite = new Promise<void>((resolve, reject) => {
+            complete = resolve;
+            fail = reject;
+          });
+          void lastWrite.catch(failBody);
+          const done = (error?: Error | null) => {
+            if (error) fail(error);
+            else complete();
+            if (typeof previous === 'function') previous(error);
+          };
+          try {
+            return Reflect.apply(write, socket, [...args, done]);
+          } catch (error) {
+            fail(error);
+            throw error;
+          }
+        };
+        const guardedUncork = () => {
+          check();
+          firstWriteMayHaveFlushed ||= socket.writableCorked <= 1;
+          uncork.call(socket);
+        };
+        socket.write = guardedWrite;
+        socket.uncork = guardedUncork;
+        releaseWriteGuard = () => {
+          if (socket.write === guardedWrite) socket.write = write;
+          if (socket.uncork === guardedUncork) socket.uncork = uncork;
+        };
+      }
+      markReady();
+    },
     onBody() {
       wroteBody = true;
+      if (!requireCompleteBody) restoreSocket();
       markWritten();
+    },
+    onBodySent() {
+      if (!requireCompleteBody) return;
+      // Undici writes the chunked terminator in the same stack as bodySent.
+      // Join the final socket write callback after that stack has unwound.
+      queueMicrotask(() => {
+        if (!lastWrite) {
+          failBody(Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
+          return;
+        }
+        void lastWrite.then(() => {
+          restoreSocket();
+          completeBody();
+        }, failBody);
+      });
     },
   };
   return {
     headersReady,
     bodyWritten,
+    bodyCompleted,
+    async abortRequestWrites() {
+      for (const entry of observation.requests.values()) {
+        if (!entry.socket) continue;
+        entry.socket.destroy();
+        await entry.closed;
+      }
+      restoreSocket();
+    },
     get wroteBody() {
       return wroteBody;
+    },
+    get attachedSocket() {
+      return attachedSocket;
+    },
+    get rejectedBeforeFlush() {
+      return (
+        writeRejected &&
+        !firstWriteMayHaveFlushed &&
+        !wroteBody &&
+        observation.requests.size === 1
+      );
     },
     run<T>(operation: () => T): T {
       return dispatches.run(observation, operation);
@@ -117,15 +245,18 @@ export function observeNativeClose() {
     },
     /** A null Web body may be available at headers before the actual HTTP
      * response ends. Join its raw completion or confirmed cancellation. */
-    async waitForSettlement(signal: AbortSignal): Promise<boolean> {
+    async waitForSettlement(
+      signal: AbortSignal,
+      requireClose = false,
+    ): Promise<boolean> {
       if (!observation.requests.size) return false;
       for (const entry of observation.requests.values()) {
-        if (entry.complete) continue;
+        if (entry.complete && !requireClose) continue;
         if (!entry.socket || signal.aborted) return false;
         const known = await new Promise<boolean>((resolve) => {
           const abort = () => resolve(false);
           signal.addEventListener('abort', abort, { once: true });
-          void entry.settled.then(() => {
+          void (requireClose ? entry.closed : entry.settled).then(() => {
             signal.removeEventListener('abort', abort);
             resolve(true);
           });
@@ -135,9 +266,10 @@ export function observeNativeClose() {
       return true;
     },
     dispose() {
+      releaseWriteGuard?.();
       for (const [request, entry] of observation.requests) {
         requests.delete(request);
-        entry.socket?.off('close', entry.onSettled);
+        entry.socket?.off('close', entry.onSocketClose);
       }
       observation.requests.clear();
     },

@@ -594,8 +594,18 @@
         "    },",
         "});"
       ],
+      "apps/worker/src/harness/dsh-adapter.ts#const historyScope =": [
+        "const historyScope = [",
+        "    input.contentGuard?.nativeContextKey ?? input.contentGuard?.generationId,",
+        "    input.nativeHistoryKey,",
+        "].filter(Boolean);"
+      ],
       "apps/worker/src/harness/dsh-adapter.ts#const expectedThreadId =": [
-        "const expectedThreadId = `dsh-${harnessContextKey(input.kernel)}${input.contentGuard ? `-${input.contentGuard.nativeContextKey ?? input.contentGuard.generationId}` : ''}`;"
+        "const expectedThreadId = [",
+        "    'dsh',",
+        "    harnessContextKey(input.kernel),",
+        "    ...historyScope,",
+        "].join('-');"
       ],
       "apps/worker/src/harness/dsh-adapter.ts#const scope =": [
         "const scope = `sha256:${createHash('sha256')",

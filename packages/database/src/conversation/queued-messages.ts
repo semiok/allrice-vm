@@ -87,10 +87,13 @@ export async function updateQueuedMessage(
         has_attachments: boolean;
         has_references: boolean;
         has_company_templates: boolean;
+        has_module_invocation: boolean;
       }[]
     >`
       select f.run_id,f.state,f.mode,f.assistant_message_id,f.client_user_message_id,
         m.content->>'text' as text,i.kind,j.status,j.cancel_requested_at,r.error_code,
+        exists (select 1 from allrice_employee_runs er where er.run_id=f.run_id
+          and er.execution_snapshot ? 'moduleInvocation') as has_module_invocation,
         (jsonb_array_length(m.session_references)>0 or coalesce(jsonb_array_length(m.content->'referenceSelections'),0)>0) as has_references,
         coalesce(jsonb_array_length(m.content->'companyAssets'->'templates'),0)>0 as has_company_templates,
         exists(select 1 from allrice_message_attachments a where a.message_id=m.id) as has_attachments
@@ -107,6 +110,8 @@ export async function updateQueuedMessage(
         ? 'QUEUED_MESSAGE_EDITED'
         : 'QUEUED_MESSAGE_REMOVED';
     if (action.action !== 'steer' && row.error_code === removalCode) return;
+    if (action.action === 'steer' && row.has_module_invocation)
+      throw new ArtifactReviewError('queued_module_invocation_requires_turn');
     if (action.action === 'steer' && row.mode === 'steer_only') {
       const [prior] =
         await tx`select id from allrice_conversation_commands where followup_run_id=${row.run_id}

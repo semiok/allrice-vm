@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  DEntryGoalMutationSchema,
+  accountAntCollabEndpointSchema,
+  accountAntCollabStateSchema,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
@@ -12,7 +16,6 @@ import type {
 } from '@allrice/d-entry-principal/types';
 import {
   DataAccessError,
-  readDEntryAccountModelPool,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
@@ -24,13 +27,20 @@ import {
   isRemoteEventClientId,
   REMOTE_EVENT_STREAM_PAYLOAD,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import { TYPERT_REMOTE as JOB_REMOTE } from '@deepseek-ai/dsh-api-job-controller/remote';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { TYPERT_REMOTE as TYPERT_COMMANDS } from '@deepseek-ai/dsh-commands/remote';
+import { TYPERT_REMOTE as TYPERT_GOAL } from '@deepseek-ai/dsh-goal/remote';
 import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
-import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from '../d-entry/account-stream-authority.js';
+import { FollowAuthorityPending } from '../d-entry/follow-authority.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
@@ -53,10 +63,12 @@ import {
   accountModelSelectionEnabled,
   pinnedAccountModelRoute,
   readAccountModelSelection,
+  readAccountModelChoices,
 } from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
+  accountRpcFailures,
   accountThemeInvalidationArgs,
   accountThemeMutationArgs,
   renameAccountSession,
@@ -65,6 +77,7 @@ import {
 
 import {
   accountTerminalInput,
+  accountTerminalUplink,
   accountTerminalRequest,
   isAccountTerminalEndpoint,
 } from './account-terminal-rpc.js';
@@ -77,9 +90,21 @@ import { previewRelease } from './account-preview-release.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
+function rpcFailure(rpcId: string, error: unknown) {
+  const result = Response.json({
+    type: 'server-response',
+    rpcId,
+    result: { ok: false, error: pageRemoteFailure(error) },
+  });
+  accountRpcFailures.set(result, error);
+  return result;
+}
 const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
+const jobList = JOB_REMOTE.methods['job/list'];
+const jobListArgs = jobList.input({ strict: true }).create();
+const jobListResult = jobList.result.create();
 const noArgs = z.strictObject({ args: z.strictObject({}) });
 const commandCatalogArgs = z.strictObject({
   agentId: z.string().min(1).max(256),
@@ -95,6 +120,24 @@ const localeMutationArgs = z.strictObject({
   ]),
   expectedRevision: z.int().nonnegative().optional(),
 });
+const goalCommandPlan = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('mutation'),
+    mutation: DEntryGoalMutationSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('pause'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
+    kind: z.literal('clear'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
+    kind: z.literal('native-result'),
+    value: z.json().optional(),
+  }),
+]);
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -121,12 +164,36 @@ const sessionEvents = new Set([
   'api-session/error',
 ]);
 
+export function projectAccountJobRows(
+  value: unknown,
+  sessionId: string,
+): JsonValue {
+  const { jobs } = jobListResult.parse(value);
+  return z.json().parse({
+    type: 'rows',
+    jobs: jobs.flatMap((job) =>
+      job.owner === sessionId
+        ? [
+            {
+              ...job,
+              output: {
+                total: job.output.total,
+                earliest: job.output.earliest,
+              },
+            },
+          ]
+        : [],
+    ),
+  });
+}
+
 /** A native Workspace directory is Host-wide. Project it against active A1
  * origins and the current browser's AllRice workspace on every disclosure. */
 export function projectAccountCatalog(
   endpoint: string,
   value: unknown,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
+  usesManagedModel?: (sessionId: string) => boolean,
 ): JsonValue | undefined {
   if (
     endpoint === '$events' &&
@@ -187,17 +254,45 @@ export function projectAccountCatalog(
     };
   }
   if (endpoint === 'session/control') {
-    if (frame.type === 'projection')
-      return hasSession(frame.sessionId) ? frame : undefined;
+    const managedNext = (selection: unknown) => ({
+      ...jsonObject.parse(selection),
+      next: null,
+    });
+    if (frame.type === 'projection') {
+      if (typeof frame.sessionId !== 'string' || !hasSession(frame.sessionId))
+        return undefined;
+      // For managed roots the Worker supplies the current choice. Keep
+      // lastUsed and the native sequence for historical display.
+      return frame.key === 'modelSelection' &&
+        usesManagedModel?.(frame.sessionId)
+        ? { ...frame, value: managedNext(frame.value) }
+        : frame;
+    }
     if (frame.type !== 'baseline') throw denied();
     const { projections } = jsonObject.parse(frame.value);
     return {
       type: 'baseline',
       value: {
         projections: Object.fromEntries(
-          Object.entries(jsonObject.parse(projections)).filter(([id]) =>
-            hasSession(id),
-          ),
+          Object.entries(jsonObject.parse(projections))
+            .filter(([id]) => hasSession(id))
+            .map(([id, projection]) => {
+              if (!usesManagedModel?.(id)) return [id, projection];
+              const snapshot = jsonObject.parse(projection);
+              const values = jsonObject.parse(snapshot.values);
+              return values.modelSelection === undefined
+                ? [id, projection]
+                : [
+                    id,
+                    {
+                      ...snapshot,
+                      values: {
+                        ...values,
+                        modelSelection: managedNext(values.modelSelection),
+                      },
+                    },
+                  ];
+            }),
         ),
       },
     };
@@ -306,7 +401,7 @@ export function createProductionAccountCarrier(
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
   const modelObservers = new Map<string, Set<(id: string) => void>>();
-  const terminalScopes = new Map<
+  type TerminalScopes = Map<
     string,
     Promise<{
       scope: DEntryPrincipalControlScope;
@@ -317,17 +412,28 @@ export function createProductionAccountCarrier(
       sweep(signal: AbortSignal): Promise<void>;
       close(): Promise<void>;
     }>
-  >();
+  >;
+  // A replacement can authenticate the same Host generation. The original
+  // carrier's unresolved scopes cannot authorize work on its replacement.
+  const terminalScopesByOwner = new WeakMap<AbortSignal, TerminalScopes>();
   const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
+    const terminalScopes: TerminalScopes =
+      terminalScopesByOwner.get(native.revoked) ?? new Map();
+    terminalScopesByOwner.set(native.revoked, terminalScopes);
     const closing = new AbortController();
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
-    const selectionObservers = new Set<(catalogChanged: boolean) => void>();
+    let goalSelection = new AbortController();
+    const selectionObservers = new Set<
+      (catalogChanged: boolean, catalogOnly?: boolean) => void
+    >();
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
+    // Keep Worker projections ahead of the native cursor across stream opens.
+    let modelProjectionSequence = 2 ** 52;
 
     function publishModelChange(id: string, shared: boolean) {
       const observers = shared
@@ -375,7 +481,9 @@ export function createProductionAccountCarrier(
     }
 
     async function directory(context: RequestContext, signal: AbortSignal) {
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       const current = await readDEntryAccountDirectory(
         context,
         selection,
@@ -383,7 +491,9 @@ export function createProductionAccountCarrier(
         signal,
         { allowArchivedAnchor: true },
       );
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       return current;
     }
 
@@ -471,60 +581,55 @@ export function createProductionAccountCarrier(
         TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
       const catalog = codec.parse(value);
       const adapter = native.adapter;
-      if (!adapter?.accountModelSelection) return catalog;
-      const modelConnectionId = adapter.accountModelSelection.connectionId;
+      const option = adapter?.accountModelSelection;
+      if (!option)
+        return codec.parse({ ...catalog, groups: [], routableProviders: [] });
       const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
       const defaultRoute = pin ?? {
         provider: adapter.provider,
         model: adapter.model,
       };
-      const canChoose = !pin;
-      const choices = canChoose
-        ? (await readDEntryAccountModelPool(target)).filter(
-            ({ connectionId, efforts }) =>
-              efforts.length > 0 && connectionId === modelConnectionId,
-          )
-        : [];
+      const { choices, defaultModel } = pin
+        ? { choices: [], defaultModel: undefined }
+        : await readAccountModelChoices(target, option);
+      const hasApi = choices.some(
+        ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
+      );
       const groups = catalog.groups.flatMap((group) => {
         const models = group.models.flatMap((model) => {
           const key = { provider: group.id, model: model.id };
           const entry = choices.find((choice) => sameModelRoute(choice, key));
-          if (!entry)
-            return !canChoose && sameModelRoute(defaultRoute, key)
-              ? [model]
-              : [];
-          if (!entry.efforts.length) return [];
+          if (!entry) return [];
+          const efforts = model.reasoning?.efforts.filter(({ id }) =>
+            entry.efforts.some((effort) => effort === id),
+          );
+          if (!efforts?.length) return [];
           return [
             {
               ...model,
-              ...(model.reasoning && {
-                reasoning: {
-                  efforts: model.reasoning.efforts.filter(({ id }) =>
-                    entry.efforts.some((effort) => effort === id),
-                  ),
-                  defaultEffort: entry.defaultEffort,
-                },
-              }),
+              ...(hasApi &&
+                model.id === ACCOUNT_OPENAI_SOL_HIGH.model && {
+                  name:
+                    group.id === ACCOUNT_OPENAI_SOL_HIGH.provider
+                      ? ACCOUNT_OPENAI_SOL_HIGH.label
+                      : 'GPT-6.2 Sol · Codex OAuth',
+                }),
+              reasoning: { efforts, defaultEffort: entry.defaultEffort },
             },
           ];
         });
         return models.length ? [{ ...group, models }] : [];
       });
-      const allowedDefault =
-        choices.find((choice) => sameModelRoute(choice, defaultRoute)) ??
-        choices[0];
+      const allowedDefault = defaultModel?.defaultEffort
+        ? defaultModel
+        : undefined;
       return codec.parse({
         ...catalog,
         default: allowedDefault
           ? {
               provider: allowedDefault.provider,
               model: allowedDefault.model,
-              reasoningEffort:
-                allowedDefault.efforts.find(
-                  (effort) =>
-                    sameModelRoute(catalog.default, allowedDefault) &&
-                    catalog.default.reasoningEffort === effort,
-                ) ?? allowedDefault.defaultEffort,
+              reasoningEffort: allowedDefault.defaultEffort,
             }
           : sameModelRoute(catalog.default, defaultRoute)
             ? catalog.default
@@ -541,7 +646,9 @@ export function createProductionAccountCarrier(
     ) {
       const target = await authorize(context, id, signal);
       if (target.nativeSessionId !== target.rootNativeSessionId) throw denied();
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       return target;
     }
 
@@ -779,7 +886,9 @@ export function createProductionAccountCarrier(
         signal: AbortSignal,
       ) => Promise<T>,
     ) {
-      await native.assertCurrent(context, signal);
+      await awaitAccountAuthorityRead(signal, () =>
+        native.assertCurrent(context, signal),
+      );
       const issue: DEntryScopeIssue = {
         scopeId: randomUUID(),
         access: 'page',
@@ -871,6 +980,10 @@ export function createProductionAccountCarrier(
           native.adapter?.accountModelSelection &&
           selection.nativeSessionId !== next.nativeSessionId,
         );
+        if (selection.nativeSessionId !== next.nativeSessionId) {
+          goalSelection.abort(denied());
+          goalSelection = new AbortController();
+        }
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
@@ -939,6 +1052,220 @@ export function createProductionAccountCarrier(
               if (presentation) return presentation;
             }
             if (method !== request.endpoint) throw denied();
+            if (method === 'commands/execute') {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_COMMANDS.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const { agentId, line, submittedAttachments } = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const currentRoot = selection;
+                const selected = goalSelection.signal;
+                const target = await authorize(context, agentId, signal);
+                if (
+                  submittedAttachments.length > 0 ||
+                  line.length > 4_096 ||
+                  target.rootNativeSessionId !== agentId ||
+                  currentRoot.nativeSessionId !== agentId ||
+                  selected.aborted
+                )
+                  throw denied();
+                const plan = goalCommandPlan.parse(
+                  await goals.command(context, agentId, line, signal, 'plan'),
+                );
+                selected.throwIfAborted();
+                const approve = (value: JsonValue) => {
+                  selected.throwIfAborted();
+                  wire.result.create().parse(value);
+                };
+                const result =
+                  plan.kind === 'native-result'
+                    ? await goals.command(
+                        context,
+                        agentId,
+                        line,
+                        signal,
+                        'readonly',
+                      )
+                    : plan.kind === 'pause'
+                      ? await goals.pause(
+                          context,
+                          agentId,
+                          plan.expected,
+                          signal,
+                          line,
+                          selected,
+                        )
+                      : plan.kind === 'clear'
+                        ? await goals.clear(
+                            context,
+                            agentId,
+                            plan.expected,
+                            line,
+                            signal,
+                            selected,
+                          )
+                        : await goals.mutate(
+                            context,
+                            agentId,
+                            rpcId,
+                            plan.mutation,
+                            signal,
+                            line,
+                            approve,
+                          );
+                await native.assertCurrent(context, signal);
+                if (plan.kind === 'native-result') selected.throwIfAborted();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
+            if (
+              method === 'goals/get' ||
+              method === 'goals/create' ||
+              method === 'goals/resume' ||
+              method === 'goals/pause'
+            ) {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_GOAL.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const requested = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const id = requested.agentId;
+                const currentRoot = selection;
+                const selected = goalSelection.signal;
+                const target = await authorize(context, id, signal);
+                if (
+                  target.rootNativeSessionId !== id ||
+                  currentRoot.nativeSessionId !== id ||
+                  selected.aborted
+                )
+                  throw denied();
+                const approve = (value: unknown) => {
+                  selected.throwIfAborted();
+                  wire.result.create().parse(value);
+                };
+                const created = (value: unknown) => {
+                  const { id, revision } = z
+                    .object({ id: z.string(), revision: z.int().positive() })
+                    .parse(value);
+                  return { ref: { id, revision } };
+                };
+                let result: unknown;
+                if (method === 'goals/get') {
+                  result = (await goals.get(context, id, signal)) ?? undefined;
+                } else if (method === 'goals/create') {
+                  const { request } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  const goal = await goals.mutate(
+                    context,
+                    id,
+                    rpcId,
+                    DEntryGoalMutationSchema.parse({
+                      operation: 'create',
+                      ...request,
+                    }),
+                    signal,
+                    undefined,
+                    (value) => approve(created(value)),
+                  );
+                  result = created(goal);
+                } else {
+                  const { ref } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  result =
+                    method === 'goals/pause'
+                      ? await goals.pause(
+                          context,
+                          id,
+                          ref,
+                          signal,
+                          undefined,
+                          selected,
+                        )
+                      : await goals.mutate(
+                          context,
+                          id,
+                          rpcId,
+                          DEntryGoalMutationSchema.parse({
+                            operation: 'resume',
+                            goalId: ref.id,
+                            revision: ref.revision,
+                          }),
+                          signal,
+                          undefined,
+                          approve,
+                        );
+                }
+                await native.assertCurrent(context, signal);
+                if (method === 'goals/get') selected.throwIfAborted();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
+            const antEndpoint =
+              accountAntCollabEndpointSchema.safeParse(method);
+            if (antEndpoint.success) {
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              const root = selection;
+
+              const { sessionId, state } = z
+                .strictObject({
+                  sessionId: z.string().min(1).max(256),
+                  state: accountAntCollabStateSchema.optional(),
+                })
+                .parse(args);
+              if (
+                sessionId !== root.nativeSessionId ||
+                (antEndpoint.data === 'allrice-ant-collab/set') !==
+                  Boolean(state)
+              )
+                throw denied();
+              const result = await native.antCollab(
+                context,
+                sessionId,
+                state,
+                signal,
+              );
+              if (selection !== root) throw denied();
+              return encodeResult(rpcId, result, []);
+            }
             if (method === 'session/selectModel') {
               try {
                 const checked = await invocation(
@@ -973,6 +1300,7 @@ export function createProductionAccountCarrier(
                   option.connectionId,
                   requested,
                   signal,
+                  option.openAiSolHigh,
                 );
                 publishModelChange(target.nativeSessionId, true);
                 signal.throwIfAborted();
@@ -988,12 +1316,8 @@ export function createProductionAccountCarrier(
                   [],
                 );
               } catch (error) {
-                signal.throwIfAborted();
-                return Response.json({
-                  type: 'server-response',
-                  rpcId,
-                  result: { ok: false, error: pageRemoteFailure(error) },
-                });
+                if (signal.aborted) throw error;
+                return rpcFailure(rpcId, error);
               }
             }
             if (method === 'session/create') {
@@ -1094,12 +1418,8 @@ export function createProductionAccountCarrier(
                 }
                 return await use(context, target.proof, signal, invoke);
               } catch (error) {
-                signal.throwIfAborted();
-                return Response.json({
-                  type: 'server-response',
-                  rpcId,
-                  result: { ok: false, error: pageRemoteFailure(error) },
-                });
+                if (signal.aborted) throw error;
+                return rpcFailure(rpcId, error);
               }
             }
             if (isAccountPreviewEndpoint(method)) {
@@ -1329,17 +1649,15 @@ export function createProductionAccountCarrier(
               revoked,
               stop.signal,
             ]);
-            const streams = new Map<
-              string,
-              {
-                stop: AbortController;
-                joined: Promise<void>;
-                input?: (frame: DEntryPageInput) => Promise<void>;
-                terminalUplink?: boolean;
-              }
-            >();
-            const send = (value: unknown, assertObserved?: () => void) =>
-              socket.send(JSON.stringify(value), assertObserved);
+            type Stream = {
+              stop: AbortController;
+              cancel: AbortController;
+              joined: Promise<void>;
+              input?: (frame: DEntryPageInput) => Promise<void>;
+              uplink?: ReturnType<typeof accountTerminalUplink>;
+              reportLoss?: boolean;
+            };
+            const streams = new Map<string, Stream>();
             try {
               for await (const frame of socket.incoming) {
                 signal.throwIfAborted();
@@ -1347,24 +1665,29 @@ export function createProductionAccountCarrier(
                   const stream = streams.get(frame.streamId);
                   // The native mux drops frames for streams that already ended.
                   if (!stream) continue;
-                  if (frame.type === 'cancel') stream.stop.abort();
-                  else if (frame.type === 'item' && !stream.terminalUplink)
+                  if (frame.type === 'cancel') {
+                    stream.cancel.abort();
+                    stream.stop.abort();
+                  } else if (frame.type === 'item' && !stream.uplink)
                     throw denied();
-                  else if (stream.terminalUplink) {
-                    if (!stream.input) {
+                  else if (stream.uplink && !stream.stop.signal.aborted) {
+                    const write = stream.input;
+                    if (!write) {
                       stream.stop.abort();
                       continue;
                     }
                     try {
-                      await stream.input(
+                      stream.uplink.enqueue(
                         frame.type === 'end'
                           ? { type: 'input-end' }
                           : {
                               type: 'input',
                               value: accountTerminalInput(frame.value),
                             },
+                        write,
                       );
                     } catch (error) {
+                      stream.reportLoss = true;
                       stream.stop.abort(error);
                     }
                   }
@@ -1373,18 +1696,29 @@ export function createProductionAccountCarrier(
                 const { streamId, endpoint, payload } = frame;
                 if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
+                const browserCancel = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
-                const record: {
-                  stop: AbortController;
-                  joined: Promise<void>;
-                  input?: (frame: DEntryPageInput) => Promise<void>;
-                  terminalUplink: boolean;
-                  reportLoss?: boolean;
-                } = {
+                const record: Stream = {
                   stop: streamStop,
+                  cancel: browserCancel,
                   joined: Promise.resolve(),
-                  terminalUplink: endpoint === 'terminal/attach',
+                  uplink:
+                    endpoint === 'terminal/attach'
+                      ? accountTerminalUplink(streamStop)
+                      : undefined,
                 };
+                // Native failure still needs its own error frame. Only the
+                // browser's cancel may discard a pending scoped delivery.
+                const send = (value: unknown, assertObserved?: () => void) =>
+                  socket
+                    .send(
+                      JSON.stringify(value),
+                      assertObserved,
+                      browserCancel.signal,
+                    )
+                    .catch((error: unknown) => {
+                      if (!browserCancel.signal.aborted) throw error;
+                    });
                 const joined = (async () => {
                   if (isAccountTerminalEndpoint(endpoint)) {
                     const { args, sessionId } = accountTerminalRequest(
@@ -1423,27 +1757,39 @@ export function createProductionAccountCarrier(
                             record.reportLoss = true;
                             streamStop.abort(error);
                           },
+                          { workbenchDelivery: true },
                         );
                         try {
                           const stream = scope.streamPage(
                             { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
-                          const admit = async () => {
-                            let pending;
-                            while ((pending = authority.pending()))
-                              await pending;
-                            assertDelivery();
-                          };
-                          function assertDelivery() {
-                            active.throwIfAborted();
-                            authority.assertCurrent();
-                          }
-                          if (record.terminalUplink) {
+                          const delivery = stream.failed
+                            ? AbortSignal.any([active, stream.failed])
+                            : active;
+                          if (record.uplink) {
                             record.input = async (frame) => {
-                              await admit();
-                              assertDelivery();
-                              stream.send(frame);
+                              try {
+                                await socket.current(delivery, {
+                                  observe: true,
+                                });
+                                await authority.deliver(
+                                  async (assertObserved) => {
+                                    assertObserved();
+                                    stream.send(frame);
+                                  },
+                                  delivery,
+                                );
+                              } catch (error) {
+                                if (
+                                  stream.failed?.aborted &&
+                                  delivery.reason === stream.failed.reason
+                                ) {
+                                  record.reportLoss = true;
+                                  throw stream.failed.reason;
+                                }
+                                throw error;
+                              }
                             };
                           }
                           for await (const item of stream) {
@@ -1452,10 +1798,13 @@ export function createProductionAccountCarrier(
                               !isRemoteJsonValue(item.value)
                             )
                               throw denied();
-                            await admit();
-                            await send(
-                              { type: 'item', streamId, value: item.value },
-                              assertDelivery,
+                            await authority.deliver(
+                              (assertObserved) =>
+                                send(
+                                  { type: 'item', streamId, value: item.value },
+                                  assertObserved,
+                                ),
+                              delivery,
                             );
                           }
                         } finally {
@@ -1489,6 +1838,98 @@ export function createProductionAccountCarrier(
                         details: { path },
                       },
                     });
+                    return;
+                  }
+                  if (endpoint === 'job/list') {
+                    const { args } =
+                      DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                    const {
+                      request: { sessionId },
+                    } = jobListArgs.parse(args);
+                    const context = await socket.current(child);
+                    const target = await authorize(context, sessionId, child);
+                    // Job rows lack the native ancestry fence provided by
+                    // session/follow. Admit only an exact A1 root.
+                    if (
+                      target.nativeSessionId !== target.rootNativeSessionId ||
+                      target.parentNativeSessionId !== null
+                    )
+                      throw denied();
+                    const authority = await openAccountStreamAuthority(
+                      target.proof.identity,
+                      context.sessionId,
+                      child,
+                      async (checking) => {
+                        const current = await socket.current(checking, {
+                          observe: true,
+                        });
+                        const fresh = await authorize(
+                          current,
+                          sessionId,
+                          checking,
+                        );
+                        if (
+                          fresh.parentNativeSessionId !==
+                            target.parentNativeSessionId ||
+                          fresh.rootNativeSessionId !==
+                            target.rootNativeSessionId ||
+                          fresh.bindingRef !== target.bindingRef ||
+                          fresh.proof.rootBindingRef !==
+                            target.proof.rootBindingRef ||
+                          !sameDEntryIdentity(
+                            fresh.proof.identity,
+                            target.proof.identity,
+                          )
+                        )
+                          throw denied();
+                      },
+                      undefined,
+                      { workbenchDelivery: true },
+                    );
+                    try {
+                      await use(
+                        context,
+                        target.proof,
+                        authority.signal,
+                        async (scope, scopeId, active) => {
+                          let previous: string | undefined;
+                          const rows = scope.streamPage(
+                            {
+                              kind: 'page',
+                              scopeId,
+                              endpoint,
+                              args: { request: { sessionId } },
+                            },
+                            active,
+                          );
+                          const delivery = rows.failed
+                            ? AbortSignal.any([active, rows.failed])
+                            : active;
+                          for await (const item of rows) {
+                            if (item.scopeId !== scopeId) throw denied();
+                            const value = projectAccountJobRows(
+                              item.value,
+                              sessionId,
+                            );
+                            const projected = JSON.stringify(value);
+                            if (projected === previous) continue;
+                            await authority.deliver(
+                              (assertObserved) =>
+                                send(
+                                  { type: 'item', streamId, value },
+                                  assertObserved,
+                                ),
+                              delivery,
+                            );
+                            previous = projected;
+                          }
+                          delivery.throwIfAborted();
+                        },
+                      );
+                      await send({ type: 'end', streamId });
+                    } finally {
+                      await authority.close();
+                    }
                     return;
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
@@ -1542,6 +1983,8 @@ export function createProductionAccountCarrier(
                         )
                           throw denied();
                       },
+                      undefined,
+                      { workbenchDelivery: true },
                     ));
                   await use(
                     context,
@@ -1570,6 +2013,27 @@ export function createProductionAccountCarrier(
                               },
                               active,
                             );
+                      const delivery = AbortSignal.any([
+                        active,
+                        ...('revoked' in stream && stream.revoked
+                          ? [stream.revoked]
+                          : []),
+                        ...('failed' in stream && stream.failed
+                          ? [stream.failed]
+                          : []),
+                      ]);
+                      const projectedModels = new Map<string, JsonValue>();
+                      const modelHistory = new Map<string, JsonValue>();
+                      const modelProjection = (sessionId: string) => ({
+                        type: 'projection',
+                        sessionId,
+                        key: 'modelSelection',
+                        seq: ++modelProjectionSequence,
+                        value: {
+                          next: projectedModels.get(sessionId) ?? null,
+                          lastUsed: modelHistory.get(sessionId) ?? null,
+                        },
+                      });
                       let refresh = Promise.resolve();
                       const publishModels = async (
                         sessionId = selection.nativeSessionId,
@@ -1591,28 +2055,24 @@ export function createProductionAccountCarrier(
                             continue;
                           const chosen = await readAccountModelSelection(
                             root,
-                            option.connectionId,
+                            option,
                           );
-                          if (!chosen) continue;
                           await pin(context, root, active);
                           active.throwIfAborted();
-                          // This single key projects PostgreSQL selection revisions.
-                          // Keep its monotone revisions above native journal cursors
-                          // without changing asOfSeq or any other projection key.
+                          // Missing or withdrawn choices use the current
+                          // authorized catalog default in the native picker.
+                          projectedModels.set(
+                            root.nativeSessionId,
+                            chosen?.selected ?? null,
+                          );
                           await send({
                             type: 'item',
                             streamId,
-                            value: {
-                              type: 'projection',
-                              sessionId: root.nativeSessionId,
-                              key: 'modelSelection',
-                              seq: 2 ** 52 + chosen.revision,
-                              value: { next: chosen.selected, lastUsed: null },
-                            },
+                            value: modelProjection(root.nativeSessionId),
                           });
                         }
                       };
-                      const notifyModel = (id: string) => {
+                      const notifyModel = (id = selection.nativeSessionId) => {
                         refresh = refresh
                           .then(() => publishModels(id))
                           .catch(async (error: unknown) => {
@@ -1628,8 +2088,13 @@ export function createProductionAccountCarrier(
                               }
                             }
                           });
+                        return refresh;
                       };
-                      const notify = (catalogChanged: boolean) => {
+                      const notify = (
+                        catalogChanged: boolean,
+                        catalogOnly = false,
+                      ) => {
+                        if (catalogOnly && endpoint !== '$events') return;
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
@@ -1646,34 +2111,36 @@ export function createProductionAccountCarrier(
                               await send({ type: 'item', streamId, value });
                           };
                           if (endpoint === '$events') {
-                            const { value } = await scope.invokePage(
-                              {
-                                kind: 'page',
-                                scopeId,
-                                endpoint: 'session/list',
-                                args: { _request: {} },
-                              },
-                              active,
-                            );
-                            const list = jsonObject.parse(
-                              projectAccountCatalog(
-                                'session/list',
-                                value,
-                                current,
-                              ),
-                            );
-                            const row = jsonRows
-                              .parse(list.items)
-                              .find(
-                                (row) =>
-                                  row.sessionId === expected.nativeSessionId,
+                            if (!catalogOnly) {
+                              const { value } = await scope.invokePage(
+                                {
+                                  kind: 'page',
+                                  scopeId,
+                                  endpoint: 'session/list',
+                                  args: { _request: {} },
+                                },
+                                active,
                               );
-                            if (!row) throw denied();
-                            await publish({
-                              type: 'emit',
-                              event: 'api-session/added',
-                              args: [row],
-                            });
+                              const list = jsonObject.parse(
+                                projectAccountCatalog(
+                                  'session/list',
+                                  value,
+                                  current,
+                                ),
+                              );
+                              const row = jsonRows
+                                .parse(list.items)
+                                .find(
+                                  (row) =>
+                                    row.sessionId === expected.nativeSessionId,
+                                );
+                              if (!row) throw denied();
+                              await publish({
+                                type: 'emit',
+                                event: 'api-session/added',
+                                args: [row],
+                              });
+                            }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
                             if (catalogChanged)
@@ -1751,51 +2218,111 @@ export function createProductionAccountCarrier(
                             'confirmDelivery' in stream
                               ? stream.confirmDelivery
                               : undefined;
-                          const assertDelivery = () => {
-                            active.throwIfAborted();
-                            authority?.assertCurrent();
-                            if ('revoked' in stream)
-                              stream.revoked?.throwIfAborted();
-                          };
                           if (authority) {
                             if (!confirm) throw denied();
                             value = z.json().parse(item.value);
-                            let revision: number;
-                            do {
-                              let pending;
-                              let waited = false;
-                              while ((pending = authority.pending())) {
-                                waited = true;
-                                await pending;
-                              }
-                              revision = authority.revision();
-                              assertDelivery();
-                              const confirmed = confirm(waited);
-                              if (confirmed) await confirmed;
-                            } while (revision !== authority.revision());
+                            await authority.deliver(async (guard) => {
+                              // A frame can wait on the Guest transport even
+                              // when the Worker did not see a buffered item.
+                              const validUntil = await confirm(true);
+                              if (validUntil === undefined)
+                                throw Error(
+                                  'D_ENTRY_GUEST_FOLLOW_PROOF_MISSING',
+                                );
+                              await send(
+                                { type: 'item', streamId, value },
+                                () => {
+                                  if (performance.now() >= validUntil)
+                                    throw new FollowAuthorityPending();
+                                  guard(true);
+                                },
+                              );
+                            }, delivery);
                           } else
                             value = projectAccountCatalog(
                               endpoint,
                               item.value,
                               await directory(current, active),
+                              (id) =>
+                                accountModelSelectionEnabled(
+                                  native.adapter,
+                                  id,
+                                ),
                             );
                           active.throwIfAborted();
                           if (value !== undefined) {
-                            await send(
-                              { type: 'item', streamId, value },
-                              authority && assertDelivery,
-                            );
+                            let modelBaseline = false;
                             if (
                               endpoint === 'session/control' &&
-                              native.adapter?.accountModelSelection &&
-                              jsonObject.parse(value).type === 'baseline'
+                              native.adapter?.accountModelSelection
                             ) {
+                              const frame = jsonObject.parse(value);
+                              modelBaseline = frame.type === 'baseline';
+                              if (modelBaseline) {
+                                const { projections } = jsonObject.parse(
+                                  frame.value,
+                                );
+                                for (const [id, snapshot] of Object.entries(
+                                  jsonObject.parse(projections),
+                                )) {
+                                  const { modelSelection } = jsonObject.parse(
+                                    jsonObject.parse(snapshot).values,
+                                  );
+                                  if (modelSelection !== undefined)
+                                    modelHistory.set(
+                                      id,
+                                      jsonObject.parse(modelSelection)
+                                        .lastUsed ?? null,
+                                    );
+                                }
+                              } else if (
+                                frame.key === 'modelSelection' &&
+                                typeof frame.sessionId === 'string'
+                              ) {
+                                modelHistory.set(
+                                  frame.sessionId,
+                                  jsonObject.parse(frame.value).lastUsed ??
+                                    null,
+                                );
+                                if (projectedModels.has(frame.sessionId)) {
+                                  await notifyModel(frame.sessionId);
+                                  if (
+                                    frame.sessionId ===
+                                    selection.nativeSessionId
+                                  )
+                                    for (const notify of selectionObservers)
+                                      notify(true, true);
+                                  continue;
+                                }
+                              }
+                            }
+                            if (!authority)
+                              await send({ type: 'item', streamId, value });
+                            if (
+                              endpoint === '$events' &&
+                              native.adapter?.accountModelSelection
+                            ) {
+                              const frame = jsonObject.parse(value);
+                              const id = selection.nativeSessionId;
+                              // rc.2 can reuse the last model projection when
+                              // consecutive turns use the same fallback route.
+                              if (
+                                frame.event === 'api-session/status' &&
+                                Array.isArray(frame.args) &&
+                                frame.args[0] === id &&
+                                frame.args[1] === true
+                              ) {
+                                publishModelChange(id, false);
+                                notify(true, true);
+                              }
+                            }
+                            if (modelBaseline) {
                               localModelObservers.add(notifyModel);
                               const observers =
                                 modelObservers.get(modelOwner) ?? new Set();
                               observers.add(notifyModel);
                               modelObservers.set(modelOwner, observers);
-                              await publishModels();
+                              await notifyModel();
                             }
                             if (
                               endpoint === '$events' ||
@@ -1849,16 +2376,22 @@ export function createProductionAccountCarrier(
                       await send({ type: 'end', streamId });
                     },
                   ).finally(() => authority?.close());
-                })().catch(async (error: unknown) => {
-                  if (!child.aborted || (record.reportLoss && !signal.aborted))
-                    await send({
-                      type: 'error',
-                      streamId,
-                      error: pageRemoteFailure(
-                        record.reportLoss ? denied() : error,
-                      ),
-                    });
-                });
+                })()
+                  .catch(async (error: unknown) => {
+                    if (
+                      !child.aborted ||
+                      (record.reportLoss && !signal.aborted)
+                    )
+                      await send({
+                        type: 'error',
+                        streamId,
+                        error: pageRemoteFailure(error),
+                      });
+                  })
+                  .finally(async () => {
+                    streamStop.abort();
+                    await record.uplink?.join();
+                  });
                 record.joined = joined;
                 streams.set(streamId, record);
                 const done = () => {

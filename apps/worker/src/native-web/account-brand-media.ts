@@ -1,0 +1,499 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
+import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
+import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+const providerName = 'allrice-brand-media';
+const contextName = 'allrice:brand-media';
+const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
+type BrandMediaFailureStage =
+  | 'tool-registration'
+  | 'tool-execution-scope'
+  | 'tool-model-proof'
+  | 'tool-current-grant'
+  | 'search-current-grant'
+  | 'grant-http'
+  | 'read-origin'
+  | 'read-http';
+export function logAccountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
+  status?: number,
+) {
+  console.warn('[person-vm] native BrandMedia unavailable', {
+    stage,
+    ...(status !== undefined && { status }),
+  });
+}
+export function accountBrandMediaUnavailable(
+  stage: BrandMediaFailureStage,
+  status?: number,
+) {
+  logAccountBrandMediaUnavailable(stage, status);
+  return Error(unavailable);
+}
+const isVocationalTool = (name: string) =>
+  name.startsWith('mcp__allrice__vocational_');
+
+export type AccountBrandMediaDescriptor = Readonly<{
+  readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
+  toolNames: readonly string[];
+  skillName: string;
+  skillContent: string;
+}>;
+
+type AccountBrandMediaAuthority = {
+  input(agent: Agent): string | undefined;
+  grant(
+    agent: Agent,
+    signal: AbortSignal,
+    phase: 'assembly' | 'dispatch',
+  ): Promise<string | null>;
+  read(
+    agent: Agent,
+    grant: string,
+    input: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown>;
+};
+
+/** Read-only native scope. Managed mutations still require an independently
+ * admitted, exact product action to authorize their targets and effects. */
+export function createAccountBrandMedia(
+  ctx: Context,
+  authority: AccountBrandMediaAuthority,
+  lifetime: AbortSignal,
+  descriptor: AccountBrandMediaDescriptor,
+) {
+  const { readTool, toolNames, skillName, skillContent } = descriptor;
+  const mounted = new WeakMap<Agent, ToolDefinition>();
+  const catalog = new WeakMap<Agent, SkillProviderControl>();
+  const assembled = new WeakMap<
+    AbortSignal,
+    { agent: Agent; grant: string | null }
+  >();
+  const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
+  const vocationalBlocked = new WeakMap<AbortSignal, Agent>();
+  const toolScope = new AsyncLocalStorage<{ agent: Agent; grant: string }>();
+  const listening = new WeakMap<Agent, string>();
+  const turns = new WeakMap<
+    Agent,
+    { input: string; grant: string | null; usedBrandMedia: boolean }
+  >();
+
+  function mount(agent: Agent) {
+    if (mounted.has(agent)) return false;
+    if (ctx.tools.get(readTool.name, agent))
+      throw accountBrandMediaUnavailable('tool-registration');
+    const tools = agent.ctx.get('tools');
+    const skills = agent.ctx.get('skills');
+    const prompt = agent.ctx.get('systemPrompt');
+    if (!tools || !skills || !prompt)
+      throw accountBrandMediaUnavailable('tool-registration');
+    const definition: ToolDefinition = {
+      ...readTool,
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render(_args, value) {
+          return [{ type: 'text', text: JSON.stringify(value) }];
+        },
+      },
+      async execute(args, execution) {
+        if (execution.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
+        const proof = toolScope.getStore();
+        if (proof?.agent !== agent)
+          throw accountBrandMediaUnavailable('tool-execution-scope');
+        const signal = AbortSignal.any([lifetime, execution.signal]);
+        const value = await authority.read(agent, proof.grant, args, signal);
+        signal.throwIfAborted();
+        return value;
+      },
+    };
+    const skill = {
+      name: skillName,
+      description: '查看品牌自媒体选题、文章和发布记录的使用说明。',
+      invocation: { modelInvocable: true, userInvocable: false },
+      source: 'allrice-managed',
+      provider: providerName,
+    };
+    tools.register(definition);
+    skills.registerProvider((control) => {
+      catalog.set(agent, control);
+      return {
+        name: providerName,
+        async list(options) {
+          const grant = listening.get(agent);
+          const signal = options.signal
+            ? AbortSignal.any([options.signal, lifetime])
+            : lifetime;
+          const current =
+            grant && (await authority.grant(agent, signal, 'assembly'));
+          return current && current === grant
+            ? [{ ...skill, rank: 100, locator: grant }]
+            : [];
+        },
+        async get(candidate, options) {
+          const signal = options.signal
+            ? AbortSignal.any([options.signal, lifetime])
+            : lifetime;
+          const grant = listening.get(agent);
+          if (
+            !grant ||
+            candidate.locator !== grant ||
+            (await authority.grant(agent, signal, 'dispatch')) !== grant
+          )
+            return undefined;
+          signal.throwIfAborted();
+          return { ...skill, content: skillContent };
+        },
+      };
+    });
+    prompt.context({
+      name: contextName,
+      order: 200,
+      required: true,
+      interpolate: false,
+      text: () =>
+        listening.get(agent)
+          ? `已授权读取品牌自媒体记录。用 ${skillName} 技能了解流程。选入、变更文章和发布等操作由品牌自媒体面板确认。`
+          : '',
+    });
+    mounted.set(agent, definition);
+    return true;
+  }
+
+  return {
+    definition(agent: Agent, name: string) {
+      return name === readTool.name && listening.has(agent)
+        ? mounted.get(agent)
+        : undefined;
+    },
+    async observe(agent: Agent, signal?: AbortSignal) {
+      if (signal) {
+        assembled.delete(signal);
+        permitted.delete(signal);
+      }
+      const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+      const previous = listening.get(agent);
+      listening.delete(agent);
+      const grant = await authority.grant(agent, active, 'assembly');
+      active.throwIfAborted();
+      if (previous !== grant) catalog.get(agent)?.invalidate();
+      if (signal) assembled.set(signal, { agent, grant });
+      if (!grant) return false;
+      const changed = mount(agent);
+      listening.set(agent, grant);
+      return changed;
+    },
+    requiresGrant(name: string, args: unknown) {
+      return (
+        toolNames.includes(name) ||
+        (name === 'skill' && hasSkillName(args, skillName))
+      );
+    },
+    searchGrant(agent: Agent, input: string | undefined) {
+      const turn = turns.get(agent);
+      if (turn?.usedBrandMedia && turn.input === input) {
+        if (turn.grant === null)
+          throw accountBrandMediaUnavailable('search-current-grant');
+        return turn.grant;
+      }
+    },
+    assertVocationalAllowed(agent: Agent, signal: AbortSignal) {
+      if (vocationalBlocked.get(signal) === agent) throw Error(unavailable);
+    },
+    async execute<T>(
+      agent: Agent,
+      assembledSignal: AbortSignal,
+      signal: AbortSignal,
+      next: () => Promise<T>,
+    ) {
+      const proof = permitted.get(assembledSignal);
+      if (proof?.agent !== agent)
+        throw accountBrandMediaUnavailable('tool-model-proof');
+      if ((await authority.grant(agent, signal, 'dispatch')) !== proof.grant)
+        throw accountBrandMediaUnavailable('tool-current-grant');
+      signal.throwIfAborted();
+      const turn = turns.get(agent);
+      if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
+      vocationalBlocked.set(assembledSignal, agent);
+      return toolScope.run(proof, next);
+    },
+    async prepare(request: GenerateOptions, join: typeof joinContextSections) {
+      if (request.signal) permitted.delete(request.signal);
+      const proof =
+        !request.purpose && request.signal && assembled.get(request.signal);
+      const signal = request.signal
+        ? AbortSignal.any([request.signal, lifetime])
+        : lifetime;
+      const input = proof ? authority.input(proof.agent) : undefined;
+      const currentInput = input
+        ? request.messages.findIndex(
+            ({ id, role, source }) =>
+              id === input && role === 'user' && source?.kind === 'user',
+          )
+        : -1;
+      const lastUserInput =
+        currentInput >= 0
+          ? currentInput
+          : request.messages.findLastIndex(
+              ({ role, source }) => role === 'user' && source?.kind === 'user',
+            );
+      const brandDerived = request.messages
+        .slice(lastUserInput + 1)
+        .some(
+          (message) =>
+            message.role === 'assistant' &&
+            message.content.some(
+              (block) =>
+                block.type === 'tool-call' &&
+                (toolNames.includes(block.name) ||
+                  isBrandSkillCall(block.name, block.arguments, skillName)),
+            ),
+        );
+      const active =
+        proof &&
+        proof.grant &&
+        input &&
+        currentInput >= 0 &&
+        proof.agent.id === request.sessionId &&
+        (await authority.grant(proof.agent, signal, 'dispatch')) === proof.grant
+          ? { agent: proof.agent, grant: proof.grant }
+          : undefined;
+      if (proof && input && currentInput >= 0 && request.signal) {
+        const turn = turns.get(proof.agent);
+        if (turn?.input !== input) {
+          // A restarted Guest has no proof for replayed tool calls in this
+          // turn. Keep the conversation running with the plugin projected out.
+          const grant = brandDerived ? null : active?.grant;
+          if (grant !== undefined)
+            turns.set(proof.agent, {
+              input,
+              grant,
+              usedBrandMedia: brandDerived,
+            });
+        }
+        // A new installation cannot authorize output from the previous
+        // installation inside the same native turn.
+        if (active && turns.get(proof.agent)?.grant === active.grant)
+          permitted.set(request.signal, active);
+      }
+      const admitted = request.signal && permitted.get(request.signal);
+      const turn = proof && turns.get(proof.agent);
+      const hideVocational =
+        brandDerived ||
+        Boolean(turn && turn.input === input && turn.usedBrandMedia);
+      // These physical backends do not hold a BrandMedia grant. After a
+      // brand read, keep its derived data within the authorized tool path.
+      if (proof && request.signal) {
+        if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
+        else vocationalBlocked.delete(request.signal);
+      }
+      return {
+        request: projectAccountBrandMediaRequest(
+          request,
+          Boolean(admitted),
+          join,
+          descriptor,
+          currentInput,
+          hideVocational,
+        ),
+        ...(admitted && { grant: admitted.grant }),
+      };
+    },
+  };
+}
+
+export function projectAccountBrandMediaRequest(
+  request: GenerateOptions,
+  allowed: boolean,
+  join: typeof joinContextSections,
+  { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
+  currentInput = -1,
+  hideVocational = false,
+): GenerateOptions {
+  const keep = ({ name }: { name: string }) =>
+    (!hideVocational || !isVocationalTool(name)) &&
+    (!toolNames.includes(name) || (allowed && name === readTool.name));
+  const removedUpdates = new Set<string>();
+  const revokedCalls = new Set<string>();
+  let brandHistory = false;
+  const messages = request.messages.flatMap(
+    (message, index): GenerateOptions['messages'] => {
+      const source = message.source;
+      const allowHistory = allowed && index >= currentInput;
+      if (message.role === 'user' && source?.kind === 'user')
+        brandHistory = false;
+      if (message.role === 'assistant') {
+        // Native tool call IDs can repeat when a later assistant replies.
+        // Associate the following results only with their owning assistant.
+        revokedCalls.clear();
+        const calls = message.content.filter(
+          (block) => block.type === 'tool-call',
+        );
+        const isBrandCall = (call: (typeof calls)[number]) =>
+          toolNames.includes(call.name) ||
+          isBrandSkillCall(call.name, call.arguments, skillName);
+        const afterBrandCall = brandHistory;
+        brandHistory ||= calls.some(isBrandCall);
+        if (allowHistory) return [message];
+        const ordinary = calls.filter((call) => {
+          // Any later model step can carry a prior result into a tool.
+          // Preserve independent calls in the first assistant frame.
+          if (
+            !afterBrandCall &&
+            !isBrandCall(call) &&
+            !(
+              brandHistory &&
+              (call.name === 'web_search' || isVocationalTool(call.name))
+            )
+          )
+            return true;
+          revokedCalls.add(call.id);
+          return false;
+        });
+        // Text and replay state from a reply after a BrandMedia call can
+        // restate its result. Keep the Session transcript, but project only
+        // unrelated structured calls from this part of the model history.
+        if (!revokedCalls.size && !brandHistory) return [message];
+        if (!ordinary.length) return [];
+        // The original replay envelope can reproduce removed calls. Preserve
+        // only neutral calls which still have results, using normal encoding.
+        const { provider, model } = message.source;
+        return [
+          {
+            ...message,
+            content: ordinary,
+            source: { kind: 'model' as const, provider, model },
+          },
+        ];
+      }
+      if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
+        return [];
+      if (
+        !allowHistory &&
+        message.role === 'user' &&
+        source?.kind === 'skill-invocation' &&
+        source.name === skillName
+      )
+        return [];
+      if (
+        !allowed &&
+        message.role === 'user' &&
+        message.id !== undefined &&
+        source?.kind === 'skill-catalog'
+      ) {
+        const entries = source.entries.filter(({ name }) => name !== skillName);
+        if (entries.length !== source.entries.length)
+          return [
+            {
+              ...message,
+              source: { ...source, entries },
+              content: [{ type: 'text', text: renderSkillCatalog(entries) }],
+            },
+          ];
+      }
+      if (!allowed && message.role === 'user' && message.id !== undefined) {
+        const snapshot = readRuntimeContextSnapshot(source);
+        if (snapshot) {
+          const sections = snapshot.filter(({ name }) => name !== contextName);
+          if (sections.length === snapshot.length) return [message];
+          const projection = { ...message.source, sections };
+          return sections.length
+            ? [
+                {
+                  ...message,
+                  source: projection,
+                  content: [{ type: 'text', text: join(sections) }],
+                },
+              ]
+            : [];
+        }
+      }
+      if (
+        message.role !== 'developer' ||
+        message.source.kind !== 'tool-registry'
+      )
+        return [message];
+      const content = message.content.filter(
+        (block) =>
+          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+          keep({ name: block.toolName }),
+      );
+      if (!content.length) removedUpdates.add(message.id);
+      return content.length ? [{ ...message, content }] : [];
+    },
+  );
+  const history = request.toolHistory;
+  return {
+    ...request,
+    messages,
+    ...(request.tools && { tools: request.tools.filter(keep) }),
+    ...(history && {
+      toolHistory: {
+        tools: history.tools.filter(keep),
+        updates: history.updates
+          .filter(({ messageId }) => !removedUpdates.has(messageId))
+          .map((update) => ({
+            ...update,
+            additions: update.additions.filter(keep),
+          })),
+      },
+    }),
+  };
+}
+
+function readRuntimeContextSnapshot(
+  source: unknown,
+): readonly ContextSnapshotSection[] | undefined {
+  if (
+    !source ||
+    typeof source !== 'object' ||
+    !('kind' in source) ||
+    source.kind !== 'runtime-context' ||
+    !('form' in source) ||
+    source.form !== 'snapshot' ||
+    !('sections' in source) ||
+    !Array.isArray(source.sections) ||
+    !source.sections.every(
+      (section: unknown): section is ContextSnapshotSection =>
+        !!section &&
+        typeof section === 'object' &&
+        'name' in section &&
+        typeof section.name === 'string' &&
+        'text' in section &&
+        typeof section.text === 'string',
+    )
+  )
+    return;
+  return source.sections;
+}
+
+function hasSkillName(args: unknown, skillName: string) {
+  return (
+    typeof args === 'object' &&
+    args !== null &&
+    'name' in args &&
+    args.name === skillName
+  );
+}
+
+function isBrandSkillCall(name: string, args: string, skillName: string) {
+  if (name !== 'skill') return false;
+  try {
+    return hasSkillName(JSON.parse(args), skillName);
+  } catch {
+    return false;
+  }
+}
+
+function renderSkillCatalog(entries: SkillCatalogSource['entries']) {
+  return (
+    'Available skills (use the skill tool by its exact name):\n' +
+    entries.map(({ name, description }) => `${name}: ${description}`).join('\n')
+  );
+}

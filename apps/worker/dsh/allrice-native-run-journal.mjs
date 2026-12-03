@@ -90,6 +90,8 @@ export function findDEntryNativeRunTerminal(
     parentSessionId = null,
     forkedFromNativeSessionId,
     scheduledMessageIds,
+    goal,
+    nativeAttemptId,
   },
   { header, events, inheritedEventCount },
   witnessedStartSequence,
@@ -116,7 +118,20 @@ export function findDEntryNativeRunTerminal(
     inheritedEventCount < 0 ||
     (!header.isSeeded && inheritedEventCount !== 0) ||
     index < inheritedEventCount ||
-    cursor?.seq !== index
+    cursor?.seq !== index ||
+    (goal !== undefined &&
+      (!goal ||
+        child ||
+        delegated ||
+        scheduledMessageIds !== undefined ||
+        !['assistant', 'compaction'].includes(purpose) ||
+        goal?.messageId !== nativeRequestId ||
+        goal.nativeTurn !== expectedTurn ||
+        !Number.isSafeInteger(goal.cursor) ||
+        goal.cursor > index ||
+        !Number.isSafeInteger(goal.nativeTurnStartSequence) ||
+        goal.nativeTurnStartSequence < inheritedEventCount ||
+        goal.nativeTurnStartSequence >= goal.cursor))
   )
     return null;
 
@@ -147,6 +162,7 @@ export function findDEntryNativeRunTerminal(
         cursor.type !== 'compaction/start' ||
         typeof data.compactionId !== 'string' ||
         !data.compactionId ||
+        (goal && data.compactionId !== nativeAttemptId) ||
         data.turn !== expectedTurn
       )
         return null;
@@ -170,12 +186,35 @@ export function findDEntryNativeRunTerminal(
       start = event;
       break;
     }
-    if (scheduled && event.type === 'user/message') {
+    if (goal && event.type === 'user/message') {
+      const message = record(event.data);
+      const source = record(message.source);
+      if (seq === goal.cursor) {
+        if (
+          message.id !== goal.messageId ||
+          source.kind !== 'goal' ||
+          source.goalId !== goal.goalId ||
+          source.revision !== goal.revision ||
+          source.round !== goal.round
+        )
+          return null;
+        hasInput = true;
+      } else if (
+        source.kind !== 'runtime-context' &&
+        source.kind !== 'time-context' &&
+        !(
+          seq > goal.cursor &&
+          source.kind === 'tool-goal' &&
+          source.form === 'notice'
+        )
+      )
+        return null;
+    } else if (scheduled && event.type === 'user/message') {
       const message = record(event.data);
       const kind = record(message.source).kind;
       if (kind === 'runtime-context' || kind === 'time-context') continue;
       if (kind !== 'schedule' || !scheduled.delete(message.id)) return null;
-    } else if (!scheduled && !hasInput)
+    } else if (!goal && !scheduled && !hasInput)
       hasInput = delegated
         ? isWakeMessage(event, sessionId)
         : isPrompt(event, nativeRequestId);
@@ -187,6 +226,7 @@ export function findDEntryNativeRunTerminal(
     !Number.isSafeInteger(turn) ||
     turn < 1 ||
     (expectedTurn !== null && turn !== expectedTurn) ||
+    (goal && start.seq !== goal.nativeTurnStartSequence) ||
     (witnessedStartSequence !== undefined &&
       start.seq !== witnessedStartSequence)
   )

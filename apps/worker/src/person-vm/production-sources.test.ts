@@ -108,6 +108,7 @@ function fixture(useOpenAi = false) {
   const codexClose = vi.fn(async () => {});
   const runtime = {
     revoked: codex.signal,
+    credentialCurrent: () => true,
     route,
     readModelMetadata: vi.fn(async () => ({
       modelInfo: {
@@ -147,6 +148,7 @@ function fixture(useOpenAi = false) {
       ...runtime,
       connectionId: randomUUID(),
       reasoningEffort: 'high',
+      readSearchSlot: vi.fn(),
     });
   const entryClose = vi.fn(async () => {});
   io.entry.mockReturnValue({ close: entryClose, readiness: vi.fn() });

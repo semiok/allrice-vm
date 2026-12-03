@@ -21,6 +21,7 @@ import {
   allRiceToolManifest,
   brandMediaModule,
   brandMediaRelease,
+  brandMediaSkillId,
   brandMediaModuleV010,
   brandMediaModuleV020,
   brandMediaTools,
@@ -50,6 +51,7 @@ import {
   createStorageMetadata,
   markStorageReady,
   abandonStorageMetadata,
+  DataAccessError,
 } from '../../../packages/database/src/data.ts';
 import { createReadPathProbe } from '../../../packages/database/src/read-path-probe.fixture.ts';
 import {
@@ -86,9 +88,11 @@ import { employeeManifestChecksum } from '../../../packages/database/src/employe
 import {
   assertEmployeeContentContext,
   prepareEmployeeContentContext,
+  readBrandMediaConversationHistory,
   EmployeeRuntimeContentError,
 } from '../../../packages/database/src/employees/employee-runtime-content.ts';
 import { acquireConversationRuntime } from '../../../packages/database/src/conversation/conversation-runtime.ts';
+import { updateQueuedMessage } from '../../../packages/database/src/conversation/queued-messages.ts';
 import { resolveEmployeeExecution } from '../../../packages/database/src/employees/employeehub.ts';
 import { updateUserPreferences } from '../../../packages/database/src/user-preferences.ts';
 import {
@@ -105,6 +109,7 @@ import {
   readBrandMediaRuns,
   freezeBrandMediaModule,
   assertFrozenBrandMediaModule,
+  readAccountBrandMediaGrant,
 } from '../../../packages/database/src/brand-media/server-wiring.ts';
 import { employeeChatUuid } from '../../../packages/database/src/employees/employee-chat-authority.ts';
 import {
@@ -124,6 +129,7 @@ import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/
 import * as workbenchFileHttp from '../app/api/v1/workbench/files/[id]/route';
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
+import { POST as accountControl } from '../app/api/v1/d-entry/account/[operation]/route';
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
 import * as nativeContext from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
@@ -745,6 +751,40 @@ suite(
       const savedTopic = await createdTopic.json();
       if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
       const { topic } = savedTopic.result;
+      const readTopics = () => {
+        const request = nativeRequest();
+        const url = new URL(request.url);
+        url.searchParams.set('view', 'topics');
+        return nativeBusiness.GET(
+          new Request(url, { headers: request.headers }),
+          route,
+        );
+      };
+      const grantedRead = await readTopics();
+      expect(grantedRead.status).toBe(200);
+      expect(await grantedRead.json()).toMatchObject({
+        view: 'topics',
+        items: [{ id: topic.id, sourceRunId: a.base.task.runId }],
+      });
+      // Reproduce the public probe's partial fixture with current headers:
+      // it had a core Run but no employee Run or owning source session.
+      const orphanRun = randomUUID();
+      const orphanTopic = randomUUID();
+      await f.db.begin(async (tx) => {
+        await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,input)
+          values (${orphanRun},${a.context.organizationId},${a.scope.workspaceId},${a.context.actor.id},'succeeded','{}','{}')`;
+        await tx`insert into allrice_brand_media_topics
+          (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+          values (${orphanTopic},${a.context.organizationId},${a.scope.workspaceId},${a.context.actor.id},${a.scope.instanceId},
+            '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphanRun})`;
+      });
+      const orphanRead = await readTopics();
+      expect(orphanRead.status).toBe(409);
+      const orphanError = await orphanRead.json();
+      expect(orphanError).toMatchObject({ error: { code: 'CONFLICT' } });
+      expect(orphanError).not.toHaveProperty('items');
+      await f.db`delete from allrice_brand_media_topics where id=${orphanTopic}`;
+      expect((await readTopics()).status).toBe(200);
       const [policyRow] =
         await f.db`select revision from allrice_workbench_file_policies
         where reference_source_id=${withdrawn.sourceId}`;
@@ -762,13 +802,7 @@ suite(
         requirements: '检查原选题的固定资料权限',
         references: [],
       };
-      const nativeRead = nativeRequest();
-      const readUrl = new URL(nativeRead.url);
-      readUrl.searchParams.set('view', 'topics');
-      const rejectedRead = await nativeBusiness.GET(
-        new Request(readUrl, { headers: nativeRead.headers }),
-        route,
-      );
+      const rejectedRead = await readTopics();
       expect(rejectedRead.status).toBe(409);
       expect(await rejectedRead.json()).not.toHaveProperty('items');
       const blockedDraft = await nativeBusiness.POST(
@@ -1968,6 +2002,14 @@ suite(
       const article = await draft(a, references);
       await f.db`update allrice_brand_media_articles set body_file=${f.db.json(pinned)},revision=revision+1
         where id=${article.id} and revision=1`;
+      const lastSeen = new Date('2000-01-01T00:00:00.000Z');
+      await f.db`update allrice_sessions set last_seen_at=${lastSeen}
+        where id=${a.context.sessionId}`;
+      const denialAudits = () =>
+        f.db`select id from allrice_audit_events
+          where actor_id=${a.context.actor.id} and action='tenant_context.select'
+          order by id`;
+      const beforeReads = await denialAudits();
       const reader = createReadPathProbe(f.db);
       const database = vi.mocked(client.getDatabase);
       database.mockReturnValue(reader.db);
@@ -1995,11 +2037,31 @@ suite(
             { index: before, xid: null },
           ]);
         }
+        const denied = request(a, 'modules');
+        denied.headers.set('x-allrice-workspace-id', randomUUID());
+        expect(
+          (await catalog.GET(denied, params(a.scope.instanceId))).status,
+        ).toBe(403);
+        const status = new Request(
+          'https://example.test/api/v1/d-entry/account/status',
+          { method: 'POST', headers: denied.headers },
+        );
+        expect(
+          (
+            await accountControl(status, {
+              params: Promise.resolve({ operation: 'status' }),
+            })
+          ).status,
+        ).toBe(403);
         reader.expectNoRowLocks();
         expect(reader.transactions).toHaveLength(6);
       } finally {
         database.mockReturnValue(f.db);
       }
+      const [session] = await f.db<{ last_seen_at: Date }[]>`
+        select last_seen_at from allrice_sessions where id=${a.context.sessionId}`;
+      expect(session?.last_seen_at).toEqual(lastSeen);
+      expect(await denialAudits()).toEqual(beforeReads);
       const writer = createReadPathProbe(f.db, {
         beforeCommit: async () => {
           await expect(
@@ -2445,7 +2507,7 @@ suite(
     });
     async function execution(
       a: Actor,
-      sent: Awaited<ReturnType<typeof generate>>,
+      sent: Pick<Awaited<ReturnType<typeof generate>>, 'run' | 'userMessage'>,
     ) {
       const workerId = randomUUID(),
         leaseToken = randomUUID();
@@ -2473,7 +2535,7 @@ suite(
     }
     async function productionContentGuard(
       a: Actor,
-      sent: Awaited<ReturnType<typeof generate>>,
+      sent: Pick<Awaited<ReturnType<typeof generate>>, 'run' | 'userMessage'>,
       run: Awaited<ReturnType<typeof execution>>,
     ) {
       const source = await readFile(
@@ -2499,7 +2561,7 @@ suite(
       visit(ast);
       expect(initializers).toHaveLength(1);
       // The real handler also passes this exact object into HarnessExecutionInput.
-      expect(source).toContain('contentGuard,');
+      expect(source).toContain('...contentGuard,');
       const scope = {
         organizationId: a.context.organizationId,
         workspaceId: a.scope.workspaceId,
@@ -2527,6 +2589,11 @@ suite(
       return runInNewContext(code, {
         contentRuntime,
         resolved,
+        hasBrandMediaGrant:
+          resolved.executionSnapshot?.schemaVersion === 2 &&
+          !!resolved.executionSnapshot.modules?.some(
+            (module) => module.release.moduleId === brandMediaModule.id,
+          ),
         execution: { context: run.context },
         contentScope: scope,
         workflowLease: {
@@ -2592,6 +2659,382 @@ suite(
         { title: '冬日新品故事', summary: '面向已有客户' },
       ],
     };
+    it('removes BrandMedia from ordinary sends and rejects an already admitted Run and tool after the employee grant is withdrawn', async () => {
+      const a = await generationActor();
+      const b = {
+        ...a,
+        scope: {
+          ...a.scope,
+          instanceId: (
+            await createEmployeeInstance(a.context, {
+              workspaceId: a.scope.workspaceId,
+              assignmentId: a.assignmentId,
+              requestId: randomUUID(),
+              profile: { name: '另一位写作者' },
+            })
+          ).id,
+        },
+      };
+      const ordinary = (
+        actor: Actor,
+        sessionId: string,
+        text: string,
+        sessionReferenceIds: string[] = [],
+        forceFollowUp = false,
+      ) =>
+        sendChatMessage(actor.context, actor.scope.workspaceId, sessionId, {
+          text,
+          sessionReferenceIds,
+          deliveryMode:
+            sessionReferenceIds.length || forceFollowUp ? 'follow_up' : 'auto',
+          clientMessageId: randomUUID(),
+        });
+      const session = (actor: Actor) =>
+        createChatSession(actor.context, {
+          workspaceId: actor.scope.workspaceId,
+          employeeInstanceId: actor.scope.instanceId,
+          title: '普通对话',
+        });
+      const scope = (sent: {
+        run: RunSnapshot;
+        userMessage: { sessionId: string };
+      }) => ({
+        organizationId: a.context.organizationId,
+        workspaceId: a.scope.workspaceId,
+        ownerId: a.context.actor.id,
+        sessionId: sent.userMessage.sessionId,
+        runId: sent.run.id,
+      });
+      const includesModule = async (
+        sent: Parameters<typeof scope>[0],
+        expected: boolean,
+      ) => {
+        const execution = await resolveEmployeeExecution(scope(sent));
+        const names =
+          execution.executionSnapshot!.capabilitySnapshot.bindings.toolNames;
+        expect(names.includes('workspace.brand_media.candidates')).toBe(
+          expected,
+        );
+        expect(
+          execution.nativeSkills.some(
+            (skill) => skill.id === brandMediaSkillId,
+          ),
+        ).toBe(expected);
+      };
+
+      const accountGrant = (employee: Actor) =>
+        f.db.begin((tx) =>
+          readAccountBrandMediaGrant(tx, {
+            organizationId: employee.context.organizationId,
+            workspaceId: employee.scope.workspaceId,
+            personId: employee.context.actor.id,
+            employeeInstanceId: employee.scope.instanceId,
+          }),
+        );
+      const aGrant = await accountGrant(a);
+      expect(aGrant).toMatch(/^sha256:[a-f0-9]{64}$/u);
+      expect(await accountGrant(b)).toBeNull();
+      const readDenied = await generationActor(undefined, ['storage:read']);
+      expect(await accountGrant(readDenied)).toBeNull();
+      const bSession = await session(b);
+      const uninstalled = await ordinary(
+        b,
+        bSession.id,
+        '你好，先整理一下今天的工作。',
+      );
+      await includesModule(uninstalled, false);
+      expect(
+        await readBrandMediaConversationHistory(scope(uninstalled)),
+      ).toEqual({
+        nativeKey: undefined,
+        legacyHistoryMatches: true,
+        excludedMessageIds: [],
+        excludedReferenceMessageIds: [],
+      });
+      await execution(b, uninstalled);
+      await finish(uninstalled.run.id);
+      await install(b);
+      const bGrant = await accountGrant(b);
+      expect(bGrant).toMatch(/^sha256:[a-f0-9]{64}$/u);
+      expect(bGrant).not.toBe(aGrant);
+      const laterWithBrandMedia = await ordinary(
+        b,
+        bSession.id,
+        '先了解品牌工作台的用法。',
+      );
+      await includesModule(laterWithBrandMedia, true);
+      expect(
+        await readBrandMediaConversationHistory(scope(uninstalled)),
+      ).toMatchObject({ nativeKey: undefined, legacyHistoryMatches: true });
+      await execution(b, laterWithBrandMedia);
+      await finish(laterWithBrandMedia.run.id);
+
+      const aSession = await session(a);
+      const injected = await generate(
+        a,
+        candidateIntent(a, { sessionId: aSession.id }),
+      );
+      await execution(a, injected);
+      await finish(injected.run.id);
+      const orphan = candidateIntent(a, { sessionId: aSession.id });
+      const refuse = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      try {
+        await generate(a, orphan, 403);
+        expect(refuse).toHaveBeenCalledOnce();
+      } finally {
+        refuse.mockRestore();
+      }
+      const [orphanMessage] = await f.db<
+        { id: string }[]
+      >`select id from allrice_messages
+          where session_id=${aSession.id} and client_message_id=${orphan.requestId}`;
+      expect(orphanMessage).toBeDefined();
+      const ordinaryRefusal = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      const humanText = '真人排队内容仍可作为聊天参考。';
+      try {
+        await expect(
+          ordinary(a, aSession.id, humanText, [], true),
+        ).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } finally {
+        ordinaryRefusal.mockRestore();
+      }
+      const [humanMessage] = await f.db<
+        { id: string }[]
+      >`select id from allrice_messages
+        where session_id=${aSession.id} and content->>'text'=${humanText}`;
+      expect(humanMessage).toBeDefined();
+      const admitted = await ordinary(a, aSession.id, '这一轮先正常聊聊。');
+      const worker = await execution(a, admitted);
+      const guard = await productionContentGuard(a, admitted, worker);
+      await guard.check();
+      await includesModule(admitted, true);
+      const before = await readBrandMediaConversationHistory(scope(admitted));
+      expect(before.nativeKey).toMatch(/^brand-media-[a-f0-9]{64}$/);
+      expect(before.excludedMessageIds).toEqual([orphanMessage!.id]);
+      expect(before.excludedMessageIds).not.toContain(humanMessage!.id);
+      const queued = await generate(
+        a,
+        candidateIntent(a, { sessionId: aSession.id }),
+      );
+      await expect(
+        updateQueuedMessage(
+          a.context,
+          a.scope.workspaceId,
+          aSession.id,
+          queued.userMessage.id,
+          {
+            action: 'steer',
+            expectedTurnId: 'prior-turn',
+            expectedGeneration: 0,
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'queued_module_invocation_requires_turn',
+      });
+      await cancelRun(a.context, a.scope.workspaceId, queued.run.id, {
+        reason: '撤销前保留后续聊天验收',
+      });
+
+      const content = await prepareEmployeeContentContext(scope(admitted));
+      const lease = {
+        workerId: worker.context.worker.id,
+        jobId: worker.context.jobId,
+        leaseToken: worker.managedBrowserJobLeaseToken,
+      };
+      let onSend!: () => void;
+      const sending = new Promise<void>((resolve) => {
+        onSend = resolve;
+      });
+      let handoff!: () => void;
+      const pendingWrite = new Promise<void>((resolve) => {
+        handoff = resolve;
+      });
+      const admittedWire = assertEmployeeContentContext(
+        scope(admitted),
+        content?.generationId ?? null,
+        lease,
+        async () => {
+          onSend();
+          await pendingWrite;
+        },
+      );
+      void admittedWire.catch(() => {});
+      let notifyWriter!: (pid: number) => void;
+      const waitingWriter = new Promise<number>((resolve) => {
+        notifyWriter = resolve;
+      });
+      let revocation: Promise<unknown> | undefined;
+      try {
+        await Promise.race([
+          sending,
+          admittedWire.then(() => {
+            throw Error('send was not held');
+          }),
+        ]);
+        revocation = f.db.begin(async (tx) => {
+          const [writer] = await tx`select pg_backend_pid() pid`;
+          notifyWriter(writer!.pid);
+          await tx`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1 where instance_id=${a.scope.instanceId}`;
+        });
+        void revocation.catch(() => {});
+        const writerPid = await waitingWriter;
+        await expect
+          .poll(async () => {
+            const [waiting] =
+              await f.db`select cardinality(pg_blocking_pids(${writerPid})) > 0 as blocked`;
+            return waiting!.blocked;
+          })
+          .toBe(true);
+      } finally {
+        handoff();
+        await admittedWire;
+        await revocation;
+      }
+      const nextSend = vi.fn(async () => {});
+      await expect(
+        assertEmployeeContentContext(
+          scope(admitted),
+          content?.generationId ?? null,
+          lease,
+          nextSend,
+        ),
+      ).rejects.toMatchObject({ code: 'EMPLOYEE_CONTENT_UNAVAILABLE' });
+      expect(nextSend).not.toHaveBeenCalled();
+      expect(await accountGrant(a)).toBeNull();
+      expect(await accountGrant(b)).toBe(bGrant);
+      await expect(guard.check()).rejects.toMatchObject({
+        code: 'EMPLOYEE_CONTENT_UNAVAILABLE',
+      });
+      await expect(
+        broker(worker, 'workspace.skill.read', {
+          skill: 'brand-media',
+          path: brandMediaUsage.path,
+        }),
+      ).rejects.toMatchObject({ code: 'module_unavailable' });
+      await finish(admitted.run.id);
+
+      const [pluginReply] = await f.db<{ assistant_message_id: string }[]>`
+        select assistant_message_id from allrice_employee_runs where run_id=${injected.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
+        content=${f.db.json({ text: '旧插件生成的合成品牌答复。' })}
+        where id=${pluginReply!.assistant_message_id}`;
+
+      const off = await ordinary(a, aSession.id, '现在继续聊今天的工作。');
+      await includesModule(off, false);
+      const after = await readBrandMediaConversationHistory(scope(off));
+      expect(after.nativeKey).toBe('brand-media-off');
+      expect(after.excludedMessageIds).toContain(injected.userMessage.id);
+      expect(after.excludedMessageIds).toContain(orphanMessage!.id);
+      expect(after.excludedMessageIds).not.toContain(admitted.userMessage.id);
+
+      await f.db`delete from allrice_employee_module_bindings where instance_id=${a.scope.instanceId}`;
+      expect(await readBrandMediaConversationHistory(scope(off))).toEqual(
+        after,
+      );
+      await execution(a, off);
+      await finish(off.run.id);
+      const [oldContinuation] = await f.db<
+        { assistant_message_id: string; conversation: { id: string }[] }[]
+      >`select assistant_message_id,prompt_snapshot->'conversation' conversation
+        from allrice_employee_runs where run_id=${off.run.id}`;
+      expect(oldContinuation!.conversation.map(({ id }) => id)).toContain(
+        pluginReply!.assistant_message_id,
+      );
+      await f.db`update allrice_conversation_followups set state='consumed',consumed_at=clock_timestamp()
+        where run_id=${off.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),
+        content=${f.db.json({ text: '旧普通聊天转述的合成答复。' })}
+        where id=${oldContinuation!.assistant_message_id}`;
+      const clean = await ordinary(a, aSession.id, '现在继续普通对话。');
+      const cleanHistory = await readBrandMediaConversationHistory(
+        scope(clean),
+      );
+      expect(cleanHistory.excludedMessageIds).toContain(
+        oldContinuation!.assistant_message_id,
+      );
+      expect(cleanHistory.excludedMessageIds).not.toContain(off.userMessage.id);
+      await execution(a, clean);
+      await finish(clean.run.id);
+      const other = await ordinary(b, bSession.id, '继续处理我的选题。', [
+        aSession.id,
+      ]);
+      await includesModule(other, true);
+      const otherHistory = await readBrandMediaConversationHistory(
+        scope(other),
+      );
+      expect(otherHistory.nativeKey).not.toBe(after.nativeKey);
+      expect(otherHistory.excludedReferenceMessageIds).toEqual(
+        expect.arrayContaining([
+          injected.userMessage.id,
+          orphanMessage!.id,
+          oldContinuation!.assistant_message_id,
+        ]),
+      );
+      expect(otherHistory.excludedReferenceMessageIds).not.toContain(
+        admitted.userMessage.id,
+      );
+      // A retained pre-upgrade answer in B was derived from this reference.
+      await execution(b, other);
+      await finish(other.run.id);
+      const [derived] = await f.db<{ assistant_message_id: string }[]>`
+        select assistant_message_id from allrice_employee_runs where run_id=${other.run.id}`;
+      await f.db`update allrice_messages set status='completed',completed_at=clock_timestamp(),content=${f.db.json({ text: '旧版引用后的合成答复。' })}
+        where id=${derived!.assistant_message_id}`;
+      const downstream = await session(b);
+      const copied = await ordinary(b, downstream.id, '请参考这个对话。', [
+        bSession.id,
+      ]);
+      const copiedHistory = await readBrandMediaConversationHistory(
+        scope(copied),
+      );
+      expect(copiedHistory.excludedReferenceMessageIds).toContain(
+        derived!.assistant_message_id,
+      );
+      expect(copiedHistory.excludedReferenceMessageIds).not.toContain(
+        other.userMessage.id,
+      );
+      const reinstalled = await install(a);
+      expect(reinstalled.binding.revision).toBe(2);
+      expect(await accountGrant(a)).not.toBe(aGrant);
+      await expect(
+        f.db.begin((tx) =>
+          requireEmployeeModuleBinding(
+            tx,
+            {
+              ...a.scope,
+              organizationId: a.context.organizationId,
+              ownerId: a.context.actor.id,
+            },
+            brandMediaRelease,
+            1,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'module_version_conflict' });
+
+      const parkedSession = await session(a);
+      const parked = await ordinary(a, parkedSession.id, '这轮请先问我确认。');
+      await execution(a, parked);
+      const later = candidateIntent(a, { sessionId: parkedSession.id });
+      const rejectLater = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+      try {
+        await generate(a, later, 403);
+      } finally {
+        rejectLater.mockRestore();
+      }
+      const parkedHistory = await readBrandMediaConversationHistory(
+        scope(parked),
+      );
+      expect(parkedHistory.legacyHistoryMatches).toBe(true);
+      expect(parkedHistory.excludedMessageIds).toHaveLength(1);
+    });
     it('“先想几个选题，我来选” crosses login HTTP → frozen Run → real Broker → immutable JSON and only a human adds a topic', async () => {
       const a = await generationActor(),
         input = candidateIntent(a);
@@ -4081,6 +4524,85 @@ suite(
           broker(run, 'image.generate', imageArgs),
         ).rejects.toMatchObject({ code: 'module_unavailable' });
         expect(imageProvider.generate).not.toHaveBeenCalled();
+      });
+
+      it('blocks the physical image send in ordinary chat when its frozen BrandMedia binding is revoked', async () => {
+        const a = await generationActor();
+        const session = await createChatSession(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          title: '普通聊天图片',
+        });
+        const sent = await sendChatMessage(
+          a.context,
+          a.scope.workspaceId,
+          session.id,
+          {
+            text: '请根据品牌资料画一张图。',
+            clientMessageId: randomUUID(),
+          },
+        );
+        const run = await execution(a, sent);
+        const send = vi.fn(async () => {});
+        imageProvider.generate.mockImplementationOnce(
+          async (input: {
+            dispatchBrandMedia?: (write: () => Promise<void>) => Promise<void>;
+          }) => {
+            expect(input.dispatchBrandMedia).toBeTypeOf('function');
+            await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(), revision=revision+1
+            where instance_id=${a.scope.instanceId}`;
+            await input.dispatchBrandMedia!(send);
+            return providerReceipt;
+          },
+        );
+        await expect(
+          broker(run, 'image.generate', imageArgs),
+        ).rejects.toMatchObject({
+          code: 'module_unavailable',
+        });
+        expect(imageProvider.generate).toHaveBeenCalledOnce();
+        expect(send).not.toHaveBeenCalled();
+      });
+
+      it('edits a selected image in ordinary chat while the BrandMedia binding remains current', async () => {
+        const a = await generationActor();
+        const uploaded = await uploadedImage(a);
+        const session = await createChatSession(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          title: '普通聊天改图',
+        });
+        const sent = await sendChatMessage(
+          a.context,
+          a.scope.workspaceId,
+          session.id,
+          {
+            text: '请修改这张图片，其他细节不变。',
+            clientMessageId: randomUUID(),
+          },
+        );
+        const run = await execution(a, sent);
+        const write = vi.fn(async () => {});
+        imageProvider.generate.mockImplementationOnce(
+          async (input: {
+            source?: unknown;
+            dispatchBrandMedia?: (send: () => Promise<void>) => Promise<void>;
+          }) => {
+            expect(input.source).toBeDefined();
+            expect(input.dispatchBrandMedia).toBeTypeOf('function');
+            await input.dispatchBrandMedia!(write);
+            return providerReceipt;
+          },
+        );
+        await broker(run, 'image.edit', {
+          ...imageArgs,
+          source: uploaded.file,
+        });
+        expect(write).toHaveBeenCalledOnce();
+        const [operation] = await f.db`
+          select status from allrice_image_operations where run_id=${sent.run.id}
+        `;
+        expect(operation?.status).toBe('succeeded');
       });
 
       it('serializes the original Run claim while the provider is pending, refuses altered images/edit/source, and requires real human message/attempt/lease', async () => {

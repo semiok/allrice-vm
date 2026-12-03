@@ -220,6 +220,20 @@ export class PersonVmError extends Error {
   }
 }
 
+/** The exact Guest failed its sealed-profile or artifact verification. */
+export class PersonVmAccountAttestationFailed extends PersonVmError {
+  constructor(cause?: unknown) {
+    super('PROVIDER_FAILED', { cause });
+  }
+}
+
+/** Physical VM admission found a full host before reserving startup. */
+export class PersonVmHostCapacityUnavailable extends PersonVmError {
+  constructor() {
+    super('RUNTIME_NOT_READY');
+  }
+}
+
 export type PersonVmPrewarmTarget = Readonly<{
   vmId: string | null;
   instanceId: string | null;

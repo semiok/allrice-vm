@@ -25,7 +25,7 @@ import { openNativeWebOwner, readNativeModelAttempt } from './owner.js';
 import { nativeScopedModelPatches } from './model-task-presets.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
 import {
-  nativeEmployeeSkillPatches,
+  nativeEmployeePresetPatches,
   nativeSearchToolPatches,
   nativeWebBundlePatches,
 } from './search-tools.js';
@@ -435,28 +435,35 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
 });
 
-it('turns off filesystem Skill discovery in every preset while retaining tools and earlier overlays', () => {
+it('closes filesystem Skill discovery and Goal entry points in every effective preset', () => {
   const scoped = nativeScopedModelPatches({
     compaction: { provider: 'openai', model: 'compact-model' },
   });
   const base = [...nativeWebBundlePatches(), scoped];
   const before = composeEntries(base);
-  const after = composeEntries([...base, nativeEmployeeSkillPatches(scoped)]);
+  const after = composeEntries([...base, nativeEmployeePresetPatches(scoped)]);
   const known = ['preset-standard', 'preset-ptc', 'preset-cordis'];
   for (const id of known) {
     const original = before.find((entry) => entry.id === id)?.config;
     expect(after.find((entry) => entry.id === id)?.config).toEqual({
       ...original,
-      plugins: original.plugins.map((plugin: { id: string }) =>
-        plugin.id === 'skill-filesystem'
-          ? { ...plugin, disabled: true }
-          : plugin,
-      ),
+      plugins: original.plugins
+        .filter(
+          ({ id }: { id: string }) =>
+            !['command-goal', 'tool-goal'].includes(id),
+        )
+        .map((plugin: { id: string }) =>
+          plugin.id === 'skill-filesystem'
+            ? { ...plugin, disabled: true }
+            : plugin,
+        ),
     });
     expect(original.plugins).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: 'skill-filesystem' }),
         expect.objectContaining({ id: 'tool-skill' }),
+        expect.objectContaining({ id: 'command-goal' }),
+        expect.objectContaining({ id: 'tool-goal' }),
       ]),
     );
   }

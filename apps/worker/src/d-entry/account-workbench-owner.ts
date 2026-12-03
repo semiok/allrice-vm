@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -21,11 +22,20 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { EgressError } from '@allrice/egress-gateway';
+import {
+  PersonVmError,
+  PersonVmHostCapacityUnavailable,
+} from '@allrice/person-vm';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
-import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
+import {
+  AccountWorkbenchHostLost,
+  type createStageAAccountPersonVm,
+} from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import {
+  accountCarrierLost,
   accountNeedsPreparation,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
@@ -73,6 +83,16 @@ export function routeDEntryAccountWorkbenchRpc(
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
 
+function accountHostNeedsPreparation(error: unknown) {
+  return (
+    accountNeedsPreparation(error) ||
+    // A Worker can read the persisted binding before its local gateway has
+    // been restored. Only preparation may recover it; existing writes still
+    // require the active gateway and exact admitted Host.
+    (error instanceof EgressError && error.code === 'STALE_BINDING')
+  );
+}
+
 /** Real business-side producer of the A6 documents. The injected carrier must
  * come from the joined authenticated Guest and A4/A5, never the old page mux. */
 export function createStageAAccountWorkbenchOwner(input: {
@@ -87,11 +107,26 @@ export function createStageAAccountWorkbenchOwner(input: {
     context: RequestContext,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  resumeRunningVm?: (
+    context: RequestContext,
+    signal: AbortSignal,
+    identity?: DEntryIdentity,
+  ) => Promise<boolean>;
   lifetime: AbortSignal;
+  waitForStartupMemory?: VmStartupMemoryWait | undefined;
 }) {
   const closing = new AbortController();
-  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const shutdown = () => closing.abort(new DEntryNativeUnavailable());
+  input.lifetime.addEventListener('abort', shutdown, { once: true });
+  if (input.lifetime.aborted) shutdown();
+  const lifetime = closing.signal;
   const documents = new Map<string, DEntryAccountDocument>();
+  const expired = new Map<
+    string,
+    Pick<DEntryAccountDocument, 'scope' | 'personId' | 'loginSessionId'> & {
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
   const setups = new Map<
@@ -116,23 +151,74 @@ export function createStageAAccountWorkbenchOwner(input: {
     return { binding, control };
   }
 
-  async function startAfterLease(
+  async function readyOrResume<T>(
+    context: RequestContext,
     signal: AbortSignal,
-    start: () => Promise<unknown>,
+    current: () => Promise<T>,
+    identity?: DEntryIdentity,
   ) {
-    for (;;) {
+    try {
+      return await current();
+    } catch (error) {
       signal.throwIfAborted();
+      if (!accountHostNeedsPreparation(error) || !input.resumeRunningVm)
+        throw error;
+      // Retained inspection can wait on native I/O before the supervisor
+      // begins. Use the same bounded attempt as a physical start.
+      const attempt = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
       try {
-        await start();
-        return;
+        if (!(await input.resumeRunningVm(context, attempt, identity)))
+          throw error;
+      } finally {
+        attempt.throwIfAborted();
+      }
+      return current();
+    }
+  }
+
+  async function startWhenAdmitted<T>(
+    current: (signal: AbortSignal) => Promise<T>,
+    start: (signal: AbortSignal) => Promise<T>,
+  ) {
+    const observation: { confirmed?: { ready: T } } = {};
+    async function alreadyReady() {
+      try {
+        observation.confirmed = { ready: await current(lifetime) };
+        return true;
       } catch (error) {
+        lifetime.throwIfAborted();
+        if (!accountHostNeedsPreparation(error)) throw error;
+        return false;
+      }
+    }
+
+    let leaseWaitMs = 0;
+    for (;;) {
+      if (!(await alreadyReady()))
+        await input.waitForStartupMemory?.(lifetime, alreadyReady);
+      lifetime.throwIfAborted();
+      if (observation.confirmed) return observation.confirmed.ready;
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const startedAt = performance.now();
+      try {
+        return await start(boot);
+      } catch (error) {
+        boot.throwIfAborted();
+        if (error instanceof PersonVmHostCapacityUnavailable) {
+          // The store rejected before reservation and released its lease.
+          leaseWaitMs = 0;
+          await delay(2_000, undefined, { signal: lifetime, ref: false });
+          continue;
+        }
         if (
           !(error instanceof PersonVmError) ||
           error.code !== 'LEASE_CONFLICT'
         )
           throw error;
         // A wake can be admitted while an idle stop still owns the VM lease.
-        await delay(1000, undefined, { signal, ref: false });
+        leaseWaitMs += performance.now() - startedAt + 1_000;
+        if (leaseWaitMs >= 300_000) throw error;
+        await delay(1_000, undefined, { signal: lifetime, ref: false });
       }
     }
   }
@@ -218,11 +304,16 @@ export function createStageAAccountWorkbenchOwner(input: {
         logins: new Set(),
       };
       setups.set(key, attempt);
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          await startAfterLease(boot, () => start(context, boot));
-          const { host, jobId } = await firstHost(context, boot);
+          const { host, jobId } = await startWhenAdmitted(
+            (active) =>
+              readyOrResume(context, active, () => firstHost(context, active)),
+            async (boot) => {
+              await start(context, boot);
+              return firstHost(context, boot);
+            },
+          );
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
         } catch {
@@ -263,7 +354,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return { state: 'ready' };
       } catch (error) {
         caller.throwIfAborted();
-        if (!accountNeedsPreparation(error)) throw error;
+        if (!accountHostNeedsPreparation(error)) throw error;
       }
       const prior = preparations.get(key);
       if (prior?.state === 'preparing') return { state: 'preparing' };
@@ -283,13 +374,21 @@ export function createStageAAccountWorkbenchOwner(input: {
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
       // connection owns only its observation, including on a cold document GET.
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          await startAfterLease(boot, () =>
-            start
-              ? start(context, identity, boot)
-              : runtime.service.start(context, boot),
+          await startWhenAdmitted(
+            async (active) => {
+              await readyOrResume(
+                context,
+                active,
+                () => readyHost(context, active),
+                identity,
+              );
+            },
+            (boot) =>
+              start
+                ? start(context, identity, boot)
+                : runtime.service.start(context, boot),
           );
           preparations.delete(key);
         } catch (error) {
@@ -336,11 +435,15 @@ export function createStageAAccountWorkbenchOwner(input: {
         signal: caller,
       });
       const documentStop = new AbortController();
-      const revoked = AbortSignal.any([
-        lifetime,
-        documentStop.signal,
-        carrier.revoked,
-      ]);
+      const revokeCarrier = () =>
+        documentStop.abort(
+          input.lifetime.aborted
+            ? new DEntryNativeUnavailable()
+            : carrier.revoked.reason,
+        );
+      carrier.revoked.addEventListener('abort', revokeCarrier, { once: true });
+      if (carrier.revoked.aborted) revokeCarrier();
+      const revoked = AbortSignal.any([lifetime, documentStop.signal]);
       const accountId = randomUUID();
       const scope = {
         accountId,
@@ -360,9 +463,24 @@ export function createStageAAccountWorkbenchOwner(input: {
         return operation;
       }
       function dispose() {
+        carrier.revoked.removeEventListener('abort', revokeCarrier);
         clearTimeout(detachTimer);
         detachTimer = undefined;
-        documents.delete(accountId);
+        if (
+          documents.delete(accountId) &&
+          accountCarrierLost(revoked.reason) &&
+          !lifetime.aborted
+        ) {
+          expired.set(accountId, {
+            scope,
+            personId: identity.personId,
+            loginSessionId: context.sessionId,
+            timer: setTimeout(
+              () => expired.delete(accountId),
+              reconnectGraceMs,
+            ).unref(),
+          });
+        }
         if (!pendingClose) {
           pendingClose = Promise.allSettled([...writes]).then(() =>
             carrier.close(),
@@ -419,13 +537,41 @@ export function createStageAAccountWorkbenchOwner(input: {
           next.workspaceId !== scope.workspaceId
         )
           throw denied();
-        await runtime.service.assertCurrentBinding(next, binding, active);
-        const current = await runtime.runningControl(binding, active);
+        const currentControl = async () => {
+          try {
+            return await runtime.runningControl(binding, active, control);
+          } catch (error) {
+            if (error instanceof AccountWorkbenchHostLost)
+              documentStop.abort(error);
+            throw error;
+          }
+        };
+        for (let retried = false; ; retried = true) {
+          try {
+            await runtime.service.assertCurrentBinding(next, binding, active);
+            break;
+          } catch (error) {
+            active.throwIfAborted();
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_CONFLICT' && error.code !== 'LEASE_LOST')
+            )
+              throw error;
+            // The generic Person VM read conflates a busy lease and a stopped
+            // VM. Check the exact Host before retrying a possibly ended lease.
+            await currentControl();
+            if (retried || error.code === 'LEASE_LOST') throw error;
+          }
+        }
+        const current = await currentControl();
         if (
           !sameDEntryAccountHost(current.host, control.host) ||
           current.jobId !== control.jobId
-        )
-          throw denied();
+        ) {
+          const replaced = new DEntryNativeUnavailable();
+          documentStop.abort(replaced);
+          throw replaced;
+        }
         await carrier.assertCurrent(next, active);
         active.throwIfAborted();
       }
@@ -598,12 +744,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
-            const publishDirectory = async () => {
+            const publishDirectory = AsyncResource.bind(async () => {
               const current = await request.current(request.signal, {
                 observe: true,
               });
               await request.publish(await directory(current, request.signal));
-            };
+            });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
               async () => {},
@@ -645,14 +791,26 @@ export function createStageAAccountWorkbenchOwner(input: {
       if (lifetime.aborted) throw new DEntryNativeUnavailable();
       return documents.get(id);
     },
+    expired: (id) => expired.get(id),
   };
 
   return Object.assign(owner, {
     async close() {
-      closing.abort();
-      await Promise.all([...joined]);
-      setups.clear();
-      preparations.clear();
+      shutdown();
+      input.lifetime.removeEventListener('abort', shutdown);
+      try {
+        const results = await Promise.allSettled([...joined]);
+        const errors = results.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : [],
+        );
+        if (errors.length)
+          throw new AggregateError(errors, 'Account workbench shutdown failed');
+      } finally {
+        setups.clear();
+        preparations.clear();
+        for (const { timer } of expired.values()) clearTimeout(timer);
+        expired.clear();
+      }
     },
   });
 }

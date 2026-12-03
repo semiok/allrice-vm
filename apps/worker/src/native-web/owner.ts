@@ -34,6 +34,7 @@ import type {
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
 import {
+  DEntryGoalRoundReceiptSchema,
   UuidSchema,
   type DEntryIdentity,
   type RequestContext,
@@ -76,6 +77,7 @@ import {
   nativePageRpcByteLimit,
   nativeWebTransport,
   type NativeOwnedUnary,
+  type NativeWebSocketTiming,
 } from './transport.js';
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import { nativeSetupError, nativeSetupTarget } from './startup-diagnostic.js';
@@ -145,6 +147,18 @@ const scheduledMessages = z
 
 export type NativeScheduledMessage = z.infer<typeof scheduledMessages>[number];
 
+const goalModelInput = DEntryGoalRoundReceiptSchema.pick({
+  goalId: true,
+  revision: true,
+  round: true,
+  messageId: true,
+  cursor: true,
+  nativeTurn: true,
+  nativeTurnStartSequence: true,
+});
+
+export type NativeGoalModelInput = z.infer<typeof goalModelInput>;
+
 const nativePrompts = z
   .array(NativePromptOccurrenceSchema)
   .max(64)
@@ -170,11 +184,16 @@ const nativeRootWake = z.discriminatedUnion('kind', [
 
 const searchCallProof = z
   .object({
+    brandMediaGrant: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/)
+      .optional(),
     callId: z.string().min(1).max(256),
     sessionId: z.string().min(1).max(256),
     rootSessionId: z.string().min(1).max(256),
     claims: nativePrompts.refine((claims) => claims.length > 0),
     turn: z.number().int().positive(),
+    cursor: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -424,6 +443,7 @@ export async function openNativeWebOwner(input: {
       diagnosticError?: unknown;
       closeCode?: number;
       httpStatus?: number;
+      websocketTiming?: NativeWebSocketTiming;
       exitCode?: number;
       timedOut?: boolean;
     },
@@ -441,12 +461,15 @@ export async function openNativeWebOwner(input: {
             : undefined,
           phase: 'after-native-control-baseline',
           source,
-          ...nativeSetupError(
-            details?.diagnosticError ?? reason,
-            details?.httpStatus === 101 ? undefined : details?.httpStatus,
-          ),
+          ...(source !== 'websocket' || details?.diagnosticError !== undefined
+            ? nativeSetupError(
+                details?.diagnosticError ?? reason,
+                details?.httpStatus === 101 ? undefined : details?.httpStatus,
+              )
+            : {}),
           handshakeStatus: details?.httpStatus,
           closeCode: details?.closeCode,
+          websocketTiming: details?.websocketTiming,
           exitCode: details?.exitCode,
           timedOut: details?.timedOut,
         });
@@ -481,19 +504,21 @@ export async function openNativeWebOwner(input: {
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     });
     ready = false;
-    principals.fence(new PersonVmError('PROVIDER_FAILED'));
-    stale.abort(new PersonVmError('PROVIDER_FAILED'));
+    const withdrawal = new PersonVmError('PROVIDER_FAILED');
+    principals.fence(withdrawal);
+    stale.abort(withdrawal);
     if (!audit) abortCarrier();
     void disconnected.catch(() => {});
   };
   const transport = nativeWebTransport(
     input.launch.auth.origin,
     carrier.signal,
-    ({ error, closeCode, httpStatus }) =>
+    ({ error, closeCode, httpStatus, timing }) =>
       lost('websocket', undefined, {
         diagnosticError: error,
         closeCode,
         httpStatus,
+        websocketTiming: timing,
       }),
     (error, status, failed, source) => {
       if (!recordingStartup()) return;
@@ -601,15 +626,21 @@ export async function openNativeWebOwner(input: {
     if (!closing) {
       closing = Promise.resolve().then(async () => {
         await joinHost();
-        // A replacement carrier must not inherit unconfirmed PTY ownership.
-        if (principals.holdsTerminal())
-          throw new PersonVmError('CLEANUP_INCOMPLETE');
         input.lifetime.removeEventListener('abort', aborted);
       });
       ready = false;
       principals.fence();
     }
     return closing;
+  }
+  async function joinLostAccountCarrier(current: PersonVmBinding) {
+    if (!input.account || !sameVmBinding(binding, current))
+      throw new PersonVmError('LEASE_LOST');
+    if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    carrierReleased ??= releaseCarrier();
+    await carrierReleased;
+    if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
   }
   const aborted = () => {
     recordFailure(
@@ -750,11 +781,40 @@ export async function openNativeWebOwner(input: {
       }),
     );
   }
+  async function readNativeTerminalIds(
+    sessionId: string,
+    signal: AbortSignal,
+    reader = transport,
+  ) {
+    const result = await readUnaryReply(
+      'terminal/list',
+      { sessionId },
+      signal,
+      undefined,
+      reader,
+    );
+    // rc.2 lists committed terminals and failed allocations whose cleanup
+    // remains unconfirmed. The Account provider publishes exit only after
+    // the exact A2 namespace join and Worker receipt both settle.
+    const terminals = nativeTerminalInventory.parse(replyValue(result));
+    const ids = new Set(terminals.map(({ id }) => id));
+    if (ids.size !== terminals.length)
+      throw new PersonVmError('PROVIDER_FAILED');
+    return input.account
+      ? new Set(
+          terminals
+            .filter(({ state }) => state !== 'exited')
+            .map(({ id }) => id),
+        )
+      : ids;
+  }
+
   async function readUnaryReply(
     method: NativeOwnedUnary,
     args: object,
     signal: AbortSignal,
     maxBytes?: number,
+    reader = transport,
   ) {
     const rpcId = randomUUID();
     const body = JSON.stringify(
@@ -765,7 +825,7 @@ export async function openNativeWebOwner(input: {
         payload: { args },
       }),
     );
-    const wire = await transport.readUnaryReply(method, body, signal, maxBytes);
+    const wire = await reader.readUnaryReply(method, body, signal, maxBytes);
     const reply = serverResponseSchema.parse(JSON.parse(wire));
     if (reply.rpcId !== rpcId) throw new PersonVmError('PROVIDER_FAILED');
     return reply.result;
@@ -1207,6 +1267,7 @@ export async function openNativeWebOwner(input: {
         wanted: Parameters<typeof observeNativePrompt>[1],
         caller: AbortSignal,
         memory = false,
+        vocational = false,
       ) {
         const key = accountPromptKey(wanted);
         if (
@@ -1223,12 +1284,13 @@ export async function openNativeWebOwner(input: {
           AbortSignal.any([signal, caller, stop.signal]),
           input.launch.auth.timeoutMs,
           undefined,
-          memory
+          memory || vocational
             ? async (fact, active, args) =>
                 (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
             : undefined,
+          vocational,
         );
-        if (memory)
+        if (memory || vocational)
           accountPrompts.set(key, { observer: observation, calls, stop });
         own(
           observation.settled.finally(() => {
@@ -1530,7 +1592,14 @@ export async function openNativeWebOwner(input: {
               },
             };
           },
-          context && nativeWebSkillSource(context, issue, binding, input.vm),
+          context &&
+            nativeWebSkillSource(
+              context,
+              issue,
+              binding,
+              input.vm,
+              input.account,
+            ),
         );
         return {
           run: activity.run,
@@ -1579,6 +1648,7 @@ export async function openNativeWebOwner(input: {
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
         taskRoot?: string,
+        purpose?: 'task-settlement',
       ) {
         const current = AbortSignal.any([
           caller,
@@ -1590,29 +1660,7 @@ export async function openNativeWebOwner(input: {
               holdsTerminal: principals.holdsTerminal,
               reconcileTerminals: (signal, sessions) =>
                 principals.reconcileTerminals(
-                  async (sessionId, active) => {
-                    const result = await readUnaryReply(
-                      'terminal/list',
-                      { sessionId },
-                      active,
-                    );
-                    // rc.2 lists committed terminals and any failed allocation
-                    // whose process cleanup remains unconfirmed.
-                    const terminals = nativeTerminalInventory.parse(
-                      replyValue(result),
-                    );
-                    const ids = new Set(terminals.map(({ id }) => id));
-                    if (ids.size !== terminals.length)
-                      throw new PersonVmError('PROVIDER_FAILED');
-                    if (!input.account) return ids;
-                    // Account provider publishes exit only after the A2
-                    // namespace join and Worker write receipt both settle.
-                    return new Set(
-                      terminals
-                        .filter(({ state }) => state !== 'exited')
-                        .map(({ id }) => id),
-                    );
-                  },
+                  readNativeTerminalIds,
                   signal,
                   sessions,
                 ),
@@ -1671,6 +1719,7 @@ export async function openNativeWebOwner(input: {
             },
             active,
             taskRoot === undefined ? undefined : SessionId(taskRoot),
+            purpose,
           ),
         );
       },
@@ -2031,7 +2080,9 @@ export async function openNativeWebOwner(input: {
                     ? address.sessionId
                     : address.childSessionId,
                 purpose: kind,
-                ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
+                ...(kind !== 'session-title' && {
+                  nativeAttemptId: attempt.id,
+                }),
                 cursor: attempt.cursor,
                 turn: attempt.turn,
               }),
@@ -2044,9 +2095,12 @@ export async function openNativeWebOwner(input: {
               sourceTurn?: unknown;
               prompts?: unknown;
               scheduled?: unknown;
+              goal?: unknown;
               rootSessionId?: unknown;
               delegated?: unknown;
               inheritedPromptIndexes?: unknown;
+              teamRootRelay?: unknown;
+              teamChild?: unknown;
               observation?: unknown;
             };
             const id = UuidSchema.safeParse(value?.id);
@@ -2054,6 +2108,7 @@ export async function openNativeWebOwner(input: {
             const scheduled = scheduledMessages
               .optional()
               .safeParse(value?.scheduled);
+            const goal = goalModelInput.optional().safeParse(value?.goal);
             const inherited = z
               .array(z.number().int().nonnegative())
               .max(64)
@@ -2064,7 +2119,10 @@ export async function openNativeWebOwner(input: {
               !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
               Object.keys(value).length !==
                 (Object.hasOwn(value, 'observation') ? 8 : 7) +
-                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) ||
+                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
+                  (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
+                  (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
+                  (Object.hasOwn(value, 'goal') ? 1 : 0) ||
               !Number.isSafeInteger(value.sourceTurn) ||
               (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
               typeof value.rootSessionId !== 'string' ||
@@ -2076,12 +2134,30 @@ export async function openNativeWebOwner(input: {
               (address.kind === 'subagent' && !value.delegated) ||
               !prompts.success ||
               !scheduled.success ||
-              (scheduled.data
+              !goal.success ||
+              (goal.data &&
+                (scheduled.data !== undefined ||
+                  prompts.data.length !== 0 ||
+                  value.observation != null ||
+                  goal.data.nativeTurn !== attempt.turn ||
+                  goal.data.nativeTurnStartSequence >= goal.data.cursor ||
+                  goal.data.cursor > attempt.cursor)) ||
+              (scheduled.data || goal.data
                 ? kind === 'session-title' ||
                   address.kind !== 'session' ||
                   value.delegated
                 : !prompts.data.length) ||
               !inherited.success ||
+              (value.teamRootRelay !== undefined &&
+                (value.teamRootRelay !== true ||
+                  address.kind !== 'session' ||
+                  kind === 'session-title' ||
+                  scheduled.data !== undefined ||
+                  inherited.data.length === 0)) ||
+              (value.teamChild !== undefined &&
+                (value.teamChild !== true ||
+                  address.kind !== 'subagent' ||
+                  !value.delegated)) ||
               (value.delegated &&
                 address.kind === 'session' &&
                 !inherited.data.length)
@@ -2094,7 +2170,7 @@ export async function openNativeWebOwner(input: {
             const references = new Set(inherited.data);
             if (
               references.size !== inherited.data.length ||
-              (scheduled.data && inherited.data.length !== 0) ||
+              ((scheduled.data || goal.data) && inherited.data.length !== 0) ||
               inherited.data.some((index) => index >= prompts.data.length) ||
               prompts.data.some((prompt, index) => {
                 if (references.has(index))
@@ -2112,12 +2188,18 @@ export async function openNativeWebOwner(input: {
               throw new PersonVmError('PROVIDER_FAILED');
             return {
               ...attempt,
-              id: kind === 'assistant' ? attempt.id : id.data,
+              id: kind === 'assistant' || goal.data ? attempt.id : id.data,
+              ...(goal.data && {
+                goal: goal.data,
+                ...(kind === 'compaction' && { managedAttemptId: id.data }),
+              }),
               recipient: value.recipient,
               sourceTurn: value.sourceTurn as number,
               rootSessionId: value.rootSessionId,
               delegated: value.delegated,
               inheritedPromptIndexes: inherited.data,
+              ...(value.teamRootRelay === true && { teamRootRelay: true }),
+              ...(value.teamChild === true && { teamChild: true }),
               observation: observation.success ? observation.data : null,
               promptIds: prompts.data.map(({ requestId }) => requestId),
               prompts: prompts.data,
@@ -2224,21 +2306,29 @@ export async function openNativeWebOwner(input: {
           parentSessionId?: string | null;
           forkedFromNativeSessionId?: string;
           scheduledMessageIds?: readonly string[];
+          goal?: NativeGoalModelInput;
+          nativeAttemptId?: string;
         },
         assertCurrent: (active: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        retiredGoal?: true,
       ) {
         const current = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
         return readCurrent(current, assertCurrent, async (active) => {
-          if (!installedModelAdapter)
+          if (
+            !installedModelAdapter ||
+            (retiredGoal && (!input.account || !selection.goal))
+          )
             throw new PersonVmError('RUNTIME_NOT_READY');
           const wire = await transport.readManagedModelProof(
             JSON.stringify({
               ...selection,
-              action: 'read-run-terminal',
+              action: retiredGoal
+                ? 'read-retired-goal-terminal'
+                : 'read-run-terminal',
               adapterId: installedModelAdapter,
             }),
             active,
@@ -2247,8 +2337,65 @@ export async function openNativeWebOwner(input: {
           const end = DEntryNativeTurnEndSchema.parse(JSON.parse(wire));
           if (end.sessionId !== selection.sessionId)
             throw new PersonVmError('PROVIDER_FAILED');
+          if (retiredGoal && end.reason === 'interrupted') return null;
           return end;
         });
+      },
+      async readVocationalFilesFor(
+        context: RequestContext,
+        proof: {
+          recipient: string;
+          nativeAttemptId: string;
+          cursor: number;
+          turn: number;
+          occurrence: NativePromptOccurrence;
+          fileScope: 'all' | 'document' | 'csv';
+        },
+        caller: AbortSignal,
+      ) {
+        if (!input.account || proof.occurrence.parentSessionId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(
+          current,
+          (active) => input.vm.assertCurrentBinding(context, binding, active),
+          async (active) => {
+            if (!installedModelAdapter)
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            const result = await transport.readManagedModelProof(
+              JSON.stringify({
+                action: 'read-adopted-vocational-files',
+                adapterId: installedModelAdapter,
+                sessionId: proof.occurrence.sessionId,
+                purpose: 'assistant',
+                recipient: proof.recipient,
+                nativeAttemptId: proof.nativeAttemptId,
+                cursor: proof.cursor,
+                turn: proof.turn,
+                occurrence: proof.occurrence,
+                fileScope: proof.fileScope,
+              }),
+              active,
+              false,
+              undefined,
+              28_000_000,
+            );
+            if (!result) throw new PersonVmError('AUTHORIZATION_DENIED');
+            return z
+              .array(
+                z.strictObject({
+                  name: z.string().min(1).max(124),
+                  checksum: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+                  data: z.string().min(4).max(28_000_000),
+                }),
+              )
+              .max(16)
+              .parse(JSON.parse(result));
+          },
+        );
       },
       readManagedModelImageFor(
         context: RequestContext,
@@ -2312,22 +2459,47 @@ export async function openNativeWebOwner(input: {
           }),
         );
       },
-      /** Replace only the lost local carrier. The original account job,
-       * its execution receipts, and any VM-level write namespace stay owned. */
+      /** An authenticated read on the original sealed Guest can finish a
+       * known page terminal's local reservation after the control WS is lost.
+       * No replacement owner is admitted until this caller returns. */
       async releaseLostAccountCarrier(current: PersonVmBinding) {
-        if (!input.account || !sameVmBinding(binding, current))
-          throw new PersonVmError('LEASE_LOST');
-        if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+        await joinLostAccountCarrier(current);
+        if (!principals.holdsTerminal()) return;
+        const active = AbortSignal.any([
+          input.lifetime,
+          AbortSignal.timeout(input.cleanupTimeoutMs),
+        ]);
+        // Reuse the original sealed connect address. The independent transport
+        // makes only authenticated unary reads and owns no Host or PTY work.
+        const inventory = nativeWebTransport(
+          input.launch.auth.origin,
+          active,
+          () => {},
+        );
+        try {
+          await inventory.authenticate(auth.authenticatedUrl);
+          await principals.reconcileTerminals(
+            (sessionId, reading) =>
+              readNativeTerminalIds(sessionId, reading, inventory),
+            active,
+          );
+          active.throwIfAborted();
+        } catch (cause) {
+          input.lifetime.throwIfAborted();
+          throw new PersonVmError('RUNTIME_NOT_READY', { cause });
+        } finally {
+          await inventory.close();
+        }
+        if (nativeJobExited || principals.holdsTerminal())
           throw new PersonVmError('RUNTIME_NOT_READY');
-        carrierReleased ??= releaseCarrier();
-        await carrierReleased;
-        if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
       },
       releasedAccountCarrier: () => carrierReleased !== undefined,
       async releaseUnpublishedAccountCarrier(current: PersonVmBinding) {
         if (!input.retainedAccountJob || !sameVmBinding(binding, current))
           throw new PersonVmError('LEASE_LOST');
         await releaseCarrier();
+        if (principals.holdsTerminal())
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
       },
       /** Trusted account supervisor has inspected and waited for this job. */
       async retireAfterConfirmedJobExit(

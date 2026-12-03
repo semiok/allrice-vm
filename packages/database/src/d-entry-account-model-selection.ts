@@ -1,4 +1,6 @@
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  ACCOUNT_SOL_HIGH,
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
   sameDEntryEmployeeSessionTarget,
@@ -32,11 +34,18 @@ type ModelThread = Pick<
 >;
 const deny = () => new DataAccessError('authorization_denied');
 
-export const DEntryAccountModelChoiceSchema = z.strictObject({
-  provider: z.literal('openai-codex'),
-  model,
-  reasoningEffort: effort,
-});
+export const DEntryAccountModelChoiceSchema = z.discriminatedUnion('provider', [
+  z.strictObject({
+    provider: z.literal('openai-codex'),
+    model,
+    reasoningEffort: effort,
+  }),
+  z.strictObject({
+    provider: z.literal(ACCOUNT_OPENAI_SOL_HIGH.provider),
+    model: z.literal(ACCOUNT_OPENAI_SOL_HIGH.model),
+    reasoningEffort: z.literal(ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort),
+  }),
+]);
 export type DEntryAccountModelChoice = z.infer<
   typeof DEntryAccountModelChoiceSchema
 >;
@@ -47,6 +56,7 @@ export async function readDEntryAccountModelPool(
   target: ModelThread,
   sql: Sql = getDatabase(),
   lock = false,
+  openAiSolHigh = false,
 ) {
   const [employee] = await sql<{ id: string }[]>`
     select a.employee_id as id
@@ -101,7 +111,7 @@ export async function readDEntryAccountModelPool(
         ${lock ? sql`for share nowait` : sql``})
     order by m.model
     ${lock ? sql`for share of p,c,v,m nowait` : sql``}`;
-  return rows.map((row) => {
+  const choices = rows.map((row) => {
     const efforts = z.array(z.string()).parse(row.efforts);
     const available = effort.options.filter(
       (value) =>
@@ -117,17 +127,45 @@ export async function readDEntryAccountModelPool(
       provider: 'openai-codex' as const,
       model: model.parse(row.model),
       efforts: available,
+      explicitPolicy: Boolean(grant),
       defaultEffort:
         preferred.success && available.includes(preferred.data)
           ? preferred.data
           : available[0],
     };
   });
+  // An explicit employee policy remains authoritative. The opt-in only
+  // augments the defaults for employees without an explicit policy.
+  if (!openAiSolHigh || grant) return choices;
+  const api = ACCOUNT_OPENAI_SOL_HIGH;
+  const [official] = await sql`
+    select c.id from allrice_model_connections c
+    join allrice_model_providers v on v.id=c.provider_id
+    join allrice_model_catalog_entries m on m.provider_id=v.id
+    where c.id=${api.connectionId} and c.scope='platform' and c.status='ready'
+      and c.credential_reference='deployment:openai-account-responses' and c.base_url is null
+      and v.enabled and v.provider_key=${api.providerKey} and v.auth_mode='api_key'
+      and m.enabled and m.model=${api.model} and m.reasoning_efforts ? ${api.reasoningEffort}
+    ${lock ? sql`for share of c,v,m nowait` : sql``}`;
+  return official
+    ? [
+        ...choices,
+        {
+          connectionId: api.connectionId,
+          provider: api.provider,
+          model: api.model,
+          efforts: [api.reasoningEffort] as (typeof effort.options)[number][],
+          explicitPolicy: false,
+          defaultEffort: api.reasoningEffort,
+        },
+      ]
+    : choices;
 }
 
 export async function readDEntryAccountModelSelection(
   target: ModelThread,
   sql: Sql = getDatabase(),
+  lock = false,
 ) {
   const [row] = await sql<
     { connection_id: string; model: string; effort: string; revision: number }[]
@@ -139,10 +177,14 @@ export async function readDEntryAccountModelSelection(
     where t.id=${target.threadId} and t.organization_id=${target.organizationId}
       and t.owner_id=${target.personId} and t.workspace_id=${target.workspaceId}
       and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
-      and t.visibility='private' and t.execution_generation='4.0'`;
+      and t.visibility='private' and t.execution_generation='4.0'
+    ${lock ? sql`for share of m nowait` : sql``}`;
   if (!row) return null;
   const selected = DEntryAccountModelChoiceSchema.safeParse({
-    provider: 'openai-codex',
+    provider:
+      row.connection_id === ACCOUNT_OPENAI_SOL_HIGH.connectionId
+        ? 'openai'
+        : 'openai-codex',
     model: row.model,
     reasoningEffort: row.effort,
   });
@@ -162,8 +204,16 @@ export async function saveDEntryAccountModelSelection(
   connectionId: string,
   requested: { provider: string; model: string; reasoningEffort?: string },
   signal: AbortSignal,
+  openAiSolHigh?: () => boolean,
 ) {
-  if (target.parentNativeSessionId !== null) throw deny();
+  const { model, reasoningEffort } = ACCOUNT_SOL_HIGH;
+  if (
+    target.parentNativeSessionId !== null ||
+    requested.model !== model ||
+    (requested.reasoningEffort !== undefined &&
+      requested.reasoningEffort !== reasoningEffort)
+  )
+    throw deny();
   return withDEntryEmployeeSessionAuthority(
     context,
     host,
@@ -178,26 +228,27 @@ export async function saveDEntryAccountModelSelection(
         !sameDEntryEmployeeSessionTarget(root.binding, target)
       )
         throw deny();
-      const route = (await readDEntryAccountModelPool(target, tx, true)).find(
+      const route = (
+        await readDEntryAccountModelPool(target, tx, true, openAiSolHigh?.())
+      ).find(
         (entry) =>
-          entry.connectionId === connectionId &&
+          (entry.connectionId === connectionId ||
+            entry.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId) &&
           entry.provider === requested.provider &&
           entry.model === requested.model,
       );
-      const requestedEffort = effort.safeParse(
-        requested.reasoningEffort ?? route?.defaultEffort,
-      );
       if (
         !route ||
-        !requestedEffort.success ||
-        !route.efforts.includes(requestedEffort.data)
+        !route.efforts.includes(reasoningEffort) ||
+        (route.provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
+          !openAiSolHigh?.())
       )
         throw deny();
-      const selected = {
+      const selected = DEntryAccountModelChoiceSchema.parse({
         provider: route.provider,
         model: route.model,
-        reasoningEffort: requestedEffort.data,
-      };
+        reasoningEffort,
+      });
       active.throwIfAborted();
       const [row] = await tx<{ revision: number }[]>`
       insert into allrice_d_entry_account_model_selections
@@ -229,7 +280,10 @@ export async function withDEntryAccountModelPoolDispatch(
   transaction?: Sql,
 ) {
   async function locked(tx: Sql) {
-    const allowed = (await readDEntryAccountModelPool(target, tx, true)).some(
+    const api = route.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId;
+    const allowed = (
+      await readDEntryAccountModelPool(target, tx, true, api)
+    ).some(
       (entry) =>
         entry.connectionId === route.connectionId &&
         entry.model === route.model &&
@@ -237,12 +291,41 @@ export async function withDEntryAccountModelPoolDispatch(
         (route.reasoningEffort === undefined ||
           entry.efforts.some((effort) => effort === route.reasoningEffort)),
     );
+    if (api) {
+      const saved = await readDEntryAccountModelSelection(target, tx, true);
+      if (
+        !saved ||
+        saved.connectionId !== route.connectionId ||
+        saved.selected.model !== route.model ||
+        saved.selected.reasoningEffort !== route.reasoningEffort
+      )
+        throw deny();
+    }
     signal.throwIfAborted();
     if (!allowed) throw new DataAccessError('authorization_denied');
     await send(tx);
   }
   if (transaction) return locked(transaction);
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);
+}
+
+/** Translate the login deadline into the Worker's monotonic clock without
+ * relying on synchronized wall clocks. Anchor before the database round trip. */
+export async function readDEntryLoginDispatchDeadline(
+  tx: Sql,
+  context: RequestContext,
+) {
+  if (!context.sessionId || context.actor.type !== 'user') throw deny();
+  const start = performance.now();
+  const [login] = await tx<{ remaining_ms: number }[]>`
+    select floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 as remaining_ms
+    from allrice_sessions
+    where id=${context.sessionId} and user_id=${context.actor.id} and revoked_at is null
+    for share`;
+  if (!login || !Number.isFinite(login.remaining_ms)) throw deny();
+  const deadline = start + login.remaining_ms;
+  if (performance.now() >= deadline) throw deny();
+  return deadline;
 }
 
 /** Pin first-write grants. A scheduled call brings its own execution fence
@@ -253,8 +336,9 @@ export async function withDEntryAccountFirstModelDispatch(
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
   signal: AbortSignal,
-  send: () => Promise<void>,
+  send: (assertLoginCurrent?: () => void) => Promise<void>,
   transaction?: Sql,
+  lockExecution?: (tx: Sql) => Promise<void>,
 ) {
   async function lockBrowser(tx: Sql, context: RequestContext) {
     if (
@@ -270,6 +354,7 @@ export async function withDEntryAccountFirstModelDispatch(
     await tx`set local lock_timeout = '250ms'`;
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw deny();
+    const deadline = await readDEntryLoginDispatchDeadline(tx, context);
     // Read the operative rows, so archive or unassignment either wins first
     // or waits for the owned write. Refuse a contended gate without blocking.
     const [thread] = await tx`
@@ -287,14 +372,25 @@ export async function withDEntryAccountFirstModelDispatch(
         and t.visibility='private' and t.execution_generation='4.0'
       for share of t,a,i nowait`;
     if (!thread) throw deny();
+    return () => {
+      if (performance.now() >= deadline) throw deny();
+    };
   }
   async function locked(tx: Sql) {
-    if (context) await lockBrowser(tx, context);
+    if (lockExecution) {
+      await tx`select set_config('lock_timeout', '500ms', true),
+        set_config('statement_timeout', '1500ms', true)`;
+      await lockExecution(tx);
+    }
+    const assertLoginCurrent = context
+      ? await lockBrowser(tx, context)
+      : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
-    await send();
+    assertLoginCurrent?.();
+    await send(assertLoginCurrent);
   }
-  if (!context && !target.codex) {
+  if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();
     return send();
   }

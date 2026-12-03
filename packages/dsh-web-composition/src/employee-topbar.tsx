@@ -75,6 +75,7 @@ export function apply(ctx: Context) {
         if (!native.store || native.locale !== 'sidebarRight' || !native.inject)
           throw Error('Native sidebar corner contract changed');
         const Native = native.component as ComponentType<ExpandButtonProps>;
+        const StartCorner = nativeStartCorner(scope, Native);
         remove = scope.slots.register(
           {
             ...native.options,
@@ -84,7 +85,7 @@ export function apply(ctx: Context) {
             locale: native.locale,
             inject: native.inject as () => CornerInjected,
           },
-          nativeStartCorner(scope, Native),
+          StartCorner,
         );
         replacement = scope.slots.entriesOfSlot(name)[0];
       };

@@ -1763,6 +1763,12 @@ async function persistChatMessageInTransaction(
         ${requireUser(context)}, 'user',
         ${transaction.json({
           text: message.text,
+          ...(options.moduleInvocation
+            ? {
+                sourceModuleId:
+                  options.moduleInvocation.module.release.moduleId,
+              }
+            : {}),
           companyAssets,
           ...(referenceSelections.length ? { referenceSelections } : {}),
           citations: [],

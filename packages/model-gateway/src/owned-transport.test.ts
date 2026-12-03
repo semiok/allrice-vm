@@ -34,6 +34,60 @@ vi.mock('node:net', async (importOriginal) => {
   };
 });
 
+it('writes the request only after its guard admits it and releases the guard before the response', async () => {
+  const admitted = deferred();
+  const release = deferred();
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      requests.push(Buffer.concat(chunks).toString());
+      await release.promise;
+      response.end('ok');
+    })().catch(() => response.destroy());
+  });
+  const endpoint = new URL(await listen(server));
+  const signal = AbortSignal.timeout(4_000);
+  const refusal = Error('Grant revoked');
+  const post = () => fetch(endpoint, { method: 'POST', body: 'search-query' });
+  try {
+    const denied = await runWithOwnedNativeFetch(
+      endpoint,
+      32,
+      signal,
+      post,
+      async () => {
+        throw refusal;
+      },
+    );
+    expect(denied).toEqual({ ok: false, error: refusal });
+    expect(requests).toEqual([]);
+    const sending = runWithOwnedNativeFetch(
+      endpoint,
+      32,
+      signal,
+      post,
+      async (active, write) => {
+        await write(active);
+        admitted.resolve();
+      },
+    );
+    await admitted.promise;
+    expect(await Promise.race([sending, setTimeout(25, 'waiting')])).toBe(
+      'waiting',
+    );
+    release.resolve();
+    const result = await sending;
+    expect(result.ok).toBe(true);
+    expect(requests).toEqual(['search-query']);
+    if (result.ok) expect(await result.value.text()).toBe('ok');
+  } finally {
+    release.resolve();
+    await closeServer(server);
+  }
+});
+
 it('cancels and joins the actual socket while TLS has not negotiated', async () => {
   const clientHello = deferred();
   const peerClosed = deferred();

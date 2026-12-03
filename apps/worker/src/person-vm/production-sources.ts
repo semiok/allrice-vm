@@ -22,7 +22,10 @@ import {
   type ProductionModelRouting,
 } from './production-model-routing.js';
 import { createHostSearchProvider } from './production-web-search.js';
+import { searchCodexHostedWeb } from '../codex-search-broker.js';
+import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import type { ProductionPersonVmHostSources } from './production-host.js';
+import type { ProductionAccountControlService } from './production-account-model.js';
 import { createProductionScheduledWakeSource } from './production-scheduled-wake.js';
 import {
   DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
@@ -52,6 +55,23 @@ async function closeSources(
 export interface ProductionNativeModelExecution {
   authority: ModelGatewayAuthority & {
     hasAccountAttribution?(binding: ModelCallBinding): boolean;
+    teamModelDispatchGuard?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+    ):
+      | ((
+          tx: NonNullable<
+            Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+          >,
+        ) => Promise<void>)
+      | undefined;
+    lockAccountExecution?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+      transaction: NonNullable<
+        Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+      >,
+    ): Promise<void>;
   };
   attach(
     host: HostInput,
@@ -68,6 +88,7 @@ export interface ProductionNativeModelExecution {
         | 'guestCatalog'
         | 'applies'
         | 'accountModelSelection'
+        | 'offersOpenAiSolHigh'
         | 'allowsAccountSelection'
         | 'accountModelPin'
       >;
@@ -103,6 +124,67 @@ export interface ProductionNativeModelExecution {
   }>;
 }
 
+export function bindProductionAccountControl(
+  service: ProductionAccountControlService,
+  current: Pick<HostInput['current'], 'registerModelRead'>,
+  egress: Pick<
+    ReturnType<typeof createProductionEgressAuthority>,
+    'bindAccountControl'
+  >,
+): ManagedHostService {
+  return {
+    id: service.id,
+    path: service.path,
+    method: service.method,
+    timeoutMs: service.timeoutMs,
+    admissionOwner: 'service',
+    async resolve(request, binding, signal, assertNoCapability) {
+      const resolved = await service.resolve(
+        request,
+        binding,
+        signal,
+        assertNoCapability,
+      );
+      const { context, assertCurrent } = resolved;
+      let releaseRead: (() => void) | undefined;
+      try {
+        const releaseSelector = current.registerModelRead(
+          context,
+          signal,
+          assertCurrent,
+        );
+        releaseRead = releaseSelector;
+        const releaseEgress = egress.bindAccountControl(
+          context,
+          binding,
+          signal,
+          assertCurrent,
+        );
+        return {
+          context,
+          ...(resolved.onAuthorizationFailure && {
+            onAuthorizationFailure: resolved.onAuthorizationFailure,
+          }),
+          async dispatch(response, active) {
+            await assertCurrent(active);
+            active.throwIfAborted();
+            await resolved.dispatch(response, active);
+          },
+          async close() {
+            releaseEgress();
+            releaseSelector();
+            await resolved.close?.();
+          },
+        };
+      } catch (error) {
+        releaseRead?.();
+        await resolved.close?.();
+        throw error;
+      }
+    },
+  };
+}
+
 export function createProductionPersonVmSources(
   execution: ProductionNativeModelExecution,
 ): ProductionPersonVmHostSources {
@@ -113,6 +195,7 @@ export function createProductionPersonVmSources(
       let native:
         | Awaited<ReturnType<ProductionNativeModelExecution['attach']>>
         | undefined;
+      const deepSeek = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
       const routing = await createProductionModelRouting(
         lifetime,
         host.modelOwnerId,
@@ -121,7 +204,10 @@ export function createProductionPersonVmSources(
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           return native.readModelImage(...args);
         },
-        host.account !== undefined,
+        {
+          accountHost: host.account !== undefined,
+          accountCodexSearch: host.account !== undefined && !deepSeek,
+        },
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
@@ -156,6 +242,7 @@ export function createProductionPersonVmSources(
                   employeeInstanceId: call.employeeInstanceId,
                   codex,
                 };
+
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
@@ -165,9 +252,39 @@ export function createProductionPersonVmSources(
                     call.native.scheduledOnly ? undefined : call.context,
                     target,
                     signal,
-                    () => send(transaction),
+                    (assertLoginCurrent) =>
+                      send(transaction, assertLoginCurrent),
                     tx,
+                    call.native.scheduledMessageIds
+                      ? undefined
+                      : transaction
+                        ? execution.authority.teamModelDispatchGuard?.(
+                            call,
+                            signal,
+                          )
+                        : (locked) => {
+                            if (!execution.authority.lockAccountExecution)
+                              throw new ModelGatewayError(
+                                'AUTHORIZATION_DENIED',
+                              );
+                            return execution.authority.lockAccountExecution(
+                              call,
+                              signal,
+                              locked,
+                            );
+                          },
                   );
+                if (call.provider === 'openai' && call.accountModelSelection) {
+                  if (!routing.matches(call))
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  return withDEntryAccountModelPoolDispatch(
+                    target,
+                    { ...call.accountModelSelection, model: call.model },
+                    signal,
+                    write,
+                    transaction,
+                  );
+                }
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
                 if (codex?.connectionId !== accountModels.connectionId)
@@ -199,7 +316,13 @@ export function createProductionPersonVmSources(
           modelRoute: routing.matches,
           lifetime,
         });
-        const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);
+        const provider = host.account
+          ? selectAccountSearchProvider(
+              deepSeek,
+              routing.readAccountSearchSlot,
+              searchCodexHostedWeb,
+            )
+          : deepSeek;
         native = await execution.attach(host, {
           route: modelRuntime.route,
           routeRevoked: modelLifetime,
@@ -217,54 +340,9 @@ export function createProductionPersonVmSources(
         const owned = native;
         lifetime.throwIfAborted();
         const service = host.account?.controlService;
-        const accountControl: ManagedHostService | undefined = service && {
-          id: service.id,
-          path: service.path,
-          method: service.method,
-          timeoutMs: service.timeoutMs,
-          admissionOwner: 'service',
-          async resolve(request, binding, signal, assertNoCapability) {
-            const resolved = await service.resolve(
-              request,
-              binding,
-              signal,
-              assertNoCapability,
-            );
-            const { context, assertCurrent } = resolved;
-            let releaseRead: (() => void) | undefined;
-            try {
-              const releaseSelector = host.current.registerModelRead(
-                context,
-                signal,
-                assertCurrent,
-              );
-              releaseRead = releaseSelector;
-              const releaseEgress = egress.bindAccountControl(
-                context,
-                binding,
-                signal,
-                assertCurrent,
-              );
-              return {
-                context,
-                async dispatch(response, active) {
-                  await assertCurrent(active);
-                  active.throwIfAborted();
-                  await resolved.dispatch(response, active);
-                },
-                async close() {
-                  releaseEgress();
-                  releaseSelector();
-                  await resolved.close?.();
-                },
-              };
-            } catch (error) {
-              releaseRead?.();
-              await resolved.close?.();
-              throw error;
-            }
-          },
-        };
+        const accountControl =
+          service &&
+          bindProductionAccountControl(service, host.current, egress);
         entry = host.account
           ? undefined
           : installProductionDEntrySource({

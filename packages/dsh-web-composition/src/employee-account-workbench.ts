@@ -1,3 +1,5 @@
+import { bindEmployeePluginQuickDock } from './employee-plugin-quick-dock';
+import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement } from 'react';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
@@ -7,6 +9,7 @@ import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
   type DEntryDelegationStatus,
+  type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import {
   employeeChoice,
@@ -29,8 +32,13 @@ import { trackEmployeePluginSelection } from './employee-plugin-carrier-selectio
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
+import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
+import {
+  bindEmployeeVocationalSkills,
+  vocationalSkillsPanel,
+} from './employee-vocational-skills';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -64,11 +72,21 @@ export interface EmployeeAccountWorkbenchPort {
     id: string,
     signal: AbortSignal,
   ): Promise<DEntryDelegationStatus>;
+  antCollab?(
+    root: DEntryAccountWorkbenchRoot,
+    wanted:
+      { enabled: boolean; revision: number; grantEpoch: string } | undefined,
+    signal: AbortSignal,
+    /** Stop waiting to send without cancelling a write already on the wire. */
+    beforeDispatch?: AbortSignal,
+  ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,
     selection: EmployeeAccountSelection,
   ): void;
+  /** The navigation signal ends on commit or on abandonment. */
+  onSelectionStarted?(signal: AbortSignal): void;
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
     replace: boolean,
@@ -116,6 +134,7 @@ export function bindEmployeeAccountWorkbench(
       let error: string | undefined;
       let withdrawn = false;
       let clearSelected: (() => void) | undefined;
+      let committingSelection = false;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
           port.principal,
@@ -145,7 +164,10 @@ export function bindEmployeeAccountWorkbench(
         listeners.add(listener);
         return () => listeners.delete(listener);
       };
-      const notify = () => listeners.forEach((listener) => listener());
+      function notify() {
+        if (!committingSelection || active.aborted)
+          listeners.forEach((listener) => listener());
+      }
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
@@ -237,20 +259,19 @@ export function bindEmployeeAccountWorkbench(
         source: 'initial' | 'history' | 'user',
       ) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
+        const workspaces = native.workspaces.list.getSnapshot();
+        if (
+          !workspaces.items.some(
+            (row) =>
+              row.workspaceId === nativeWorkspaceId &&
+              row.sessionIds.some((id) => id === nativeSessionId),
+          )
+        )
+          return workspaces.state === 'error' ? 'unavailable' : 'pending';
         const id = native.sessions.list
           .getSnapshot()
           .ids.find((id) => id === nativeSessionId);
-        if (
-          !id ||
-          !native.workspaces.list
-            .getSnapshot()
-            .items.some(
-              (row) =>
-                row.workspaceId === nativeWorkspaceId &&
-                row.sessionIds.includes(id),
-            )
-        )
-          return false;
+        if (!id) return 'pending';
         if (
           selected?.root.signal === root.signal &&
           selected.root.target.nativeSessionId === nativeSessionId &&
@@ -258,7 +279,7 @@ export function bindEmployeeAccountWorkbench(
           nativeSelection.selected() === id
         ) {
           native.layout.selectPanel(null);
-          return true;
+          return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
         const controller = new AbortController();
@@ -272,31 +293,43 @@ export function bindEmployeeAccountWorkbench(
           withdrawCurrent();
         };
         signal.addEventListener('abort', cleared, { once: true });
-        clearSelected = () => {
+        const clearNext = () => {
           signal.removeEventListener('abort', cleared);
           controller.abort();
         };
+        clearSelected = clearNext;
         selected = { root, signal };
         withdrawn = false;
+        // Native retain and mount can notify synchronously inside openSession.
+        // Publish only after browser navigation knows the same root.
+        committingSelection = true;
         try {
-          if (source === 'initial') native.layout.beginNavigation();
-          native.uiWorkspace.openSession(id);
-        } catch (reason) {
-          clearSelected();
-          ({ selected, clearSelected, withdrawn } = previous);
-          throw reason;
+          try {
+            if (source === 'initial') native.layout.beginNavigation();
+            native.uiWorkspace.openSession(id);
+          } catch (reason) {
+            clearNext();
+            ({ selected, clearSelected, withdrawn } = previous);
+            throw reason;
+          }
+          try {
+            if (!signal.aborted)
+              port.onSelectionCommitted?.(
+                {
+                  workspaceId: root.target.workspaceId,
+                  employeeInstanceId: root.target.employeeInstanceId,
+                  threadId: root.target.threadId,
+                },
+                source !== 'user',
+              );
+          } finally {
+            previous.clearSelected?.();
+          }
+        } finally {
+          committingSelection = false;
         }
-        previous.clearSelected?.();
         publish();
-        port.onSelectionCommitted?.(
-          {
-            workspaceId: root.target.workspaceId,
-            employeeInstanceId: root.target.employeeInstanceId,
-            threadId: root.target.threadId,
-          },
-          source !== 'user',
-        );
-        return true;
+        return 'committed';
       }
 
       function select(
@@ -328,6 +361,7 @@ export function bindEmployeeAccountWorkbench(
           signal,
           ...(create && { creating: selection }),
         };
+        if (!initial) port.onSelectionStarted?.(signal);
         if (initial) {
           const openedPanel = () => {
             if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
@@ -364,7 +398,9 @@ export function bindEmployeeAccountWorkbench(
             // The same listener must never retain again during that call.
             committing = true;
             try {
-              if (commit(root, source)) current.abort();
+              const outcome = commit(root, source);
+              if (outcome === 'committed') current.abort();
+              else if (outcome === 'unavailable') failed();
             } catch {
               failed();
             } finally {
@@ -387,12 +423,11 @@ export function bindEmployeeAccountWorkbench(
         }
         try {
           const root = rootFor(selection);
-          if (!create && root && commit(root, source)) {
-            current.abort();
-            return;
-          }
           if (!create && root) {
-            open(selection);
+            const outcome = commit(root, source);
+            if (outcome === 'committed') current.abort();
+            else if (outcome === 'unavailable') failed();
+            else open(selection);
             return;
           }
           void port
@@ -425,11 +460,6 @@ export function bindEmployeeAccountWorkbench(
           native.layout.panelInfo.getSnapshot().activePanelId === null
         )
           native.layout.selectPanel(unavailable);
-      });
-      bindEmployeeSidebar(native, {
-        ...port.sidebar,
-        getSnapshot: () => sidebarSnapshot,
-        subscribe,
       });
       bindEmployeePluginCarrier(native, {
         signal: active,
@@ -475,7 +505,54 @@ export function bindEmployeeAccountWorkbench(
           },
         );
       }
+      const employeeFor = (id: string) => {
+        const workspace = port.getDirectory()?.workspace;
+        return workspace ? employeeChoice(workspace, id) : undefined;
+      };
+      const employeeName = (id: string) =>
+        employeeFor(id)?.currentVersion.manifest.name;
+      const teamDock = port.antCollab
+        ? bindEmployeeAntCollab(native, port.antCollab, {
+            subscribe,
+            getSnapshot() {
+              const root = activeRoot();
+              const id = nativeSelection.selected();
+              if (!root || !id) return null;
+              if (id === root.target.nativeSessionId) return selected;
+              const child = native.sessions.binding(id)?.session.getSnapshot()
+                .subagent?.address;
+              return child?.parentSessionId === root.target.nativeSessionId &&
+                child.childSessionId === id
+                ? selected
+                : null;
+            },
+          })
+        : undefined;
+      bindEmployeeSidebar(native, {
+        ...port.sidebar,
+        getSnapshot: () => sidebarSnapshot,
+        subscribe,
+        ...(port.loginSessionId && {
+          vocationalSkillsPanel,
+          PluginShortcuts: bindEmployeePluginQuickDock(
+            native,
+            selection,
+            employeeFor,
+            teamDock,
+          ),
+        }),
+      });
       if (port.loginSessionId) {
+        native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
+          ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
+        );
+        native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
+          ctx.effect(() =>
+            bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
+              teamTasks: teamDock,
+            }),
+          ),
+        );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
         bindEmployeeAutomations(native, {

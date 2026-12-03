@@ -7,6 +7,11 @@ import {
 import { createCodexProviderClient } from './codex-search-broker.js';
 import { HandlerError } from './errors.js';
 import { withDshClient } from './harness/dsh-client-cleanup.js';
+import {
+  brandMediaCodexEndpoint,
+  openBrandMediaRelay,
+  type BrandMediaDispatch,
+} from './harness/brand-media-egress.js';
 
 export class CodexImageGenerationFailedError extends HandlerError {
   constructor(readonly receipt: CodexImageFailureReceipt) {
@@ -23,6 +28,7 @@ export async function requestCodexImage(input: {
   prompt: string;
   source?: { mediaType: string; data: string };
   signal?: AbortSignal;
+  dispatchBrandMedia?: BrandMediaDispatch;
 }) {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
@@ -38,13 +44,21 @@ export async function requestCodexImage(input: {
   };
   input.signal?.addEventListener('abort', cancel, { once: true });
   return withDshClient({ close: closeOnce }, async () => {
+    let relay: Awaited<ReturnType<typeof openBrandMediaRelay>> | undefined;
     try {
       if (input.signal?.aborted)
         throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
+      if (input.dispatchBrandMedia)
+        relay = await openBrandMediaRelay(
+          [brandMediaCodexEndpoint],
+          input.dispatchBrandMedia,
+          input.signal,
+        );
       const result = await client.generateCodexImage({
         workModel: input.configuration.workModel,
         imageModel: input.configuration.imageModel,
         prompt: input.prompt,
+        ...(relay ? { brandMediaRelay: relay.descriptor } : {}),
         ...(input.source ? { source: input.source } : {}),
       });
       const failure = CodexImageFailureReceiptSchema.safeParse(result);
@@ -59,6 +73,7 @@ export async function requestCodexImage(input: {
       const code =
         [
           'IMAGE_AUTH_REQUIRED',
+          'IMAGE_SEND_AUTHORITY_DENIED',
           'IMAGE_RATE_LIMITED',
           'IMAGE_MODEL_UNAVAILABLE',
           'IMAGE_GENERATION_FAILED',
@@ -67,6 +82,8 @@ export async function requestCodexImage(input: {
         ].find((c) => message.includes(c)) ?? 'IMAGE_RESULT_UNKNOWN';
       const descriptions: Record<string, string> = {
         IMAGE_AUTH_REQUIRED: '图片授权不可用，请在平台设置中检查 Codex 订阅。',
+        IMAGE_SEND_AUTHORITY_DENIED:
+          '本次图片请求的插件授权已失效，图片未发送。',
         IMAGE_RATE_LIMITED: '图片服务额度或速率受限，请稍后再试。',
         IMAGE_MODEL_UNAVAILABLE: '当前订阅暂不支持所选图片模型或参数。',
         IMAGE_GENERATION_FAILED: '图片服务未完成本次请求。',
@@ -78,6 +95,7 @@ export async function requestCodexImage(input: {
       throw new HandlerError(code, descriptions[code]!, false);
     } finally {
       input.signal?.removeEventListener('abort', cancel);
+      await relay?.close();
     }
   });
 }

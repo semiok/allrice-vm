@@ -6,11 +6,13 @@ import { dirname, join } from 'node:path';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   accountAttachmentMaxBytes,
   accountPromptImageBytes,
   accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
+  D_ENTRY_GOAL_MAX_ROUNDS,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
   type DEntryAccountHostKey,
@@ -31,12 +33,15 @@ import {
 } from '@allrice/person-vm';
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import {
-  nativeEmployeeSkillPatches,
+  nativeEmployeePresetPatches,
   nativeWebBundlePatches,
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
-import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import {
+  accountBrandMediaDescriptor,
+  readStageAAccountGuestFiles,
+} from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -67,6 +72,7 @@ export type NativeWebConfiguration = Readonly<{
           presets: readonly DEntryEmployeePresetSnapshot[];
           seal: { runtimeDigest: string; bwrapSha256: string };
           secret: string;
+          goalEnabled?: true;
         }>;
       }>
   );
@@ -92,7 +98,10 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
-  accountModelSelection?: Readonly<{ connectionId: string }>;
+  accountModelSelection?: Readonly<{
+    connectionId: string;
+    openAiSolHigh?: () => boolean;
+  }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
     compaction?: ModelRouteKey;
@@ -105,6 +114,13 @@ export type NativeWebModelAdapter = Readonly<{
   }>;
   historicalModels?: readonly LlmResolvedModelInfo[];
   webSearchEnabled?: boolean;
+  vocationalTools?: readonly Readonly<{
+    ref: string;
+    name: string;
+    version: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }>[];
 }>;
 
 async function managedModelFiles(directory: string, cliPath: string) {
@@ -281,7 +297,7 @@ export async function prepareNativeWebLaunch(
       ? nativeScopedModelPatches(modelAdapter.scoped)
       : nativeSearchToolPatches(modelAdapter.webSearchEnabled === true)
     : [];
-  const skillPatches = nativeEmployeeSkillPatches(modelPatches);
+  const presetPatches = nativeEmployeePresetPatches(modelPatches);
   const permissionPatches = [
     {
       id: 'sandbox-policy',
@@ -302,13 +318,14 @@ export async function prepareNativeWebLaunch(
       },
     },
   ];
+  const goalEnabled = config.account?.goalEnabled === true;
   let accountEntry;
   if (config.account) {
     if (!modelAdapter) throw new PersonVmError('PROVIDER_FAILED');
     const standard = composeEntries([
       ...nativeWebBundlePatches(),
       modelPatches,
-      skillPatches,
+      presetPatches,
       permissionPatches,
     ]).find(
       ({ id, name }) =>
@@ -328,13 +345,28 @@ export async function prepareNativeWebLaunch(
           workspaceId,
         })),
         presets,
+        brandMedia: accountBrandMediaDescriptor,
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        ...(modelAdapter.webSearchEnabled && { webSearchEnabled: true }),
+        ...(goalEnabled && { goalEnabled: true }),
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
         ...(modelAdapter.accountModelSelection && { modelSelection: true }),
+        ...(modelAdapter.accountModelSelection?.openAiSolHigh?.() &&
+          modelAdapter.scoped?.models.some(
+            ({ provider, model }) =>
+              provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
+              model === ACCOUNT_OPENAI_SOL_HIGH.model,
+          ) && {
+            openAiSolHigh: {
+              provider: ACCOUNT_OPENAI_SOL_HIGH.provider,
+              model: ACCOUNT_OPENAI_SOL_HIGH.model,
+              reasoningEffort: ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort,
+            },
+          }),
       },
     };
   }
@@ -391,7 +423,7 @@ export const inject = [...nativeInject, 'allriceAccountGuestReady'];`
 export function apply(ctx, config) {
   return applyNativeWebOwner(ctx, config, registerManagedGatewayAdapter, {
     async applyManagedSearch(scope, settings) {
-      const require = createRequire(settings.cliPath);
+      const require = createRequire(createRequire(settings.cliPath).resolve('@deepseek-ai/dsh-web-app/package.json'));
       const { WebError } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-web')).href);
       return applyManagedSearch(scope, settings, WebError);
     },
@@ -460,6 +492,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
+                  ...(goalEnabled && { goalCommandAvailable: true }),
                 },
               },
               {
@@ -490,6 +523,18 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 },
               },
               ...(accountEntry ? [accountEntry] : []),
+              ...(goalEnabled
+                ? [
+                    {
+                      id: 'allrice-account-goal-service',
+                      name: `file://${accountModules}/account-goal-service.js`,
+                      config: {
+                        cliPath: config.cliPath,
+                        defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS,
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
           ...(config.terminalEnabled === false
@@ -501,6 +546,14 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
+                // rc.2 terminates after two unanswered pings. Give the
+                // private Worker–Guest link 30 s from the first unanswered
+                // ping, matching MSB's published-port write stall budget.
+                // TCP close and native job-exit handling stay independent.
+                {
+                  id: 'typert-gateway',
+                  config: { websocketHeartbeatIntervalMs: 15_000 },
+                },
                 // A named rc.2 patch checks the existing package name. It
                 // cannot replace it. Mount the account providers separately.
                 { id: 'subprocess', disabled: true },
@@ -573,18 +626,26 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     ]),
               ]
             : []),
-          ...skillPatches,
+          ...presetPatches,
           ...permissionPatches,
           ...(config.employeeInstructions !== undefined
             ? nativeEmployeePersonaPatches([
                 ...modelPatches,
-                ...skillPatches,
+                ...presetPatches,
                 ...permissionPatches,
               ])
             : []),
           // rc.2 applies this Host-owned overlay after profile and home patches.
           { id: 'session-log-deepseek', disabled: true },
           { id: 'ui-settings-session-log', disabled: true },
+          { id: 'goal', disabled: true },
+          { id: 'command-goal', disabled: !goalEnabled },
+          { id: 'tool-goal', disabled: true },
+          { id: 'goal-round-driver', disabled: !goalEnabled },
+          ...(goalEnabled
+            ? [{ id: 'allrice-readonly-goal', disabled: true }]
+            : []),
+          { id: 'ui-goal', disabled: true },
         ]),
         mode: 0o600,
       },

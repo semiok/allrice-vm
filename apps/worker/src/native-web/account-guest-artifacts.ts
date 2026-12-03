@@ -2,8 +2,28 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
+import {
+  brandMediaNativeParameters,
+  brandMediaTools,
+  brandMediaUsage,
+} from '@allrice/contracts';
+import type { AccountBrandMediaDescriptor } from './account-brand-media.js';
 
 export const stageAArtifactRoot = '/run/allrice-stage-a';
+
+export const accountBrandMediaDescriptor = {
+  readTool: {
+    name: brandMediaTools[0].dshWireName,
+    description: brandMediaTools[0].description,
+    parameters: brandMediaNativeParameters(brandMediaTools[0].input),
+  },
+  toolNames: brandMediaTools.map(({ dshWireName }) => dshWireName),
+  // rc.2 accepts this name. Personal ZIP Skill names are limited to 64
+  // characters, so their name-only invocation and history stay distinct.
+  skillName:
+    'allrice-managed-brand-media-read-only-application-instructions-v1',
+  skillContent: brandMediaUsage.content,
+} satisfies AccountBrandMediaDescriptor;
 
 /** The VM bootstrap needs only the Linux layout modules. Each account Host
  * launch stages the full closure anew, including on a retained work disk. */
@@ -21,9 +41,13 @@ export async function readStageAAccountGuestFiles(
     'linux-employee-seccomp.js',
   ];
   const workerModules = [
+    'account-ant-collab.js',
+    'account-brand-media.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
+    'account-goal-guest.js',
+    'account-goal-service.js',
     'account-attachment-store.js',
     'attachment-diagnostics.js',
     'account-guest-runtime.js',

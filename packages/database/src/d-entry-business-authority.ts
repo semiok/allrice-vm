@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import { isDeepStrictEqual } from 'node:util';
+import type { Fragment, TransactionSql } from 'postgres';
 import {
+  DEntryGoalModelReceiptSchema,
   UuidSchema,
+  sameDEntryAccountVm,
   supportsEmployeeFileMentionText,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryGoalModelReceipt,
+  type DEntryGoalRoundReceipt,
   type DEntryIdentity,
   type DEntryDelegationOrigin,
   type EmployeeFileMentionPin,
@@ -25,10 +30,20 @@ import {
   readDEntryEmployeeSessionRoot,
 } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostWriter,
+  assertDEntryAccountPhysicalWriter,
+  DEntryAccountHostFenceError,
+  DEntryAccountHostLeaseBusy,
+} from './d-entry-account-host.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { continuingProjectServiceIds } from './project-services.ts';
+import {
+  dEntryGoalRoundFromModelReceipt,
+  readLockedDEntryGoalModelAdmission,
+} from './d-entry-task-queue.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import {
@@ -63,7 +78,8 @@ export type DEntryBusinessSource =
       parentRunId: string;
       inheritedRequestIds: readonly string[];
     }>
-  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>;
+  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>
+  | Readonly<{ kind: 'goal'; receipt: DEntryGoalModelReceipt }>;
 
 export type DEntryBusinessRequest = Readonly<{
   address: DEntryEmployeeSessionAddress;
@@ -135,7 +151,8 @@ type RunOrigin = {
         parentSessionId: string;
         inheritedRequestIds: readonly string[];
       }
-    | { kind: 'schedule'; scheduleId: string; messageId: string };
+    | { kind: 'schedule'; scheduleId: string; messageId: string }
+    | { kind: 'goal'; round: DEntryGoalRoundReceipt };
 };
 
 async function readRunOrigin(
@@ -217,7 +234,12 @@ export type DEntryLiveModelAttempt = Readonly<{
  * pending. The active wire call can exclude only its own open intent. */
 export function unsettledDEntryModelAttempts(
   tx: TransactionSql,
-  identity: { organizationId: string; personId: string; runId: string },
+  identity: {
+    organizationId: string;
+    personId: string;
+    runId: string;
+    retiredGoal?: boolean;
+  },
   live?: DEntryLiveModelAttempt &
     Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
@@ -226,7 +248,13 @@ export function unsettledDEntryModelAttempts(
     join allrice_model_gateway_calls c on c.id=a.call_id
     where c.organization_id=${identity.organizationId} and c.person_id=${identity.personId}
       and c.binding->'execution'->>'runId'=${identity.runId}
-      and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+      and (a.closed_at is null or (
+        coalesce(a.receipt->>'outcome','unknown')='unknown' and (
+          not ${identity.retiredGoal === true}
+          or nullif(btrim(a.recovery_evidence_ref), '') is null
+          or exists (select 1 from allrice_model_gateway_slots where attempt_id=a.id)
+        )
+      ))
       and not coalesce((
         a.closed_at is null
         and c.binding->'execution'->>'executionId'=${live?.executionId ?? null}
@@ -238,6 +266,64 @@ export function unsettledDEntryModelAttempts(
   )`;
 }
 
+/** Native turn end does not prove that a separately leased backend operation
+ * has settled. Unknown outcomes remain fenced across Host replacement. */
+export function unsettledDEntryToolOperations(
+  tx: TransactionSql,
+  scope: {
+    organizationId: string;
+    workspaceId: string | Fragment;
+    runId: string | Fragment;
+  },
+  continuingServiceIds: string[] = [],
+) {
+  return tx`(exists (
+    select 1 from allrice_runtime_operations op
+    where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
+      and op.run_id=${scope.runId}
+      and not (op.id=any(${continuingServiceIds}::uuid[]))
+      and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+        or exists (select 1 from allrice_cloud_execution_attempts cloud
+          where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null))
+  ) or exists (
+    select 1 from allrice_run_events claim
+    where claim.organization_id=${scope.organizationId} and claim.workspace_id=${scope.workspaceId}
+      and claim.run_id=${scope.runId} and claim.event_type='harness.native'
+      and claim.payload->>'source'='dsh-native-tool-operation-v1' and claim.payload->>'kind'='claim'
+      and (exists (select 1 from allrice_browser_workspaces workspace
+        where workspace.a5_call_id=claim.id and workspace.stopped_at is null)
+      or exists (select 1 from allrice_managed_browser_tasks browser
+        where browser.a5_call_id=claim.id and browser.status in ('queued','running'))
+      or exists (select 1 from allrice_task_resource_waits resource
+        where resource.a5_call_id=claim.id and resource.state in ('waiting','executing','unknown'))
+      or exists (select 1 from allrice_static_browser_verifications verifier
+        where verifier.a5_call_id=claim.id and verifier.state in ('admitted','running','unknown')))
+  ))`;
+}
+
+/** A Host generation change does not settle an older physical operation
+ * belonging to the same retained VM. */
+export async function hasUnfinishedDEntryHostToolOperations(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sql = getDatabase(),
+) {
+  return sql.begin(async (tx) => {
+    const [pending] = await tx`
+      select r.id from allrice_d_entry_business_run_origins o
+      join allrice_runs r on r.id=o.run_id
+      where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
+        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
+        and ${unsettledDEntryToolOperations(tx, {
+          organizationId: host.organizationId,
+          workspaceId: tx`r.workspace_id`,
+          runId: tx`r.id`,
+        })}
+      limit 1`;
+    return Boolean(pending);
+  });
+}
+
 /** Call under the account writer before advancing an A4 terminal or accepting
  * recovery. A native terminal event cannot settle the business Run or any
  * gateway attempt of the root or its delegated descendants. */
@@ -247,16 +333,33 @@ export async function hasUnsettledDEntryRootEffects(
     workspaceId: string;
     threadId: string;
   },
+  allowContinuingPreviews = false,
 ) {
-  const [pending] = await tx`
-    select r.id from allrice_d_entry_business_run_origins o
+  const scopedRuns = tx`from allrice_d_entry_business_run_origins o
     join allrice_runs r on r.id=o.run_id
     where r.organization_id=${root.organizationId} and r.owner_id=${root.personId}
       and r.workspace_id=${root.workspaceId}
       and o.origin->'employee'->'session'->>'vmId'=${root.vmId}
       and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
-      and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
-      and (r.state in ('queued','running','waiting_approval','needs_attention') or exists (
+      and o.origin->'employee'->'rootNativeSessionId'=${root.nativeSessionId}`;
+  // A successful A4 completion can free its slot while an earlier,
+  // still-authorized preview has a separate service lease. VM teardown and
+  // unknown execution recovery still require physical cleanup.
+  const continuing: string[] = [];
+  if (allowContinuingPreviews) {
+    const runs = await tx<{ id: string }[]>`select r.id ${scopedRuns}
+      and r.state='succeeded' and exists (
+        select 1 from allrice_project_services s
+        where s.run_id=r.id and not s.stop_requested
+          and s.expires_at>clock_timestamp() and s.hard_deadline_at>clock_timestamp()
+      )`;
+    for (const { id } of runs)
+      continuing.push(...(await continuingProjectServiceIds(tx, id)));
+  }
+  const [pending] = await tx`select r.id ${scopedRuns}
+      and (r.state in ('queued','running','waiting_approval','needs_attention')
+        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
+        or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
         where c.organization_id=r.organization_id and c.person_id=r.owner_id
@@ -340,6 +443,19 @@ export async function withDEntryBusinessAuthority<T>(
         return deny();
       if (source.kind === 'schedule-admission' && !source.occurrenceId)
         return deny();
+    } else if (source.kind === 'goal') {
+      const receipt = DEntryGoalModelReceiptSchema.parse(source.receipt);
+      if (!sameDEntryAccountVm(receipt.scope.host, host)) return deny();
+      if (
+        !(await readLockedDEntryGoalModelAdmission(
+          tx,
+          receipt.scope.host,
+          session,
+          receipt,
+          true,
+        ))
+      )
+        return deny();
     }
     const loginSessionId =
       source.kind === 'human'
@@ -364,7 +480,10 @@ export async function withDEntryBusinessAuthority<T>(
       actor: { type: 'user', id: session.personId },
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
-      sessionId: loginSessionId,
+      ...(loginSessionId && { sessionId: loginSessionId }),
+      ...(source.kind === 'goal' && {
+        sessionId: source.receipt.scope.loginSessionId,
+      }),
     };
     if (!(await readContentPrincipal(principal, tx, true))?.writable)
       return deny();
@@ -394,17 +513,19 @@ export async function withDEntryBusinessAuthority<T>(
         where id=${employee.assignmentId} and organization_id=${session.organizationId}
           and workspace_id=${session.workspaceId} and user_id=${session.personId} and active`;
     if (!assignment) return deny();
-    const [vm] = await tx`select vm_id from person_virtual_machines
-      where vm_id=${host.vmId} and organization_id=${host.organizationId}
-      and person_id=${host.personId} and instance_id=${host.instanceId}
-      and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
-      and lease_owner is null for share`;
+    try {
+      await assertDEntryAccountPhysicalWriter(tx, host);
+    } catch (error) {
+      if (error instanceof DEntryAccountHostLeaseBusy) throw error;
+      if (error instanceof DEntryAccountHostFenceError) return deny();
+      throw error;
+    }
     const [thread] = await tx`select id from allrice_chat_sessions
       where id=${session.threadId} and organization_id=${session.organizationId}
       and workspace_id=${session.workspaceId} and owner_id=${session.personId}
       and employee_instance_id=${session.employeeInstanceId} and archived_at is null
       and visibility='private' and execution_generation='4.0' for share`;
-    if (!vm || !thread) return deny();
+    if (!thread) return deny();
     const origin: DEntryEmployeeBusinessOrigin = {
       subject: {
         kind: 'employee',
@@ -431,7 +552,8 @@ export async function withDEntryBusinessAuthority<T>(
     }
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
-      if (!sameOrigin(origin, old.employee)) return deny();
+      if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
+        return deny();
       await assertDelegatedLogin(old);
       const [ledger] = await tx<{ unsettled: boolean }[]>`
         select ${unsettledDEntryModelAttempts(
@@ -453,7 +575,10 @@ export async function withDEntryBusinessAuthority<T>(
       );
       if (!parent) return deny();
       const old = await readRunOrigin(tx, source.parentRunId, session, false);
-      if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
+      if (
+        old.source.kind === 'goal' ||
+        !sameOrigin({ ...origin, session: parent.binding }, old.employee)
+      )
         return deny();
       await assertDelegatedLogin(old);
       if (!source.inheritedRequestIds.length) return deny();
@@ -510,8 +635,16 @@ export async function recordDEntryBusinessRunOrigin(
             kind: 'human',
             loginSessionId: UuidSchema.parse(source.context.sessionId),
           }
-        : source,
+        : source.kind === 'goal'
+          ? {
+              kind: 'goal',
+              round: dEntryGoalRoundFromModelReceipt(source.receipt),
+            }
+          : source,
   } satisfies RunOrigin;
+  const round =
+    recorded.source.kind === 'goal' ? recorded.source.round : undefined;
+  if (round && round.runId !== runId) return deny();
   const [run] =
     await tx`select id from allrice_runs where id=${UuidSchema.parse(runId)}
     and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
@@ -519,7 +652,14 @@ export async function recordDEntryBusinessRunOrigin(
     and execution_spec->>'generation'='4.0' and execution_spec->>'threadId'=${session.threadId}
     and execution_spec->>'employeeInstanceId'=${session.employeeInstanceId}
     and execution_spec->>'vmId'=${session.vmId}
-    and execution_spec->>'rootSessionId'=${scope.origin.rootNativeSessionId} for share`;
+    and execution_spec->>'rootSessionId'=${scope.origin.rootNativeSessionId}
+    ${
+      round
+        ? tx`and execution_spec->>'source'='dsh-native-goal'
+      and execution_spec->'accountGoal'=${tx.json(round)}`
+        : tx``
+    }
+    for share`;
   if (!run) return deny();
   await tx`insert into allrice_d_entry_business_run_origins(run_id,origin)
     values (${runId},${tx.json(recorded)}) on conflict (run_id) do nothing`;
@@ -828,12 +968,18 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
+  allowCompletedProjectService = false,
 ) {
-  const stored = await readRunOrigin(tx, runId, scope.origin.session, true);
+  const stored = await readRunOrigin(
+    tx,
+    runId,
+    scope.origin.session,
+    !allowCompletedProjectService,
+  );
   if (
     !sameOrigin(scope.origin, stored.employee) ||
     (source.kind === 'resume'
-      ? source.runId !== runId
+      ? source.runId !== runId || stored.source.kind === 'goal'
       : source.kind !== stored.source.kind) ||
     (source.kind === 'human' &&
       (stored.source.kind !== 'human' ||
@@ -856,7 +1002,14 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'schedule' &&
       (stored.source.kind !== 'schedule' ||
         source.scheduleId !== stored.source.scheduleId ||
-        source.messageId !== stored.source.messageId))
+        source.messageId !== stored.source.messageId)) ||
+    (source.kind === 'goal' &&
+      (stored.source.kind !== 'goal' ||
+        source.receipt.runId !== runId ||
+        !isDeepStrictEqual(
+          dEntryGoalRoundFromModelReceipt(source.receipt),
+          stored.source.round,
+        )))
   )
     return deny();
 }

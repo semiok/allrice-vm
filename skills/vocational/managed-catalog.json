@@ -1,0 +1,270 @@
+{
+  "schemaVersion": 1,
+  "skills": [
+    {
+      "id": "f5a5dc62-8209-4f76-9822-7a6157958722",
+      "name": "wechat-research",
+      "title": "微信公众号调研",
+      "shortDescription": "查找和阅读有权访问的公众号文章，回溯原文和发布日期。",
+      "details": {
+        "whatItDoes": "查找和阅读有权访问的公众号文章，回溯原文和发布日期。",
+        "howToUse": [
+          "明确公众号、主题和日期",
+          "读取候选原文并记录来源",
+          "说明读不到的文章与证据缺口"
+        ],
+        "exampleTasks": [
+          "查找某机构最近一篇官方解读",
+          "总结这篇公众号文章并区分观点与事实",
+          "核对两篇转载是否来自同一篇原文"
+        ]
+      },
+      "tier": "preinstalled",
+      "version": "1.1.1",
+      "category": "研究与证据",
+      "tags": ["微信公众号", "原文", "出处"],
+      "requiredToolRefs": ["wechat.article.search", "wechat.article.read"],
+      "sourceChecksum": "sha256:d426c3d515be8ca10ceec629a9adf6a7b1ad488f999ca291093dcfebd9f52590",
+      "contentChecksum": "sha256:1cf595594b905ce72f9f8917ee9bd0c79ca3a7f8ab3dfa6210cf2a05a9cd8f5d",
+      "resources": [],
+      "directory": "skills/vocational/wechat-research"
+    },
+    {
+      "id": "f23bc35e-2c1b-4aca-89e3-f6ca8e2b37e8",
+      "name": "browser-research",
+      "title": "浏览器调研",
+      "shortDescription": "用受管浏览器查看动态网页、验证交互并保留需要的截图。",
+      "details": {
+        "whatItDoes": "用受管浏览器查看动态网页、验证交互并保留需要的截图。",
+        "howToUse": [
+          "定位目标页面和授权范围",
+          "实际打开并观察页面",
+          "记录看到的状态、路径和截图"
+        ],
+        "exampleTasks": [
+          "截图公开价格页的实际显示",
+          "复核指定文档网站的筛选状态",
+          "对比同一页面在两个视口下的显示"
+        ]
+      },
+      "tier": "preinstalled",
+      "version": "1.3.0",
+      "category": "研究与证据",
+      "tags": ["网页渲染", "截图", "交互"],
+      "requiredToolRefs": ["browser.workspace", "browser.run"],
+      "sourceChecksum": "sha256:9369e300148510ce06707de5a0034c43fd9f5f7c757dc3e41b415749e538022d",
+      "contentChecksum": "sha256:e644e6c0c8748d550983aeddd7b847bde9324256d93dc87763ce53395daa2997",
+      "resources": [],
+      "directory": "skills/vocational/browser-research"
+    },
+    {
+      "id": "b9a98b27-c04d-4d1d-a45d-c072fed4d6ca",
+      "name": "scientific-analysis",
+      "title": "科研与数据分析",
+      "shortDescription": "从给定研究资料和数据中得到可复算的结果、图表与方法说明。",
+      "details": {
+        "whatItDoes": "从给定研究资料和数据中得到可复算的结果、图表与方法说明。",
+        "howToUse": [
+          "确认样本、变量和观察对象",
+          "保留输入，用实际计算做必要交叉核对",
+          "交付数表、图和不确定性说明"
+        ],
+        "exampleTasks": [
+          "比较两组脱敏试验样本的分布",
+          "复算问卷中的比例与有效分母",
+          "给既有研究报告增加一个稳健性检验"
+        ]
+      },
+      "tier": "preinstalled",
+      "version": "1.0.2",
+      "category": "数据分析",
+      "tags": ["统计", "图表", "可复算"],
+      "requiredToolRefs": [
+        "workspace.document.read",
+        "workspace.skill.read",
+        "python.execute",
+        "workspace.export.create"
+      ],
+      "sourceChecksum": "sha256:0f1e2ceb1e32b872056cd0bbcafbc5f06585b9ced968e78ad2c2fd77436f75c9",
+      "contentChecksum": "sha256:0c2326a4640239326f38cc591c05c478961a595108571c9a2de8e8c7da231d85",
+      "resources": [
+        {
+          "path": "references/delivery.md",
+          "bytes": 2596,
+          "checksum": "sha256:cbd2b732b48feb0ea40d14ed209fe23378e441f8fdc52e8a42c0089cc571b821"
+        },
+        {
+          "path": "references/workflow.md",
+          "bytes": 2047,
+          "checksum": "sha256:a3ec77d107a7998a3f73c741a9c218b0f174f9f792f71254725b9800c1425e31"
+        }
+      ],
+      "directory": "skills/vocational/scientific-analysis"
+    },
+    {
+      "id": "023f6252-1ecc-54af-adcf-d0ea5e54e89d",
+      "name": "operations-review",
+      "title": "经营复盘与行动计划",
+      "shortDescription": "核对经营指标，解释变化，整理出可以跟进的行动清单。",
+      "details": {
+        "whatItDoes": "核对经营指标，解释变化，整理出可以跟进的行动清单。",
+        "howToUse": [
+          "先对齐时间、分母与目标",
+          "用同一份数据复算指标和对比",
+          "为每项行动写负责人、时限和验收标准"
+        ],
+        "exampleTasks": [
+          "复盘活动期间各渠道贡献",
+          "核对本期与上期的毛利率口径",
+          "把复盘发现变成下一周的跟进计划"
+        ]
+      },
+      "tier": "preinstalled",
+      "version": "1.0.5",
+      "category": "经营分析",
+      "tags": ["复盘", "指标", "行动计划"],
+      "requiredToolRefs": [
+        "workspace.document.read",
+        "workspace.skill.read",
+        "python.execute",
+        "workspace.export.create"
+      ],
+      "sourceChecksum": "sha256:35c55045746912bae750cad9ae399f370d4c17d7362f8313cf23655dac24f206",
+      "contentChecksum": "sha256:820e5790bc1d74b26bad5afefa60a2657ea3942c1155d4bfc4f0048d1bc11d13",
+      "resources": [
+        {
+          "path": "references/delivery.md",
+          "bytes": 2801,
+          "checksum": "sha256:7cba3e66e4d33791d0dff8e1bb715cab56ffc7c89b43e1cc468609a802ba608c"
+        },
+        {
+          "path": "references/workflow.md",
+          "bytes": 2179,
+          "checksum": "sha256:69c518514447be5c752e07821fdb188fd58bb1194eb510b699c0f61a57f66159"
+        }
+      ],
+      "directory": "skills/vocational/operations-review"
+    },
+    {
+      "id": "b04a0000-0019-4000-8000-000000000001",
+      "name": "business-reconciliation",
+      "title": "财务对账",
+      "shortDescription": "核对发票和回款 CSV，列出重复、欠款及未分配项并生成对账表。",
+      "details": {
+        "whatItDoes": "核对发票和回款 CSV，列出重复、欠款及未分配项并生成对账表。",
+        "howToUse": [
+          "确认输入版本、币种和列",
+          "按确切标识及整数分核对",
+          "输出异常和可追溯的 Excel"
+        ],
+        "exampleTasks": [
+          "核对一批 CNY 发票与回款",
+          "区分重复记录和未分配回款",
+          "按更正过的回款清单复算并保留旧版本"
+        ]
+      },
+      "tier": "market",
+      "version": "1.1.1",
+      "category": "经营分析",
+      "tags": ["对账", "发票", "回款"],
+      "requiredToolRefs": [
+        "workspace.document.read",
+        "workspace.skill.read",
+        "cloud.process.execute",
+        "workspace.reconciliation.export"
+      ],
+      "sourceChecksum": "sha256:7cbddb37efa2b0b0a25531e1e3a1083a1e77df6642e6dee185dbddaf7f5c9cfd",
+      "contentChecksum": "sha256:2c22cd34b2554c9e3f0f4499fe3b67e4edb750bceec2241aaa29ff4e68168415",
+      "resources": [
+        {
+          "path": "assets/invoices.csv",
+          "bytes": 107,
+          "checksum": "sha256:3c59baee1a71a571d977acbeb0ebdab16c16dda8dac0fcfeb059d12e96408cce"
+        },
+        {
+          "path": "assets/payments.csv",
+          "bytes": 139,
+          "checksum": "sha256:66264d671a1f01eb0747d9bc1e0aa23aeec99fd9150a8840908c42de5341e413"
+        },
+        {
+          "path": "references/format.md",
+          "bytes": 2314,
+          "checksum": "sha256:2f703d4181e4c0c8f5d25a5e6a7dcc468364d679d8fc07adebbf1e6d8fc80c20"
+        },
+        {
+          "path": "scripts/reconcile.mjs",
+          "bytes": 5982,
+          "checksum": "sha256:c747a90c5bae56e8712e57e84f6a09d25dda4af8c32616d69927983830a27449"
+        }
+      ],
+      "directory": "skills/vocational/business-reconciliation"
+    },
+    {
+      "id": "63b0d77f-7356-4c1a-a6ae-682d7f58e429",
+      "name": "market-data",
+      "title": "公开行情",
+      "shortDescription": "查找证券与汇率的公开报价和历史走势，说明时间、币种和延迟。",
+      "details": {
+        "whatItDoes": "查找证券与汇率的公开报价和历史走势，说明时间、币种和延迟。",
+        "howToUse": [
+          "先确认证券和交易所",
+          "用受管行情读取最新价或指定区间",
+          "交付带来源、时间和限制的数据"
+        ],
+        "exampleTasks": [
+          "查询指定交易所股票上一次收盘价",
+          "对照两个指数同一时间窗口的走势",
+          "查一个已核实交易代码过去一月的历史"
+        ]
+      },
+      "tier": "market",
+      "version": "1.0.2",
+      "category": "数据分析",
+      "tags": ["行情", "股票", "指数"],
+      "requiredToolRefs": ["market.quote", "market.history"],
+      "sourceChecksum": "sha256:08cd49065a42c8e388735111f8ca40a00422a37f9c535611562f93a7a4a30e32",
+      "contentChecksum": "sha256:7bf17169fb6c22683a42d92cca7684b052454576c4f3640e7cc47d72fdad886d",
+      "resources": [],
+      "directory": "skills/vocational/market-data"
+    },
+    {
+      "id": "cd2f1428-dba3-57ea-bb4d-d7296c678d1b",
+      "name": "project-development",
+      "title": "项目开发",
+      "shortDescription": "用现有项目工具实现小型功能，并交付可测试的版本与成果。",
+      "details": {
+        "whatItDoes": "用现有项目工具实现小型功能，并交付可测试的版本与成果。",
+        "howToUse": [
+          "核对项目版本和验收要求",
+          "在同一份源码上实现并测试",
+          "需要时提供可访问的私有预览"
+        ],
+        "exampleTasks": [
+          "为已有小工具增加文件导入",
+          "按原项目修复一个输入校验失败",
+          "交付可验证的私有交互原型"
+        ]
+      },
+      "tier": "market",
+      "version": "1.0.7",
+      "category": "产品与研发",
+      "tags": ["开发", "测试", "私有预览"],
+      "requiredToolRefs": ["workspace.project", "workspace.skill.read"],
+      "sourceChecksum": "sha256:92120de9ac94947a35c37c559d55cfda32f7dab4ed7764bff5e202a491e7b0cf",
+      "contentChecksum": "sha256:a433b46ceb1e113d894aedb45044eda5712c39dd516eae86f669bbd4525c0c7d",
+      "resources": [
+        {
+          "path": "references/delivery.md",
+          "bytes": 1956,
+          "checksum": "sha256:28f26648e4cb6398b89795af6020ee7ee0a8be827206fcddd2d53c941af06684"
+        },
+        {
+          "path": "references/workflow.md",
+          "bytes": 9028,
+          "checksum": "sha256:eefa8439945a8cf4ef9539d708670f5a0c7fac55ec3d5f80769bca4135dae7ad"
+        }
+      ],
+      "directory": "skills/vocational/project-development"
+    }
+  ]
+}

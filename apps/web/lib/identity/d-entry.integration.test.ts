@@ -4460,6 +4460,8 @@ suite(
                   readNativeRootWakeFor: unexpectedOwnerOperation,
                   readNativeAttemptFor: unexpectedOwnerOperation,
                   observeNativeSearchCallFor: unexpectedOwnerOperation,
+                  readVocationalFilesFor: unexpectedOwnerOperation,
+
                   waitNativeTurnEnd: unexpectedOwnerOperation,
                   readPersistedRunTerminalFor: unexpectedOwnerOperation,
                   exchangeNativeDeliveryFor: unexpectedOwnerOperation,

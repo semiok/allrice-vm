@@ -73,6 +73,7 @@ import {
   type PlatformVmDeletionResult,
 } from '@allrice/person-vm';
 import { totalmem } from 'node:os';
+import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
 import {
   primeWorkerEmployeeWebRelease,
@@ -269,6 +270,8 @@ export function createProductionPersonVmHost(input: {
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
   account?: {
+    accountWebSearchEnabled?(): boolean;
+    waitForStartupMemory?: VmStartupMemoryWait;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
     >[0]['prepareGuestModelAdapter'];
@@ -1133,12 +1136,14 @@ export function createProductionPersonVmHost(input: {
           lifetime,
           readEgress: providers.egressInstallation.readAccess,
           prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
+          accountWebSearchEnabled: input.account.accountWebSearchEnabled,
         });
         accountWorkbench = createProductionAccountWorkbench({
           providers,
           vm: vmOptions,
           store: accountStore,
           control: accountControl.control,
+          waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
           restoreEgress: restoreAccountEgress,
           ...(providers.configuration.lifecycle.idleStopEnabled === true && {

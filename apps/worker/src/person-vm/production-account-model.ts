@@ -2,9 +2,11 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
   DEntryDelegationOriginSchema,
+  DEntryGoalModelReceiptSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -14,12 +16,18 @@ import {
   createDEntryTaskQueue,
   getDatabase,
   getEmployeeInstance,
+  readAccountBrandMediaGrant,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
+import {
+  lockTeamTaskSession,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -33,6 +41,7 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type {
+  NativeGoalModelInput,
   NativeModelAttemptKind,
   NativeWebOwner,
 } from '../native-web/owner.js';
@@ -57,6 +66,9 @@ export type AccountNativeModelGuest = Pick<
 > & {
   readonly revoked: AbortSignal;
   accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
+  readVocationalFilesFor?: NativeWebOwner['readVocationalFilesFor'];
+  observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];
+  readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
 };
 
 export type ProductionAccountModelOwner = NativeRunJournalOwners & {
@@ -69,11 +81,22 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
     key: DEntryAccountHostKey;
     guest: AccountNativeModelGuest;
     sessions: DEntryEmployeeSessionNativePort;
+    openAiSolHigh?(): boolean;
     readAcceptedMessage(
       nativeSessionId: string,
       messageId: string,
       signal: AbortSignal,
     ): Promise<{ messageId: string; cursor: number } | null>;
+    readGoalAttempt?(
+      nativeSessionId: string,
+      fact: NativeGoalModelInput & {
+        kind: 'assistant' | 'compaction';
+        nativeAttemptId: string;
+        nativeAttemptCursor: number;
+        nativeInstanceId: string;
+      },
+      signal: AbortSignal,
+    ): Promise<DEntryGoalModelReceipt | null>;
   }>;
 };
 
@@ -110,12 +133,24 @@ export function createProductionAccountModel(
 
   return async function authorize(
     binding: PersonVmBinding,
-    wanted: { sessionId: string; adapterId: string; recipient: string },
+    wanted: {
+      sessionId: string;
+      adapterId: string;
+      recipient: string;
+      teamGrantEpoch?: string;
+      brandMediaGrant?: string;
+    },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
   ) {
-    const { key, guest, sessions, readAcceptedMessage } =
-      await owner.currentModel(binding, caller);
+    const {
+      key,
+      guest,
+      sessions,
+      openAiSolHigh,
+      readAcceptedMessage,
+      readGoalAttempt,
+    } = await owner.currentModel(binding, caller);
     if (
       !sameDEntryAccountVm(key, binding) ||
       guest.modelAdapterId !== wanted.adapterId
@@ -164,29 +199,45 @@ export function createProductionAccountModel(
       tx?: BusinessTransaction,
     ) {
       guest.revoked.throwIfAborted();
-      const now = await owner.currentModel(binding, signal);
-      if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
-        return denied();
-      if (tx) await assertDEntryAccountHostWriter(tx, key, true);
+      if (tx) {
+        // The captured Guest is fenced on replacement. A locked proof must
+        // use its own connection or concurrent calls can exhaust the pool
+        // with transactions waiting for a second connection to resolve it.
+        await assertDEntryAccountHostWriter(tx, key, true);
+      } else {
+        const now = await owner.currentModel(binding, signal);
+        if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
+          return denied();
+      }
+      guest.revoked.throwIfAborted();
       signal.throwIfAborted();
     }
 
-    function readAttempt(context: RequestContext, signal: AbortSignal) {
+    function readAttempt(
+      context: RequestContext,
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
       return guest.readNativeAttemptFor(
         context,
         address,
         signal,
         kind,
-        assertHostCurrent,
+        (active) => assertHostCurrent(active, tx),
       );
     }
     const attempt = await readAttempt(selector, active);
+    const teamRelay =
+      attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
+    const teamChild =
+      attempt && 'teamChild' in attempt && attempt.teamChild === true;
     if (
       !attempt ||
       attempt.kind !== kind ||
       attempt.rootSessionId !== root.binding.nativeSessionId ||
       attempt.sourceTurn === null ||
-      attempt.delegated !== Boolean(parent) ||
+      (attempt.delegated !== Boolean(parent) && !teamRelay) ||
+      ((teamRelay || teamChild) && !wanted.teamGrantEpoch) ||
       !attempt.recipient ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
@@ -198,26 +249,45 @@ export function createProductionAccountModel(
       return denied();
 
     const messages = attempt.scheduled;
+    const goalInput = attempt.goal;
     // A root holds one A4 slot. The human anchor and every co-adopted
     // schedule must have current native receipts for this turn.
     if (
+      (teamRelay &&
+        (parent ||
+          messages ||
+          kind === 'session-title' ||
+          attempt.inheritedPromptIndexes[0] !== 0)) ||
       (messages && (parent || kind === 'session-title')) ||
+      (goalInput && (messages || parent || attempt.prompts.length)) ||
       attempt.prompts.length > 1 ||
-      (!messages && attempt.prompts.length !== 1) ||
+      (!goalInput && !messages && attempt.prompts.length !== 1) ||
       (parent
         ? attempt.inheritedPromptIndexes[0] !== 0
-        : attempt.inheritedPromptIndexes.length !== 0)
+        : !teamRelay && attempt.inheritedPromptIndexes.length !== 0)
     )
       return denied();
     const prompted = attempt.prompts[0];
+    if (
+      wanted.brandMediaGrant &&
+      (parent ||
+        teamRelay ||
+        teamChild ||
+        goalInput ||
+        messages ||
+        !prompted ||
+        kind !== 'assistant')
+    )
+      return denied();
     const scheduled = messages?.[0];
-    const messageId = prompted?.messageId ?? scheduled?.messageId;
+    const messageId =
+      goalInput?.messageId ?? prompted?.messageId ?? scheduled?.messageId;
     if (
       !messageId ||
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
           prompted.parentSessionId !== undefined ||
-          (!parent && prompted.turn !== attempt.sourceTurn)))
+          (!parent && !teamRelay && prompted.turn !== attempt.sourceTurn)))
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -229,6 +299,49 @@ export function createProductionAccountModel(
           messageId,
         }
       : undefined;
+    let goal: DEntryGoalModelReceipt | undefined;
+    if (goalInput) {
+      if (kind === 'session-title' || !readGoalAttempt) return denied();
+      const fact = {
+        ...goalInput,
+        kind,
+        nativeAttemptId: attempt.id,
+        nativeAttemptCursor: attempt.cursor,
+        nativeInstanceId: guest.nativeInstanceId,
+      };
+      const proved = DEntryGoalModelReceiptSchema.safeParse(
+        await readGoalAttempt(session.nativeSessionId, fact, active),
+      );
+      if (!proved.success) return denied();
+      const receipt = proved.data;
+      if (
+        !sameDEntryAccountHost(receipt.scope.host, key) ||
+        receipt.scope.nativeSessionId !== session.nativeSessionId ||
+        receipt.scope.employeeInstanceId !== session.employeeInstanceId ||
+        receipt.goalId !== fact.goalId ||
+        receipt.revision !== fact.revision ||
+        receipt.round !== fact.round ||
+        receipt.messageId !== fact.messageId ||
+        receipt.cursor !== fact.cursor ||
+        receipt.nativeTurn !== fact.nativeTurn ||
+        receipt.nativeTurnStartSequence !== fact.nativeTurnStartSequence ||
+        receipt.nativeAttemptId !== fact.nativeAttemptId ||
+        receipt.nativeAttemptCursor !== fact.nativeAttemptCursor ||
+        receipt.nativeInstanceId !== fact.nativeInstanceId
+      )
+        return denied();
+      if (
+        !(await queue.recordGoalModelAttempt(
+          key,
+          root.binding,
+          receipt,
+          active,
+        ))
+      )
+        return denied();
+      goal = receipt;
+      source = { kind: 'goal', receipt };
+    }
     let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
       await createDEntryEmployeeSessionGate(sessions).assertPreset(
@@ -283,45 +396,77 @@ export function createProductionAccountModel(
         active,
       );
     }
-    const readAdmission = async (tx?: BusinessTransaction) =>
-      (await queue.readModelAdmission(
-        key,
-        root.binding,
-        sourceKind,
-        messageId,
-        attempt.cursor,
-        tx,
-        scheduleTurn,
-      )) ??
-      (sourceKind === 'prompt'
-        ? await queue.readModelAdmission(
-            key,
-            root.binding,
-            'delegation',
-            messageId,
-            attempt.cursor,
-            tx,
-            scheduleTurn,
-          )
-        : null);
+    const readAdmission = async (tx?: BusinessTransaction) => {
+      if (goal)
+        return queue.readGoalModelAdmission(key, root.binding, goal, tx);
+      return (
+        (await queue.readModelAdmission(
+          key,
+          root.binding,
+          sourceKind,
+          messageId,
+          attempt.cursor,
+          tx,
+          scheduleTurn,
+        )) ??
+        (sourceKind === 'prompt'
+          ? await queue.readModelAdmission(
+              key,
+              root.binding,
+              'delegation',
+              messageId,
+              attempt.cursor,
+              tx,
+              scheduleTurn,
+            )
+          : null)
+      );
+    };
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
-    let task = await readAdmission();
-    while (!task && !scheduledOnly) {
+    async function readOriginalAcceptance() {
+      receiving.throwIfAborted();
+      try {
+        return await readAdmission();
+      } catch (error) {
+        // A contended read is inconclusive while the original human receipt
+        // is still allowed to arrive. Never retry a known refusal.
+        if (
+          !scheduledOnly &&
+          !goal &&
+          error instanceof Error &&
+          error.name === 'PostgresError' &&
+          'code' in error &&
+          error.code === '55P03'
+        )
+          return null;
+        throw error;
+      }
+    }
+    let task = await readOriginalAcceptance();
+    while (!task && !scheduledOnly && !goal) {
       await wait(30, undefined, { signal: receiving, ref: false });
       await assertHostCurrent(receiving);
-      task = await readAdmission();
+      task = await readOriginalAcceptance();
     }
+    receiving.throwIfAborted();
     if (
       !task ||
+      (goal &&
+        (task.id !== goal.scope.executionId ||
+          task.attempt?.attemptId !== goal.scope.attemptId ||
+          task.loginSessionId !== goal.scope.loginSessionId)) ||
       (prompted &&
         (task.requestId !== prompted.requestId || !task.loginSessionId))
     )
       return denied();
 
     const context = task.loginSessionId
-      ? { ...selector, sessionId: task.loginSessionId }
+      ? await readCurrentWorkspaceWriteContext(
+          { ...selector, sessionId: task.loginSessionId },
+          session.workspaceId,
+        )
       : selector;
     source ??=
       task.source === 'delegation'
@@ -332,7 +477,11 @@ export function createProductionAccountModel(
             executionId: task.id,
           }
         : { kind: 'human', context };
-    let runId = task.id;
+    let runId =
+      goal?.runId ??
+      (teamRelay && attempt.delegated
+        ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
+        : task.id);
     if (parent && prompted) {
       // The authenticated child carries the exact inherited native input.
       // Only a persisted A5 parent Run that used that source may authorize it.
@@ -345,6 +494,7 @@ export function createProductionAccountModel(
           and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
           and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
           and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
           and e.payload->'contributingRequestIds' ? ${prompted.requestId}
           and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
           and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
@@ -360,7 +510,7 @@ export function createProductionAccountModel(
         session.nativeSessionId,
         attempt.sourceTurn,
       ]);
-    } else if (task.attempt?.operation === 'resume') {
+    } else if (!goal && task.attempt?.operation === 'resume') {
       const [previous] =
         await getDatabase()`select run_id from allrice_d_entry_business_run_origins where run_id=${task.id}`;
       if (previous) source = { kind: 'resume', runId: task.id };
@@ -371,7 +521,11 @@ export function createProductionAccountModel(
         actor: selector.actor,
         organizationId: selector.organizationId,
         workspaceId: selector.workspaceId,
-        ...(task.loginSessionId && { sessionId: task.loginSessionId }),
+        ...((source.kind === 'human' ||
+          source.kind === 'goal' ||
+          source.kind === 'delegation') && {
+          sessionId: context.sessionId,
+        }),
       },
       session.employeeInstanceId,
     );
@@ -385,16 +539,82 @@ export function createProductionAccountModel(
       threadId: session.threadId,
     };
     const exactTaskId = task.id;
-    const assertAdmission = async (
-      signal: AbortSignal,
-      tx?: BusinessTransaction,
-    ) => {
-      await assertHostCurrent(signal, tx);
+    const exactClaimId = task.claimId;
+    async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
-      if (current?.id !== exactTaskId || current.claimId !== task.claimId)
+      if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
         return denied();
       signal.throwIfAborted();
-    };
+    }
+    const teamEmployee = root.binding;
+    async function assertPluginGrants(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (wanted.brandMediaGrant) {
+        const grant = tx
+          ? await readAccountBrandMediaGrant(tx, teamEmployee, true)
+          : await getDatabase().begin((read) =>
+              readAccountBrandMediaGrant(read, teamEmployee),
+            );
+        if (grant !== wanted.brandMediaGrant) return denied();
+        signal.throwIfAborted();
+      }
+      await assertTeamGrant(signal, tx);
+    }
+    async function assertTeamGrant(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (!wanted.teamGrantEpoch) return;
+      const grant = tx
+        ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
+        : await getDatabase().begin((read) =>
+            readTeamTaskPluginGrant(read, teamEmployee),
+          );
+      if (grant !== wanted.teamGrantEpoch) return denied();
+      if (tx) {
+        if (
+          !(await lockTeamTaskSession(
+            tx,
+            teamEmployee,
+            teamEmployee.nativeSessionId,
+          ))
+        )
+          return denied();
+        // The toggle holds the exclusive side through the native shutdown.
+        // Revalidate the exact recipient after taking the shared side.
+        const current = await readAttempt(
+          context,
+          AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
+          tx,
+        );
+        if (
+          current?.id !== attempt?.id ||
+          current?.recipient !== wanted.recipient
+        )
+          return denied();
+      }
+      signal.throwIfAborted();
+    }
+    await assertPluginGrants(active);
+    async function assertAdmission(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      await assertHostCurrent(signal, tx);
+      await assertTask(signal, tx);
+    }
+    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+      // The live proof already authenticated this carrier. The installed
+      // Guest loses its signal before replacement. Keep the first-write pin
+      // on the bounded transaction without a second shared-pool lookup.
+      const active = AbortSignal.any([signal, guest.revoked]);
+      active.throwIfAborted();
+      await assertDEntryAccountHostWriter(tx, key, true);
+      await assertTask(active, tx);
+      await assertPluginGrants(active, tx);
+    }
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
@@ -438,23 +658,43 @@ export function createProductionAccountModel(
       identity,
       context,
       loginSessionId: task.loginSessionId ?? undefined,
+      vocationalSource: task.loginSessionId
+        ? {
+            instanceId: key.instanceId,
+            leaseEpoch: key.leaseEpoch,
+            generation: key.generation,
+            taskId: exactTaskId,
+            taskClaimId: exactClaimId,
+            loginSessionId: task.loginSessionId,
+          }
+        : undefined,
+      brandMediaGrant: wanted.brandMediaGrant,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
-      requestId: prompted?.requestId ?? scheduled!.messageId,
+      requestId: prompted?.requestId ?? messageId,
       guest,
+      openAiSolHigh,
       attempt,
       messages,
       scheduleTurn,
+      goal,
       scheduledOnly: Boolean(scheduledOnly),
       toolDelegation: task.source === 'delegation',
+      ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,
       assertAdmission,
+      lockAdmission,
+      lockPluginModelDispatch:
+        wanted.teamGrantEpoch || wanted.brandMediaGrant
+          ? assertPluginGrants
+          : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
         source.kind === 'human' &&
         !messages &&
+        !teamRelay &&
         prompted &&
         attempt.observation?.proofState === 'adopted'
           ? await guest.accountMemoryPrompt?.(prompted, active)

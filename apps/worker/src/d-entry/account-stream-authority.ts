@@ -1,8 +1,85 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryIdentity } from '@allrice/contracts';
-import { subscribeDEntryScopedChanges } from '@allrice/database';
+import {
+  DEntryAccountHostLeaseBusy,
+  subscribeDEntryScopedChanges,
+} from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { openFollowAuthority } from './follow-authority.js';
 
 const deliveryLeaseMs = 950;
+
+export class AccountAuthorityLeaseBusy extends PersonVmError {
+  constructor() {
+    super('LEASE_CONFLICT');
+  }
+}
+
+function authorityConnectionBusy(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  if (!('code' in error)) {
+    // pg emits these code-less connection and query errors.
+    return [
+      'Connection terminated unexpectedly',
+      'timeout expired',
+      'Query read timeout',
+    ].includes(error.message);
+  }
+  const { code } = error;
+  return (
+    typeof code === 'string' &&
+    (code.startsWith('08') ||
+      [
+        '57P01',
+        '57P02',
+        '57P03',
+        '53300',
+        '55P03',
+        '57014',
+        'CONNECT_TIMEOUT',
+        'CONNECTION_CLOSED',
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'EPIPE',
+      ].includes(code))
+  );
+}
+
+export function accountAuthorityTemporarilyUnavailable(error: unknown) {
+  const reason =
+    error instanceof Error && error.name === 'AbortError' ? error.cause : error;
+  return (
+    (reason instanceof DOMException && reason.name === 'TimeoutError') ||
+    error instanceof AccountAuthorityLeaseBusy ||
+    error instanceof DEntryAccountHostLeaseBusy ||
+    authorityConnectionBusy(reason)
+  );
+}
+
+export async function awaitAccountAuthorityRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      const result = await read();
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
+      // These reads have no side effects. Recheck the exact grant after the
+      // temporary deadline or physical lease, without forwarding any bytes.
+      await delay(100, undefined, { signal }).catch((reason: unknown) => {
+        // timers/promises wraps the abort reason. Downstream document
+        // retirement needs the exact reason to authorize renewal.
+        signal.throwIfAborted();
+        throw reason;
+      });
+    }
+  }
+}
 
 // Hints fence immediately. The deadline also covers authorities with no
 // notification (e.g. a cutover, exact task claim or Guest attempt changed).
@@ -12,7 +89,11 @@ export async function openAccountStreamAuthority(
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
   lost?: (error: unknown) => void,
-  options?: { boundStartup: true },
+  options?:
+    | { boundStartup: true }
+    | { pauseForRenewal: true }
+    | { workbenchDelivery: true }
+    | { modelDelivery: true },
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
@@ -21,27 +102,60 @@ export async function openAccountStreamAuthority(
     stop.abort(error);
     if (!caller.aborted) lost?.(error);
   };
-  const firstProof = options?.boundStartup
-    ? setTimeout(
-        () => invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED')),
-        deliveryLeaseMs,
-      )
-    : undefined;
-  firstProof?.unref();
+  const expireStartup = () =>
+    invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'));
+  const retryAgedProof =
+    options && ('modelDelivery' in options || 'workbenchDelivery' in options);
+  const startupWaitMs =
+    options && 'boundStartup' in options ? deliveryLeaseMs : undefined;
+  const startupDeadlineAt =
+    startupWaitMs === undefined ? Infinity : performance.now() + startupWaitMs;
+  const startupDeadline =
+    startupWaitMs === undefined
+      ? undefined
+      : setTimeout(expireStartup, startupWaitMs);
+  startupDeadline?.unref();
   let changed: (() => void) | undefined;
-  const subscription = await subscribeDEntryScopedChanges(
-    identity,
-    loginId,
-    signal,
-    () => changed?.(),
-    invalidate,
-    identity.threadId,
-  ).catch((error: unknown) => {
-    clearTimeout(firstProof);
-    throw error;
-  });
-  signal.addEventListener('abort', subscription.close, { once: true });
+  type Subscription = Awaited<ReturnType<typeof subscribeDEntryScopedChanges>>;
+  let subscription: Subscription | undefined;
+  function closeSubscription() {
+    const previous = subscription;
+    subscription = undefined;
+    previous?.close();
+  }
+  async function subscribe() {
+    const opening: { handle?: Subscription } = {};
+    let lostWhileOpening: { error: unknown } | undefined;
+    const owned = await subscribeDEntryScopedChanges(
+      identity,
+      loginId,
+      signal,
+      () => changed?.(),
+      (error) => {
+        if (!retryAgedProof) return invalidate(error);
+        if (signal.aborted) return;
+        if (!opening.handle) lostWhileOpening = { error };
+        else if (subscription === opening.handle) {
+          closeSubscription();
+          changed?.();
+        }
+      },
+      identity.threadId,
+    );
+    if (signal.aborted || lostWhileOpening) {
+      owned.close();
+      signal.throwIfAborted();
+      throw lostWhileOpening?.error;
+    }
+    opening.handle = owned;
+    subscription = owned;
+    return owned;
+  }
+  signal.addEventListener('abort', closeSubscription, { once: true });
   try {
+    if (retryAgedProof) await awaitAccountAuthorityRead(signal, subscribe);
+    else await subscribe();
+    if (performance.now() >= startupDeadlineAt) expireStartup();
     signal.throwIfAborted();
     const authority = await openFollowAuthority(
       {
@@ -51,12 +165,44 @@ export async function openAccountStreamAuthority(
             changed = undefined;
           };
         },
-        observeThroughCommit: subscription.throughCommit,
+        async observeThroughCommit(current) {
+          const before = subscription;
+          if (before) {
+            try {
+              await before.throughCommit(current);
+            } catch (error) {
+              current.throwIfAborted();
+              if (subscription === before) throw error;
+            }
+            if (subscription === before) return;
+          }
+          current.throwIfAborted();
+          await awaitAccountAuthorityRead(current, subscribe);
+          // A replacement LISTEN cannot attest to commits before it was
+          // installed. Start a fresh grant read against the new listener.
+          changed?.();
+        },
       },
       signal,
-      verify,
-      { refreshMs: 650, expiresMs: deliveryLeaseMs, lost: invalidate },
+      retryAgedProof
+        ? (current) => awaitAccountAuthorityRead(current, () => verify(current))
+        : verify,
+      {
+        refreshMs: 650,
+        expiresMs: deliveryLeaseMs,
+        allowPendingRenewal:
+          options && ('pauseForRenewal' in options || retryAgedProof)
+            ? true
+            : undefined,
+        retryAgedProof: retryAgedProof ? true : undefined,
+        lost: invalidate,
+      },
     );
+    if (performance.now() >= startupDeadlineAt) expireStartup();
+    if (signal.aborted) {
+      await authority.close();
+      signal.throwIfAborted();
+    }
     return {
       ...authority,
       async close() {
@@ -66,9 +212,8 @@ export async function openAccountStreamAuthority(
     };
   } catch (error) {
     stop.abort();
-    subscription.close();
     throw error;
   } finally {
-    clearTimeout(firstProof);
+    clearTimeout(startupDeadline);
   }
 }

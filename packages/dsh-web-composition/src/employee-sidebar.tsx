@@ -3,6 +3,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type ComponentType,
 } from 'react';
 import { flushSync } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
@@ -56,6 +57,11 @@ export interface EmployeeSidebarPort {
   subscribe: (listener: () => void) => () => void;
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
+  vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
+  PluginShortcuts?: ComponentType<{
+    closeMobile: () => void;
+    openManagement: () => void;
+  }>;
   management?: EmployeeSidebarManagement;
   /** MET-279 supplies the employee settings surface; never an admin route. */
   openEmployeeSettings: () => void;
@@ -116,6 +122,13 @@ export function EmployeeSidebar({
   const closeMobile = () => {
     if (compact && !collapsed) ctx.layout.toggleSidebar();
   };
+  const openManagement = port.vocationalSkillsPanel
+    ? () => {
+        ctx.layout.selectPanel(port.vocationalSkillsPanel!);
+        closeMobile();
+      }
+    : undefined;
+  const PluginShortcuts = port.PluginShortcuts;
   return (
     <>
       <ChatSidebarFrame
@@ -143,6 +156,18 @@ export function EmployeeSidebar({
           closeMobile();
         }}
         automationsActive={panel.activePanelId === 'schedules'}
+        onOpenVocationalSkills={openManagement}
+        pluginShortcuts={
+          PluginShortcuts && openManagement ? (
+            <PluginShortcuts
+              closeMobile={closeMobile}
+              openManagement={openManagement}
+            />
+          ) : undefined
+        }
+        vocationalSkillsActive={
+          panel.activePanelId === port.vocationalSkillsPanel
+        }
         employeeTree={
           <>
             {snapshot.error && <p role="alert">{snapshot.error}</p>}

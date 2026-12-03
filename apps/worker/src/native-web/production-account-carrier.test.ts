@@ -1,6 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import type { DEntryAccountDirectory } from '@allrice/contracts';
-import { projectAccountCatalog } from './production-account-carrier.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  DEntryAccountDirectory,
+  RequestContext,
+} from '@allrice/contracts';
+import * as database from '@allrice/database';
+import * as profile from '../d-entry/released-profile.js';
+import {
+  createProductionAccountCarrier,
+  projectAccountCatalog,
+  projectAccountJobRows,
+} from './production-account-carrier.js';
 
 const root = {
   organizationId: 'org',
@@ -72,6 +81,52 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toBeUndefined();
+  });
+
+  it('retains native model history while managed roots use the Worker selection', () => {
+    const id = root.nativeSessionId;
+    const lastUsed = {
+      provider: 'openai-codex',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'medium',
+    };
+    const managed = (sessionId: string) => sessionId === id;
+    const modelSelection = { next: lastUsed, lastUsed };
+    const snapshot = {
+      asOfSeq: 12,
+      values: { modelSelection, status: { running: false } },
+    };
+    const frame = {
+      type: 'baseline',
+      value: { projections: { [id]: snapshot, [foreignId]: snapshot } },
+    };
+    const projected = { ...modelSelection, next: null };
+    expect(
+      projectAccountCatalog('session/control', frame, allowed, managed),
+    ).toEqual({
+      type: 'baseline',
+      value: {
+        projections: {
+          [id]: {
+            ...snapshot,
+            values: { ...snapshot.values, modelSelection: projected },
+          },
+        },
+      },
+    });
+    const update = {
+      type: 'projection',
+      sessionId: id,
+      key: 'modelSelection',
+      seq: 13,
+      value: modelSelection,
+    };
+    expect(
+      projectAccountCatalog('session/control', update, allowed, managed),
+    ).toEqual({ ...update, value: projected });
+    expect(projectAccountCatalog('session/control', update, allowed)).toEqual(
+      update,
+    );
   });
 
   it('rejects incomplete or extra facts in a Remote Event ready frame', () => {
@@ -148,5 +203,451 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+});
+
+it('rejects an owned child Job catalog in the account mux before acquiring a Guest scope', async () => {
+  const childId = 'owned-child';
+  const source = { ...root, preset: { agentPreset: 'employee-v1' } };
+  const acquirePrincipal = vi.fn();
+  const stop = new AbortController();
+  const openNative =
+    vi.fn<Parameters<typeof createProductionAccountCarrier>[0]>();
+  openNative.mockResolvedValue({
+    host: root,
+    revoked: stop.signal,
+    assertCurrent: vi.fn(async () => {}),
+    owner: { acquirePrincipal },
+  } as unknown as Awaited<ReturnType<typeof openNative>>);
+  const open = createProductionAccountCarrier(openNative);
+  const input = {
+    initial: root,
+    workspaceId: root.workspaceId,
+    signal: stop.signal,
+  } as Parameters<typeof open>[0];
+  vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+    directory: 'sealed-fixture',
+  } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+  vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+    injections: [],
+  } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+  vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+    allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
+  );
+  const origins = vi.spyOn(database, 'readDEntryEmployeeSessionOrigin');
+  origins.mockImplementation(
+    async ({ nativeSessionId }) =>
+      ({
+        binding: {
+          ...source,
+          nativeSessionId,
+          parentNativeSessionId:
+            nativeSessionId === childId ? root.nativeSessionId : null,
+        },
+      }) as Awaited<
+        ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+      >,
+  );
+  const pin = vi
+    .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+    .mockResolvedValue({
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'root-origin',
+    } as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >);
+  try {
+    const carrier = await open(input);
+    let replied!: () => void;
+    const reply = new Promise<void>((resolve) => {
+      replied = resolve;
+    });
+    const send = vi.fn<(frame: string) => Promise<void>>(async () => replied());
+    await expect(
+      carrier.mux({
+        signal: stop.signal,
+        current: vi.fn(async () => input.context),
+        publish: vi.fn(),
+        send,
+        incoming: (async function* () {
+          yield {
+            type: 'open' as const,
+            streamId: 'child-job-catalog',
+            endpoint: 'job/list',
+            payload: { args: { request: { sessionId: childId } } },
+          };
+          await reply;
+        })(),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(
+      origins.mock.calls.map(([address]) => address.nativeSessionId),
+    ).toEqual([childId, root.nativeSessionId]);
+    expect(pin).toHaveBeenCalledOnce();
+    expect(acquirePrincipal).not.toHaveBeenCalled();
+    expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
+      type: 'error',
+      streamId: 'child-job-catalog',
+      error: { code: 'gateway/forbidden' },
+    });
+    await carrier.close();
+  } finally {
+    stop.abort();
+    vi.restoreAllMocks();
+  }
+});
+
+it('opens a fresh terminal scope for the same login after a lost close acknowledgement', async () => {
+  const oldStop = new AbortController();
+  const nextStop = new AbortController();
+  const stop = new AbortController();
+  const context = {
+    requestId: 'request',
+    sessionId: 'same-login',
+    actor: { type: 'user', id: root.personId },
+    organizationId: root.organizationId,
+    workspaceId: root.workspaceId,
+    authenticatedAt: new Date().toISOString(),
+    memberships: [],
+  } satisfies RequestContext;
+  const host = {
+    organizationId: root.organizationId,
+    personId: root.personId,
+    vmId: root.vmId,
+    instanceId: 'same-vm-instance',
+    leaseEpoch: 1,
+    generation: 'same-generation',
+  };
+  function makeOwner(controller: AbortController, lostClose: boolean) {
+    const close = vi.fn(async () => {
+      if (lostClose) throw Error('PRINCIPAL_JOIN_UNKNOWN');
+    });
+    const invokePage = vi.fn(
+      async (
+        call: { endpoint: string; args: { request?: { id: string } } },
+        signal: AbortSignal,
+      ) => {
+        signal.throwIfAborted();
+        return {
+          value:
+            call.endpoint === 'terminal/list'
+              ? [{ id: 'terminal' }]
+              : { id: call.args.request?.id },
+          attachments: [],
+        };
+      },
+    );
+    const acquirePrincipal = vi.fn(() => ({
+      async run() {
+        return { revoked: controller.signal, invokePage };
+      },
+      close,
+    }));
+    return { close, owner: { acquirePrincipal } };
+  }
+  const prior = makeOwner(oldStop, true);
+  const replacement = makeOwner(nextStop, false);
+  const openNative =
+    vi.fn<Parameters<typeof createProductionAccountCarrier>[0]>();
+  type Native = Awaited<ReturnType<typeof openNative>>;
+  for (const [controller, state] of [
+    [oldStop, prior],
+    [nextStop, replacement],
+  ] as const) {
+    openNative.mockResolvedValueOnce({
+      host,
+      revoked: controller.signal,
+      assertCurrent: async (_context: RequestContext, signal: AbortSignal) =>
+        signal.throwIfAborted(),
+      owner: state.owner,
+    } as unknown as Native);
+  }
+  const open = createProductionAccountCarrier(openNative);
+  vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+    directory: 'sealed-fixture',
+  } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+  vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+    injections: [],
+  } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+  vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+    allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
+  );
+  vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+    binding: { ...root, parentNativeSessionId: null },
+  } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+  vi.spyOn(database, 'requireDEntryAccountSessionChangeRoot').mockResolvedValue(
+    {
+      identity: root,
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'same-root',
+      rootBindingRef: 'same-binding',
+    } as unknown as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >,
+  );
+  vi.spyOn(database, 'watchDEntryIdentityAuthority').mockImplementation(
+    async (_context, _input, _identity, signal) =>
+      ({
+        revoked: signal,
+        async close() {},
+      }) as Awaited<ReturnType<typeof database.watchDEntryIdentityAuthority>>,
+  );
+  const input = {
+    host,
+    jobId: 'same-job',
+    context,
+    initial: root,
+    workspaceId: root.workspaceId,
+    signal: stop.signal,
+  } satisfies Parameters<typeof open>[0];
+  const create = (carrier: Awaited<ReturnType<typeof open>>) =>
+    carrier.rpc(
+      context,
+      {
+        accountId: 'account',
+        endpoint: 'terminal/create',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'create',
+          method: 'terminal/create',
+          payload: {
+            args: {
+              agentId: root.nativeSessionId,
+              request: { id: 'terminal', rows: 24, cols: 80 },
+            },
+          },
+        }),
+      },
+      stop.signal,
+    );
+  const carriers: Awaited<ReturnType<typeof open>>[] = [];
+  try {
+    const first = await open(input);
+    carriers.push(first);
+    await expect((await create(first)).json()).resolves.toMatchObject({
+      result: { ok: true },
+    });
+    oldStop.abort();
+    expect(prior.close).toHaveBeenCalledOnce();
+
+    const next = await open(input);
+    carriers.push(next);
+    await expect((await create(next)).json()).resolves.toMatchObject({
+      result: { ok: true },
+    });
+    expect(prior.owner.acquirePrincipal).toHaveBeenCalledOnce();
+    expect(replacement.owner.acquirePrincipal).toHaveBeenCalledOnce();
+  } finally {
+    oldStop.abort();
+    nextStop.abort();
+    stop.abort();
+    await Promise.all(carriers.map((carrier) => carrier.close()));
+    vi.restoreAllMocks();
+  }
+});
+
+it('projects native Job rows only for the authorized session with no private spill path', () => {
+  const job = {
+    id: 'example-job',
+    kind: 'bash',
+    label: 'Owned command',
+    owner: root.nativeSessionId,
+    status: 'running',
+    startedAt: 1,
+    output: { earliest: 0, total: 1, spillPaths: ['/private/log'] },
+  };
+  const wire = {
+    type: 'rows',
+    jobs: [
+      job,
+      { ...job, id: 'global', owner: undefined },
+      { ...job, id: 'foreign', owner: foreignId },
+    ],
+  };
+  expect(projectAccountJobRows(wire, root.nativeSessionId)).toEqual({
+    type: 'rows',
+    jobs: [{ ...job, output: { earliest: 0, total: 1 } }],
+  });
+  expect(projectAccountJobRows(wire, 'other-empty-session')).toEqual({
+    type: 'rows',
+    jobs: [],
+  });
+});
+
+describe('sealed account Goal RPC', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function open(enabled: boolean) {
+    const life = new AbortController();
+    const host = { ...root, generation: 'epoch' };
+    const get = vi.fn(async () => null);
+    const mutate = vi.fn<(...args: unknown[]) => Promise<unknown>>(
+      async () => ({ id: 'goal-1', revision: 1 }),
+    );
+    const command = vi.fn(async () => ({
+      kind: 'mutation',
+      mutation: { operation: 'create', objective: 'Check progress' },
+    }));
+    const pause = vi.fn();
+    const origin = { ...root, parentNativeSessionId: null };
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: '/fixture',
+      manifestSha256: 'a'.repeat(64),
+    });
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      manifestSha256: 'a'.repeat(64),
+      graph: {},
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+      allowed as Awaited<
+        ReturnType<typeof database.readDEntryAccountDirectory>
+      >,
+    );
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+      binding: origin,
+    } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockResolvedValue({
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'root-origin',
+    } as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >);
+    const native = {
+      host,
+      jobId: 'job-1',
+      assertCurrent: vi.fn(),
+      revoked: life.signal,
+      ...(enabled && { goal: { get, mutate, command, pause } }),
+    } as unknown as Awaited<
+      ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+    >;
+    const context = {
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+    } as RequestContext;
+    const carrier = await createProductionAccountCarrier(async () => native)({
+      host: native.host,
+      jobId: native.jobId,
+      context,
+      workspaceId: root.workspaceId,
+      initial: root,
+      signal: life.signal,
+    });
+    const rpc = async (method: string, args: object) => {
+      const response = await carrier.rpc(
+        context,
+        {
+          accountId: 'test-account',
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'goal-rpc',
+            method,
+            payload: { args },
+          }),
+        },
+        life.signal,
+      );
+      return (await response.json()).result;
+    };
+    return { carrier, command, get, mutate, rpc };
+  }
+
+  it('keeps both native mutation entrances closed when Goal is disabled', async () => {
+    const { carrier, command, mutate, rpc } = await open(false);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress' },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line: '/goal Check progress',
+          submittedAttachments: [],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(command).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('sends the native slash command through sealed Goal admission', async () => {
+    const { carrier, command, mutate, rpc } = await open(true);
+    const agentId = root.nativeSessionId;
+    const line = '/goal Check progress';
+    const result = { commandId: 'goal-command', result: { kind: 'success' } };
+    command.mockImplementationOnce(async () => {
+      carrier.setSelection?.({ ...root });
+      return {
+        kind: 'mutation',
+        mutation: { operation: 'create', objective: 'Check progress' },
+      };
+    });
+    mutate.mockResolvedValueOnce(result);
+    try {
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line,
+          submittedAttachments: [],
+        }),
+      ).toEqual({ ok: true, value: result });
+      expect(command).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        line,
+        expect.any(AbortSignal),
+        'plan',
+      );
+      expect(mutate).toHaveBeenCalledWith(
+        expect.any(Object),
+        agentId,
+        'goal-rpc',
+        { operation: 'create', objective: 'Check progress' },
+        expect.any(AbortSignal),
+        line,
+        expect.any(Function),
+      );
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('cannot grant a mutation for a nonselected root or a cap over 16', async () => {
+    const { carrier, get, mutate, rpc } = await open(true);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 17 },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(await rpc('goals/get', { agentId: foreignId })).toMatchObject({
+        ok: false,
+      });
+      expect(get).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 2 },
+        }),
+      ).toEqual({ ok: true, value: { ref: { id: 'goal-1', revision: 1 } } });
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      await carrier.close();
+    }
   });
 });

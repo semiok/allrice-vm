@@ -65,6 +65,12 @@ export type NativeOwnedUnary =
   | 'schedule/update'
   | 'schedule/delete';
 
+export type NativeWebSocketTiming = {
+  connectedMs: number;
+  receivedPings: number;
+  lastPingAgeMs?: number;
+};
+
 /** Dedicated outbound resources; never the global fetch pool or a listener. */
 export function nativeWebTransport(
   origin: string,
@@ -73,6 +79,7 @@ export function nativeWebTransport(
     error: unknown;
     closeCode: number;
     httpStatus: number | undefined;
+    timing?: NativeWebSocketTiming;
   }) => void,
   observeStartup?: (
     error: unknown,
@@ -640,6 +647,9 @@ export function nativeWebTransport(
       let socket: WebSocket;
       let responseStatus: number | undefined;
       let socketError: unknown;
+      let openedAt: number | undefined;
+      let lastPingAt: number | undefined;
+      let receivedPings = 0;
       try {
         socket = new WebSocket(url, {
           agent,
@@ -666,6 +676,13 @@ export function nativeWebTransport(
         throw new PersonVmError('PROVIDER_FAILED');
       }
       websockets.add(socket);
+      socket.once('open', () => {
+        openedAt = performance.now();
+      });
+      socket.on('ping', () => {
+        lastPingAt = performance.now();
+        receivedPings++;
+      });
       socket.on('error', (error) => {
         socketError ??= error;
         observe(error, responseStatus, true, 'websocket');
@@ -681,10 +698,23 @@ export function nativeWebTransport(
                 true,
                 'websocket',
               );
+              const now = performance.now();
               lost({
                 error: socketError,
                 closeCode,
                 httpStatus: responseStatus,
+                ...(openedAt === undefined
+                  ? {}
+                  : {
+                      timing: {
+                        connectedMs: Math.round(now - openedAt),
+                        receivedPings,
+                        lastPingAgeMs:
+                          lastPingAt === undefined
+                            ? undefined
+                            : Math.round(now - lastPingAt),
+                      },
+                    }),
               });
             }
             done();

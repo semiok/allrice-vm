@@ -1637,6 +1637,28 @@ suite(
       expect(h.log).toEqual(before);
     });
 
+    it('retains the stopped epoch proof when Worker shutdown only joins cleanup', async () => {
+      const h = await setup();
+      const owner = new PersonVmService({
+        ...h.options,
+        ownsEgressReceipt: () => true,
+      });
+      h.states.set(h.binding.vmId, 'stopped');
+      const before = h.log.length;
+      await owner.shutdownOwned(h.binding, false);
+      expect(h.log.slice(before)).not.toContain('native:stop');
+      expect(await h.peerStore.read(h.binding.personId)).toMatchObject({
+        phase: 'stopped',
+        egressReceipt: null,
+        leaseEpoch: h.binding.leaseEpoch,
+      });
+      expect(
+        await db`select action,result from person_vm_audit where vm_id=${h.binding.vmId}
+          and lease_epoch=${h.binding.leaseEpoch}
+          and action in ('stop.owner-joined','capacity.release')`,
+      ).toEqual([{ action: 'stop.owner-joined', result: 'succeeded' }]);
+    });
+
     async function permit(
       h: Awaited<ReturnType<typeof setup>>,
       participant: 'gateway' | 'entry',
@@ -2536,6 +2558,33 @@ suite(
       ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
       expect(await counts(h.rc.actor.id)).toEqual([]);
       expect(h.log).toEqual(before);
+    });
+    it('qualifies only after the previous admission round can roll over', async () => {
+      const h = await setup();
+      const personId = h.binding.personId;
+      await h.service.assertAdmissionBinding(h.rc, h.binding, signal());
+      const [prior] = await db`update person_virtual_machines
+        set admission_state=jsonb_set(
+          jsonb_set(admission_state,'{binding,leaseEpoch}',to_jsonb(lease_epoch-1)),
+          '{round}', jsonb_build_object('released', '[]'::jsonb, 'stop', 'pending'))
+        where person_id=${personId}
+        returning admission_version`;
+      await expect(
+        h.service.assertAdmissionBinding(h.rc, h.binding, signal()),
+      ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+      await db`update person_virtual_machines
+        set admission_state=jsonb_set(admission_state,'{round}',
+          jsonb_build_object('released','["gateway","entry"]'::jsonb,'stop','confirmed'))
+        where person_id=${personId}`;
+      await h.service.assertAdmissionBinding(h.rc, h.binding, signal());
+      const [current] = await db`select admission_version,admission_state
+        from person_virtual_machines where person_id=${personId}`;
+      expect(current!.admission_version).not.toBe(prior!.admission_version);
+      expect(current!.admission_state).toMatchObject({
+        binding: h.binding,
+        round: null,
+        previous: { released: ['gateway', 'entry'], stop: 'confirmed' },
+      });
     });
     it('qualification preserves current authority errors and cancellation after local egress checking', async () => {
       const h = await setup();

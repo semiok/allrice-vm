@@ -5,6 +5,10 @@ import type {
   EmployeePluginScope,
 } from './employee-plugin-carrier-authority';
 
+/** Invalidation only. Readers still ask the server for the exact scoped grant. */
+export const employeePluginDirectoryChanged =
+  'allrice.employee-plugin-directory-changed';
+
 const directory = z.object({
   instanceId: z.string(),
   modules: z.array(
@@ -20,6 +24,16 @@ const directory = z.object({
     }),
   ),
 });
+
+/** A browser event invalidates a read only. It carries no grant. */
+export function employeePluginGrantChanged({
+  organizationId,
+  workspaceId,
+  personId,
+  employeeInstanceId,
+}: EmployeePluginScope) {
+  return `allrice:employee-plugins:${organizationId}:${workspaceId}:${personId}:${employeeInstanceId}`;
+}
 
 /** Same authenticated module directory used by the capability panel. */
 export async function readEmployeePluginDirectory(

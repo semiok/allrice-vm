@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-terminal-controller/remote';
 import { DataAccessError } from '@allrice/database';
+import {
+  D_ENTRY_PAGE_UPLINK_BYTES,
+  type DEntryPageInput,
+} from '@allrice/d-entry-principal/types';
 
 const methods = TYPERT_REMOTE.methods;
 type TerminalEndpoint = keyof typeof methods;
@@ -63,4 +67,31 @@ export function accountTerminalInput(value: unknown) {
   if (codec?.mode !== 'strict') throw denied();
   codec.create().parse(decoded);
   return decoded;
+}
+
+/** Own the exact terminal's input without blocking cancel on the main mux. */
+export function accountTerminalUplink(stop: AbortController) {
+  let pending = Promise.resolve();
+  let bytes = 0;
+  return {
+    enqueue(
+      frame: DEntryPageInput,
+      write: (frame: DEntryPageInput) => Promise<void>,
+    ) {
+      stop.signal.throwIfAborted();
+      const size = Buffer.byteLength(JSON.stringify(frame));
+      if (bytes + size > D_ENTRY_PAGE_UPLINK_BYTES) throw denied();
+      bytes += size;
+      pending = pending
+        .then(() => {
+          stop.signal.throwIfAborted();
+          return write(frame);
+        })
+        .catch((error: unknown) => stop.abort(error))
+        .finally(() => {
+          bytes -= size;
+        });
+    },
+    join: () => pending,
+  };
 }

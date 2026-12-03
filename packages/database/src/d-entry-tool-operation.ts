@@ -1,0 +1,271 @@
+import {
+  type RequestContext,
+  type RuntimeActionBinding,
+  type RuntimeTaskRef,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import {
+  assertDEntryToolClaimWitness,
+  dEntryToolOperationClaim,
+  type DEntryToolOperationClaim,
+} from './d-entry-tool-operation-claim.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryBusinessRunOrigin,
+  withDEntryBusinessAuthority,
+  type DEntryBusinessScope,
+} from './d-entry-business-authority.ts';
+import { readActiveOfficialSkills } from './employees/vocational-skill-state.ts';
+import {
+  runtimePolicyDigest,
+  RuntimePolicyError,
+} from './runtime-policy-digest.ts';
+
+type DEntryNativeToolCall = Omit<
+  DEntryToolOperationClaim,
+  'operationId' | 'operationDigest'
+>;
+type CurrentNativeToolCall<T extends DEntryNativeToolCall> = {
+  claim: T;
+  scope: DEntryBusinessScope;
+  context: RequestContext;
+  expiresAt: Date;
+  skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
+  readSkillAsset: Awaited<ReturnType<typeof readActiveOfficialSkills>>['read'];
+  signal: AbortSignal;
+};
+
+const denied = () =>
+  new RuntimePolicyError('d_entry_tool_authority_unavailable');
+
+/** A5 approval and renewals read the immutable exact operation call. The
+ * originating login, Run, native step, Host and A4 task remain independent
+ * current authorities. The caller holds the existing ledger root lock. */
+export function requireDEntryToolOperationPolicy(
+  tx: TransactionSql,
+  binding: RuntimeActionBinding,
+  requestId: string,
+) {
+  return withDEntryToolOperationPolicy(
+    tx,
+    binding,
+    requestId,
+    ({ expiresAt }) => Promise.resolve(expiresAt),
+  );
+}
+
+export async function withDEntryToolOperationPolicy<T>(
+  tx: TransactionSql,
+  binding: RuntimeActionBinding,
+  requestId: string,
+  use: (input: CurrentNativeToolCall<DEntryToolOperationClaim>) => Promise<T>,
+  options?: { continuingProjectLease: true },
+) {
+  if (binding.policy.source !== 'd-entry-a5') throw denied();
+  const { scope, runId } = binding.task;
+  const [record] = await tx<
+    {
+      payload: unknown;
+      occurred_at: Date;
+      execution_spec: unknown;
+      service_expires: Date | null;
+    }[]
+  >`
+    select event.payload,event.occurred_at,run.execution_spec,
+      case when ${options?.continuingProjectLease === true}
+        then (select least(s.expires_at,s.hard_deadline_at)
+          from allrice_project_services s
+          join allrice_runtime_operations o on o.id=s.id and o.run_id=s.run_id
+            and o.organization_id=s.organization_id and o.workspace_id=s.workspace_id
+          join allrice_cloud_execution_attempts a on a.operation_id=s.id
+          where s.id=${binding.attempt.operationId} and s.run_id=run.id
+            and s.organization_id=run.organization_id and s.workspace_id=run.workspace_id
+            and s.owner_id=run.owner_id and s.session_id=${binding.task.chatSessionId}
+            and s.backend='cloud' and not s.stop_requested and a.outcome is null
+            and a.cleanup_confirmed_at is null
+            and o.snapshot->'binding'=${tx.json(binding)} and o.snapshot->>'status'='running'
+            and o.snapshot->>'cancelRequestId' is null
+            and o.lease_expires_at>clock_timestamp()
+            and least(s.expires_at,s.hard_deadline_at)>clock_timestamp()
+          for share of s,a nowait)
+        else null end as service_expires
+    from allrice_run_events event
+    join allrice_runs run on run.id=event.run_id
+    where event.id=${binding.policy.snapshotId} and event.run_id=${runId}
+      and event.organization_id=${scope.organizationId}
+      and event.workspace_id=${scope.workspaceId} and event.event_type='harness.native'
+      and run.owner_id=${binding.requestedBy.id}
+      and (run.state='running' or (${options?.continuingProjectLease === true} and run.state='succeeded'))
+      and run.execution_spec->>'generation'='4.0'
+      and (${options?.continuingProjectLease === true} or (event.payload->>'expiresAt')::timestamptz>clock_timestamp())
+    for share of event,run`;
+  const claim = dEntryToolOperationClaim.safeParse(record?.payload);
+  if (
+    !claim.success ||
+    !record ||
+    (options?.continuingProjectLease &&
+      (!record.service_expires || claim.data.tool !== 'workspace.project'))
+  )
+    throw denied();
+  const proof = claim.data;
+  const { session } = proof;
+  const expiresAt = new Date(proof.expiresAt);
+  if (
+    runtimePolicyDigest(proof) !== binding.policy.digest ||
+    proof.operationId !== binding.attempt.operationId ||
+    runtimePolicyDigest({ ...binding, policy: null }) !==
+      proof.operationDigest ||
+    runtimePolicyDigest(record.execution_spec) !==
+      binding.task.frozenConfiguration.digest ||
+    binding.requestedBy.type !== 'user' ||
+    binding.requestedBy.id !== session.personId ||
+    scope.organizationId !== session.organizationId ||
+    scope.workspaceId !== session.workspaceId ||
+    binding.task.chatSessionId !== session.threadId ||
+    binding.attempt.generation !== proof.leaseEpoch ||
+    expiresAt <= record.occurred_at
+  )
+    throw denied();
+  return withDEntryNativeToolCallAuthority(
+    tx,
+    binding.task,
+    proof,
+    requestId,
+    use,
+    record.service_expires ?? undefined,
+  );
+}
+
+/** Native authorization for a control-plane-only action in its owning
+ * transaction. Physical adapters additionally require a ledger operation. */
+export async function withDEntryNativeToolCallAuthority<
+  Claim extends DEntryNativeToolCall,
+  T,
+>(
+  tx: TransactionSql,
+  task: RuntimeTaskRef,
+  proof: Claim,
+  requestId: string,
+  use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
+  projectLeaseExpiry?: Date,
+) {
+  const { session } = proof;
+  const { scope, runId } = task;
+  if (
+    scope.organizationId !== session.organizationId ||
+    scope.workspaceId !== session.workspaceId ||
+    task.chatSessionId !== session.threadId ||
+    task.rootRunId !== runId ||
+    task.frozenConfiguration.employeeVersionId !==
+      session.preset.employeeVersionId
+  )
+    throw denied();
+  const expiresAt = projectLeaseExpiry ?? new Date(proof.expiresAt);
+  const declaredTools = await assertDEntryToolClaimWitness(tx, { task }, proof);
+  const host = {
+    personId: session.personId,
+    organizationId: session.organizationId,
+    vmId: session.vmId,
+    instanceId: proof.instanceId,
+    leaseEpoch: proof.leaseEpoch,
+    generation: proof.generation,
+  };
+  const [login] = await tx<{ authenticated_at: Date }[]>`
+    select created_at as authenticated_at from allrice_sessions where id=${proof.loginSessionId}
+      and user_id=${session.personId} and revoked_at is null
+      and expires_at>clock_timestamp() for share`;
+  if (!login) throw denied();
+  const context: RequestContext = {
+    requestId,
+    sessionId: proof.loginSessionId,
+    actor: { type: 'user', id: session.personId },
+    organizationId: session.organizationId,
+    workspaceId: session.workspaceId,
+    authenticatedAt: login.authenticated_at.toISOString(),
+    memberships: [],
+  };
+  await assertDEntryAccountHostWriter(tx, host, true);
+  const signal = AbortSignal.timeout(3_000);
+  const source = { kind: 'human' as const, context };
+  return withDEntryBusinessAuthority(
+    { address: session, host, source },
+    signal,
+    async (current, transaction, active) => {
+      await assertDEntryBusinessRunOrigin(
+        transaction,
+        current,
+        runId,
+        source,
+        !!projectLeaseExpiry,
+      );
+      if (
+        current.currentEmployeeRelease !==
+        task.frozenConfiguration.employeeVersionId
+      )
+        throw denied();
+      const [exact] = projectLeaseExpiry
+        ? [true]
+        : await transaction`
+        select queue.id from allrice_d_entry_task_queue queue
+        join allrice_d_entry_account_execution_fences fence
+          on fence.person_id=queue.person_id and fence.organization_id=queue.organization_id
+          and fence.execution_id=queue.id and fence.generation=queue.claim_generation
+          and fence.vm_id=queue.vm_id and fence.native_session_id=queue.native_session_id
+          and fence.message_id=queue.native_message_id and fence.cursor=queue.native_cursor
+        join allrice_run_events step on step.id=${proof.executionId} and step.run_id=${runId}
+          and step.organization_id=queue.organization_id and step.workspace_id=queue.workspace_id
+        where queue.id=${proof.taskId} and queue.claim_id=${proof.taskClaimId}
+          and queue.person_id=${session.personId} and queue.organization_id=${session.organizationId}
+          and queue.workspace_id=${session.workspaceId} and queue.vm_id=${session.vmId}
+          and queue.thread_id=${session.threadId} and queue.employee_instance_id=${session.employeeInstanceId}
+          and queue.native_session_id=${session.nativeSessionId} and queue.state='running'
+          and queue.login_session_id=${proof.loginSessionId} and queue.source='prompt'
+          and queue.claim_generation=${host.generation} and queue.claim_instance_id=${host.instanceId}
+          and queue.claim_epoch=${host.leaseEpoch} and queue.native_receipt_id is not null
+          and queue.native_generation=${host.generation} and queue.native_instance_id=${host.instanceId}
+          and queue.native_epoch=${host.leaseEpoch}
+          and fence.superseded_by is null and fence.stage in ('accepted','streaming')
+          and step.event_type='step.started' and step.payload->>'source'='dsh-native-attempt'
+          and step.payload->>'kind'='assistant'
+          and step.payload->>'sessionId'=${session.nativeSessionId}
+          and step.payload->>'attemptId'=${proof.attemptId}
+          and step.payload->>'turn'=${String(proof.turn)}
+          and step.payload->>'cursor'=${String(proof.cursor)}
+          and step.payload->>'vmInstanceId'=${host.instanceId}
+          and step.payload->>'leaseEpoch'=${String(host.leaseEpoch)}
+          and (step.payload->'contributingRequestIds') ? queue.request_id
+        for share of queue,fence,step`;
+      if (!exact) throw denied();
+      await transaction`select pg_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + session.organizationId}, 0))`;
+      const { skills, read } = await readActiveOfficialSkills(
+        context,
+        session.employeeInstanceId,
+        active,
+        transaction,
+        declaredTools,
+      );
+      const pinned = skills.filter(
+        ({ source: skill, revision }) =>
+          skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
+          proof.skillPins.some(
+            (pin) => pin.id === skill.id && pin.revision === revision,
+          ),
+      );
+      if (!pinned.length) throw denied();
+      const result = await use({
+        claim: proof,
+        scope: current,
+        context,
+        expiresAt,
+        skills: pinned,
+        readSkillAsset: read,
+        signal: active,
+      });
+      const [valid] = await transaction`select 1
+        where ${expiresAt}::timestamptz>clock_timestamp()`;
+      if (!valid) throw denied();
+      return result;
+    },
+    (run) => run(tx),
+  );
+}

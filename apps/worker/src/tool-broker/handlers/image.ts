@@ -8,6 +8,7 @@ import {
   finishImageOperation,
   recordImageReceipt,
   getToolBrokerFile,
+  getDatabase,
   publishWorkbenchArtifact,
   workbenchEnabled,
   authorizeBrandMediaImage,
@@ -24,6 +25,7 @@ import type { RiceToolHandler, RiceToolResult } from '../types.js';
 
 const knownFailureCodes = new Set([
   'IMAGE_AUTH_REQUIRED',
+  'IMAGE_SEND_AUTHORITY_DENIED',
   'IMAGE_RATE_LIMITED',
   'IMAGE_MODEL_UNAVAILABLE',
   'IMAGE_GENERATION_FAILED',
@@ -101,7 +103,8 @@ export const generateImage: RiceToolHandler = async ({
       leaseToken: input.managedBrowserJobLeaseToken,
     },
   };
-  const module = await authorizeBrandMediaImage(moduleCall, input.call.name);
+  const authority = await authorizeBrandMediaImage(moduleCall, input.call.name);
+  const module = authority?.invocation ? authority : undefined;
   let source;
   if (args.source) {
     const file = await getToolBrokerFile(input.context, args.source.objectId);
@@ -163,6 +166,15 @@ export const generateImage: RiceToolHandler = async ({
     const receipt = await requestCodexImage({
       configuration: claimed.configuration,
       prompt: args.prompt,
+      ...(authority
+        ? {
+            dispatchBrandMedia: (send: () => Promise<void>) =>
+              getDatabase().begin(async (tx) => {
+                await authority.beforeCommit(tx, true);
+                await send();
+              }),
+          }
+        : {}),
       ...(source ? { source } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });

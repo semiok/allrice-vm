@@ -61,6 +61,70 @@ it('keeps the admitted prompt of a long turn and excludes queued and future inpu
   });
 });
 
+it('attributes each native Goal attempt to its own durable input and rejects mixed turns', () => {
+  const first = {
+    id: 'first-goal-message',
+    source: { kind: 'goal', goalId: 'goal-native', revision: 3, round: 1 },
+  };
+  const second = {
+    id: 'second-goal-message',
+    source: { ...first.source, round: 2 },
+  };
+  const notice = {
+    id: 'closing-context',
+    source: { kind: 'tool-goal', form: 'notice' },
+  };
+  const time = { id: 'time-message', source: { kind: 'time-context' } };
+  const schedule = {
+    id: 'scheduled-message',
+    source: { kind: 'schedule' },
+    content: [
+      {
+        type: 'text',
+        text: 'Schedule\nreminder\nreminders_json: [{"schedule_id":"schedule-native"}]',
+      },
+    ],
+  };
+  function attempt(...messages) {
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: first },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+      ...messages.map((data) => ({ type: 'user/message', data })),
+    ].map((event, seq) => ({ ...event, seq }));
+    return readPromptOrigins(
+      events,
+      events.length - 1,
+      2,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    );
+  }
+  expect(attempt(time, second, notice)).toEqual({
+    turn: 2,
+    prompts: [],
+    delegated: false,
+    inherited: [],
+    goal: {
+      goalId: 'goal-native',
+      revision: 3,
+      round: 2,
+      messageId: 'second-goal-message',
+      cursor: 5,
+      nativeTurn: 2,
+      nativeTurnStartSequence: 3,
+    },
+  });
+  expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
+  for (const mixed of [userPrompt('human'), schedule, first]) {
+    expect(attempt(mixed, second)).toBeNull();
+    expect(attempt(second, mixed)).toBeNull();
+  }
+});
+
 it('derives the first owned prompt on a native fork without assigning its seeded ancestor prompt', () => {
   const fork = {
     id: 'fork',
@@ -156,10 +220,23 @@ function fixture(claimed = () => true) {
   const callbacks = new Map();
   const agents = new Map();
   const sessions = new Map();
+  const teams = new Map();
+  const teamRelays = new Set();
+  const teamMounts = new Map();
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
       sessions,
+      get(name) {
+        if (name === 'agentTeams')
+          return { tryMembership: (agent) => teams.get(agent) };
+        if (name === 'allriceAccountGuestReady')
+          return {
+            teamMountSignal: (agent) => teamMounts.get(agent),
+            isAntRelay: (sender, recipient) =>
+              teamRelays.has(sender + ':' + recipient),
+          };
+      },
       agents: {
         get: (id) => agents.get(id),
         isOwnedBy: (id, parent) => agents.get(id)?.parent === parent,
@@ -186,6 +263,7 @@ function fixture(claimed = () => true) {
     const seq = session.events.length;
     const event = { seq, type, data };
     session.events.push(event);
+    session.seq = seq + 1;
     callbacks.get('session/event')(session, event);
   }
   function input(agent, message, turn) {
@@ -229,6 +307,8 @@ function fixture(claimed = () => true) {
         delegations.claimed(agent.session, event.data, number)?.prompts,
       0,
       readDirect(agent.session),
+      (event, number) =>
+        delegations.isTeamRelay(agent.session, event.data, number),
     );
     return (
       origin && {
@@ -236,6 +316,7 @@ function fixture(claimed = () => true) {
         delegated: origin.delegated,
         ids: origin.prompts.map(({ requestId }) => requestId),
         inherited: origin.inherited.map(({ requestId }) => requestId),
+        ...(origin.teamRelay && { teamRelay: true }),
       }
     );
   }
@@ -245,6 +326,12 @@ function fixture(claimed = () => true) {
     emit('agent/disposed', { agent });
   }
   return {
+    teams,
+    teamRelays,
+    teamMounts,
+    pendingTeamPrompts: delegations.pendingTeamPrompts,
+    antBusy: delegations.antBusy,
+    drainAntChildren: delegations.drainAntChildren,
     agent,
     append,
     claimed: delegations.claimed,
@@ -363,6 +450,152 @@ it('binds an inbox relay to its accepted sender origin when the child resumes la
   f.input(child, { id: 'later', source: { kind: 'user' } }, 3);
   expect(f.proof(child, 3)).toBeNull();
 });
+
+it.each(['team', 'ordinary'])(
+  'requires actual native membership for a %s sibling relay',
+  (kind) => {
+    const f = fixture();
+    const root = f.agent('root');
+    f.openRoot(root, 1, 'origin');
+    const sender = f.createChild(root, 'sender');
+    const receiver = f.createChild(root, 'receiver');
+    f.teams.set(sender, { role: 'teammate', root });
+    if (kind === 'team') {
+      f.teams.set(receiver, { role: 'teammate', root });
+      f.teamRelays.add(sender.id + ':' + receiver.id);
+    }
+    f.append(receiver, 'turn/end', { turn: 1 });
+    f.append(receiver, 'turn/start', { turn: 2 });
+    f.input(receiver, relay('sibling-relay', sender), 2);
+    expect(f.proof(receiver, 2)?.ids).toEqual(
+      kind === 'team' ? ['origin'] : undefined,
+    );
+  },
+);
+
+it.each(['lead', 'teammate'])(
+  'will not adopt a Team relay to the %s queued by a retired mount',
+  (destination) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    f.openRoot(lead, 1, 'origin');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(lead, { role: 'lead', root: lead });
+    f.teams.set(child, { role: 'teammate', root: lead });
+    const [sender, receiver] =
+      destination === 'lead' ? [child, lead] : [lead, child];
+    f.teamRelays.add(sender.id + ':' + receiver.id);
+    const original = new globalThis.AbortController();
+    f.teamMounts.set(sender, original.signal);
+    const message = relay('queued-wake', sender);
+    f.emit('agent/inbox/inserted', { agent: receiver, message });
+    original.abort();
+    f.teamMounts.set(sender, new globalThis.AbortController().signal);
+    f.append(receiver, 'turn/end', { turn: 1 });
+    f.append(receiver, 'turn/start', { turn: 2 });
+    f.emit('agent/inbox/claimed', { agent: receiver, message, turn: 2 });
+    f.append(receiver, 'user/message', message);
+    expect(f.proof(receiver, 2)).toBeNull();
+  },
+);
+
+it('pins the live Team relay during native pre-step compaction', () => {
+  const f = fixture();
+  const lead = f.agent('lead');
+  f.openRoot(lead, 1, 'origin');
+  const child = f.createChild(lead, 'teammate');
+  f.teams.set(lead, { role: 'lead', root: lead });
+  f.teams.set(child, { role: 'teammate', root: lead });
+  f.teamRelays.add(child.id + ':' + lead.id);
+  const mount = new globalThis.AbortController();
+  f.teamMounts.set(child, mount.signal);
+  const message = relay('team-wake', child);
+  f.emit('agent/inbox/inserted', { agent: lead, message });
+  f.append(lead, 'turn/end', { turn: 1 });
+  f.append(lead, 'turn/start', { turn: 2 });
+  f.emit('agent/inbox/claimed', { agent: lead, message, turn: 2 });
+  expect(f.pendingTeamPrompts(lead.session, 2)).toMatchObject([
+    { requestId: 'origin' },
+  ]);
+  mount.abort();
+  expect(f.pendingTeamPrompts(lead.session, 2)).toBeNull();
+});
+
+it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
+  'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',
+  (outcome) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    f.openRoot(lead, 1, 'origin');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(lead, { role: 'lead', root: lead });
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.teamRelays.add(child.id + ':' + lead.id);
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.append(lead, 'turn/end', { turn: 1 });
+    f.append(lead, 'turn/start', { turn: 2 });
+    f.input(lead, relay('team-wake', child), 2);
+    expect(f.proof(lead, 2)).toEqual({
+      turn: 2,
+      delegated: true,
+      ids: ['origin'],
+      inherited: ['origin'],
+      teamRelay: true,
+    });
+    if (outcome !== 'missing-disposal') f.dispose(child);
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason: outcome.endsWith('-error') ? 'error' : 'completed',
+      ...(outcome === 'model-error' && {
+        lastAssistantMessage: [{ type: 'text', text: 'partial model output' }],
+      }),
+    });
+    expect(f.antBusy(lead.id)).toEqual({
+      busy: outcome === 'missing-disposal' || outcome === 'ambiguous-error',
+      revision: 2,
+    });
+  },
+);
+
+it.each(['drain confirmed', 'drain ambiguous', 'end confirmed'])(
+  'keeps an exact native release outcome (%s) through a drain',
+  async (outcome) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    const native = Promise.withResolvers();
+    const draining = f.drainAntChildren(lead.id, (ids) => {
+      expect(ids).toEqual([child.id]);
+      return native.promise;
+    });
+    f.dispose(child);
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason: outcome === 'end confirmed' ? 'completed' : 'error',
+    });
+    expect(f.antBusy(lead.id).busy).toBe(true);
+    if (outcome === 'drain confirmed') {
+      native.resolve();
+      await draining;
+    } else {
+      native.reject(Error('native teardown failed'));
+      await expect(draining).rejects.toThrow('native teardown failed');
+      await f.drainAntChildren(lead.id, () => {
+        throw Error('no exact activation');
+      });
+    }
+    expect(f.antBusy(lead.id).busy).toBe(outcome === 'drain ambiguous');
+    expect(f.antBusy('other').busy).toBe(false);
+  },
+);
 
 it('allows a settlement notice only after its paired native activation ends', () => {
   const f = fixture();
@@ -1029,6 +1262,7 @@ it('derives Search authority from the exact running turn and native child lineag
   expect(f.searchOrigin('root').proof).toEqual({
     rootSessionId: 'root',
     turn: 1,
+    cursor: root.session.events.length - 1,
     claims: [
       {
         sessionId: 'root',
@@ -1044,6 +1278,7 @@ it('derives Search authority from the exact running turn and native child lineag
   expect(f.searchOrigin('child').proof).toEqual({
     rootSessionId: 'root',
     turn: 1,
+    cursor: root.session.events.length - 1,
     claims: [
       {
         sessionId: 'root',
@@ -1085,6 +1320,7 @@ it('permits a native fork to search from its own adopted prompt and not from see
   expect(f.searchOrigin('fork')?.proof).toEqual({
     rootSessionId: 'fork',
     turn: 2,
+    cursor: fork.session.events.length - 1,
     claims: [
       {
         sessionId: 'fork',

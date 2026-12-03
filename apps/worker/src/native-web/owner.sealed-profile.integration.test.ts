@@ -17,6 +17,7 @@ import {
   holdReleasedProfile,
   readReleasedGuestProfile,
 } from '../d-entry/released-profile.js';
+import { accountOpenAiSolHighModelInfo } from '../person-vm/production-openai-runtime.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import * as NativeTransport from './transport.js';
 
@@ -48,6 +49,10 @@ function releasedCli() {
   );
 }
 
+// This suite starts the full CLI with a test gate that deliberately holds
+// appReady until another process has attempted the first artifact read.
+const sealedStartupTimeoutMs = 20_000;
+
 function assertOneNativeLogin(startup: {
   reads: number;
   receipts: number;
@@ -68,12 +73,14 @@ function assertOneNativeLogin(startup: {
   ]);
 }
 
-it(
-  'attests the real rc.2 account Host against its restricted release graph',
+it.each([false, true])(
+  'attests the real rc.2 account Host against its restricted release graph (Goal %s)',
   {
     timeout: 30_000,
   },
-  async () => {
+  async (accountGoalEnabled) => {
+    // Goal=true loads native Goal definitions and then mounts the employee
+    // tool guard in the same Cordis fiber before releasing the startup gate.
     const f = await setupNativeWebFixture(
       releasedCli(),
       roots,
@@ -81,6 +88,9 @@ it(
       undefined,
       {
         accountHost: true,
+        accountGoalEnabled,
+        historicalModels: [accountOpenAiSolHighModelInfo],
+        startupTimeoutMs: sealedStartupTimeoutMs,
       },
     );
     const signal = AbortSignal.timeout(15_000);
@@ -96,6 +106,11 @@ it(
       signal,
       f.seal.manifestSha256,
     );
+    const catalog = await f.owner.readModelCatalogFor(f.context, signal);
+    if (!catalog.ok) throw Error('Native model catalog unavailable');
+    expect(
+      catalog.value.groups.flatMap(({ models }) => models.map(({ id }) => id)),
+    ).not.toContain(accountOpenAiSolHighModelInfo.id);
     const ids = profile.graph.entries.map(({ id }) => id);
     expect(ids).toContain('@allrice/dsh-web-composition');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-attachment');
@@ -183,7 +198,7 @@ it(
       roots,
       cleanup,
       undefined,
-      {},
+      { startupTimeoutMs: sealedStartupTimeoutMs },
     );
     const active = new AbortController().signal;
     const command = f.launch.command;
@@ -433,6 +448,7 @@ it(
       cleanup,
       undefined,
       {
+        startupTimeoutMs: sealedStartupTimeoutMs,
         nativeToolEvidenceProbe: `
           import { randomUUID } from 'node:crypto';
           import { mkdir, writeFile } from 'node:fs/promises';
@@ -440,7 +456,7 @@ it(
           import { fileURLToPath } from 'node:url';
 
           export const inject = ['agents', 'agentPresets', 'sessions', 'permissionPresets',
-            'sandboxPolicy', 'approval', 'appReady'];
+            'sandboxPolicy', 'approval', 'appReady', 'commands', 'goals'];
           export function apply(ctx) {
             const root = fileURLToPath(new URL('../../', import.meta.url));
             const workspace = resolve(root, 'workspace');
@@ -521,6 +537,19 @@ it(
                     exitCode: outsideWrite.value.exitCode, sandbox: outsideWrite.value.sandbox,
                   },
                   escalated: escalated.isError,
+                  goal: {
+                    command: Boolean(ctx.commands.find(agent, 'goal')),
+                    tools: ['get_goal', 'create_goal', 'update_goal'].filter(name => agent.ctx.tools.get(name, agent)),
+                    readable: ctx.goals.get(agent) === undefined,
+                    mutations: ['create', 'edit', 'pause', 'resume', 'complete', 'block', 'clear'].map(method => {
+                      try {
+                        ctx.goals[method](agent, { objective: 'fixture', maxGoalRounds: 17 });
+                        return 'accepted';
+                      } catch (error) {
+                        return error.message;
+                      }
+                    }),
+                  },
                 };
               } finally {
                 await resumed.dispose();
@@ -564,6 +593,12 @@ it(
         sandbox: expect.objectContaining({ mode: 'workspace-write' }),
       },
       escalated: true,
+      goal: {
+        command: false,
+        tools: [],
+        readable: true,
+        mutations: Array(7).fill('D_ENTRY_GOAL_DISABLED'),
+      },
     });
     expect(receipt.outsideWrite.exitCode).not.toBe(0);
     expect(await read('workspace/inside')).toBe('ok');
@@ -578,6 +613,7 @@ it(
     const diagnostics: string[] = [];
     await expect(
       setupNativeWebFixture(releasedCli(), roots, cleanup, undefined, {
+        startupTimeoutMs: sealedStartupTimeoutMs,
         resetProbe: true,
         onPublicationDiagnostic: (message) => diagnostics.push(message),
       }),

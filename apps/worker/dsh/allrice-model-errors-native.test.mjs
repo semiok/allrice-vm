@@ -1,3 +1,4 @@
+import { openBrandMediaRelay } from '../src/harness/brand-media-egress.ts';
 import { readDshToolResult } from '@allrice/contracts';
 /* global Buffer, process */
 import { createHash, randomUUID } from 'node:crypto';
@@ -74,6 +75,7 @@ async function scenario({
   settle = true,
   cancel = false,
   contentCallsAllowed,
+  checkPhysicalRequests = false,
   compact = false,
   progressPause = false,
   accounting = false,
@@ -90,7 +92,8 @@ async function scenario({
   let serverError, compactionError, accountingCloseError;
   let adoptionAttempts = 0,
     personalDirectoryReads = 0;
-  let contentCalls = 0,
+  let physicalDenials = 0,
+    contentCalls = 0,
     compactionRejected = false,
     progressChecks = 0,
     progressContinued = false;
@@ -208,7 +211,16 @@ async function scenario({
   await once(server, 'listening');
   const baseURL = `http://127.0.0.1:${server.address().port}`;
   let client;
+  let relay;
   try {
+    if (checkPhysicalRequests)
+      relay = await openBrandMediaRelay(
+        [`${baseURL}/codex/responses`],
+        async () => {
+          physicalDenials++;
+          throw Error('synthetic revoked grant');
+        },
+      );
     await symlink(
       resolve(import.meta.dirname, '../node_modules'),
       join(root, 'node_modules'),
@@ -218,12 +230,15 @@ async function scenario({
       resolve(import.meta.dirname, 'allrice-restricted.cordis.yml'),
       'utf8',
     );
+    const profile = source.replace(
+      '      openai-codex:\n',
+      `      openai-codex:\n        baseURL: ${baseURL}\n`,
+    );
     await writeFile(
       join(root, 'profile.yml'),
-      source.replace(
-        '      openai-codex:\n',
-        `      openai-codex:\n        baseURL: ${baseURL}\n        transport: sse\n`,
-      ),
+      checkPhysicalRequests
+        ? profile
+        : profile.replace(/^ {8}transport: .*$/m, '        transport: sse'),
     );
     await writeFile(
       join(root, 'credentials.yaml'),
@@ -252,6 +267,9 @@ async function scenario({
         environment: {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
           ALLRICE_PROGRESS_GUARD_ENABLED: '1',
+          ...(checkPhysicalRequests
+            ? { ALLRICE_BRAND_MEDIA_AUTHORITY: '1' }
+            : {}),
           DSH_CORDIS_CONFIG: join(root, 'profile.yml'),
           DSH_DISTRIBUTION_VERSION: DSH_DISTRIBUTION_CURRENT_VERSION,
           DSH_SESSION_ROOT: join(root, 'sessions'),
@@ -419,13 +437,19 @@ async function scenario({
           personalScene ||
           personalSkill,
         requireTaskProgress: true,
-        requireRunAdmission: accounting,
+        requireRunAdmission: accounting || !!relay,
         requireNativeAccounting: accounting,
       });
     }
     await launch();
     const sessionId = `synthetic-recovery-${randomUUID()}`;
-    if (accounting) await client.beginRun(sessionId, randomUUID());
+    if (accounting || relay)
+      await client.beginRun(
+        sessionId,
+        randomUUID(),
+        undefined,
+        relay?.descriptor,
+      );
     const events = () =>
       notices
         .filter((n) => n.method === 'session.event')
@@ -528,13 +552,14 @@ async function scenario({
       }
     }
     if (serverError) throw serverError;
-    if (accounting) await client.endRun(sessionId);
+    if (accounting || relay) await client.endRun(sessionId);
     return {
       requests,
       events: events(),
       bridgeCalls,
       toolCalls,
       contentCalls,
+      physicalDenials,
       compactionRejected,
       compactionError,
       connections,
@@ -543,11 +568,24 @@ async function scenario({
   } finally {
     receiptRelease.resolve();
     if (!accountingCloseError) await client?.close();
+    await relay?.close();
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
     await rm(root, { recursive: true, force: true });
   }
 }
+
+it('guards the actual pinned Codex POST after public DSH stream admission', async () => {
+  const ordinary = await scenario({ contentCallsAllowed: 50, failures: [] });
+  expect(ordinary.requests).toHaveLength(1);
+  const guarded = await scenario({
+    contentCallsAllowed: 50,
+    failures: [],
+    checkPhysicalRequests: true,
+  });
+  expect(guarded.requests).toHaveLength(0);
+  expect(guarded.physicalDenials).toBeGreaterThan(0);
+}, 45_000);
 
 describe('content authorization uses actual DSH dispatch and compaction', () => {
   it(`rechecks content after a native progress pause before the provider request`, async () => {

@@ -2,12 +2,16 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
@@ -16,10 +20,15 @@ import ToolRuntime, {
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import {
+  accountEmployeePresetTools,
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
 } from './account-employee-tool-guard.js';
+import { accountGuestProviderProof } from './account-terminal-provider.js';
+import { requireAccountGuestProviders } from './production-account-control.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -91,6 +100,7 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
 
 async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
+  antCollab?: Parameters<typeof installAccountEmployeeTools>[1]['antCollab'],
 ) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
@@ -213,18 +223,54 @@ async function managedFixture(
     collect: () => ({}),
   });
   ctx.provide('workingDirectory', {
-    ensure: async () => binding.cwd,
+    ensure: async (current: Agent) =>
+      current === peer ? peerBinding.cwd : binding.cwd,
   } as unknown as Context['workingDirectory']);
   ctx.provide('sandboxPolicy', {
     resolve: () => ({ mode }),
   });
   ctx.provide('userQuestions', {} as Context['userQuestions']);
+  ctx.provide('agents', {} as Context['agents']);
+  await ctx.plugin(SkillRegistry, {});
+  const skill = {
+    name: 'fixture-vocational-skill',
+    description: 'A governed vocational Skill',
+    provider: 'fixture-managed',
+    source: 'fixture-managed',
+    invocation: { userInvocable: true, modelInvocable: true },
+    content: 'Use the verified source before drawing a conclusion.',
+  };
+  let enabled = true;
+  let invalidate: () => void;
+  await ctx.plugin({
+    inject: ['skills'],
+    apply(target) {
+      target.skills.registerProvider((control) => {
+        invalidate = control.invalidate;
+        return {
+          name: 'fixture-managed',
+          async list({ cwd }) {
+            return enabled && cwd === binding.cwd
+              ? [{ ...skill, rank: 600, locator: skill.name }]
+              : [];
+          },
+          async get(candidate, { cwd }) {
+            return enabled &&
+              cwd === binding.cwd &&
+              candidate.locator === skill.name
+              ? skill
+              : undefined;
+          },
+        };
+      });
+    },
+  });
 
   const modules = await loadAccountEmployeeToolModules(import.meta.filename);
   await ctx.plugin({
     inject: ['tools'],
-    apply: (scope) =>
-      installAccountEmployeeTools(scope, {
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
         modules,
         linux: { run: shell },
         writes: { register, finish },
@@ -236,10 +282,13 @@ async function managedFixture(
             config: { allowParallelInProgress: true },
           },
           { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
         ],
         lifetime: lifetime.signal,
+        antCollab,
         readCurrent,
-      }),
+      });
+    },
   });
 
   function call(name: string, args: unknown, scope = agent) {
@@ -273,6 +322,11 @@ async function managedFixture(
     reminder,
     append,
     shellArgs,
+    skill,
+    disableSkill() {
+      enabled = false;
+      invalidate();
+    },
     inputBytes,
     inputFinished,
     publishSchedule() {
@@ -287,6 +341,206 @@ async function managedFixture(
     },
   };
 }
+
+it('keeps native file references without mounting preset filesystem tools or their prompt sections', () => {
+  const plugins = accountEmployeePresetTools([
+    { name: '@deepseek-ai/dsh-file-reference-local' },
+    {
+      name: 'cordis:group',
+      config: [
+        { name: '@deepseek-ai/dsh-tool-fs' },
+        { name: '@deepseek-ai/dsh-tool-fs-search' },
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-working-directory' },
+      ],
+    },
+  ]);
+  expect(plugins).toEqual([
+    { name: '@deepseek-ai/dsh-file-reference-local' },
+    {
+      name: 'cordis:group',
+      config: [{ name: '@deepseek-ai/dsh-working-directory' }],
+    },
+  ]);
+});
+
+it.each([
+  undefined,
+  'account-employee-tool-prompt-v2',
+  'account-employee-tool-prompt-v3',
+  'account-employee-tool-prompt-v4',
+  'account-employee-tool-prompt-v5',
+  'account-employee-tool-prompt-v6',
+  'account-employee-tool-prompt-v7',
+])(
+  'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
+  async (oldToolPrompt) => {
+    const signal = new AbortController().signal;
+    const providers = accountGuestProviderProof;
+    const webSearch = 'account-managed-web-search-v1';
+    let confirmStop!: () => void;
+    const stop = vi.fn(
+      () => new Promise<void>((resolve) => (confirmStop = resolve)),
+    );
+    await expect(
+      requireAccountGuestProviders(
+        { providers, toolPrompt: 'account-employee-tool-prompt-v8', webSearch },
+        stop,
+        signal,
+        accountEmployeeToolPromptProof,
+        true,
+      ),
+    ).resolves.toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    const rejected = vi.fn();
+    const checked = requireAccountGuestProviders(
+      {
+        providers,
+        webSearch,
+        ...(oldToolPrompt && { toolPrompt: oldToolPrompt }),
+      },
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      true,
+    ).catch(rejected);
+    try {
+      expect(stop).toHaveBeenCalledOnce();
+      await nextTurn();
+      expect(rejected).not.toHaveBeenCalled();
+    } finally {
+      confirmStop?.();
+      await checked;
+    }
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+    );
+  },
+);
+
+it('joins retained account Hosts whose installed search capability differs from the deployment', async () => {
+  const base = {
+    providers: accountGuestProviderProof,
+    toolPrompt: accountEmployeeToolPromptProof,
+  };
+  const present = { ...base, webSearch: accountWebSearchProof };
+  const stop = vi.fn(async () => {});
+  const signal = new AbortController().signal;
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+    ),
+  ).resolves.toBeUndefined();
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      true,
+    ),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      true,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(stop).toHaveBeenCalledTimes(2);
+});
+
+it('offers and executes the pinned native skill loader only for the scoped employee', async () => {
+  const h = await managedFixture();
+  try {
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
+    expect(prompt.tools.map(({ name }) => name)).toContain('skill');
+    const loaded = await h.call('skill', { name: h.skill.name });
+    expect(loaded.isError ? loaded.error : undefined).toBeUndefined();
+    expect(loaded).toMatchObject({
+      isError: false,
+      value: { name: h.skill.name, content: h.skill.content },
+    });
+    expect(await h.call('skill', { name: h.skill.name }, h.peer)).toMatchObject(
+      {
+        isError: true,
+      },
+    );
+    h.disableSkill();
+    expect(await h.call('skill', { name: h.skill.name })).toMatchObject({
+      isError: true,
+      error: { message: expect.stringContaining('no longer available') },
+    });
+  } finally {
+    await h.close();
+  }
+});
+
+it('offers Bash for an account TXT attachment without offering a denied native read tool', async () => {
+  const h = await managedFixture();
+  try {
+    const path = '/work/.allrice-account-attachments/files/fixture/proof.txt';
+    const read = vi.fn(async () => 'unexpected native read');
+    h.ctx.tools.register(
+      defineTool({
+        name: 'read',
+        description: 'Read a file.',
+        parameters: { file_path: { type: 'string', required: true } },
+        output: {
+          schema: { type: 'string' },
+          render: (_args, text) => [{ type: 'text', text }],
+        },
+        execute: read,
+      }),
+    );
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
+    expect(prompt.tools.map(({ name }) => name)).toContain('bash');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain('read');
+    expect(await h.call('read', { file_path: path })).toMatchObject({
+      isError: true,
+      error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+    });
+    expect(read).not.toHaveBeenCalled();
+    const command = 'cat -- ' + path;
+    expect(
+      await h.call('bash', { command, description: 'Read the uploaded TXT' }),
+    ).toMatchObject({
+      isError: false,
+      value: { stdout: { text: 'namespace stdout' } },
+    });
+    expect(h.shell).toHaveBeenCalledExactlyOnceWith(
+      h.binding.nativeSessionId,
+      { entry: 'shell', command, readOnly: true },
+      expect.any(AbortSignal),
+      undefined,
+    );
+  } finally {
+    await h.close();
+  }
+});
 
 it('sends EOF to a native foreground Bash command after the A2 startup byte', async () => {
   const h = await managedFixture();
@@ -548,6 +802,73 @@ it('uses the native Bash contract to run only the authenticated employee shell a
   }
 });
 
+it('reads Team tool ownership once per prompt and omits unapproved tool definitions', async () => {
+  const antCollab = {
+    liveDefinitions: vi.fn(async () => undefined),
+    liveGrant: vi.fn(async () => undefined),
+    definition: vi.fn(() => undefined),
+    definitions: vi.fn(() => undefined),
+    mountGrant: vi.fn(() => undefined),
+    restoreAfterReadFailure: vi.fn(async () => false),
+    executeTool: vi.fn(),
+  };
+  const h = await managedFixture('read-only', antCollab);
+  try {
+    for (const name of ['read', 'unsupported_search']) {
+      h.ctx.tools.register(
+        defineTool({
+          name,
+          description: 'Unmanaged fixture tool.',
+          parameters: {},
+          output: {
+            schema: { type: 'string' },
+            render: (_args, text) => [{ type: 'text', text }],
+          },
+          execute: async () => 'unmanaged',
+        }),
+      );
+    }
+    const prompt = await h.ctx.systemPrompt.assemble({
+      scope: h.agent,
+      agent: h.agent,
+    });
+    expect(prompt.tools.map(({ name }) => name)).toContain('bash');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain('read');
+    expect(prompt.tools.map(({ name }) => name)).not.toContain(
+      'unsupported_search',
+    );
+    expect(antCollab.liveGrant).toHaveBeenCalledExactlyOnceWith(
+      h.agent,
+      expect.any(AbortSignal),
+    );
+    expect(antCollab.definition).not.toHaveBeenCalled();
+  } finally {
+    await h.close();
+  }
+});
+
+it('omits native scheduling schemas for a delegated employee', async () => {
+  const h = await managedFixture();
+  try {
+    h.publishSchedule();
+    await vi.waitFor(() =>
+      expect(h.ctx.tools.get('schedule_create')).toBeDefined(),
+    );
+    const child = { ...h.agent, options: { subagentDepth: 1 } } as Agent;
+    const schemas = async (agent: Agent) =>
+      (await h.ctx.systemPrompt.assemble({ scope: agent, agent })).tools.map(
+        ({ name }) => name,
+      );
+    expect(await schemas(h.agent)).toContain('schedule_create');
+    expect(await schemas(child)).toContain('bash');
+    expect(
+      (await schemas(child)).filter((name) => name.startsWith('schedule_')),
+    ).toEqual([]);
+  } finally {
+    await h.close();
+  }
+});
+
 it('denies a foreign cwd, forged calling agent, revoked worker, and scoped native-name shadow', async () => {
   const h = await managedFixture();
   try {
@@ -580,10 +901,32 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
           );
         },
       });
+      const prompt = await h.ctx.systemPrompt.assemble({
+        scope: h.agent,
+        agent: h.agent,
+      });
+      expect(prompt.tools.map(({ name }) => name)).not.toContain('bash');
       expect(await h.call('bash', h.shellArgs)).toMatchObject({
         isError: true,
       });
       expect(execute).not.toHaveBeenCalled();
+      const off = h.ctx.on(
+        'system-prompt/assemble',
+        async (_assembly, _context, next) => {
+          await shadowed.dispose();
+          return next();
+        },
+        { global: true, prepend: true },
+      );
+      try {
+        const raced = await h.ctx.systemPrompt.assemble({
+          scope: h.agent,
+          agent: h.agent,
+        });
+        expect(raced.tools.map(({ name }) => name)).not.toContain('bash');
+      } finally {
+        off();
+      }
     } finally {
       await shadowed.dispose();
     }

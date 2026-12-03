@@ -69,12 +69,31 @@ export function rowBinding(row: Record<string, unknown>): PersonVmBinding {
 
 /** Internal shared check for the producer and its service's ingress qualifier. */
 export function checkAdmissionBinding(
-  tx: AdmissionTransaction,
+  tx: Pick<AdmissionTransaction, 'row' | 'state'>,
   binding: PersonVmBinding,
 ) {
   if (!sameBinding(rowBinding(tx.row), binding))
     throw new PersonVmError('LEASE_LOST');
   if (tx.state.revoked) throw new PersonVmError('AUTHORIZATION_DENIED');
+}
+
+function readAdmissionState(
+  row: Record<string, unknown>,
+  binding: PersonVmBinding,
+) {
+  if (!('admission_state' in row)) throw new PersonVmError('PROVIDER_FAILED');
+  const state = row.admission_state as AdmissionState;
+  if (row.admission_version && !state.sourceId)
+    throw new PersonVmError('PROVIDER_FAILED');
+  const current = !!state.sourceId && sameBinding(state.binding, binding);
+  if (
+    !current &&
+    state.round &&
+    (!released(state.round) ||
+      !['none', 'confirmed'].includes(state.round.stop))
+  )
+    throw new PersonVmError('LEASE_LOST');
+  return { state, current };
 }
 
 /** Only this PG projection owns gate/permit facts. Local handles never count as authority. */
@@ -91,6 +110,25 @@ export class PostgresPersonVmAdmissionStore {
       if (row?.admission_state?.revoked)
         throw new PersonVmError('AUTHORIZATION_DENIED');
       signal.throwIfAborted();
+    } finally {
+      await session.end();
+    }
+  }
+  /** Read behind any already-running row writer, sharing the model's
+   * physical pin. Initialization and rollover use the writer path. */
+  async readBinding(personId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const session = new VmSqlSession(this.openSql());
+    try {
+      const [row] = await session.query(
+        () =>
+          session.client`select person_id,organization_id,vm_id,instance_id,lease_epoch,
+            phase,admission_state,admission_version,disk_retained,egress_receipt
+            from person_virtual_machines where person_id=${personId} for share`,
+      );
+      signal.throwIfAborted();
+      if (!row || row.phase === 'deleted') throw new PersonVmError('NOT_FOUND');
+      return { row, ...readAdmissionState(row, rowBinding(row)) };
     } finally {
       await session.end();
     }
@@ -126,21 +164,12 @@ export class PostgresPersonVmAdmissionStore {
         await sql`select * from person_virtual_machines where person_id=${personId} for update`;
       if (!row || (row.phase === 'deleted' && !allowDeleted))
         throw new PersonVmError('NOT_FOUND');
-      if (!('admission_state' in row))
-        throw new PersonVmError('PROVIDER_FAILED');
       const binding = rowBinding(row);
-      let state = row.admission_state as AdmissionState;
+      const { state: prior, current } = readAdmissionState(row, binding);
+      let state = prior;
       let version = row.admission_version as string | null;
       let dirty = false;
-      if (version && !state.sourceId)
-        throw new PersonVmError('PROVIDER_FAILED');
-      if (!state.sourceId || !sameBinding(state.binding, binding)) {
-        if (
-          state.round &&
-          (!released(state.round) ||
-            !['none', 'confirmed'].includes(state.round.stop))
-        )
-          throw new PersonVmError('LEASE_LOST');
+      if (!current) {
         state = {
           sourceId: randomUUID(),
           binding,

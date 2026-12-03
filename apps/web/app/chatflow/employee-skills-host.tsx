@@ -203,14 +203,17 @@ export interface EmployeeSkillsHostProps {
   onStart?: (skill: EmployeeSkill, onAccessLost: () => void) => Promise<void>;
   navigationRef?: Ref<{ navigateHome: () => void }>;
   onNotice?: (message: string) => void;
+  onSkillChanged?: () => void;
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
 }
 
-interface EmployeeSkillsHostView {
+export interface EmployeeSkillsHostView {
   section: ReactNode;
   layer: EmployeeSkillLayer | null;
   renderSection: (onNavigate?: () => void) => ReactNode;
   navigateHome: () => void;
+  addSkill?: () => void;
+  retryAddSkill?: () => void;
 }
 const EmployeeSkillsContext = createContext<EmployeeSkillsHostView | null>(
   null,
@@ -405,6 +408,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   lifetimeSignal,
   onStart,
   onNotice,
+  onSkillChanged,
   onView,
 }: Omit<
   EmployeeSkillsHostProps,
@@ -756,6 +760,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       if (!mounted.current || controller.signal.aborted) return;
       show({ kind: 'success', payload: current.payload, result });
       finishRead();
+      onSkillChanged?.();
     } catch (error) {
       if (!mounted.current || controller.signal.aborted) return;
       const unknown =
@@ -1045,6 +1050,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       title = page.current ? `更新“${page.current.displayName}”` : '添加技能';
       content = (
         <EmployeeSkillSourceForm
+          standalone={!!scope.dEntryThreadId}
           operation={page.current ? 'update' : 'install'}
           name={page.current?.displayName}
           draft={page.draft}
@@ -1068,6 +1074,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           pending={page.pending}
           error={page.error}
           reread={page.reread}
+          accountOnly={!!scope.dEntryThreadId}
           disabledBindingLabel={copy.disabledBindingLabel}
           onBack={back}
           onConfirm={() => void confirm()}
@@ -1169,7 +1176,21 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   // Publish before paint. Memo prevents the projection's parent render from
   // republishing unchanged Reader state; no second catalog or scope cache.
   useLayoutEffect(() => {
-    onView({ section: renderSection(), layer, renderSection, navigateHome });
+    onView({
+      section: renderSection(),
+      layer,
+      renderSection,
+      navigateHome,
+      addSkill:
+        !readOnly &&
+        view.status === 'ready' &&
+        view.catalog.canInstall &&
+        !layer
+          ? () => openSource()
+          : undefined,
+      retryAddSkill:
+        !readOnly && view.status === 'error' ? view.onRetry : undefined,
+    });
   });
   return null;
 });
