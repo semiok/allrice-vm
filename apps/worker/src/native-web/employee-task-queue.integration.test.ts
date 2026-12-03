@@ -95,6 +95,7 @@ import {
 } from '../d-entry/account-workbench-http.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
+import { readAccountGuestSession } from './production-account-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
@@ -325,14 +326,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       onUncertainDispatch?: Parameters<
         typeof createEmployeeTaskDispatcher
       >[0]['onUncertainDispatch'],
+      prepareOutsideDispatchFence?: true,
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
         queue,
         sessionNative,
-        sessionAuthority: { dispatch },
-        nativeInbox: { send, observe, resume },
+        sessionAuthority: {
+          dispatch,
+          prepareDispatch: sessionAuthority.prepareDispatch,
+        },
+        nativeInbox: { send, observe, resume, prepareOutsideDispatchFence },
         onUncertainDispatch,
         recoveryAuthority: {
           async withCurrent(
@@ -1368,6 +1373,97 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).resolves.toBe(true);
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
+  }, 30_000);
+
+  it('keeps a page PTY admission readable during workspace, memory and skill prompt preparation', async () => {
+    const f = await setup({ productionFence: true });
+    const { db } = isolated;
+    const operationId = randomUUID();
+    await f.hostStore.withWriter(f.initial, ({ tx }) =>
+      recordDEntryA2Write(
+        tx,
+        f.initial,
+        f.jobId,
+        f.a,
+        operationId,
+        'page-terminal',
+      ),
+    );
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const promptKinds = ['workspace', 'memory', 'skill'];
+    const acknowledged: string[] = [];
+    const observeTerminal = () =>
+      db.begin(async (tx) => {
+        await tx`set local lock_timeout='100ms'`;
+        const [row] = await tx`select lease_epoch from person_virtual_machines
+        where person_id=${f.initial.personId} for share`;
+        expect(Number(row?.lease_epoch)).toBe(f.initial.leaseEpoch);
+        return readAccountGuestSession({
+          session: f.a,
+          request: { id: f.a.nativeSessionId },
+          requestId: randomUUID(),
+          signal,
+        });
+      });
+    for (const kind of promptKinds) {
+      const prepared = deferred();
+      const releasePreparation = deferred();
+      const ticket = await f.prompt(f.a, randomUUID(), kind);
+      f.send.mockImplementationOnce(async (task, active, authority) => {
+        prepared.resolve();
+        await releasePreparation.promise;
+        active.throwIfAborted();
+        if (!authority?.withInboxAuthority)
+          throw Error('Expected an exact, deferred native inbox fence');
+        return authority.withInboxAuthority(async () => {
+          // The final native ACK still owns a physical pin.
+          await expect(
+            db.begin(async (tx) => {
+              await tx`select 1 from person_virtual_machines
+              where person_id=${f.initial.personId} for update nowait`;
+            }),
+          ).rejects.toMatchObject({ code: '55P03' });
+          acknowledged.push(kind);
+          return acceptance(task);
+        });
+      });
+      const dispatch = worker.dispatchOne(signal);
+      try {
+        await Promise.race([prepared.promise, dispatch]);
+        // A real writer can join the VM during pre-offer native preparation.
+        // The old callback already held a physical SHARE at this point.
+        await db.begin(async (tx) => {
+          await tx`select 1 from person_virtual_machines
+            where person_id=${f.initial.personId} for update nowait`;
+        });
+        await expect(observeTerminal()).resolves.toMatchObject({
+          binding: f.a,
+        });
+      } finally {
+        releasePreparation.resolve();
+        await dispatch;
+      }
+      const task = f.send.mock.lastCall![0];
+      await expect(
+        worker.finish(task, {
+          ...witness(task),
+          kind: 'succeeded',
+          acceptance: acceptance(task),
+        }),
+      ).resolves.toBe(true);
+      expect(await f.state(ticket.id)).toBe('succeeded');
+      await expect(observeTerminal()).resolves.toMatchObject({ binding: f.a });
+    }
+    expect(acknowledged).toEqual(promptKinds);
+    await db.begin((tx) =>
+      finishDEntryA2Write(
+        tx,
+        f.initial,
+        f.jobId,
+        f.a.nativeSessionId,
+        operationId,
+      ),
+    );
   }, 30_000);
 
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {

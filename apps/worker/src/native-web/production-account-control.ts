@@ -96,6 +96,7 @@ import {
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
+import { accountControlDiagnostic } from './startup-diagnostic.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
@@ -1582,6 +1583,7 @@ export function createProductionStageAAccountControl(input: {
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
+      prepareOutsideDispatchFence: true,
       async send(task, signal, authority) {
         const { attempt } = task;
         if (task.source !== 'prompt' || !attempt) throw unavailable();
@@ -1594,8 +1596,13 @@ export function createProductionStageAAccountControl(input: {
         });
         let offered = false;
         let rejected = false;
+        let stage = 'authority';
+        const started = performance.now();
         try {
-          if (!owner.modelAdapterId || !authority) throw denied();
+          if (!owner.modelAdapterId || !authority?.withInboxAuthority)
+            throw denied();
+          const withInboxAuthority = authority.withInboxAuthority;
+          stage = 'session-origin';
           const binding = await taskOrigin(entry, task);
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
@@ -1605,6 +1612,7 @@ export function createProductionStageAAccountControl(input: {
             (part) => part.type === 'file',
           );
           if (files.length) {
+            stage = 'attachment-receipts';
             const receipts = [
               ...new Set(files.map(({ receiptId }) => receiptId)),
             ];
@@ -1638,8 +1646,10 @@ export function createProductionStageAAccountControl(input: {
             }
             if (!staged) return noAcceptance(retryable);
           }
+          stage = 'model-route';
           const selected = await modelForRoot(entry, binding);
-          if (selected)
+          if (selected) {
+            stage = 'sync-model';
             await call(
               entry,
               'sync-model',
@@ -1647,6 +1657,8 @@ export function createProductionStageAAccountControl(input: {
               signal,
               owner,
             );
+          }
+          stage = 'prompt-scope';
           const scopeId = randomUUID();
           return await withAccountPromptScope(
             owner,
@@ -1676,21 +1688,28 @@ export function createProductionStageAAccountControl(input: {
             },
             signal,
             async (scope, observer) => {
-              offered = true;
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
                 args: prompt,
               } as const;
-              await scope.invoke(invocation, signal).catch((error: unknown) => {
-                rejected =
-                  !!error &&
-                  typeof error === 'object' &&
-                  'code' in error &&
-                  typeof error.code === 'string' &&
-                  isCertainNativePromptRejection(invocation, error.code);
-                throw error;
+              stage = 'inbox-authority';
+              await withInboxAuthority(async (active) => {
+                stage = 'inbox-offer';
+                offered = true;
+                await scope
+                  .invoke(invocation, active)
+                  .catch((error: unknown) => {
+                    rejected =
+                      !!error &&
+                      typeof error === 'object' &&
+                      'code' in error &&
+                      typeof error.code === 'string' &&
+                      isCertainNativePromptRejection(invocation, error.code);
+                    throw error;
+                  });
               });
+              stage = 'inbox-receipt';
               const messageId = await observer.readInsertedMessageId(signal);
               if (!messageId) throw unavailable();
               const fact = await readInbox(
@@ -1735,6 +1754,9 @@ export function createProductionStageAAccountControl(input: {
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
             executionId: task.id,
+            stage,
+            elapsedMs: Math.round(performance.now() - started),
+            ...accountControlDiagnostic(error, signal),
             code:
               error instanceof PersonVmError
                 ? error.code

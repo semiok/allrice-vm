@@ -171,6 +171,9 @@ export async function joinAccountHostJob(
   return { kind: 'job-joined', host, jobId: job.jobId, receiptId: job.jobId };
 }
 
+export type AccountHostReconciliationStage =
+  'physical-vm' | 'host-record' | 'native-job' | 'host-receipt' | 'idle-sample';
+
 export function createAccountHostSupervisor(input: {
   store: DEntryAccountHostStore;
   process: DEntryAccountHostProcessPort;
@@ -345,6 +348,7 @@ export function createAccountHostSupervisor(input: {
   async function reconcile(
     vm: DEntryAccountVm,
     signal: AbortSignal,
+    stage?: (stage: AccountHostReconciliationStage) => void,
   ): Promise<Admission> {
     const checking = AbortSignal.any([lifetime, signal]);
     checking.throwIfAborted();
@@ -353,12 +357,15 @@ export function createAccountHostSupervisor(input: {
         return { kind: 'wake-required' } as const;
       return acquire(vm, checking);
     }
+    stage?.('host-record');
     const row = await store.read(vm.personId);
     if (!row || row.phase === 'stopped') {
       if (row?.stopReason === 'crash') return afterCrash();
       return { kind: 'wake-required' };
     }
+    stage?.('native-job');
     const native = await port.observe(row, checking);
+    stage?.('host-receipt');
     const status = await observe(row, vm, native, checking);
     if (!status) {
       const after = await store.read(vm.personId);
@@ -368,8 +375,10 @@ export function createAccountHostSupervisor(input: {
       if (after?.stopReason === 'crash') return afterCrash();
       return { kind: 'wake-required' };
     }
-    if (row.phase === 'running' && status.kind === 'ready')
+    if (row.phase === 'running' && status.kind === 'ready') {
+      stage?.('idle-sample');
       return stopIdle(row, checking);
+    }
     return status;
   }
 
@@ -388,14 +397,29 @@ export function createAccountHostSupervisor(input: {
     async supervise(options: {
       currentVm(): Promise<DEntryAccountVm | null>;
       intervalMs: number;
-      onError(error: unknown): void;
+      onError(
+        error: unknown,
+        diagnostic: {
+          stage: AccountHostReconciliationStage;
+          elapsedMs: number;
+        },
+      ): void;
     }) {
       while (!lifetime.aborted) {
+        const started = performance.now();
+        let phase: AccountHostReconciliationStage = 'physical-vm';
         try {
           const vm = await options.currentVm();
-          if (vm) await reconcile(vm, lifetime);
+          if (vm)
+            await reconcile(vm, lifetime, (stage) => {
+              phase = stage;
+            });
         } catch (error) {
-          if (!lifetime.aborted) options.onError(error);
+          if (!lifetime.aborted)
+            options.onError(error, {
+              stage: phase,
+              elapsedMs: Math.round(performance.now() - started),
+            });
         }
         if (!lifetime.aborted)
           await delay(options.intervalMs, undefined, {
