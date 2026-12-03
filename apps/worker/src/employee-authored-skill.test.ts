@@ -74,3 +74,35 @@ it('validates exact relative templates and refuses traversal, unknown roots and 
     ]),
   ).rejects.toMatchObject({ code: 'invalid_package' });
 });
+
+it('names unsupported YAML fields and requires an upgrade summary', async () => {
+  const files = [{ path: 'templates/a.txt', content: 'x' }];
+  await expect(
+    prepareEmployeeAuthoredSkill(
+      {
+        operation: 'create',
+        files,
+        skillMd: complete.replace(
+          'version:',
+          'disable-model-invocation: true\nversion:',
+        ),
+      },
+      active,
+    ),
+  ).rejects.toMatchObject({
+    details: { invalidFields: ['disable-model-invocation'] },
+  });
+  await expect(
+    prepareEmployeeAuthoredSkill(
+      {
+        operation: 'update',
+        files,
+        skillMd: complete,
+        changeSummary: null,
+      },
+      active,
+    ),
+  ).rejects.toMatchObject({
+    details: { missingFields: ['changeSummary'] },
+  });
+});

@@ -57,6 +57,21 @@ export function bindEmployeeAuthoredSkillCard(
       return null;
     }
     const ref = EmployeeSkillAuthorResultSchema.safeParse(output);
+    if (
+      !ref.success &&
+      typeof output === 'object' &&
+      output &&
+      'kind' in output &&
+      (output.kind === 'skill-resource' ||
+        output.kind === 'skill-resource-stale')
+    )
+      return (
+        <p className={css.muted} role="status">
+          {output.kind === 'skill-resource'
+            ? '已读取技能资源。'
+            : '技能版本已变化，请从头读取资源。'}
+        </p>
+      );
     if (!ref.success)
       return (
         <p className={css.muted} role="status">
@@ -233,6 +248,20 @@ export function EmployeeAuthoredSkillCard({
               {draft.changeSummary ? ` · ${draft.changeSummary}` : ''}
             </p>
           )}
+          {draft.otherWorkspaceBindings?.length ? (
+            <div>
+              <strong>其他工作区已启用</strong>
+              <ul className={css.examples}>
+                {draft.otherWorkspaceBindings.map(
+                  ({ id, employeeLabel, workspaceLabel }) => (
+                    <li key={id}>
+                      {employeeLabel} · {workspaceLabel}
+                    </li>
+                  ),
+                )}
+              </ul>
+            </div>
+          ) : null}
           {draft.attachmentCount > 0 && (
             <p className={css.muted}>包含 {draft.attachmentCount} 个资源文件</p>
           )}

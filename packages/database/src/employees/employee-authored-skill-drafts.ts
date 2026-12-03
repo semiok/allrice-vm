@@ -254,6 +254,31 @@ export async function readEmployeeAuthoredSkillDraft(
         )[0]
       : undefined;
   const bound = receipt?.skill.bindings ?? current?.bindings ?? [];
+  const target = preview.target;
+  const otherWorkspaceBindings =
+    !archive && row.pending && !row.expired && target.operation === 'update'
+      ? await db.begin(async (tx) => {
+          const bindings = await personalSkillUpdateImpact(
+            tx,
+            context,
+            target.installationId,
+            false,
+            true,
+          );
+          if (runtimePolicyDigest(bindings) !== target.bindingsDigest)
+            throw new DataAccessError('not_found');
+          return bindings
+            .filter(
+              (binding) =>
+                binding.enabled && binding.workspaceId !== context.workspaceId,
+            )
+            .map(({ id, workspaceLabel, label }) => ({
+              id,
+              workspaceLabel,
+              employeeLabel: label,
+            }));
+        })
+      : [];
   const employeeVersionIds = [
     ...new Set(employees.map(({ source }) => source.employeeVersionId)),
   ];
@@ -291,6 +316,7 @@ export async function readEmployeeAuthoredSkillDraft(
       changeSummary: preview.changeSummary,
       previousVersion: preview.previousVersion,
       attachmentCount: preview.attachmentCount,
+      ...(otherWorkspaceBindings.length && { otherWorkspaceBindings }),
       expiresAt: row.expires_at.toISOString(),
       status,
       employees: employees.flatMap((employee) => {

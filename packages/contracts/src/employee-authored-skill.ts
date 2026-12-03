@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ChecksumSchema } from './runs.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import {
   PersonalSkillCardSchema,
@@ -41,6 +42,7 @@ export const EmployeeSkillAuthorArgumentsSchema = z.strictObject({
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u)
     .nullish(),
   resourcePath: PersonalSkillResourcePathSchema.nullish(),
+  resourcePin: ChecksumSchema.nullish(),
   offset: z
     .int()
     .nonnegative()
@@ -76,6 +78,15 @@ export const EmployeeAuthoredSkillPreviewSchema = z.strictObject({
   changeSummary: z.string().optional(),
   previousVersion: z.string().optional(),
   attachmentCount: z.int().nonnegative(),
+  otherWorkspaceBindings: z
+    .array(
+      z.strictObject({
+        id: UuidSchema,
+        workspaceLabel: z.string(),
+        employeeLabel: z.string(),
+      }),
+    )
+    .optional(),
   status: z.enum(['pending', 'installed', 'upgraded', 'expired']),
   employees: z.array(
     z.strictObject({

@@ -1065,6 +1065,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               { id: other, name: '运营助理' },
             ].map(({ id, name }) => ({
               id,
+              instanceId: id,
               employeeId: id,
               isDefault: id === target.employeeInstanceId,
               versions: [],

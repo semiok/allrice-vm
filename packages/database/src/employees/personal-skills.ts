@@ -1213,7 +1213,8 @@ export async function resolveAccountAuthoredSkillResource(
     where i.organization_id=${context.organizationId} and i.owner_id=${owner(context)}
       and i.state='installed' and i.name=${skill}
       and b.workspace_id=${context.workspaceId} and b.instance_id=${instanceId}
-      and v.source->>'kind'='employee_authored'`;
+      and v.source->>'kind'='employee_authored'
+      and v.definition#>>'{invocation,modelInvocable}'='true'`;
   if (!version?.package_checksum) return unavailable();
   const manifest = validPackage(
     version.resource_manifest,

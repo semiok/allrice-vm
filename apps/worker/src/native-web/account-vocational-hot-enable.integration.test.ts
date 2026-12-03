@@ -1041,7 +1041,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           installationId: null,
           changeSummary: operation === 'update' ? '增加异常检查' : null,
           skillMd: buildSkill(version, text),
-          files: [{ path: 'templates/check.txt', content: text }],
+          files: [
+            { path: 'templates/check.txt', content: text + 'x'.repeat(17_000) },
+          ],
         });
         expect(result?.isError).toBe(false);
         const { draftId } = EmployeeSkillAuthorResultSchema.parse(
@@ -1054,6 +1056,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           route,
         );
         expect(review.status).toBe(200);
+        const differentLogin = await createSession(user);
+        const rejectedPreview = await readEmployeePanelAuthoredSkill(
+          new Request(href, {
+            headers: {
+              ...headers,
+              cookie: 'allrice_session=' + differentLogin.token,
+            },
+          }),
+          route,
+        );
+        expect(rejectedPreview.status).toBe(404);
         expect(await review.json()).toMatchObject({
           id: draftId,
           callId,
@@ -1136,10 +1149,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
         offset: null,
       });
-      expect(JSON.parse(resource.result!.text)).toMatchObject({
+      const resourceStart = JSON.parse(resource.result!.text);
+      expect(resourceStart).toMatchObject({
         kind: 'skill-resource',
-        content: marker,
-        nextOffset: null,
+        content: expect.stringContaining(marker),
+        nextOffset: 16_384,
+        resourcePin: expect.stringMatching(/^sha256:/),
       });
       const upgrade = await openDraft('update', '1.1.0', marker + ' upgraded');
       const updatedSkill = await upgrade.confirm([]);
@@ -1147,6 +1162,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await updatedSkill.json()).toMatchObject({
         status: 'upgraded',
         skill: { id: first.skill.id, version: 2, card: { version: '1.1.0' } },
+      });
+      expect((await create.confirm([employee.id])).status).toBe(409);
+      const stale = await submitSkill({
+        operation: 'read_resource',
+        skillName: name,
+        resourcePath: 'templates/check.txt',
+        offset: resourceStart.nextOffset,
+        resourcePin: resourceStart.resourcePin,
+      });
+      expect(JSON.parse(stale.result!.text)).toEqual({
+        kind: 'skill-resource-stale',
       });
       const final = await prompt(false, false, {
         name: 'skill',

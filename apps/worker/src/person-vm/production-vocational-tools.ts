@@ -105,7 +105,7 @@ const authorDeclaration = {
   ref: employeeSkillAuthorRef,
   name: employeeSkillAuthorTool,
   description:
-    '新建或升级当前员工自写的通用技能。先用原生 skill 查看 skill-creator。create/update 只生成待本人确认的预览。skillMd 的 YAML 必填 name（英文 kebab-case）、title（中文）、description（一句话）、version（三段数字）、examples（1 至 2 条），可选 category。正文写适用条件、做法、交付和检查。files 只接受 references/、templates/、assets/、scripts/ 下的 UTF-8 文件内容。update 保留 slug、提高版本并写明 changeSummary，installationId 未知时传 null。遇到 missingFields/invalidFields 请自修后重新提交。让用户在卡片确认。使用已启用的自写技能时，可用 read_resource 按 skillName 和 resourcePath 读取包内文字；分段结果用 nextOffset 续读。资源不会自动运行。',
+    '新建或升级当前员工自写的通用技能。先用原生 skill 查看 skill-creator。create/update 只生成待本人确认的预览。skillMd 的 YAML 必填 name（英文 kebab-case）、title（中文）、description（一句话）、version（三段数字）、examples（1 至 2 条），可选 category。正文写适用条件、做法、交付和检查。files 只接受 references/、templates/、assets/、scripts/ 下的 UTF-8 文件内容。update 保留 slug、提高版本并写明 changeSummary，installationId 未知时传 null。遇到 missingFields/invalidFields 请自修后重新提交。让用户在卡片确认。使用已启用的自写技能时，可用 read_resource 按 skillName 和 resourcePath 读取包内文字；分段结果用 nextOffset 和同一 resourcePin 续读。资源不会自动运行。',
   parameters: z.toJSONSchema(EmployeeSkillAuthorArgumentsSchema, {
     io: 'input',
   }),
@@ -314,7 +314,8 @@ export async function executeVocationalCall(input: {
   const session = account.session;
   let draft:
     Awaited<ReturnType<typeof prepareEmployeeAuthoredSkill>> | undefined;
-  let resource: { skill: string; path: string; offset: number } | undefined;
+  let resource:
+    { skill: string; path: string; offset: number; pin?: string } | undefined;
   if (tool.ref === employeeSkillAuthorRef) {
     try {
       const parsed = EmployeeSkillAuthorArgumentsSchema.safeParse(args);
@@ -322,6 +323,7 @@ export async function executeVocationalCall(input: {
         const {
           skillName,
           resourcePath,
+          resourcePin,
           offset,
           skillMd,
           files,
@@ -331,6 +333,7 @@ export async function executeVocationalCall(input: {
         if (
           !skillName ||
           !resourcePath ||
+          ((offset ?? 0) > 0 && !resourcePin) ||
           skillMd ||
           files ||
           installationId ||
@@ -343,6 +346,7 @@ export async function executeVocationalCall(input: {
           skill: skillName,
           path: resourcePath,
           offset: offset ?? 0,
+          pin: resourcePin ?? undefined,
         };
       } else {
         draft = await prepareEmployeeAuthoredSkill(args, signal);
@@ -453,7 +457,7 @@ export async function executeVocationalCall(input: {
         throw unavailable();
     }
     if (resource) {
-      const { skill, path, offset } = resource;
+      const { skill, path, offset, pin } = resource;
       const resolve = (tx: typeof transaction) =>
         resolveAccountAuthoredSkillResource(
           tx,
@@ -463,6 +467,15 @@ export async function executeVocationalCall(input: {
           path,
         );
       const selected = await resolve(transaction);
+      const resourcePin = runtimePolicyDigest({
+        path,
+        bindingId: selected.bindingId,
+        bindingEpoch: selected.bindingEpoch,
+        versionId: selected.versionId,
+        packageChecksum: selected.packageChecksum,
+      });
+      if (pin && pin !== resourcePin)
+        return async () => ({ kind: 'skill-resource-stale' });
       return async () => {
         const value = await readResolvedSkillResource(
           selected,
@@ -485,6 +498,7 @@ export async function executeVocationalCall(input: {
           skill,
           path,
           content: content.slice(offset, end),
+          resourcePin,
           nextOffset: end < content.length ? end : null,
         };
       };

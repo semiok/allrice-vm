@@ -39,8 +39,6 @@ const authoredHeader = PersonalSkillCardSchema.required({
   .extend({
     whenToUse: z.string().max(2_000).optional(),
     metadata: z.record(z.string(), z.json()).optional(),
-    'disable-model-invocation': z.boolean().optional(),
-    'user-invocable': z.boolean().optional(),
   });
 
 export class AuthoredSkillValidationError extends Error {
@@ -78,6 +76,7 @@ export async function prepareEmployeeAuthoredSkill(
     operation === 'read_resource' ||
     args.skillName ||
     args.resourcePath ||
+    args.resourcePin ||
     args.offset != null
   )
     throw new AuthoredSkillValidationError('invalid_arguments', {
@@ -86,6 +85,10 @@ export async function prepareEmployeeAuthoredSkill(
   if (operation === 'create' && args.installationId)
     throw new AuthoredSkillValidationError('invalid_arguments', {
       invalidFields: ['installationId'],
+    });
+  if (operation === 'update' && !args.changeSummary)
+    throw new AuthoredSkillValidationError('invalid_arguments', {
+      missingFields: ['changeSummary'],
     });
   const header = readSkillFrontmatter(skillMd);
   const checked = authoredHeader.safeParse(header);
@@ -97,8 +100,9 @@ export async function prepareEmployeeAuthoredSkill(
       missingFields,
       invalidFields: [
         ...new Set(
-          checked.error.issues.flatMap(({ path }) => {
-            const field = path[0];
+          checked.error.issues.flatMap((issue) => {
+            if (issue.code === 'unrecognized_keys') return [...issue.keys];
+            const field = issue.path[0];
             return typeof field === 'string' &&
               !missingFields.some((key) => key === field)
               ? [field]
