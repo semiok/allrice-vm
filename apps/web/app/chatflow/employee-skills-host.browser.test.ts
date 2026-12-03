@@ -1001,11 +1001,61 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       await closeDetails.click();
       await reopenDetails.click();
       await layer.getByText(unknownCopy, { exact: true }).waitFor();
+      await page
+        .getByRole('button', { name: '关闭夹具详情', includeHidden: true })
+        .evaluate((button) => (button as HTMLButtonElement).click());
+      catalogs.set(id, readable);
+      await reopenDetails.click();
+      await ready(page);
+      expect(await layer.count()).toBe(0);
+      expect(await page.getByRole('button', { name: '添加技能' }).count()).toBe(
+        0,
+      );
+      expect(writes(requests)).toHaveLength(1);
+
+      catalogs.set(id, writable);
+      await closeDetails.click();
+      await reopenDetails.click();
+      await layer.getByText(unknownCopy, { exact: true }).waitFor();
       await layer.getByRole('button', { name: '重试', exact: true }).click();
       await layer.getByText('已更新“翻译校对”', { exact: true }).waitFor();
       expect(writes(requests)).toHaveLength(2);
       expect(writes(requests)[1]?.body).toEqual(writes(requests)[0]?.body);
     });
+  });
+
+  it('recovers the add entry when a read-only catalog becomes writable before any write', async () => {
+    await withFixture(
+      { keepMounted: true },
+      async ({ page, catalogs, requests }) => {
+        await ready(page);
+        const add = page.getByRole('button', { name: '添加技能', exact: true });
+        await add.click();
+        const source = dialog(page);
+        await source
+          .getByLabel('仓库链接', { exact: true })
+          .fill('https://github.com/example/translation-review');
+        const id = skillTestId(7);
+        const writable = catalogs.get(id)!;
+        catalogs.set(id, {
+          ...writable,
+          canInstall: false,
+          personalSkills: writable.personalSkills.map((skill) => ({
+            ...skill,
+            canUninstall: false,
+          })),
+        });
+        await source.getByRole('button', { name: '读取', exact: true }).click();
+        await source.waitFor({ state: 'hidden' });
+        expect(await add.count()).toBe(0);
+        expect(requests.filter(({ method }) => method === 'POST')).toEqual([]);
+        catalogs.set(id, writable);
+        await page.getByRole('button', { name: '关闭夹具详情' }).click();
+        await page.getByRole('button', { name: '重新打开夹具详情' }).click();
+        await add.waitFor();
+        expect(requests.filter(({ method }) => method === 'POST')).toEqual([]);
+      },
+    );
   });
 
   it('keeps a current-binding removal uncommitted in the UI after an unknown and a later conflict', async () => {

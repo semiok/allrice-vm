@@ -479,8 +479,6 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       : readEmployeeSkills(scope, requestSignal));
     if (requestSignal.aborted || !mounted.current) return null;
     catalog.current = result;
-    // A readable catalog can deny writes while a previous outcome is unknown.
-    if (!result.canInstall) resumeAfterRead.current = true;
     setView({ status: 'ready', catalog: result });
     return result;
   };
@@ -529,14 +527,18 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     });
   }
 
-  useEffect(() => {
-    const waitingForWriteAccess =
+  useLayoutEffect(() => {
+    if (active === false || pending.current || starting) return;
+    const needsFreshWriteAccess =
       !readOnly &&
-      resumeAfterRead.current &&
-      catalog.current?.canInstall === false &&
-      [...writes.values()].some((write) => sameScope(write, scope));
-    if (active !== false && (!read.current || waitingForWriteAccess))
-      retryCatalog();
+      (catalog.current?.canInstall === false ||
+        [...writes.values()].some((write) => sameScope(write, scope)));
+    if (read.current && !read.current.signal.aborted && !needsFreshWriteAccess)
+      return;
+    // On reopening, do not publish a saved confirmation before this read.
+    show(null);
+    resumeAfterRead.current = true;
+    retryCatalog();
     // The keyed reader fixes every scope/header used by its requests.
   }, [active, activeEntry]);
 
