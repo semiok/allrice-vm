@@ -21,14 +21,18 @@ import {
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
   BrandMediaWorkspaceCommandSchema,
+  BrandMediaWorkspaceMutationResultSchema,
+  BrandMediaWorkspaceReadResultSchema,
   EmployeeModuleScopeSchema,
   brandMediaModule,
   brandMediaPromptPreamble,
   brandMediaRelease,
   sameDEntryIdentity,
   type BrandMediaArticle,
-  type BrandMediaMutationResult,
+  type BrandMediaReadResult,
   type BrandMediaTopic,
+  type BrandMediaWorkspaceMutationResult,
+  type BrandMediaWorkspaceReadResult,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -311,7 +315,7 @@ async function assertResult(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
-  result: BrandMediaMutationResult,
+  result: BrandMediaWorkspaceMutationResult,
   lock = true,
 ) {
   if (result.kind === 'article')
@@ -495,6 +499,9 @@ export async function commandBrandMediaUser(
   const input = (
     access ? BrandMediaWorkspaceCommandSchema : BrandMediaUserCommandSchema
   ).parse(raw);
+  const resultSchema = access
+    ? BrandMediaWorkspaceMutationResultSchema
+    : BrandMediaMutationResultSchema;
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
     if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
@@ -526,13 +533,15 @@ export async function commandBrandMediaUser(
       input.operation,
       async (rawResult) => {
         await assertStartingTopic();
-        const result = BrandMediaMutationResultSchema.parse(rawResult);
+        const result = resultSchema.parse(rawResult);
         await assertResult(tx, context, scope, result);
         return result;
       },
       async () => {
         await assertStartingTopic();
-        const result = await applyBrandMediaUserCommand(tx, scope, input);
+        const result = resultSchema.parse(
+          await applyBrandMediaUserCommand(tx, scope, input),
+        );
         await assertResult(tx, context, scope, result);
         return result;
       },
@@ -547,6 +556,17 @@ export async function commandBrandMediaUser(
     return result;
   });
 }
+export function readBrandMedia(
+  context: BrandContentIdentity,
+  raw: unknown,
+  db?: Db,
+): Promise<BrandMediaReadResult>;
+export function readBrandMedia(
+  context: BrandContentIdentity,
+  raw: unknown,
+  db: Db | undefined,
+  access: DEntryBrandMediaAccess,
+): Promise<BrandMediaWorkspaceReadResult>;
 export async function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
@@ -575,8 +595,11 @@ export async function readBrandMedia(
           undefined,
           false,
         );
-      const result = BrandMediaReadResultSchema.parse(
-        await readBrandMediaRecords(tx, scope, input),
+      const readSchema = access
+        ? BrandMediaWorkspaceReadResultSchema
+        : BrandMediaReadResultSchema;
+      const result = readSchema.parse(
+        await readBrandMediaRecords(tx, scope, input, Boolean(access)),
       );
       if (result.view === 'article')
         await assertArticle(tx, context, scope, result.article, false);
@@ -1309,7 +1332,9 @@ async function readBrandMediaToolRecords(
     workspaceId: scope.workspaceId,
     instanceId: scope.instanceId,
   });
-  const result = await readBrandMediaRecords(tx, scope, input);
+  const result = BrandMediaReadResultSchema.parse(
+    await readBrandMediaRecords(tx, scope, input),
+  );
   if (result.view === 'article')
     await assertArticle(tx, context, scope, result.article);
   else

@@ -17,6 +17,7 @@ import {
 } from 'vitest';
 import {
   BrandMediaReadResultSchema,
+  BrandMediaWorkspaceReadResultSchema,
   EmployeeDefinitionSchema,
   allRiceToolManifest,
   brandMediaModule,
@@ -678,6 +679,15 @@ suite(
         publicationPlatforms: ['wechat', 'xiaohongshu'],
         truncated: false,
       });
+      const readTopics = () => {
+        const request = nativeRequest();
+        const url = new URL(request.url);
+        url.searchParams.set('view', 'topics');
+        return nativeBusiness.GET(
+          new Request(url, { headers: request.headers }),
+          route,
+        );
+      };
       const platformEmail = `platform-${randomUUID()}@example.test`;
       const platformSetting = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
       const [viewer] =
@@ -807,6 +817,11 @@ suite(
       expect(
         await f.db`select source_run_id,publication_platform from allrice_brand_media_topics where id=${manualTopic.id}`,
       ).toEqual([{ source_run_id: null, publication_platform: 'xiaohongshu' }]);
+      const manualList = await readTopics();
+      expect(manualList.status).toBe(200);
+      expect(
+        BrandMediaWorkspaceReadResultSchema.parse(await manualList.json()),
+      ).toMatchObject({ view: 'topics', items: [manualTopic] });
       expect(
         await f.db`select decision,reason from allrice_audit_events
         where resource_id=${a.scope.instanceId} and action='brand.media.topic.add'
@@ -846,15 +861,6 @@ suite(
       const savedTopic = await createdTopic.json();
       if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
       const { topic } = savedTopic.result;
-      const readTopics = () => {
-        const request = nativeRequest();
-        const url = new URL(request.url);
-        url.searchParams.set('view', 'topics');
-        return nativeBusiness.GET(
-          new Request(url, { headers: request.headers }),
-          route,
-        );
-      };
       const grantedRead = await readTopics();
       expect(grantedRead.status).toBe(200);
       expect(await grantedRead.json()).toMatchObject({

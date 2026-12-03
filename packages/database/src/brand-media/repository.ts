@@ -3,15 +3,15 @@ import type postgres from 'postgres';
 import {
   BrandMediaArticleSchema,
   BrandMediaImagesSchema,
-  BrandMediaTopicSchema,
+  BrandMediaWorkspaceTopicSchema,
   transitionBrandMediaPublication,
   type BrandMediaArticle,
   type BrandMediaArticleSubmission,
-  type BrandMediaMutationResult,
   type BrandMediaReadInput,
-  type BrandMediaReadResult,
   type BrandMediaTopic,
   type BrandMediaWorkspaceCommand,
+  type BrandMediaWorkspaceMutationResult,
+  type BrandMediaWorkspaceReadResult,
 } from '@allrice/contracts';
 import { brandMediaFail as fail } from './errors.ts';
 
@@ -64,7 +64,7 @@ const record = (row: TopicRow | ArticleRow) => ({
   updatedAt: row.updated_at.toISOString(),
 });
 const topicDto = (row: TopicRow) =>
-  BrandMediaTopicSchema.parse({
+  BrandMediaWorkspaceTopicSchema.parse({
     ...record(row),
     candidate: row.candidate,
     direction: row.direction,
@@ -150,7 +150,8 @@ export async function readBrandMediaRecords(
   tx: Tx,
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
-): Promise<BrandMediaReadResult> {
+  includeManualTopics = false,
+): Promise<BrandMediaWorkspaceReadResult> {
   if (input.view === 'article')
     return {
       view: 'article',
@@ -178,6 +179,7 @@ export async function readBrandMediaRecords(
       TopicRow[]
     >`select *,${createdAt(tx)} from allrice_brand_media_topics
       where ${scopeWhere(tx, scope)} ${cursor}
+        ${includeManualTopics ? tx`` : tx`and source_run_id is not null`}
         and not exists(select 1 from allrice_brand_media_articles a where a.topic_id=allrice_brand_media_topics.id)
       order by created_at desc,id desc limit ${pageSize + 1}`;
     const items = rows.slice(0, pageSize).map(topicDto),
@@ -211,7 +213,7 @@ export async function applyBrandMediaUserCommand(
   tx: Tx,
   scope: BrandMediaScope,
   action: BrandMediaWorkspaceCommand,
-): Promise<BrandMediaMutationResult> {
+): Promise<BrandMediaWorkspaceMutationResult> {
   if (action.operation === 'topic.add') {
     const id = randomUUID();
     const direction =

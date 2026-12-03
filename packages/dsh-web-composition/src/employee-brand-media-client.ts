@@ -1,8 +1,8 @@
 import {
   ApiErrorSchema,
-  BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
-  BrandMediaReadResultSchema,
+  BrandMediaWorkspaceMutationResultSchema,
+  BrandMediaWorkspaceReadResultSchema,
   BrandMediaWorkspaceContextSchema,
   DeliverableUploadResultProjectionSchema,
   UuidSchema,
@@ -21,7 +21,7 @@ import {
 } from './employee-plugin-carrier-authority';
 
 const receipt = z.object({
-  result: BrandMediaMutationResultSchema,
+  result: BrandMediaWorkspaceMutationResultSchema,
   replayed: z.boolean(),
 });
 const upload = WorkbenchFileUploadSchema.omit({ workspaceId: true });
@@ -147,7 +147,7 @@ export function createEmployeeBrandMediaClient(
             typeof value === 'object' ? JSON.stringify(value) : value,
           );
       }
-      const data = BrandMediaReadResultSchema.parse(
+      const data = BrandMediaWorkspaceReadResultSchema.parse(
         await json('', undefined, query),
       );
       if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');

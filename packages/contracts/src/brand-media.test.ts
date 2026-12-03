@@ -30,6 +30,7 @@ import {
   BrandMediaReferencesSchema,
   BrandMediaUserCommandSchema,
   BrandMediaWorkspaceCommandSchema,
+  BrandMediaWorkspaceReadResultSchema,
   transitionBrandMediaPublication,
   type BrandMediaPublication,
   type BrandMediaPublicationChange,
@@ -258,6 +259,24 @@ describe('品牌自媒体 s1.3 data contract', () => {
         BrandMediaWorkspaceCommandSchema.safeParse({ ...input, ...fields })
           .success,
       ).toBe(false);
+  });
+
+  it('lists user-written topics in the account workspace without expanding the sealed read result', () => {
+    const manual = {
+      ...scope,
+      id: id(6),
+      revision: 1,
+      candidate: { title: '冬季通勤', summary: '面向通勤上班族' },
+      direction: '介绍冬季新品',
+      references: [],
+      sourceRunId: null,
+      publicationPlatform: 'xiaohongshu',
+      createdAt: article.createdAt,
+      updatedAt: article.updatedAt,
+    };
+    const read = { view: 'topics', items: [manual], nextCursor: null };
+    expect(BrandMediaWorkspaceReadResultSchema.parse(read)).toEqual(read);
+    expect(BrandMediaReadResultSchema.safeParse(read).success).toBe(false);
   });
 
   it('pins reference revisions and catches duplicates including UUID case variants', () => {

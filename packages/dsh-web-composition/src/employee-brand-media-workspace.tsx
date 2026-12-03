@@ -24,7 +24,7 @@ import {
   type BrandMediaArticle,
   type BrandMediaPublication,
   type BrandMediaReadInput,
-  type BrandMediaTopic,
+  type BrandMediaWorkspaceTopic,
 } from '@allrice/contracts';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import { SelectField } from '../../../apps/web/components/select-field';
@@ -96,7 +96,7 @@ type Operation =
       platform: PublicationPlatform;
       requestId: string;
     }
-  | { kind: 'topic'; topic: BrandMediaTopic; requestId: string }
+  | { kind: 'topic'; topic: BrandMediaWorkspaceTopic; requestId: string }
   | {
       kind: 'schedule';
       article: BrandMediaArticle;
@@ -374,7 +374,7 @@ export function EmployeeBrandMediaWorkspace({
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [savedTopic, setSavedTopic] = useState<BrandMediaTopic>();
+  const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
   const picker = useRef<HTMLInputElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const focusArticle = useRef<HTMLElement | null>(null);

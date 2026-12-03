@@ -4693,6 +4693,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         { identity, bindingRevision: module.revision, signal },
       );
       if (result.kind !== 'topic') throw Error('Missing fixture topic');
+      const { result: manualTopic } = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          candidate: {
+            title: 'Manual workspace topic',
+            summary: 'Synthetic only',
+          },
+          sourceRunId: null,
+          publicationPlatform: 'xiaohongshu',
+        },
+        db,
+        { identity, bindingRevision: module.revision, signal },
+      );
+      expect(manualTopic).toMatchObject({
+        kind: 'topic',
+        topic: { sourceRunId: null },
+      });
       const reverse = await openBrandMediaControlFixture(
         host,
         f.hostStore,
@@ -4854,8 +4874,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 {
                   id: result.topic.id,
                   candidate: { title: 'Owned acceptance marker' },
+                  sourceRunId: f.historicalRunId,
                 },
               ],
+              nextCursor: null,
             },
           },
         });
