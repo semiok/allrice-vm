@@ -22,6 +22,7 @@ import type { ContentTx } from './employee-content-model.ts';
 import {
   getEmployeeInstance,
   listEmployeeInstances,
+  resolveEmployeeSessionInstance,
 } from './employee-instances.ts';
 import { personalSkillItems, owner } from './personal-skill-model.ts';
 import { personalSkillUpdateImpact } from './personal-skill-versions.ts';
@@ -86,7 +87,20 @@ export async function stageEmployeeAuthoredSkill(
     throw new DataAccessError('authorization_denied');
   const { organizationId, workspaceId, employeeInstanceId, threadId } = session;
   const account = owner(context);
-  const employee = await getEmployeeInstance(context, employeeInstanceId, tx);
+  // Serialize draft quotas before pinning the live assignment and profile.
+  await tx`select pg_advisory_xact_lock(hashtextextended(${'authored-skill-drafts:' + organizationId + ':' + account},0))`;
+  const { assignmentId } = await getEmployeeInstance(
+    context,
+    employeeInstanceId,
+    tx,
+  );
+  const employee = await resolveEmployeeSessionInstance(
+    context,
+    assignmentId,
+    employeeInstanceId,
+    tx,
+    'read',
+  );
   const [employeeVersion] = await tx<{ name: string }[]>`
     select manifest->>'name' name from allrice_employee_versions where id=${employee.source.employeeVersionId}`;
   const { skills } = await readOfficialSkillSources(
@@ -157,9 +171,6 @@ export async function stageEmployeeAuthoredSkill(
     definitionDigest: input.definitionDigest,
     target,
   });
-  // Serialize only this owner's draft quota. The A5 Host proof still holds a
-  // shared read lock. No VM or employee-content exclusive lease is taken.
-  await tx`select pg_advisory_xact_lock(hashtextextended(${'authored-skill-drafts:' + organizationId + ':' + account},0))`;
   await tx`delete from allrice_employee_authored_skill_drafts where organization_id=${organizationId}
     and owner_id=${account} and archive is not null and expires_at<=clock_timestamp()`;
   const [count] = await tx<{ total: number }[]>`select count(*)::int total

@@ -5141,6 +5141,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
       code: 'AUTHORIZATION_DENIED',
     });
+    await expect(
+      isolated.db.begin((tx) => teamWake.lockVocationalAdmission(signal, tx)),
+    ).resolves.toBeUndefined();
     expect(writeTeamFrame).toHaveBeenCalledOnce();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...activeRelay,
@@ -5157,6 +5160,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await tx`update allrice_d_entry_task_queue
           set claim_id=${randomUUID()} where id=${task.id}`;
         await expect(dispatchTeamFrame(tx)).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        await expect(
+          teamWake.lockVocationalAdmission(signal, tx),
+        ).rejects.toMatchObject({
           code: 'AUTHORIZATION_DENIED',
         });
         throw rollbackTeamClaim;

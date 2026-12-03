@@ -879,6 +879,135 @@ export async function readAccountGuestVocationalTools(
   return session.tools;
 }
 
+export function createAccountGuestDelegationTool(
+  ctx: Context,
+  config: AccountGuestReverse,
+  lifetime: AbortSignal,
+  z: typeof Zod,
+  input: {
+    readOrigin: NativeHumanOrigin;
+    assertAgent(agent: Agent, binding: DEntryEmployeeSessionBinding): void;
+  },
+) {
+  const delegationInput = createDEntryDelegationToolInput(z);
+  const delegationRoster = z.strictObject({
+    colleagues: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
+  });
+  const delegationReceipt = z.strictObject({
+    delegationId: z.uuid(),
+    state: z.string().min(1).max(16),
+  });
+  return (grantEpoch: string, preferenceRevision: number): ToolDefinition => ({
+    name: DEntryDelegationToolName,
+    description:
+      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
+    parameters: {
+      type: 'object',
+      required: ['operation'],
+      additionalProperties: false,
+      properties: {
+        operation: { enum: ['list', 'delegate'] },
+        employeeInstanceId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+        instructions: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      presentationMeta: (_args, value) => value,
+    },
+    async execute(args, { agent, callId, parent, signal }) {
+      const refuse = (reason: string) => {
+        ctx.logger.warn('Account delegation refused', {
+          stage: 'guest-tool',
+          reason,
+        });
+        return Error('D_ENTRY_DELEGATION_' + reason);
+      };
+      const parsed = delegationInput.safeParse(args);
+      if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
+      const request = parsed.data;
+      const origin =
+        agent &&
+        (await readAccountGuestSessionBinding(
+          config,
+          lifetime,
+          agent.id,
+          signal,
+        ));
+      if (
+        parent ||
+        !agent ||
+        !origin ||
+        origin.binding.parentNativeSessionId !== null
+      )
+        throw refuse('SOURCE_DENIED');
+      input.assertAgent(agent, origin.binding);
+      const active = AbortSignal.any([
+        signal,
+        lifetime,
+        AbortSignal.timeout(12_000),
+      ]);
+      const messageId = nativeDelegationIssuer(
+        await ctx.sessionController.inspect(agent.id, active),
+        callId,
+      );
+      const proof = input.readOrigin(agent.id);
+      if (
+        !messageId ||
+        proof?.messageId !== messageId ||
+        proof.rootSessionId !== agent.id
+      )
+        throw refuse('ORIGIN_DENIED');
+      const result =
+        request.operation === 'list' ? delegationRoster : delegationReceipt;
+      for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
+        // Leave budget for the same idempotency key if a fetch or its body stalls.
+        const attemptSignal = AbortSignal.any([
+          active,
+          AbortSignal.timeout(5_000),
+        ]);
+        const response = await postAccountGuestControl(
+          config,
+          'delegate',
+          {
+            id: agent.id,
+            callId,
+            messageId,
+            grantEpoch,
+            preferenceRevision,
+            request,
+          },
+          attemptSignal,
+        ).catch(() => undefined);
+        if (response?.ok) {
+          try {
+            return result.parse(await response.json());
+          } catch {
+            continue;
+          }
+        }
+        await response?.body?.cancel().catch(() => {});
+        if (response && response.status < 500) {
+          if (attempt === 0) throw refuse('AUTHORITY_DENIED');
+          break;
+        }
+      }
+      ctx.logger.warn('Account delegation unconfirmed', {
+        stage: 'guest-tool',
+        reason: 'RECEIPT_UNAVAILABLE',
+      });
+      if (request.operation === 'list')
+        throw Error('D_ENTRY_DELEGATION_ROSTER_UNAVAILABLE');
+      return {
+        state: 'uncertain',
+        message:
+          'Could not confirm acceptance. The same task may already be queued. Do not change or resend the task to force another delivery.',
+      };
+    },
+  });
+}
+
 export async function readAccountAntCollabStatus(
   args: { id: string; grantEpoch: string },
   signal: AbortSignal,
@@ -918,7 +1047,6 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'authorize-goal'
       | 'authorize-goal-round'
       | 'record-goal-mutation'
-      | 'delegate'
       | WriteCommand,
     args: object,
     signal: AbortSignal,
@@ -1123,114 +1251,17 @@ export async function apply(ctx: Context, config: Configuration) {
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
-  const delegationInput = createDEntryDelegationToolInput(z);
-  const delegationRoster = z.strictObject({
-    colleagues: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
-  });
-  const delegationReceipt = z.strictObject({
-    delegationId: z.uuid(),
-    state: z.string().min(1).max(16),
-  });
-  const delegationTool = (
-    grantEpoch: string,
-    preferenceRevision: number,
-  ): ToolDefinition => ({
-    name: DEntryDelegationToolName,
-    description:
-      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
-    parameters: {
-      type: 'object',
-      required: ['operation'],
-      additionalProperties: false,
-      properties: {
-        operation: { enum: ['list', 'delegate'] },
-        employeeInstanceId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
-        instructions: { oneOf: [{ type: 'string' }, { type: 'null' }] },
-      },
+  const delegationTool = createAccountGuestDelegationTool(
+    ctx,
+    config,
+    closing.signal,
+    z,
+    {
+      readOrigin: (id) => readAntOrigin?.(id) ?? null,
+      assertAgent: (agent, binding) =>
+        assertNativeEmployeeAgent(ctx, agent, binding),
     },
-    output: {
-      schema: { type: 'object' },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-      presentationMeta: (_args, value) => value,
-    },
-    async execute(args, { agent, callId, parent, signal }) {
-      const refuse = (reason: string) => {
-        ctx.logger.warn('Account delegation refused', {
-          stage: 'guest-tool',
-          reason,
-        });
-        return Error('D_ENTRY_DELEGATION_' + reason);
-      };
-      const parsed = delegationInput.safeParse(args);
-      if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
-      const request = parsed.data;
-      const origin = agent && (await readSession(agent.id, signal));
-      if (
-        parent ||
-        !agent ||
-        !origin ||
-        origin.binding.parentNativeSessionId !== null
-      )
-        throw refuse('SOURCE_DENIED');
-      assertNativeEmployeeAgent(ctx, agent, origin.binding);
-      const active = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-      const messageId = nativeDelegationIssuer(
-        await ctx.sessionController.inspect(agent.id, active),
-        callId,
-      );
-      const proof = readAntOrigin?.(agent.id);
-      if (
-        !messageId ||
-        proof?.messageId !== messageId ||
-        proof.rootSessionId !== agent.id
-      )
-        throw refuse('ORIGIN_DENIED');
-      const result =
-        request.operation === 'list' ? delegationRoster : delegationReceipt;
-      for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
-        // Leave budget for the same idempotency key if a fetch or its body stalls.
-        const attemptSignal = AbortSignal.any([
-          active,
-          AbortSignal.timeout(5_000),
-        ]);
-        const response = await reverse(
-          'delegate',
-          {
-            id: agent.id,
-            callId,
-            messageId,
-            grantEpoch,
-            preferenceRevision,
-            request,
-          },
-          attemptSignal,
-        ).catch(() => undefined);
-        if (response?.ok) {
-          try {
-            return result.parse(await response.json());
-          } catch {
-            continue;
-          }
-        }
-        await response?.body?.cancel().catch(() => {});
-        if (response && response.status < 500) {
-          if (attempt === 0) throw refuse('AUTHORITY_DENIED');
-          break;
-        }
-      }
-      ctx.logger.warn('Account delegation unconfirmed', {
-        stage: 'guest-tool',
-        reason: 'RECEIPT_UNAVAILABLE',
-      });
-      if (request.operation === 'list')
-        throw Error('D_ENTRY_DELEGATION_ROSTER_UNAVAILABLE');
-      return {
-        state: 'uncertain',
-        message:
-          'Could not confirm acceptance. The same task may already be queued. Do not change or resend the task to force another delivery.',
-      };
-    },
-  });
+  );
   const ant = createAccountAntCollab(
     ctx,
     { createScope, delegationTool },

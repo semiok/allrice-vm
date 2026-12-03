@@ -176,6 +176,7 @@ export async function setupNativeWebFixture(
     accountHostKey?: DEntryAccountHostKey;
     accountControlSecret?: string;
     accountVocationalControl?: true;
+    additionalAccountEmployees?: readonly DEntryIdentity[];
     accountGoalEnabled?: boolean;
     accountBrandMedia?: 'synthetic' | 'production-control';
     startupTimeoutMs?: number;
@@ -275,7 +276,8 @@ export async function setupNativeWebFixture(
     dshHome,
     agentsHome: join(root, 'agents'),
     workdir:
-      isolated?.accountBrandMedia === 'production-control'
+      isolated?.accountBrandMedia === 'production-control' ||
+      isolated?.accountVocationalControl
         ? await realpath(root)
         : root,
     cliPath,
@@ -289,7 +291,10 @@ export async function setupNativeWebFixture(
           ...binding,
           generation: randomUUID(),
         },
-        profiles: [principalProfile],
+        profiles: [
+          principalProfile,
+          ...(isolated.additionalAccountEmployees ?? []),
+        ],
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
         secret: isolated.accountControlSecret ?? '3'.repeat(64),
@@ -481,9 +486,8 @@ export async function setupNativeWebFixture(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountVocationalTools, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
-       import { DEntryDelegationToolName } from ${JSON.stringify(new URL('../../dist/native-web/account-delegation-wire.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
@@ -491,7 +495,8 @@ export async function setupNativeWebFixture(
          ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['connection', 'fileUploads'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
-         ...(${isolated.accountBrandMedia === 'production-control'} ? ['agentPresets', 'sessionProjections'] : [])];
+         ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets', 'sessionProjections'] : []),
+         ...(${isolated.accountVocationalControl === true} ? ['sessionController'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
@@ -525,7 +530,7 @@ export async function setupNativeWebFixture(
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
-           let brandMedia, brandOrigin, joinContextSections, antCollab;
+           let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin;
            if (${isolated.accountVocationalControl === true}) {
              const { createScope } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-scope')).href)});
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
@@ -533,15 +538,15 @@ export async function setupNativeWebFixture(
              const preferences = new Map();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
-               delegationTool() {
-                 return {
-                   name: DEntryDelegationToolName,
-                   description: 'List colleagues before delegating.',
-                   parameters: { type: 'object', additionalProperties: true },
-                   output: { schema: { type: 'object' }, render: () => [] },
-                   async execute() { return { colleagues: [] }; },
-                 };
-               },
+               delegationTool: createAccountGuestDelegationTool(ctx, config, lifetime.signal, z, {
+                 readOrigin: id => delegationOrigin?.(id) ?? null,
+                 assertAgent: (agent, binding) =>
+                   assertNativeEmployeeAgent(ctx, agent, {
+                     ...binding,
+                     cwd: ${JSON.stringify(configuration.workdir)},
+                     preset: { ...binding.preset, agentPreset: 'standard' },
+                   }),
+               }),
              }, {
                get: id => preferences.get(id),
                async reconcile() {},
@@ -570,6 +575,8 @@ export async function setupNativeWebFixture(
                      body.args, signal, antCollab, () => true, z) });
                  if (body.command === 'set-ant-collab')
                    return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
+                 if (body.command === 'read-ant-collab-preference')
+                   return Response.json({ value: antCollab.read(id, grantEpoch) });
                  return new Response(null, {status: 404});
                },
              });
@@ -624,11 +631,17 @@ export async function setupNativeWebFixture(
                  return (await prepareTeamModelRequest(request, isTeamCompaction)) ?? { request };
                },
              }),
-             ...(brandMedia && {
-               setAntProof(_read, _busy, _children, _drain, readBrandMedia) {
+             ...((brandMedia || antCollab) && {
+               setAntProof(read, _busy, _children, _drain, readBrandMedia) {
+                 delegationOrigin = read;
                  brandOrigin = readBrandMedia;
-                 return () => { brandOrigin = undefined; };
+                 return () => {
+                   delegationOrigin = undefined;
+                   brandOrigin = undefined;
+                 };
                },
+             }),
+             ...(brandMedia && {
                prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
                brandMediaSearchGrant: brandMedia.searchGrant,
              }),
