@@ -189,7 +189,13 @@ export function bindEmployeePluginQuickDock(
     const { span, text } = exampleInsertion(range, example);
     return () => {
       if (signal.aborted || selection.getSnapshot() !== owns) return false;
-      if (editors.get(id) !== actions || !actions.insertText(text, span))
+      if (editors.get(id) !== actions)
+        throw Error('Editor changed before insertion');
+      // Moving the caret or selecting text leaves the draft revision intact.
+      const currentRange = actions.captureInsertion();
+      if (currentRange.start !== live.start || currentRange.end !== live.end)
+        return false;
+      if (!actions.insertText(text, span))
         throw Error('Draft changed before insertion');
       return true;
     };

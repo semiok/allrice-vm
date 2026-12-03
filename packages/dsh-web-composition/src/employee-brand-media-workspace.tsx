@@ -888,9 +888,6 @@ export function EmployeeBrandMediaWorkspace({
                 {topicActions}
               </div>
             )}
-            {cursor && (
-              <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
-            )}
             {topicList?.nextCursor && (
               <Button
                 onClick={() => setCursor(topicList.nextCursor ?? undefined)}
@@ -899,6 +896,9 @@ export function EmployeeBrandMediaWorkspace({
               </Button>
             )}
           </>
+        )}
+        {tab === 'topics' && cursor && (
+          <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
         )}
         {tab === 'articles' && (
           <div

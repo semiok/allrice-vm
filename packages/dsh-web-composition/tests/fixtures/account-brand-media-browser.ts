@@ -361,6 +361,21 @@ export async function exerciseAccountBrandMedia({
   ).toBe(true);
   await guide.getByRole('button', { name: '关闭', exact: true }).click();
 
+  await duringDraftVerification(async (release) => {
+    await editor.press('End');
+    await editor.press('Shift+ArrowLeft');
+    const selectedText = () => page.evaluate(() => getSelection()?.toString());
+    const selected = await selectedText();
+    expect(selected).toBeTruthy();
+    const finished = page.waitForEvent('requestfailed', (request) =>
+      grantRoute(new URL(request.url())),
+    );
+    release();
+    await finished;
+    expect(await editor.innerHTML()).toBe(before);
+    expect(await selectedText()).toBe(selected);
+  });
+
   await duringDraftVerification(async () => page.keyboard.press('Shift'));
   await workspace.waitFor({ state: 'hidden' });
   await expect
@@ -450,6 +465,34 @@ export async function exerciseAccountBrandMedia({
   await expect
     .poll(() => topic.evaluate((el) => el === document.activeElement))
     .toBe(true);
+  // The row saved on page one stays out of a failed page two.
+  await page.route(
+    topicsRead,
+    async (route) => {
+      const reply = await route.fetch();
+      const result = await reply.json();
+      const { createdAt, id } = result.items[0];
+      await route.fulfill({
+        json: { ...result, nextCursor: { createdAt, id } },
+      });
+    },
+    { times: 1 },
+  );
+  await workspace.getByRole('button', { name: '重试', exact: true }).click();
+  const laterTopics = (url: URL) =>
+    topicsRead(url) && url.searchParams.has('cursor');
+  await page.route(laterTopics, (route) => route.fulfill(blockedList), {
+    times: 1,
+  });
+  await workspace.getByRole('button', { name: '下一页', exact: true }).click();
+  await workspace
+    .getByText('选题的参考资料已撤回。', { exact: true })
+    .waitFor();
+  expect(await topic.count()).toBe(0);
+  await workspace
+    .getByRole('button', { name: '返回第一页', exact: true })
+    .click();
+  await workspace.getByText(title, { exact: true }).waitFor();
   await topic.click();
   await page
     .getByRole('dialog')
