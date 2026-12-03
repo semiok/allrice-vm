@@ -10,12 +10,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   notifyTeamTaskPluginChange,
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
+import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
 import {
   VocationalSkillRequestError,
   type VocationalSkillScope,
@@ -27,18 +29,27 @@ type Dialog = 'details' | TeamTaskPluginChange['operation'];
 const responseTimeoutMs = 8_000;
 const loadError = '暂时无法读取团队任务状态。';
 
+type TeamTaskBindings = {
+  view: TeamTaskPluginView | undefined;
+  saving: boolean;
+  feedback: ReactNode;
+  setEnabled(employeeId: string, enabled: boolean): void;
+};
+
 export function EmployeeTeamTaskPlugin({
   scope,
   scopeSignal,
   employees,
   pendingChanges,
   back,
+  renderEmployees,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
   pendingChanges: Map<string, TeamTaskPluginChange>;
   back(): void;
+  renderEmployees?(bindings: TeamTaskBindings): ReactNode;
 }) {
   const [view, setView] = useState<TeamTaskPluginView>();
   const [dialog, setDialog] = useState<Dialog>();
@@ -120,10 +131,8 @@ export function EmployeeTeamTaskPlugin({
     return () => controller.abort();
   }, [scope, scopeSignal, loadAttempt, observe]);
 
-  async function submit(operation: TeamTaskPluginChange['operation']) {
+  function submit(operation: TeamTaskPluginChange['operation']) {
     if (!initial || saving) return;
-    setSaving(true);
-    setError('');
     const { revision, enabledEmployeeIds } = initial;
     let change: TeamTaskPluginChange;
     if (operation === 'install') {
@@ -143,6 +152,13 @@ export function EmployeeTeamTaskPlugin({
     } else {
       change = { operation, revision };
     }
+    void applyChange(change);
+  }
+
+  async function applyChange(change: TeamTaskPluginChange) {
+    if (saving) return;
+    setSaving(true);
+    setError('');
     try {
       const request = AbortSignal.any([
         scopeSignal,
@@ -151,10 +167,10 @@ export function EmployeeTeamTaskPlugin({
       const next = await requestTeamTaskPlugin(scope, request, change);
       if (scopeSignal.aborted) return;
       if (observe(next) === next) notifyTeamTaskPluginChange(scope, change);
-      setDialog('details');
+      if (!renderEmployees) setDialog('details');
     } catch (error) {
       if (scopeSignal.aborted) return;
-      setDialog('details');
+      if (!renderEmployees) setDialog('details');
       setError('暂时无法确认操作结果，请重新读取。');
       if (
         !(error instanceof VocationalSkillRequestError) ||
@@ -210,12 +226,7 @@ export function EmployeeTeamTaskPlugin({
     }
   }
 
-  const enabledEmployees = employees.filter(({ id }) =>
-    view?.enabledEmployeeIds.includes(id),
-  );
-  const currentEnabled = enabledEmployees.some(
-    ({ id }) => id === scope.employeeInstanceId,
-  );
+  const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const title =
     dialog === 'install'
       ? '安装团队任务'
@@ -226,7 +237,7 @@ export function EmployeeTeamTaskPlugin({
           : teamTaskPlugin.name;
   const notice = error ? (
     <>
-      <p role="alert" className={css.notice}>
+      <p role="alert" className={css.muted}>
         {error}
       </p>
       <Button
@@ -243,56 +254,57 @@ export function EmployeeTeamTaskPlugin({
     </>
   ) : undefined;
 
+  if (renderEmployees)
+    return renderEmployees({
+      view,
+      saving,
+      feedback: notice,
+      setEnabled(employeeId, enabled) {
+        if (!view?.installed) return;
+        void applyChange({
+          operation: 'configure',
+          revision: view.revision,
+          employeeChanges: [{ employeeId, enabled }],
+        });
+      },
+    });
+
+  const employeeAction = {
+    label: '启用到员工…',
+    disabled: saving,
+    onClick: () => configure('configure'),
+  };
+  const openAction = {
+    label: view?.installed ? '打开' : '安装',
+    disabled: saving,
+    onClick: () => void open(),
+  };
+  const actions = !view
+    ? []
+    : !view.installed
+      ? [openAction]
+      : currentEnabled
+        ? [employeeAction, openAction]
+        : [employeeAction];
   return (
-    <article className={css.card}>
-      <div className={css.cardHeader}>
-        <Button
-          type="button"
-          size="sm"
-          className={css.cardTitle}
-          onClick={() => setDialog('details')}
-        >
-          {teamTaskPlugin.name}
-        </Button>
-        {view && (
-          <span className={css.badge}>
-            {view.installed ? '已安装' : '未安装'}
-          </span>
-        )}
-      </div>
-      <p>{teamTaskPlugin.description}</p>
-      <div className={`${css.meta} ${styles.meta}`}>
-        AllRice 官方
-        {view?.installed &&
-          (enabledEmployees.length
-            ? ` · 已启用：${enabledEmployees.map(({ name }) => name).join('、')}`
-            : ' · 暂无员工启用')}
-      </div>
-      {notice && !dialog && notice}
-      {!view && !error && <p role="status">正在读取安装状态…</p>}
-      {view && (
-        <div className={css.catalogActions}>
-          {view.installed && (
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving}
-              onClick={() => configure('configure')}
-            >
-              启用到员工…
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={saving}
-            onClick={() => void open()}
-          >
-            打开
-          </Button>
-        </div>
-      )}
+    <>
+      <EmployeeVocationalPluginCard
+        title={teamTaskPlugin.name}
+        description={teamTaskPlugin.description}
+        status={
+          view &&
+          (view.installed
+            ? currentEnabled
+              ? '当前员工已启用'
+              : '未启用'
+            : '未安装')
+        }
+        actions={actions}
+        onDetails={() => setDialog('details')}
+      >
+        {!dialog && notice}
+        {!view && !error && <p role="status">正在读取安装状态…</p>}
+      </EmployeeVocationalPluginCard>
       {dialog && (
         <Modal
           open
@@ -301,7 +313,7 @@ export function EmployeeTeamTaskPlugin({
           description={
             dialog === 'details' ? '应用插件 · AllRice 官方' : undefined
           }
-          className={styles.modal}
+          className={`${styles.modal} ${css.pluginTheme}`}
           contentClassName={styles.content}
           onClose={() => {
             if (!saving) setDialog(undefined);
@@ -427,6 +439,6 @@ export function EmployeeTeamTaskPlugin({
           {notice}
         </Modal>
       )}
-    </article>
+    </>
   );
 }

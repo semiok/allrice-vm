@@ -2,6 +2,7 @@
   min-block-size: 0;
   block-size: 100%;
   overflow: auto;
+  scrollbar-gutter: stable;
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1);
   font: var(--ar-font-body);
@@ -151,6 +152,17 @@
   overflow-wrap: anywhere;
 }
 
+.pluginCard {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: var(--ar-space-2);
+}
+
+.card .pluginDescription {
+  margin: 0;
+}
+
 .meta,
 .muted,
 .empty {
@@ -168,7 +180,112 @@
 
 .people {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--ar-space-3);
+}
+
+.peopleNotice {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 767px) {
+  .people {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.person {
+  padding: var(--ar-space-2);
+}
+
+.person .personHeader {
+  display: flex;
+  inline-size: 100%;
+  min-block-size: 56px;
+  block-size: auto;
+  justify-content: flex-start;
   gap: var(--ar-space-2);
+  text-align: start;
+}
+
+.personAvatar {
+  display: grid;
+  flex: none;
+  inline-size: 36px;
+  block-size: 36px;
+  place-items: center;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-heading);
+}
+
+.personIdentity {
+  display: grid;
+  flex: 1;
+  min-inline-size: 0;
+  gap: var(--ar-space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.person .personHeader:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.personHeader > svg {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.personCapabilities:not([hidden]) {
+  display: grid;
+  gap: var(--ar-space-3);
+  margin-block-start: var(--ar-space-2);
+  padding: var(--ar-space-3) var(--ar-space-2);
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}
+
+.personCapabilities h3 {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  font-weight: 600;
+}
+
+.personCapabilities :is(ul, p) {
+  margin-block: 0;
+}
+
+.personCapabilities .bindings {
+  gap: 0;
+}
+
+.personCapabilities .bindings li {
+  padding: var(--ar-space-1) var(--ar-space-2);
+  min-block-size: 32px;
+}
+
+.personCapabilities .bindings li + li {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}
+
+.personCapabilities .bindings li:hover {
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.personCapabilities .pluginBinding {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--ar-space-1);
+}
+
+.bindingLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
 }
 
 .bindings {
@@ -261,6 +378,28 @@
 
 .workflowDialogContent > .workflowContinuation {
   margin-block-start: var(--ar-space-3);
+}
+
+/* The native controls may otherwise inherit an employee accent. */
+.pluginTheme {
+  --dsw-alias-brand-primary: var(--dsw-alias-label-primary);
+  --dsw-focus-ring-color: var(--dsw-alias-label-secondary);
+}
+
+.skillDialogContent {
+  min-block-size: 0;
+  overflow: auto;
+  font: var(--ar-font-body);
+}
+
+.skillSummary {
+  margin: 0;
+}
+
+.skillExamplesTitle {
+  margin: var(--ar-space-4) 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  font-weight: 600;
 }
 
 .skillFilters {

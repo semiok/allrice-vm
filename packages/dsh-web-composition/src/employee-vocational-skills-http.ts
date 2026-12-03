@@ -133,6 +133,7 @@ export async function readVocationalCatalog(
     platform: official.length ? [] : employee.platformSkills,
     official,
     canManage: !!scope.threadId && employee.canInstall,
+    canManageModules: employee.canInstall,
     library,
   };
 }
