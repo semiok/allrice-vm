@@ -636,7 +636,10 @@ suite(
         path = '',
         input?: object,
         signal?: AbortSignal,
-        login = { token: a.token, expected: a.context.sessionId },
+        login: { token: string; expected?: string } = {
+          token: a.token,
+          expected: a.context.sessionId,
+        },
       ) {
         browser.token = login.token;
         const query = new URLSearchParams({
