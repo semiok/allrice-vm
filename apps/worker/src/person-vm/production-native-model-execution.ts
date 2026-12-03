@@ -3663,10 +3663,18 @@ export function createProductionNativeModelExecution(
           const cancel = () => stop.abort(lifetime.reason);
           lifetime.addEventListener('abort', cancel, { once: true });
           if (lifetime.aborted) cancel();
-          const deliver = (active: AbortSignal, write: () => Promise<void>) =>
+          const deliver = (
+            active: AbortSignal,
+            guard: (paired?: true) => void,
+            write: (guard: () => void) => Promise<void>,
+          ) =>
             account.withTeamReturnDelivery
-              ? account.withTeamReturnDelivery(active, write)
-              : write();
+              ? account.withTeamReturnDelivery(active, () =>
+                  // The freshly locked disclosures pair with the current
+                  // Host proof. Fixed-time renewal alone may advance it.
+                  write(() => guard(true)),
+                )
+              : write(guard);
           return {
             signal: entry.delivery,
             canDispatch() {
@@ -3681,7 +3689,7 @@ export function createProductionNativeModelExecution(
               );
               if (!proof) return reject();
               await proof.deliver(
-                (guard) => deliver(active, () => write(guard)),
+                (guard) => deliver(active, guard, write),
                 active,
               );
             },
@@ -3696,7 +3704,9 @@ export function createProductionNativeModelExecution(
               );
               try {
                 await proof.deliver((guard) =>
-                  deliver(proof.signal, () => write(guard, proof.signal)),
+                  deliver(proof.signal, guard, (guard) =>
+                    write(guard, proof.signal),
+                  ),
                 );
               } finally {
                 await proof.close();

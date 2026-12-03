@@ -65,6 +65,7 @@ import {
   readAccountTeamReturnModelText,
   type ReadTeamReturnPreference,
 } from '../native-web/account-team-return-authority.js';
+import { NativePromptReprepare } from '../native-web/employee-session-authority.js';
 
 export type AccountNativeModelGuest = Pick<
   NativeWebOwner,
@@ -603,7 +604,10 @@ export function createProductionAccountModel(
             readTeamReturnPreference,
           );
         } catch (error) {
-          if (error instanceof DEntryA2WriteFrozenError)
+          if (
+            error instanceof DEntryA2WriteFrozenError ||
+            error instanceof NativePromptReprepare
+          )
             throw new AccountAuthorityLeaseBusy();
           if (
             error instanceof DataAccessError &&

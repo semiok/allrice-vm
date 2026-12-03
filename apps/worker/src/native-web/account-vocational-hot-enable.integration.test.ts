@@ -500,7 +500,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(modelCall).not.toBeUndefined();
           issued.delete(String(reference));
           let callQuote = false;
-          let modelMessages = body.messages;
           const turn = modelCall && turns.get(modelCall.native.rootSessionId);
           if (modelCall && !turn) throw Error('Missing native model turn');
           if (modelCall && turn) {
@@ -552,6 +551,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await check();
               }
             }
+            expect(
+              body.tools?.some(
+                ({ name }: { name: string }) =>
+                  name === DEntryDelegationToolName,
+              ) ?? false,
+            ).toBe(teamOnThisTurn);
+            if (turn.armed?.nativeSessionId !== sessionId)
+              expect(
+                body.tools?.some(
+                  ({ name }: { name: string }) =>
+                    name === employeeSkillAuthorTool,
+                ) ?? false,
+              ).toBe(!turn.delegated);
             if (turn.armed?.input.teamReturnToLead === true) {
               expect(JSON.stringify(body.messages)).not.toContain('结果：14');
               const projected = await attached.prepareReferences?.(
@@ -560,7 +572,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 active,
               );
               if (!projected) throw Error('Missing authorized team report');
-              modelMessages = projected.messages;
               // The provider has accepted its input. Revoke a disclosed
               // member before any output is offered back to the Guest.
               const authority = modelExecution.authority;
@@ -596,37 +607,51 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 await grant(true);
               }
+              const text = await turn.reply?.(projected.messages);
+              if (!text) throw Error('Missing team summary');
+              response.writeHead(200, {
+                'content-type': 'application/x-ndjson',
+              });
+              const frame =
+                JSON.stringify({ type: 'text-delta', index: 0, text }) + '\n';
               const offered = deferred();
               const drain = deferred();
-              const writing = delivery.deliver(active, async (current) => {
-                await offer(current);
-                offered.resolve();
-                await drain.promise;
-              });
+              let delivered = false;
+              const write = vi.spyOn(response, 'write');
+              const writing = delivery
+                .deliver(active, async (current) => {
+                  current();
+                  response.write(frame);
+                  offered.resolve();
+                  await waitForPromptFact(drain.promise, active);
+                })
+                .then(() => {
+                  delivered = true;
+                });
               try {
                 await Promise.race([offered.promise, writing]);
                 // A stalled browser must not keep a member grant locked.
                 await grant(false);
+                expect(write).toHaveBeenCalledExactlyOnceWith(frame);
+                expect(delivered).toBe(false);
               } finally {
                 drain.resolve();
                 await writing;
                 await grant(true);
               }
-              expect(disclose).toHaveBeenCalledOnce();
+              expect(delivered).toBe(true);
+              expect(write).toHaveBeenCalledExactlyOnceWith(frame);
+              await delivery.deliverTerminal(active, async (current) => {
+                current();
+                response.write(
+                  JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) +
+                    '\n',
+                );
+              });
+              write.mockRestore();
+              response.end();
+              return;
             }
-            expect(
-              body.tools?.some(
-                ({ name }: { name: string }) =>
-                  name === DEntryDelegationToolName,
-              ) ?? false,
-            ).toBe(teamOnThisTurn);
-            if (turn.armed?.nativeSessionId !== sessionId)
-              expect(
-                body.tools?.some(
-                  ({ name }: { name: string }) =>
-                    name === employeeSkillAuthorTool,
-                ) ?? false,
-              ).toBe(!turn.delegated);
             if (turn.delegated && turn.frames === 1) {
               const task = turn.armed;
               const receiver = task && rootsBySession.get(task.nativeSessionId);
@@ -728,7 +753,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 type: 'text-delta',
                 index: 0,
                 text:
-                  (await turn?.reply?.(modelMessages)) ??
+                  (await turn?.reply?.(body.messages)) ??
                   'Isolated prompt finished.',
               };
           response.writeHead(200, { 'content-type': 'application/x-ndjson' });
