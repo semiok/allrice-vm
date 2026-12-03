@@ -82,10 +82,7 @@ it('names unsupported YAML fields and requires an upgrade summary', async () => 
       {
         operation: 'create',
         files,
-        skillMd: complete.replace(
-          'version:',
-          'disable-model-invocation: true\nversion:',
-        ),
+        skillMd: complete.replace('version:', 'plugin: not-a-skill\nversion:'),
       },
       active,
     ),
