@@ -160,6 +160,8 @@ type CaptureAccountBrandMedia = (
     | 'vocational'
     | 'topbar'
     | 'general-skill-detail'
+    | 'team-task-detail'
+    | 'brand-media-detail'
     | 'brand-topic'
     | 'brand-topic-details',
 ) => Promise<void>;
@@ -213,9 +215,20 @@ export async function exerciseAccountBrandMedia({
   ).toBe(0);
   await capture('topbar');
   await openShelf();
-  await shelf.getByRole('button', { name: '团队任务', exact: true }).waitFor();
+  const team = shelf.getByRole('button', { name: '团队任务', exact: true });
+  await team.waitFor();
   await card.getByText('未安装', { exact: true }).waitFor();
   await capture('empty');
+  await team.click();
+  const teamDetails = page.getByRole('dialog', {
+    name: '团队任务',
+    exact: true,
+  });
+  await teamDetails
+    .getByText('应用插件 · AllRice 官方', { exact: true })
+    .waitFor();
+  await capture('team-task-detail');
+  await teamDetails.getByRole('button', { name: '关闭', exact: true }).click();
   const installed = page.waitForResponse(
     (reply) =>
       reply.request().method() === 'POST' &&
@@ -249,6 +262,7 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '为当前员工启用', exact: true })
     .click();
   await details.getByText('当前员工已启用', { exact: true }).waitFor();
+  await capture('brand-media-detail');
   await details.getByRole('button', { name: '关闭', exact: true }).click();
   await back.click();
   await shelf.waitFor({ state: 'hidden' });

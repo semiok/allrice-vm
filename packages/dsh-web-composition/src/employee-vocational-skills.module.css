@@ -269,12 +269,20 @@
   --dsw-focus-ring-color: var(--dsw-alias-label-secondary);
 }
 
-.skillDialog[role='dialog'] {
-  gap: var(--ar-space-3);
+.skillDialogContent {
+  min-block-size: 0;
+  overflow: auto;
+  font: var(--ar-font-body);
 }
 
-.skillDialogContent {
-  margin-block-start: var(--ar-space-3);
+.skillSummary {
+  margin: 0;
+}
+
+.skillExamplesTitle {
+  margin: var(--ar-space-4) 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  font-weight: 600;
 }
 
 .skillFilters {

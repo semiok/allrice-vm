@@ -1402,8 +1402,8 @@ function VocationalView({
             ? item.title
             : ['通用技能', source, item.version].filter(Boolean).join(' · ')
         }
-        className={`${css.workflowDialog} ${css.skillDialog}`}
-        contentClassName={`${css.workflowDialogContent} ${css.skillDialogContent}`}
+        className={css.workflowDialog}
+        contentClassName={css.skillDialogContent}
         onClose={closeSkillDetails}
         footer={
           uncertain ? (
@@ -1456,15 +1456,17 @@ function VocationalView({
           editingBody(skill, disabled || !canManage, false)
         ) : (
           <>
-            <p>{item.description}</p>
-            <p className={css.muted}>
-              为员工启用后，可以直接交代任务，也可以在对话里用{' '}
-              <code>@{slug}</code> 引用。
+            <p className={css.skillSummary}>
+              {item.description}{' '}
+              <span className={css.muted}>
+                为员工启用后，可以直接交代任务，也可以在对话里用{' '}
+                <code>@{slug}</code> 引用。
+              </span>
             </p>
             {unsupported && <p>此技能包含资源文件，当前工作台无法使用。</p>}
             {examples.length > 0 && (
               <>
-                <h3>示例任务</h3>
+                <h3 className={css.skillExamplesTitle}>示例任务</h3>
                 <div className={css.workflowExamples}>
                   {examples.map((example, index) => (
                     <Button

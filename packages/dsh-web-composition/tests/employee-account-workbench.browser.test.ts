@@ -5456,6 +5456,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 calls.filter(({ method }) => method === 'session/prompt'),
               ).toHaveLength(promptCount);
+              await draft.fill('');
+              await navigation.click();
+              await alpha
+                .getByRole('button', {
+                  name: 'AlphaEar 股票基本面研究',
+                  exact: true,
+                })
+                .click();
+              await alphaDetails
+                .getByRole('button', { name: '@ 带入', exact: true })
+                .click();
+              await alphaDetails.waitFor({ state: 'hidden' });
+              await catalog.waitFor({ state: 'hidden' });
+              await expect
+                .poll(async () => (await draft.innerText()).trim())
+                .toBe('@alphaear-stock');
+              expect(
+                calls.filter(({ method }) => method === 'session/prompt'),
+              ).toHaveLength(promptCount);
               await draft.fill(original);
               await navigation.click();
               await alpha
