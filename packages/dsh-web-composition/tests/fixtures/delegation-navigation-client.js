@@ -1,16 +1,46 @@
 /* global window */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
-  factory: () => ({
+  factory: (require) => ({
     inject: [
       'sessions',
       'workspaces',
       'theme',
+      'slots',
       'allriceEmployeeAccountSelection',
     ],
     apply(ctx) {
-      const { target, workbench, events, directoryListeners } =
+      const { target, workbench, events, directoryListeners, roster } =
         window.__delegationNavigation;
+      if (roster) {
+        const React = require('react');
+        const { Button } = require('@deepseek-ai/dsh-client-ui-primitives');
+        const name = 'conversation.session.header.actions';
+        ctx.slots.inject(name, () => {
+          const subagent = ctx.slots.register(
+            { name, id: 'fixture-subagent', order: 10 },
+            () =>
+              React.createElement(
+                Button,
+                { size: 'sm', variant: 'ghost' },
+                '1 个子智能体',
+              ),
+          );
+          const employee = ctx.slots.register(
+            { name, id: 'fixture-employee', order: 20 },
+            () =>
+              React.createElement(
+                Button,
+                { size: 'sm', variant: 'ghost' },
+                '员工工具',
+              ),
+          );
+          return () => {
+            employee();
+            subagent();
+          };
+        });
+      }
       const selection = ctx.allriceEmployeeAccountSelection;
       let cold = { sessions: false, workspaces: false };
       const observedWaiters = new Set();

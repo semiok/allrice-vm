@@ -1,5 +1,6 @@
 .panel {
   position: fixed;
+  box-sizing: border-box;
   z-index: 100;
   inset-inline-end: var(--ar-space-4);
   margin-block-start: var(--ar-space-2);

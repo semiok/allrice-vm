@@ -24,7 +24,7 @@ async function publish(file, value) {
   await rename(path + '.tmp', path);
 }
 
-export function apply(ctx) {
+export function apply(ctx, { thirdEmployee = false } = {}) {
   const employeeBySession = new Map();
   const requests = [];
   const toolName = 'delegate_to_colleague';
@@ -171,7 +171,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     void (async () => {
       const roots = [];
-      for (const employee of ['a', 'b']) {
+      for (const employee of thirdEmployee ? ['a', 'b', 'c'] : ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
         await writeFile(

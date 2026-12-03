@@ -304,7 +304,9 @@ export function bindEmployeeDelegationTeam(
                               </strong>
                               <Status status={statuses[task.state]} />
                             </div>
-                            <p>{task.description}</p>
+                            {task.description.length > 24 && (
+                              <p>{task.description}</p>
+                            )}
                             <div className={css.taskFooter}>
                               <small>负责员工 {task.employeeName}</small>
                               <Button
