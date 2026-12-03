@@ -80,6 +80,12 @@ export default defineConfig({
       '@allrice/contracts/native-runtime': fileURLToPath(
         new URL('./packages/contracts/src/native-runtime.ts', import.meta.url),
       ),
+      '@allrice/contracts/d-entry-delegation-tool': fileURLToPath(
+        new URL(
+          './packages/contracts/src/d-entry-delegation-tool.ts',
+          import.meta.url,
+        ),
+      ),
       '@allrice/contracts/team-task-plugin': fileURLToPath(
         new URL(
           './packages/contracts/src/team-task-plugin.ts',

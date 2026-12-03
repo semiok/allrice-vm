@@ -965,20 +965,14 @@ export async function apply(ctx: Context, config: Configuration) {
     },
   });
   const nativeRequire = createRequire(config.cliPath);
-  const teamToolEntry = nativeRequire.resolve(
-    '@deepseek-ai/dsh-experimental-tool-agent-team',
-  );
   const sdk = createRequire(
     nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
-  const toolPackage = createRequire(sdk.resolve('@deepseek-ai/dsh-tools'));
   const { createScope } = (await import(
-    pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
+    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-scope')).href
   )) as Pick<typeof NativeScope, 'createScope'>;
   const { joinContextSections } = (await import(
-    pathToFileURL(
-      createRequire(teamToolEntry).resolve('@deepseek-ai/dsh-system-prompt'),
-    ).href
+    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   async function readAntGrant(id: string, caller: AbortSignal) {
@@ -1013,6 +1007,13 @@ export async function apply(ctx: Context, config: Configuration) {
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   const delegationInput = createDEntryDelegationToolInput(z);
+  const delegationRoster = z.strictObject({
+    colleagues: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
+  });
+  const delegationReceipt = z.strictObject({
+    delegationId: z.uuid(),
+    state: z.string().min(1).max(16),
+  });
   const delegationTool = (
     grantEpoch: string,
     preferenceRevision: number,
@@ -1067,7 +1068,9 @@ export async function apply(ctx: Context, config: Configuration) {
         proof.rootSessionId !== agent.id
       )
         throw refuse('ORIGIN_DENIED');
-      for (let attempt = 0; attempt < 2; attempt++) {
+      const result =
+        request.operation === 'list' ? delegationRoster : delegationReceipt;
+      for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
         const response = await reverse(
           'delegate',
           {
@@ -1080,16 +1083,14 @@ export async function apply(ctx: Context, config: Configuration) {
           },
           active,
         ).catch(() => undefined);
-        active.throwIfAborted();
         if (response?.ok) {
           try {
-            return (await response.json()) as unknown;
+            return result.parse(await response.json());
           } catch {
-            active.throwIfAborted();
             continue;
           }
         }
-        await response?.body?.cancel();
+        await response?.body?.cancel().catch(() => {});
         if (response && response.status < 500) {
           if (attempt === 0) throw refuse('AUTHORITY_DENIED');
           break;

@@ -127,12 +127,7 @@ export function bindEmployeeDelegationCard(
       meta.state === 'uncertain'
     )
       return <Tag>委派受理待核对</Tag>;
-    if (
-      meta &&
-      typeof meta === 'object' &&
-      'colleaguesUnavailable' in meta &&
-      meta.colleaguesUnavailable === true
-    )
+    if (block.isError && block.args.text('operation') === 'list')
       return <Tag>暂时无法查询同事名单</Tag>;
     return <Tag>{block.isError ? '委派未受理' : '已查询可委派的同事'}</Tag>;
   }

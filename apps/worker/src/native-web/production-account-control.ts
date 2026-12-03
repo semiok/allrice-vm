@@ -559,6 +559,7 @@ type Entry = {
     pending: Map<string, Promise<void>>;
     discarded: Map<string, number>;
   };
+  delegationResults?: Map<string, { messageId: string; result: string | null }>;
 };
 
 export function createProductionStageAAccountControl(input: {
@@ -748,13 +749,39 @@ export function createProductionStageAAccountControl(input: {
             issuer.context,
             signal,
           );
-          await getDatabase().begin((tx) => requireGrant(tx, issuer.binding));
-          signal.throwIfAborted();
-          return {
-            colleagues: roster
-              .filter(({ id }) => id !== issuer.binding.employeeInstanceId)
-              .map(({ id, name }) => ({ id, name })),
-          };
+          return getDatabase().begin(async (tx) => {
+            const current = await requireDEntryDelegationIssuer(
+              tx,
+              host,
+              issuer.proof,
+            );
+            await requireGrant(tx, current.binding);
+            const workspaces = new Set<string>();
+            for (const workspaceId of new Set(
+              roster.map(({ workspaceId }) => workspaceId),
+            )) {
+              if (
+                (
+                  await readContentPrincipal(
+                    { ...current.context, workspaceId },
+                    tx,
+                    true,
+                  )
+                )?.writable
+              )
+                workspaces.add(workspaceId);
+            }
+            signal.throwIfAborted();
+            return {
+              colleagues: roster
+                .filter(
+                  ({ id, workspaceId }) =>
+                    id !== current.binding.employeeInstanceId &&
+                    workspaces.has(workspaceId),
+                )
+                .map(({ id, name }) => ({ id, name })),
+            };
+          });
         }
         if (!guest.enrollEmployee) throw unavailable();
         const target = await getDatabase().begin((tx) =>
@@ -898,24 +925,31 @@ export function createProductionStageAAccountControl(input: {
     const row = await read();
     let result: string | null = null;
     if (row.state === 'succeeded' && row.native_message_id) {
-      result = z
-        .string()
-        .max(2048)
-        .nullable()
-        .parse(
-          await call(
-            entry,
-            'read-delegation-result',
-            {
-              id: row.native_session_id,
-              messageId: row.native_message_id,
-              requestId: row.request_id,
-            },
-            signal,
-            owner,
-          ),
-        );
-      await read();
+      const results = (entry.delegationResults ??= new Map());
+      const cached = results.get(id);
+      if (cached?.messageId === row.native_message_id) result = cached.result;
+      else {
+        result = z
+          .string()
+          .max(2048)
+          .nullable()
+          .parse(
+            await call(
+              entry,
+              'read-delegation-result',
+              {
+                id: row.native_session_id,
+                messageId: row.native_message_id,
+                requestId: row.request_id,
+              },
+              signal,
+              owner,
+            ),
+          );
+        await read();
+        if (results.size >= 128) results.delete(results.keys().next().value!);
+        results.set(id, { messageId: row.native_message_id, result });
+      }
     }
     return DEntryDelegationStatusSchema.parse({
       id: row.id,
