@@ -272,6 +272,17 @@ export function bindEmployeeAccountWorkbench(
           .getSnapshot()
           .ids.find((id) => id === nativeSessionId);
         if (!id) return 'pending';
+        const confirmSelection = (signal: AbortSignal) => {
+          if (!signal.aborted)
+            port.onSelectionCommitted?.(
+              {
+                workspaceId: root.target.workspaceId,
+                employeeInstanceId: root.target.employeeInstanceId,
+                threadId: root.target.threadId,
+              },
+              source !== 'user',
+            );
+        };
         if (
           selected?.root.signal === root.signal &&
           selected.root.target.nativeSessionId === nativeSessionId &&
@@ -279,6 +290,8 @@ export function bindEmployeeAccountWorkbench(
           nativeSelection.selected() === id
         ) {
           native.layout.selectPanel(null);
+          // A cancelled navigation may already have changed the Host selection.
+          confirmSelection(selected.signal);
           return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
@@ -313,15 +326,7 @@ export function bindEmployeeAccountWorkbench(
             throw reason;
           }
           try {
-            if (!signal.aborted)
-              port.onSelectionCommitted?.(
-                {
-                  workspaceId: root.target.workspaceId,
-                  employeeInstanceId: root.target.employeeInstanceId,
-                  threadId: root.target.threadId,
-                },
-                source !== 'user',
-              );
+            confirmSelection(signal);
           } finally {
             previous.clearSelected?.();
           }
@@ -425,10 +430,14 @@ export function bindEmployeeAccountWorkbench(
           const root = rootFor(selection);
           if (!create && root) {
             const outcome = commit(root, source);
-            if (outcome === 'committed') current.abort();
-            else if (outcome === 'unavailable') failed();
-            else open(selection);
-            return;
+            if (outcome !== 'pending') {
+              if (outcome === 'committed') current.abort();
+              else failed();
+              return;
+            }
+            // Bootstrap already authorized the initial root.
+            if (initial) return open(selection);
+            // Select on the Host so it republishes this root's catalog entries.
           }
           void port
             .openThread(selection, { create, signal })
