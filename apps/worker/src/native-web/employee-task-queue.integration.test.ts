@@ -102,6 +102,7 @@ import { openBrandMediaNativeFixture } from '../../test/account-brand-media-nati
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
+import { PersonVmError } from '@allrice/person-vm';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   accountTaskDatabaseUnavailable,
@@ -1559,7 +1560,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     held.mockRestore();
   }, 30_000);
 
-  it.each(['reply-lost', 'receipt-frozen'] as const)(
+  it.each(['reply-lost', 'receipt-frozen', 'reply-lost-and-frozen'] as const)(
     'adopts the exact native splice without replaying the prompt after %s',
     async (mode) => {
       const f = await setup({ productionFence: true });
@@ -1581,6 +1582,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await isolated.db`update person_virtual_machines set lease_owner=${freeze},
           lease_expires_at=clock_timestamp()+interval '30 seconds'
           where person_id=${f.initial.personId}`;
+          if (mode === 'reply-lost-and-frozen')
+            throw new PersonVmError('PROVIDER_FAILED');
           return { ...acceptance(task), messageId: message.id, cursor: 0 };
         });
       }
@@ -1604,7 +1607,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(worker.dispatchOne(signal)).resolves.toBe(true);
         expect(await f.state(first.id)).toBe(unsettled);
       } finally {
-        if (mode === 'receipt-frozen')
+        if (mode !== 'reply-lost')
           await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
           where person_id=${f.initial.personId} and lease_owner=${freeze}`;
       }

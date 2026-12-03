@@ -3,7 +3,6 @@ import type {
   DEntryIdentity,
   RequestContext,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
 import {
   assertDEntryTaskNativeAcceptance,
   DataAccessError,
@@ -25,7 +24,10 @@ import {
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
-import type { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import type {
+  createEmployeeSessionAuthority,
+  EmployeeInboxTransaction,
+} from './employee-session-authority.js';
 import { NativePromptReprepare } from './employee-session-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
@@ -105,7 +107,7 @@ type PromptAuthority = Pick<
 > & {
   context: RequestContext;
   withInboxAuthority?<T>(
-    send: (active: AbortSignal, tx: TransactionSql) => Promise<T>,
+    send: (active: AbortSignal, tx: EmployeeInboxTransaction) => Promise<T>,
   ): Promise<T>;
 };
 
@@ -427,8 +429,10 @@ export function createEmployeeTaskDispatcher(input: {
       // Preserve the original error even if recording uncertainty also fails.
       try {
         if (invoked || checkpoint) {
-          const recorded = await queue.uncertain(host, armed);
-          if (recorded && input.onUncertainDispatch && !signal.aborted) {
+          await queue.uncertain(host, armed);
+          // A temporary freeze can leave the original durable dispatching
+          // record in place. The same Host will read back its exact receipt.
+          if (input.onUncertainDispatch && !signal.aborted) {
             input.onUncertainDispatch(armed, error);
             return true;
           }
@@ -442,7 +446,11 @@ export function createEmployeeTaskDispatcher(input: {
           await settleUnacceptedDispatch(armed, proof);
         }
       } catch (settlementError) {
-        if (unoffered.has(armed.id)) throw settlementError;
+        if (
+          unoffered.has(armed.id) ||
+          accountTaskDatabaseUnavailable(settlementError)
+        )
+          throw settlementError;
         throw new AggregateError(
           [error, settlementError],
           'D_ENTRY_TASK_SETTLEMENT_FAILED',

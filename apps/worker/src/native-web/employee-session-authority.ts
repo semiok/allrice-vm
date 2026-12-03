@@ -27,7 +27,6 @@ import {
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
 import type { PersonVmBinding } from '@allrice/person-vm';
-import type { TransactionSql } from 'postgres';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 
 function deny(): never {
@@ -37,6 +36,9 @@ function deny(): never {
 export class NativePromptReprepare extends Error {}
 
 export const nativePromptPreparationMs = 3_000;
+export type EmployeeInboxTransaction = Parameters<
+  Parameters<typeof withDEntryEmployeeSessionAuthority>[4]
+>[0];
 
 function assertRevision(
   preset: DEntryEmployeePresetRevision,
@@ -280,7 +282,10 @@ export function createEmployeeSessionAuthority(
       return {
         ...snapshot,
         async withInboxAuthority<T>(
-          send: (active: AbortSignal, tx: TransactionSql) => Promise<T>,
+          send: (
+            active: AbortSignal,
+            tx: EmployeeInboxTransaction,
+          ) => Promise<T>,
         ) {
           // Inspect the real Guest before locking PG. The immutable placement
           // is rechecked on the single locked transaction below.

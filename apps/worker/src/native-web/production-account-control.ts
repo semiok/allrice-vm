@@ -73,7 +73,6 @@ import {
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
-import type { TransactionSql } from 'postgres';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
@@ -104,6 +103,7 @@ import {
 import {
   createEmployeeSessionAuthority,
   nativePromptPreparationMs,
+  type EmployeeInboxTransaction,
 } from './employee-session-authority.js';
 import {
   retryAccountPromptPreparation,
@@ -1552,7 +1552,7 @@ export function createProductionStageAAccountControl(input: {
   async function modelForRoot(
     entry: Entry,
     binding: DEntryEmployeeSessionBinding,
-    tx?: TransactionSql,
+    tx?: EmployeeInboxTransaction,
   ) {
     const adapter = entry.adapter;
     const option = adapter?.accountModelSelection;
