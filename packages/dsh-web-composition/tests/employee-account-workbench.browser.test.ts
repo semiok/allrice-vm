@@ -1122,12 +1122,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           { target, other, loginSessionId },
         );
 
-        let promptFrames = 0;
-        page.on('websocket', (socket) => {
-          if (new URL(socket.url()).pathname !== '/api/remote.mux') return;
-          socket.on('framesent', ({ payload }) => {
-            if (payload.toString().includes('session/prompt')) promptFrames++;
-          });
+        let promptRequests = 0;
+        page.on('request', (request) => {
+          if (
+            request.method() === 'POST' &&
+            new URL(request.url()).pathname === '/api/session/prompt'
+          )
+            promptRequests++;
         });
         let skillCatalogAvailable = true;
         let githubPreviewRequests = 0;
@@ -1622,7 +1623,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByText('技能读取失败，请重试。', { exact: true })
           .waitFor();
         expect(githubPreviewRequests).toBe(1);
-        expect(promptFrames).toBe(2);
+        expect(promptRequests).toBe(2);
         await employeeTab.click();
         await sourceDialog
           .getByRole('button', { name: '去创建', exact: true })
@@ -1636,7 +1637,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             '请帮我做一个技能。它要完成的工作是：\n我会提供：\n我希望得到：',
           );
         expect(posts).toHaveLength(2);
-        expect(promptFrames).toBe(2);
+        expect(promptRequests).toBe(2);
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
           join(artifacts, 'BROWSER.json'),
