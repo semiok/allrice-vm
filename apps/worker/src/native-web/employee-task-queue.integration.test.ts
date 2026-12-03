@@ -93,10 +93,6 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
-import {
-  createAccountTaskRuntime,
-  retryableAccountQueueConnection,
-} from './account-task-runtime.js';
 import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -112,6 +108,7 @@ import { createAccountTaskObserver } from './account-task-observer.js';
 import {
   accountTaskDatabaseUnavailable,
   createAccountTaskRuntime,
+  retryableAccountQueueConnection,
 } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
 import { withAccountTeamDelegationAuthority } from './production-account-control.js';
