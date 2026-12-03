@@ -1483,6 +1483,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('listitem')
             .getByText(title, { exact: true })
             .waitFor();
+          await shelf
+            .getByRole('switch', { name: `产品策划 · ${title}`, exact: true })
+            .waitFor();
         }
         await capture('employee-toggles', shelf);
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
@@ -1669,9 +1672,22 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
 
         skillCatalogAvailable = true;
         personalWorkflowVisible = true;
+        github.card.title = fresh.card.title;
         await page
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await shelf
+          .getByRole('button', { name: '产品策划', exact: true })
+          .click();
+        for (const name of ['weekly-report-check', 'literature-notes']) {
+          const label = `周报核对 · @${name}`;
+          const row = shelf.getByRole('listitem').filter({ hasText: label });
+          await row.getByText(label, { exact: true }).waitFor();
+          await row
+            .getByRole('switch', { name: `产品策划 · ${label}`, exact: true })
+            .waitFor();
+        }
         const workflows = typeTabs.getByRole('tab', {
           name: '工作流程 2',
           exact: true,
@@ -5130,6 +5146,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog
                 .getByRole('listitem')
                 .getByText('catalog-weekly', { exact: true })
+                .waitFor();
+              await catalog
+                .getByRole('switch', {
+                  name: '产品策划 · catalog-weekly',
+                  exact: true,
+                })
                 .waitFor();
               await typeTabs.getByRole('tab', { name: /^通用技能 /u }).click();
               await captureVocationalCatalog('vocational');

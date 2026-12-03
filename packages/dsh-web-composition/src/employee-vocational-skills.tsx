@@ -584,7 +584,11 @@ function VocationalView({
     }
   }
 
-  function toggle(item: ShelfSkill, employee: { id: string; name: string }) {
+  function toggle(
+    item: ShelfSkill,
+    employee: { id: string; name: string },
+    skillLabel = item.name,
+  ) {
     const checked =
       'tier' in item
         ? item.enabledEmployeeIds.includes(employee.id)
@@ -617,7 +621,7 @@ function VocationalView({
       );
     return (
       <Switch
-        label={`${employee.name} · ${item.name}`}
+        label={`${employee.name} · ${skillLabel}`}
         checked={checked}
         disabled={disabled}
         onChange={(next) =>
@@ -1010,6 +1014,13 @@ function VocationalView({
         </>
       );
     }
+    const installedRows = installed.map((item) => ({
+      item,
+      title: 'title' in item ? item.title : (item.card?.title ?? item.name),
+    }));
+    const titleCounts = new Map<string, number>();
+    for (const { title } of installedRows)
+      titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
     return (
       <div className={css.people}>
         {employees.map((employee) => (
@@ -1026,16 +1037,18 @@ function VocationalView({
             {expanded === employee.id &&
               (installed.length ? (
                 <ul className={css.bindings}>
-                  {installed.map((item) => (
-                    <li key={item.id}>
-                      <span>
-                        {'title' in item
-                          ? item.title
-                          : (item.card?.title ?? item.name)}
-                      </span>
-                      {toggle(item, employee)}
-                    </li>
-                  ))}
+                  {installedRows.map(({ item, title }) => {
+                    const label =
+                      !('title' in item) && (titleCounts.get(title) ?? 0) > 1
+                        ? `${title} · @${item.name}`
+                        : title;
+                    return (
+                      <li key={item.id}>
+                        <span>{label}</span>
+                        {toggle(item, employee, label)}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : (
                 <p className={css.muted}>账号暂无已安装的个人技能。</p>
