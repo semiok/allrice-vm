@@ -165,6 +165,7 @@ export function readDEntrySessionArchivePage(
           employeeInstanceId: options.employeeInstanceId,
           includeArchived: options.includeArchived,
           archivedOnly: options.archivedOnly,
+          includeTeamSessions: options.archivedOnly === true,
           includeEmployeeGroups: !options.employeeInstanceId,
           accountVmId,
         },

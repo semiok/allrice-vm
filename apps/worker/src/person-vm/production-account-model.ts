@@ -59,6 +59,7 @@ import type { NativeRunJournalOwners } from './production-native-run-reconciliat
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import {
   assertAccountTeamReturn,
+  readAccountTeamReturnModelText,
   type ReadTeamReturnPreference,
 } from '../native-web/account-team-return-authority.js';
 
@@ -734,6 +735,13 @@ export function createProductionAccountModel(
       goal,
       scheduledOnly: Boolean(scheduledOnly),
       toolDelegation: task.source === 'delegation',
+      ...(teamReturnTask &&
+        kind === 'assistant' && {
+          teamReturnReport: {
+            messageId,
+            text: readAccountTeamReturnModelText(teamReturnTask),
+          },
+        }),
       ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,

@@ -142,7 +142,7 @@ type Facts = Readonly<{
   terminal: 'succeeded' | 'failed' | null;
 }>;
 
-export type NativeInboxLookup =
+export type NativeInboxLookup = (
   | Readonly<{
       source: 'prompt' | 'delegation';
       requestId: string;
@@ -154,7 +154,9 @@ export type NativeInboxLookup =
       requestId?: string;
       messageId: string;
       scopeId?: string;
-    }>;
+    }>
+) &
+  Readonly<{ teamReturn?: true }>;
 
 export type NativeDelegationInboxLookup = Readonly<
   | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
@@ -166,7 +168,8 @@ export type NativeDelegationInboxLookup = Readonly<
       cursor: number;
       legacy?: never;
     }
->;
+> &
+  Readonly<{ teamReturn?: true }>;
 
 function nativeRequestScope(source: UserMessage['source']) {
   return source?.kind === 'user' &&
@@ -192,11 +195,57 @@ function matchesNativeRequest(
   );
 }
 
+type NativeInboxInspection = Pick<
+  Awaited<ReturnType<Context['sessionController']['inspect']>>,
+  'events' | 'inheritedEventCount'
+>;
+
+function failedClaimedReturn(
+  events: NativeInboxInspection['events'],
+  messageId: string,
+) {
+  const pending: string[] = [];
+  let turn: number | undefined;
+  let claimed: number | undefined;
+  for (const event of events) {
+    if (event.type === 'turn/start') turn = event.data.turn;
+    if (event.type === 'turn/end' && event.data.turn === turn) {
+      if (claimed === turn)
+        return (
+          event.data.reason.kind !== 'completed' &&
+          event.data.reason.kind !== 'interrupted'
+        );
+      turn = undefined;
+    }
+    if (
+      event.type !== 'agent/inbox/spliced' ||
+      event.data.target !== 'next-turn'
+    )
+      continue;
+    const { start, removedCount = 0, inserted, outcome } = event.data;
+    if (start < 0 || start + removedCount > pending.length) return false;
+    const removed = pending.splice(
+      start,
+      removedCount,
+      ...inserted.map(({ id }) => id),
+    );
+    // rc.2 claims next-turn at its head while an open turn owns the splice.
+    // Queue cancellations instead carry a durable canceled outcome.
+    if (
+      turn !== undefined &&
+      start === 0 &&
+      removed.length === 1 &&
+      removed[0] === messageId &&
+      inserted.length === 0 &&
+      outcome === undefined
+    )
+      claimed = turn;
+  }
+  return false;
+}
+
 export function nativeInboxFacts(
-  inspection: Pick<
-    Awaited<ReturnType<Context['sessionController']['inspect']>>,
-    'events' | 'inheritedEventCount'
-  >,
+  inspection: NativeInboxInspection,
   wanted: NativeInboxLookup,
 ): Facts | null {
   // Seeded history belongs to another Session, even when it reuses the
@@ -262,6 +311,13 @@ export function nativeInboxFacts(
     )
       terminal =
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
+  } else if (
+    wanted.source === 'delegation' &&
+    wanted.teamReturn === true &&
+    messageId &&
+    failedClaimedReturn(events, messageId)
+  ) {
+    terminal = 'failed';
   }
   return {
     messageId,
@@ -329,9 +385,11 @@ export function nativeDelegationReceipt(
     source: 'delegation',
     requestId: wanted.requestId,
     scopeId: wanted.scopeId,
+    teamReturn: wanted.teamReturn,
   });
   if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
     return null;
+  claimed ||= wanted.teamReturn === true && facts?.terminal === 'failed';
   const recoveryCut =
     !claimed &&
     nativeSessionId !== undefined &&
@@ -882,12 +940,24 @@ export async function readAccountGuestSessionBinding(
   signal.addEventListener('abort', cancel, { once: true });
   revoked.addEventListener('abort', revoke, { once: true });
   try {
-    const response = await postAccountGuestControl(
-      config,
-      'read-session',
-      { id, peers, vocational },
-      active.signal,
-    );
+    const read = () =>
+      postAccountGuestControl(
+        config,
+        'read-session',
+        { id, peers, vocational },
+        active.signal,
+      );
+    let response = await read();
+    while (
+      response.status === 503 &&
+      response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
+    ) {
+      await response.body?.cancel();
+      // A drain keeps this original read pending. Only the exact Host
+      // response can open it once the matching write authority returns.
+      await delay(100, undefined, { signal: active.signal, ref: false });
+      response = await read();
+    }
     active.signal.throwIfAborted();
     if (response.status === 404) return null;
     if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -1667,14 +1737,21 @@ export async function apply(ctx: Context, config: Configuration) {
       if (cut.kind === 'discarded')
         return { messageId: cut.message.id, cursor: args.cursor };
 
+      // The original pinned preset may be absent from the current roster.
+      // Restore it only to dispose of this exact, unclaimed Inbox item.
+      await guest.sessions.ensurePreset(args.binding.preset);
+      signal.throwIfAborted();
       const resolved = await ctx.sessionController.resolveAgent(id);
       if ('error' in resolved) throw resolved.error;
       const { agent } = resolved;
-      const pending = await pendingResume(args, signal);
+      const pending = await inspect();
       assertNativeEmployeeAgent(ctx, agent, args.binding);
       if (
+        pending?.kind !== 'pending' ||
         pending?.checkpointId !== args.checkpointId ||
         agent.status !== 'idle' ||
+        agent.inbox.nextTurn.length !== 1 ||
+        agent.inbox.nextStep.length !== 0 ||
         !isDeepStrictEqual(agent.inbox.nextTurn[0], pending.message)
       )
         throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');

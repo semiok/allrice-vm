@@ -2330,7 +2330,13 @@ export function createProductionStageAAccountControl(input: {
             await call(
               entry,
               'recover-delegation-inbox',
-              { id: task.nativeSessionId, ...wanted },
+              {
+                id: task.nativeSessionId,
+                ...wanted,
+                ...(task.input.teamReturnToLead === true && {
+                  teamReturn: true,
+                }),
+              },
               signal,
               owner,
             ),
@@ -3383,8 +3389,19 @@ export function createProductionStageAAccountControl(input: {
               signal: active,
             }).catch((error: unknown) => {
               logSessionReadFailure('projection', error, active);
+              if (error instanceof DEntryA2WriteFrozenError) return null;
               throw error;
             });
+            if (!projection) {
+              await verify(active);
+              response
+                .writeHead(503, {
+                  'x-allrice-account-retry': 'a2-write-frozen',
+                  'cache-control': 'no-store',
+                })
+                .end();
+              return;
+            }
             await verify(active).catch((error: unknown) => {
               logSessionReadFailure('delivery', error, active);
               throw error;

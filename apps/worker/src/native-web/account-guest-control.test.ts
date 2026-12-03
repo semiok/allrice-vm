@@ -179,6 +179,19 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     }
+    const attempts = send.mock.calls.length;
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 503,
+        headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+      }),
+    );
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 2);
+    expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     for (const source of ['guest', 'caller'] as const) {
       const activeGuest = new AbortController();
       const activeCaller = new AbortController();
@@ -308,6 +321,44 @@ it('acknowledges the original inbox splice before the model consumes it', () => 
     observedCursor: 3,
     terminal: 'succeeded',
   });
+});
+
+it('settles an exact claimed team return whose native turn failed before appending the notice', () => {
+  const claim: SessionEvent = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(2),
+    time: 2,
+    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+  };
+  const blocked: SessionEvent = {
+    ...completed,
+    data: { turn: 1, reason: { kind: 'blocked' } },
+  };
+  const wanted = {
+    ...original,
+    source: 'delegation',
+    teamReturn: true,
+  } as const;
+  expect(
+    nativeInboxFacts(log([insertion, start, claim]), wanted)?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(log([insertion, start, claim, blocked]), wanted)?.terminal,
+  ).toBe('failed');
+  const cancelled: SessionEvent = {
+    ...claim,
+    data: { ...claim.data, outcome: 'canceled' },
+  };
+  expect(
+    nativeInboxFacts(log([insertion, start, cancelled, blocked]), wanted)
+      ?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(log([insertion, start, claim, blocked]), {
+      ...wanted,
+      teamReturn: undefined,
+    })?.terminal,
+  ).toBeNull();
 });
 
 it('rejects another request, a mislabeled schedule and inherited events', () => {

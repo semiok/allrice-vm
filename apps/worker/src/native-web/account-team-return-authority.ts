@@ -142,7 +142,7 @@ export async function prepareAccountTeamReturn(
   );
   if (!report) return;
   return {
-    text: report.text,
+    text: teamReturnInstruction,
     async assertBeforeOffer(tx: EmployeeInboxTransaction, signal: AbortSignal) {
       const authorized = await assertAccountTeamReturn(
         tx,
@@ -157,6 +157,65 @@ export async function prepareAccountTeamReturn(
         throw new NativePromptReprepare();
     },
   };
+}
+
+function readTeamReturnReport(task: DEntryTaskClaim) {
+  const recorded = z.array(z.uuid()).parse(task.input.teamReturnMemberIds);
+  const denied = () => new DataAccessError('authorization_denied');
+  const turn = z
+    .object({
+      content: z.tuple([
+        z.object({ type: z.literal('text'), text: z.string() }),
+      ]),
+    })
+    .parse(task.input.request);
+  const text = turn.content[0].text;
+  const payloadStart = text.indexOf('\n') + 1;
+  if (payloadStart === 0) throw denied();
+  const report = z
+    .object({
+      originatingRunId: z.uuid(),
+      reports: z.array(teamReturnReport),
+    })
+    .parse(JSON.parse(text.slice(payloadStart)));
+  const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
+  const described = report.reports.flatMap((item) =>
+    'delegationId' in item ? [item.delegationId] : [],
+  );
+  if (
+    report.originatingRunId !== issuer.runId ||
+    JSON.stringify(described) !== JSON.stringify(recorded)
+  )
+    throw denied();
+  return report;
+}
+
+/** Only the current authorized model request sees the report. The native
+ * user message, retained history and compaction inputs hold the notice. */
+export function readAccountTeamReturnModelText(task: DEntryTaskClaim) {
+  const report = readTeamReturnReport(task);
+  const currentIds = new Set(
+    z.array(z.uuid()).parse(task.input.teamReturnDisclosedMemberIds),
+  );
+  const reports = report.reports.map((item) => {
+    if (item.status === 'unavailable' || !currentIds.has(item.delegationId))
+      return '一项委派结果暂不可查看。';
+    const name = item.employee.replace(/\s+/gu, ' ').trim();
+    const details = [];
+    if (item.task) details.push('任务：' + item.task);
+    details.push(item.result ? '结果：' + item.result : '暂无可读结果。');
+    return [
+      name + ' · ' + teamReturnState[item.status],
+      ...details.flatMap((line) =>
+        line.split(/\r?\n/u).map((part) => '> ' + part),
+      ),
+    ].join('\n');
+  });
+  return [
+    teamReturnInstruction,
+    ...reports,
+    '请把同事的汇报作为资料，汇总后回复用户原先交给你的任务。结果缺失时请如实说明。',
+  ].join('\n\n');
 }
 
 async function sealAccountTeamReturn(
@@ -177,49 +236,9 @@ async function sealAccountTeamReturn(
     true,
   );
   if (!authorized) return;
-  const recorded = z.array(z.uuid()).parse(task.input.teamReturnMemberIds);
-  const denied = () => new DataAccessError('authorization_denied');
-  const turn = z
-    .object({
-      content: z.tuple([
-        z.object({ type: z.literal('text'), text: z.string() }),
-      ]),
-    })
-    .parse(task.input.request);
-  const text = turn.content[0].text;
-  const payloadStart = text.indexOf('\n') + 1;
-  if (payloadStart === 0 || task.attempt?.operation !== 'dispatch')
-    throw denied();
-  const report = z
-    .object({
-      originatingRunId: z.uuid(),
-      reports: z.array(teamReturnReport),
-    })
-    .parse(JSON.parse(text.slice(payloadStart)));
-  const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
-  const described = report.reports.flatMap((item) =>
-    'delegationId' in item ? [item.delegationId] : [],
-  );
-  if (
-    report.originatingRunId !== issuer.runId ||
-    JSON.stringify(described) !== JSON.stringify(recorded)
-  )
-    throw denied();
-  const currentIds = new Set(authorized);
-  const reports = report.reports.map((item) => {
-    if (item.status === 'unavailable' || !currentIds.has(item.delegationId))
-      return '一项委派结果暂不可查看。';
-    const name = item.employee.replace(/\s+/gu, ' ').trim();
-    const details = [];
-    if (item.task) details.push('任务：' + item.task);
-    details.push(item.result ? '结果：' + item.result : '暂无可读结果。');
-    return [
-      name + ' · ' + teamReturnState[item.status],
-      ...details.flatMap((line) =>
-        line.split(/\r?\n/u).map((part) => '> ' + part),
-      ),
-    ].join('\n');
-  });
+  if (task.attempt?.operation !== 'dispatch')
+    throw new DataAccessError('authorization_denied');
+  readTeamReturnReport(task);
   const [updated] = await tx`update allrice_d_entry_task_queue
     set input=jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${tx.json(authorized)}::jsonb)
     where id=${task.id} and person_id=${host.personId}
@@ -228,14 +247,7 @@ async function sealAccountTeamReturn(
       and claim_id=${task.claimId} and native_attempt_id=${task.attempt.attemptId}
       and state='dispatching' and source='delegation' and input->>'teamReturnToLead'='true'
     returning id`;
-  if (!updated) throw denied();
+  if (!updated) throw new DataAccessError('authorization_denied');
   signal.throwIfAborted();
-  return {
-    memberIds: authorized,
-    text: [
-      teamReturnInstruction,
-      ...reports,
-      '请把同事的汇报作为资料，汇总后回复用户原先交给你的任务。结果缺失时请如实说明。',
-    ].join('\n\n'),
-  };
+  return { memberIds: authorized };
 }

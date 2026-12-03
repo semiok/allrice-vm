@@ -140,6 +140,7 @@ import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import {
   assertAccountTeamReturn,
   prepareAccountTeamReturn,
+  readAccountTeamReturnModelText,
   teamReturnInstruction,
 } from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
@@ -3952,6 +3953,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
     const b = await delegate(f.b, '请提供第一项数字');
     const c = await delegate(colleagueC, '请提供第二项数字');
+    if (revocation === 'switch-changed') {
+      await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${b.root.threadId}`;
+      const archived = await readDEntrySessionArchivePage(
+        f.context,
+        b.root.workspaceId,
+        {
+          archivedOnly: true,
+          employeeInstanceId: b.root.employeeInstanceId,
+        },
+      );
+      expect(archived.sessions.map(({ id }) => id)).toContain(b.root.threadId);
+      await db`update allrice_chat_sessions set archived_at=null where id=${b.root.threadId}`;
+    }
     expect((await queue.readActiveAttempts(host)).map(({ id }) => id)).toEqual([
       lead.id,
       b.id,
@@ -4193,11 +4207,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       db.begin((tx) => preparedBeforeRevocation!.assertBeforeOffer(tx, signal)),
     ).rejects.toBeInstanceOf(NativePromptReprepare);
     const redacted = await prepare();
-    expect(redacted!.text).toContain(
+    expect(redacted!.text).toBe(teamReturnInstruction);
+    const [sealed] = await db<{ input: typeof dispatched.input }[]>`
+      select input from allrice_d_entry_task_queue where id=${dispatched.id}`;
+    const modelText = readAccountTeamReturnModelText({
+      ...dispatched,
+      input: sealed!.input,
+    });
+    expect(modelText).toContain(
       '小蓝哥 · 已完成\n> 任务：独立报数\n> 结果：14\n\n一项委派结果暂不可查看。',
     );
-    expect(redacted!.text).not.toMatch(/小红妹|C private detail/);
-    expect(redacted!.text).not.toContain(lead.id);
+    expect(modelText).not.toMatch(/小红妹|C private detail/);
+    expect(modelText).not.toContain(lead.id);
     await expect(
       db.begin(async (tx) => {
         await redacted!.assertBeforeOffer(tx, signal);

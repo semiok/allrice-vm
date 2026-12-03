@@ -500,6 +500,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(modelCall).not.toBeUndefined();
           issued.delete(String(reference));
           let callQuote = false;
+          let modelMessages = body.messages;
           const turn = modelCall && turns.get(modelCall.native.rootSessionId);
           if (modelCall && !turn) throw Error('Missing native model turn');
           if (modelCall && turn) {
@@ -545,6 +546,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } else {
                 await check();
               }
+            }
+            if (turn.armed?.input.teamReturnToLead === true) {
+              expect(JSON.stringify(body.messages)).not.toContain('结果：14');
+              const projected = await attached.prepareReferences?.(
+                modelCall,
+                body.messages,
+                active,
+              );
+              if (!projected) throw Error('Missing authorized team report');
+              modelMessages = projected.messages;
             }
             expect(
               body.tools?.some(
@@ -660,7 +671,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 type: 'text-delta',
                 index: 0,
                 text:
-                  (await turn?.reply?.(body.messages)) ??
+                  (await turn?.reply?.(modelMessages)) ??
                   'Isolated prompt finished.',
               };
           response.writeHead(200, { 'content-type': 'application/x-ndjson' });
