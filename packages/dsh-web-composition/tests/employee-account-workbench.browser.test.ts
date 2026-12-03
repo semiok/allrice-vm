@@ -3943,6 +3943,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toBe(true);
             await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
+            expect(
+              await composerTeam.evaluate(
+                (element) =>
+                  getComputedStyle(element).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ) ===
+                  getComputedStyle(document.body).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ),
+              ),
+            ).toBe(true);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-on.png'),

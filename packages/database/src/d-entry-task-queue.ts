@@ -40,6 +40,7 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import {
   assertDEntryA2WriteOpen,
+  DEntryA2WriteFrozenError,
   hasUnfinishedDEntryA2Writes,
   hasUnfinishedDEntryTaskWrites,
 } from './d-entry-a2-write-revocation.ts';
@@ -505,6 +506,7 @@ export async function assertDEntryTeamReturnDisclosures(
     } catch (error) {
       if (
         !allowRedaction ||
+        error instanceof DEntryA2WriteFrozenError ||
         !(
           (error instanceof DataAccessError &&
             ['authorization_denied', 'not_found'].includes(error.code)) ||
@@ -927,6 +929,7 @@ export function createDEntryTaskQueue(
       requestId: string,
     ) => Promise<string | null>,
     signal: AbortSignal,
+    teamReturnHost?: DEntryTaskHost,
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
@@ -975,6 +978,10 @@ export function createDEntryTaskQueue(
         if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       }
 
+      // Member, Session and quota contention precede the Host fence.
+      // Do not wait on a Host writer already holding the usual lock order.
+      if (teamReturnHost)
+        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -1871,7 +1878,6 @@ export function createDEntryTaskQueue(
             ))
           )
             return deny();
-          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
           const [current] = await readDEntryTeamReturns(
             tx,
             host,
@@ -1904,6 +1910,7 @@ export function createDEntryTaskQueue(
           return current.loginSessionId;
         },
         signal,
+        host,
       );
     },
 
@@ -1915,12 +1922,15 @@ export function createDEntryTaskQueue(
       return transaction(async (tx) => {
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
-        await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
         signal.throwIfAborted();
         await tx`update allrice_d_entry_task_queue
           set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')`;
+        await assertDEntryAccountHostWriter(tx, host, false, true);
+        signal.throwIfAborted();
       });
     },
 

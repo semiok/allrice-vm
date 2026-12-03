@@ -72,6 +72,7 @@ import { withAccountPromptScope } from './account-prompt-scope.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   AccountGuestReadSessionRequestSchema,
+  readAccountDelegationStatus,
   readAccountGuestSession,
   readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
@@ -1562,32 +1563,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             host,
             delivery,
             active,
-            async (login, id) => {
-              expect(login.sessionId).toBe(loginSessionId);
-              const [row] = await db`
-              select state,native_session_id,native_message_id,request_id,workspace_id,employee_instance_id,thread_id
-              from allrice_d_entry_task_queue where id=${id} and person_id=${user}
-            `;
-              if (!row) throw Error('Unbound test delegation');
-              const result = await fixtureControl(
-                'read-delegation-result',
-                {
-                  id: row.native_session_id,
-                  messageId: row.native_message_id,
-                  requestId: row.request_id,
-                  forTeamReturn: true,
+            (login, id) =>
+              readAccountDelegationStatus(host, login, id, active, {
+                forTeamReturn: true,
+                async assertCurrent(checking) {
+                  checking.throwIfAborted();
+                  expect(login.sessionId).toBe(loginSessionId);
                 },
-                active,
-              );
-              return {
-                id,
-                state: row.state,
-                workspaceId: row.workspace_id,
-                employeeInstanceId: row.employee_instance_id,
-                threadId: row.thread_id,
-                result: z.string().parse(result),
-              };
-            },
+                readResult: (request, checking) =>
+                  fixtureControl('read-delegation-result', request, checking),
+              }),
             (checking) =>
               nativeTeamControl(
                 'read-ant-collab-preference',

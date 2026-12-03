@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  dEntryTeamReturnRequestId,
   getDatabase,
   hasUnsettledDEntryRootEffects,
   readContentPrincipal,
@@ -18,6 +19,7 @@ import {
 import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
 import {
   assertAccountTeamReturn,
+  AccountTeamReturnRevoked,
   type ReadTeamReturnPreference,
 } from './account-team-return-authority.js';
 
@@ -51,9 +53,13 @@ export async function readAccountRecoveryPrompt(
     {
       request_id: string;
       login_session_id: string;
+      team_return: boolean;
+      issuer: unknown;
     }[]
   >`
-    select q.request_id,q.login_session_id
+    select q.request_id,q.login_session_id,
+      (q.source='delegation' and q.input->>'teamReturnToLead'='true') is true as team_return,
+      q.input->'delegation' as issuer
     from allrice_d_entry_task_queue q
     where q.id=${prior.executionId} and q.person_id=${binding.personId}
       and q.organization_id=${binding.organizationId} and q.vm_id=${binding.vmId}
@@ -73,14 +79,28 @@ export async function readAccountRecoveryPrompt(
     !original ||
     (await getDatabase().begin((tx) =>
       hasUnsettledDEntryRootEffects(tx, binding),
-    )) ||
+    ))
+  )
+    return null;
+  // Finding a pending native cut grants no right to resume. A team
+  // return still needs this cut to retire its input after logout.
+  if (original.team_return) {
+    const issuer = DEntryDelegationOriginSchema.safeParse(original.issuer);
+    if (
+      !issuer.success ||
+      issuer.data.nativeSessionId !== binding.nativeSessionId ||
+      original.request_id !== dEntryTeamReturnRequestId(issuer.data.runId)
+    )
+      return null;
+  } else if (
     !(
       await readContentPrincipal(
         login(binding, prior.executionId, original.login_session_id),
       )
     )?.writable
-  )
+  ) {
     return null;
+  }
   signal.throwIfAborted();
   return original.request_id;
 }
@@ -134,6 +154,15 @@ export function createAccountRecoveryAuthority(
         !sameCheckpoint(task.checkpoint, checkpoint)
       )
         throw denied();
+      if (
+        task.input.teamReturnToLead === true &&
+        !(
+          await readContentPrincipal(
+            login(binding, task.id, task.loginSessionId),
+          )
+        )?.writable
+      )
+        throw new AccountTeamReturnRevoked();
       return withDEntryBusinessAuthority(
         {
           address: binding,

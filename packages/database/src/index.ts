@@ -17,6 +17,7 @@ export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export {
   assertDEntryA2WriteOpen,
+  DEntryA2WriteFrozenError,
   finishDEntryA2Write,
   lockDEntryA2AttachmentOperation,
   hasUnfinishedDEntryA2Writes,

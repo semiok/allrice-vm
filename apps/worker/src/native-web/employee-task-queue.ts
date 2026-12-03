@@ -36,6 +36,7 @@ import {
 import { PersonVmError } from '@allrice/person-vm';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
+import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
 
 export function accountTaskDatabaseUnavailable(error: unknown) {
   const code = databaseErrorCode(error);
@@ -542,15 +543,26 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
+        const teamReturn = armed.input.teamReturnToLead === true;
         if (
           !invoked &&
           checkpoint &&
           armed.source === 'delegation' &&
-          armed.input.teamReturnToLead === true &&
-          isDenied(error) &&
+          teamReturn &&
+          error instanceof AccountTeamReturnRevoked &&
           !signal.aborted &&
           nativeInbox.discardTeamReturn
         ) {
+          // This resume has made no native offer. Save that witness before
+          // attempting the separate removal so a failed read/remove can retry
+          // after a Worker restart from the same checkpoint.
+          await disposeRejection(armed, {
+            kind: 'not-accepted',
+            executionId: armed.id,
+            attemptId: armed.attempt!.attemptId,
+            receiptId: checkpoint.checkpointId,
+            retryable: true,
+          });
           const retired = await nativeInbox
             .discardTeamReturn(armed, checkpoint, signal)
             .catch((cause: unknown) => {
@@ -567,15 +579,15 @@ export function createEmployeeTaskDispatcher(input: {
               retired.receiptId,
               retired.acceptance,
             );
-            return true;
           }
+          return true;
         }
         if (
           !invoked &&
           checkpoint &&
           armed.source === 'delegation' &&
           armed.attempt &&
-          !isDenied(error) &&
+          (!isDenied(error) || teamReturn) &&
           !unoffered.has(armed.id)
         ) {
           const receipt = {

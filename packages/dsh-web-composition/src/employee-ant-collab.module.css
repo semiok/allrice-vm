@@ -1,6 +1,4 @@
 .toggle {
-  --dsw-alias-brand-primary: var(--dsw-alias-button-info-fill);
-
   display: inline-flex;
   align-items: center;
   gap: 7px;

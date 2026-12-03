@@ -470,23 +470,37 @@ suite(
                     .waitFor();
                   if (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1') {
                     const output = await createBrowserArtifacts();
-                    for (const theme of ['light', 'dark'] as const) {
-                      await page.emulateMedia({ colorScheme: theme });
-                      await page.evaluate(
-                        (mode) => window.__delegationNavigation.setTheme(mode),
-                        theme,
-                      );
-                      await page.waitForFunction(
-                        (dark) =>
-                          document.body.hasAttribute('data-ds-dark-theme') ===
-                          dark,
-                        theme === 'dark',
-                      );
-                      await page.screenshot({
-                        path: join(output, `team-roster-1440-${theme}.png`),
-                        animations: 'disabled',
-                      });
+                    for (const width of [1440, 390]) {
+                      await page.setViewportSize({ width, height: 900 });
+                      for (const theme of ['light', 'dark'] as const) {
+                        await page.emulateMedia({ colorScheme: theme });
+                        await page.evaluate(
+                          (mode) =>
+                            window.__delegationNavigation.setTheme(mode),
+                          theme,
+                        );
+                        await page.waitForFunction(
+                          (dark) =>
+                            document.body.hasAttribute('data-ds-dark-theme') ===
+                            dark,
+                          theme === 'dark',
+                        );
+                        expect(
+                          await panel.evaluate(
+                            (dialog) =>
+                              dialog.scrollWidth <= dialog.clientWidth,
+                          ),
+                        ).toBe(true);
+                        await page.screenshot({
+                          path: join(
+                            output,
+                            `team-roster-${width}-${theme}.png`,
+                          ),
+                          animations: 'disabled',
+                        });
+                      }
                     }
+                    await page.setViewportSize({ width: 1440, height: 900 });
                     console.info('Team roster screenshots:', output);
                   }
                 }

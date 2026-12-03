@@ -57,6 +57,7 @@ import {
   createEmployeeInstance,
   createSession,
   DataAccessError,
+  DEntryA2WriteFrozenError,
   DEntryAccountHostLeaseBusy,
   dEntryGoalRunId,
   dEntryReleasePolicyKey,
@@ -159,6 +160,7 @@ import {
 import { PersonVmError } from '@allrice/person-vm';
 import {
   createEmployeeSessionAuthority,
+  type EmployeeInboxTransaction,
   NativePromptReprepare,
 } from './employee-session-authority.js';
 import {
@@ -3801,7 +3803,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'arm-commit-retry',
   ] as const;
 
-  it('joins two concurrent team deliveries and admits one return in the lead conversation', async () => {
+  it.each(['switch-changed', 'login-revoked'] as const)(
+    'coalesces team deliveries and recovers the pending return after %s',
+    verifyTeamReturnRevocation,
+  );
+
+  async function verifyTeamReturnRevocation(
+    revocation: 'switch-changed' | 'login-revoked',
+  ) {
     const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate();
     const { db } = isolated;
@@ -3832,12 +3841,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const lead = await f.prompt(f.a);
     const leadTurn = await admit(lead.id);
     await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-      values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+    values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
     await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
-      values (${lead.id},${db.json({
-        employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
-        source: { kind: 'human', loginSessionId: f.context.sessionId },
-      })})`;
+    values (${lead.id},${db.json({
+      employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+      source: { kind: 'human', loginSessionId: f.context.sessionId },
+    })})`;
     const employee = await requireEmployeePanelsAccess(
       f.context,
       {
@@ -3920,15 +3929,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             receiver.employeeInstanceId,
           );
           await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-          values (${delivery.id},${host.organizationId},${root.workspaceId},${host.personId},'running',${tx.json(
-            {
-              generation: '4.0',
-              employeeInstanceId: root.employeeInstanceId,
-              threadId: root.threadId,
-              vmId: root.vmId,
-              rootSessionId: root.nativeSessionId,
-            },
-          )})`;
+        values (${delivery.id},${host.organizationId},${root.workspaceId},${host.personId},'running',${tx.json(
+          {
+            generation: '4.0',
+            employeeInstanceId: root.employeeInstanceId,
+            threadId: root.threadId,
+            vmId: root.vmId,
+            rootSessionId: root.nativeSessionId,
+          },
+        )})`;
           await recordDEntryBusinessRunOrigin(tx, scope, delivery.id, source);
         },
       );
@@ -4010,12 +4019,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     const aAssignment = f.a.employeeInstanceId;
     await db`update allrice_employee_assignments set active=false
-      where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
+    where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
     try {
       expect(await queue.readHostActivity(host)).toMatchObject({ queued: 0 });
     } finally {
       await db`update allrice_employee_assignments set active=true
-        where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
+      where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
     }
     const report =
       teamReturnInstruction +
@@ -4024,7 +4033,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         originatingRunId: lead.id,
         reports: [
           { delegationId: b.id, status: 'succeeded', result: '14' },
-          { delegationId: c.id, status: 'failed', result: 'C private detail' },
+          {
+            delegationId: c.id,
+            status: 'failed',
+            result: 'C private detail',
+          },
         ],
       });
     const returnToLead = (epoch: string, enabled = true) =>
@@ -4037,6 +4050,48 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         async () => enabled,
         signal,
       );
+    if (revocation === 'switch-changed') {
+      async function expectHostUnlocked(
+        lockRow: (tx: EmployeeInboxTransaction) => Promise<unknown>,
+        operation: () => Promise<unknown>,
+      ) {
+        await db.begin(async (tx) => {
+          await lockRow(tx);
+          const [backend] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          const pending = operation().catch((error: unknown) => error);
+          try {
+            await vi.waitFor(
+              async () => {
+                const [blocked] = await db`select pid from pg_stat_activity
+                where ${backend!.pid} = any(pg_blocking_pids(pid))`;
+                expect(blocked).toBeDefined();
+              },
+              { timeout: 450, interval: 10 },
+            );
+            await db.begin(async (pty) => {
+              const [locked] =
+                await pty`select generation from allrice_d_entry_account_hosts
+                where person_id=${host.personId} for update nowait`;
+              expect(locked?.generation).toBe(host.generation);
+            });
+          } finally {
+            expect(await pending).toMatchObject({ code: '55P03' });
+          }
+        });
+      }
+      await expectHostUnlocked(
+        async (tx) =>
+          tx`select id from allrice_chat_sessions where id=${c.root.threadId} for update`,
+        () => returnToLead(grant),
+      );
+      await expectHostUnlocked(
+        async (tx) =>
+          tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`,
+        () => queue.dismissTeamReturn(host, lead.id, signal),
+      );
+    }
     await expect(returnToLead(randomUUID())).rejects.toMatchObject({
       code: 'authorization_denied',
     });
@@ -4067,13 +4122,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(recheck(3)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    const freeze = () => db`insert into allrice_d_entry_a2_revocation_freezes
+    (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+    values (${host.organizationId},'instance',${c.root.workspaceId},${c.root.employeeInstanceId},1,
+      clock_timestamp()+interval '1 minute')`;
+    const thaw = () => db`delete from allrice_d_entry_a2_revocation_freezes
+    where organization_id=${host.organizationId} and scope_kind='instance'
+      and workspace_id=${c.root.workspaceId} and subject_id=${c.root.employeeInstanceId}`;
     await db.begin(async (tx) => {
       await lockTeamTaskSession(tx, host, f.a.nativeSessionId, true);
       await expect(recheck(1)).rejects.toBeInstanceOf(NativePromptReprepare);
     });
     await recheck(1);
+    await freeze();
+    await expect(recheck(1)).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
+    await thaw();
     await db`update allrice_employee_assignments set active=false
-      where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
+    where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
     await expect(recheck(1)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
@@ -4090,29 +4155,46 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
 
     const dispatched = (await queue.arm(host, ticket, 'dispatch'))!;
-    const redacted = await db.begin((tx) =>
-      prepareAccountTeamReturn(tx, host, f.a, dispatched, signal, async () => ({
+    const redacted = await prepareAccountTeamReturn(
+      (use) =>
+        db
+          .begin(async (tx) => ({ prepared: await use(signal, tx) }))
+          .then(({ prepared }) => prepared),
+      host,
+      f.a,
+      dispatched,
+      async () => ({
         enabled: true,
         revision: 1,
-      })),
+      }),
     );
-    expect(JSON.parse(redacted!.split('\n')[1]!)).toEqual({
+    expect(JSON.parse(redacted!.text.split('\n')[1]!)).toEqual({
       originatingRunId: lead.id,
       reports: [
         { delegationId: b.id, status: 'succeeded', result: '14' },
         { status: 'unavailable' },
       ],
     });
+    await expect(
+      db.begin(async (tx) => {
+        await redacted!.assertBeforeOffer(tx, signal);
+        throw Error('receipt transaction interrupted after the native offer');
+      }),
+    ).rejects.toThrow('receipt transaction interrupted');
     expect(
       await db`select input->'teamReturnDisclosedMemberIds' as disclosed
-      from allrice_d_entry_task_queue where id=${first.id}`,
+    from allrice_d_entry_task_queue where id=${first.id}`,
     ).toEqual([{ disclosed: [b.id] }]);
     const offered = acceptance(dispatched);
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
+    if (revocation === 'login-revoked') await revokeSession(f.login.token);
     const successor = await f.takeover(true);
     const [candidate] = await f.hostStore.readRecoveryCandidates(successor);
     expect(candidate?.executionId).toBe(first.id);
+    await expect(
+      readAccountRecoveryPrompt(f.a, candidate!, signal),
+    ).resolves.toBe(ticket.requestId);
     await f.hostStore.recordRecovery(successor, candidate!, {
       state: 'resume-native',
       cursor: received.cursor,
@@ -4124,7 +4206,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       checkpointId,
       acceptance: received,
     });
-    const readPreference = vi.fn(async () => ({ enabled: true, revision: 3 }));
+    let preferenceRevision = 1;
+    const readPreference = vi.fn(async () => ({
+      enabled: true,
+      revision: preferenceRevision,
+    }));
     const discard: NonNullable<
       DEntryTaskNativeInbox['discardTeamReturn']
     > = async (task, checkpoint) => {
@@ -4137,7 +4223,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         acceptance: received,
       };
     };
-    const removePending = vi.fn(discard);
+    const removePending = vi
+      .fn(discard)
+      .mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'));
     const worker = f.worker(
       successor,
       undefined,
@@ -4147,22 +4235,60 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       createAccountRecoveryAuthority(f.hostStore, readPreference),
       removePending,
     );
-    await worker.recoverOne(signal);
-    expect(readPreference).toHaveBeenCalledOnce();
+    if (revocation === 'switch-changed') {
+      // B was actually disclosed. A pending A2 freeze of B must hold the
+      // report for another check without trying to erase it.
+      await db`insert into allrice_d_entry_a2_revocation_freezes
+      (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+      values (${host.organizationId},'instance',${b.root.workspaceId},${b.root.employeeInstanceId},1,
+        clock_timestamp()+interval '1 minute')`;
+      await worker.recoverOne(signal);
+      expect(readPreference).toHaveBeenCalledOnce();
+      expect(await f.state(first.id)).toBe('uncertain');
+      expect(removePending).not.toHaveBeenCalled();
+      await db`delete from allrice_d_entry_a2_revocation_freezes
+      where organization_id=${host.organizationId} and subject_id=${b.root.employeeInstanceId}`;
+      preferenceRevision = 3;
+      await worker.observeRunning(signal);
+    } else {
+      await worker.recoverOne(signal);
+      expect(readPreference).not.toHaveBeenCalled();
+    }
+    expect(await f.state(first.id)).toBe('uncertain');
     expect(removePending).toHaveBeenCalledOnce();
+    // A new dispatcher has no in-memory proof from the failed removal.
+    await f
+      .worker(
+        successor,
+        undefined,
+        undefined,
+        undefined,
+        queue,
+        createAccountRecoveryAuthority(f.hostStore, readPreference),
+        removePending,
+      )
+      .observeRunning(signal);
+    expect(removePending).toHaveBeenCalledTimes(2);
     expect(f.resume).not.toHaveBeenCalled();
     expect(await f.state(first.id)).toBe('failed');
     expect(await queue.readHostActivity(successor)).toMatchObject({
       active: 0,
       uncertain: 0,
     });
-    const nextPrompt = await f.prompt(f.a);
+    const login = await createSession(host.personId);
+    const current = { ...f.context, sessionId: login.id };
+    const nextPrompt = await queue.enqueuePrompt(
+      current,
+      f.a,
+      { requestId: randomUUID(), input: { text: 'next prompt' } },
+      signal,
+    );
     expect(await queue.reserve(successor)).toMatchObject({
       id: nextPrompt.id,
       source: 'prompt',
     });
     await changeTeamTaskPlugin(
-      f.context,
+      current,
       employee,
       { operation: 'uninstall', revision: plugin.revision },
       signal,
@@ -4181,7 +4307,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({
       code: 'authorization_denied',
     });
-  });
+  }
 
   async function verifyDelegationRecovery(
     recovery: (typeof delegationRecoveryCases)[number],

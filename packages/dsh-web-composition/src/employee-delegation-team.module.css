@@ -80,6 +80,10 @@
 }
 
 .status {
+  --dsw-alias-state-success-primary: var(--dsw-alias-label-primary);
+  --dsw-alias-state-warn-primary: var(--dsw-alias-label-secondary);
+  --dsw-alias-state-error-primary: var(--dsw-alias-label-secondary);
+
   display: inline-flex;
   align-items: center;
   gap: var(--ar-space-1);
