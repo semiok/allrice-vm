@@ -1894,6 +1894,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
             const page = await browser.newPage({ reducedMotion: 'reduce' });
+            const browserFailures: string[] = [];
+            page.on('pageerror', (error) => browserFailures.push(error.name));
             await page.addInitScript({
               content: `
                 const { initial, directory, board, team, principal } = ${account};
@@ -1917,8 +1919,38 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             if (await confirm.isVisible()) await confirm.click();
             await page
-              .getByText(persisted as string, { exact: true })
-              .waitFor({ timeout: 10_000 });
+              .getByText(persisted as string)
+              .first()
+              .waitFor({ timeout: 10_000 })
+              .catch(async () => {
+                const state = await page.evaluate(() => ({
+                  path: location.pathname,
+                  sidebar: !!document.querySelector(
+                    '[data-allrice-employee-sidebar]',
+                  ),
+                  conversations: Array.from(
+                    document.querySelectorAll('[data-conversation-session]'),
+                    (node) => node.getAttribute('data-conversation-session'),
+                  ),
+                  leadNameVisible: document.body.innerText.includes('小明哥'),
+                  replyInDocument:
+                    document.body.textContent?.includes('加总为 19'),
+                  buttons: Array.from(document.querySelectorAll('button'))
+                    .slice(0, 12)
+                    .map(
+                      (button) =>
+                        button.getAttribute('aria-label') ?? button.innerText,
+                    ),
+                }));
+                throw Error(
+                  'Missing retained conversation in isolated Chromium ' +
+                    JSON.stringify({
+                      ...state,
+                      target: sessionId,
+                      browserFailures,
+                    }),
+                );
+              });
             const output = await createBrowserArtifacts();
             for (const width of [1440, 390]) {
               await page.setViewportSize({ width, height: 900 });
