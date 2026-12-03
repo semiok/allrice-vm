@@ -563,7 +563,10 @@ export function createProductionStageAAccountControl(input: {
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
-    const vm = await input.vmStore.read(binding.personId);
+    const vm = await waitForPromptFact(
+      input.vmStore.read(binding.personId),
+      signal,
+    );
     if (
       !vm?.instanceId ||
       !sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId }) ||
@@ -597,7 +600,10 @@ export function createProductionStageAAccountControl(input: {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
-    const row = await input.store.read(entry.host.personId);
+    const row = await waitForPromptFact(
+      input.store.read(entry.host.personId),
+      signal,
+    );
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (
@@ -1824,7 +1830,7 @@ export function createProductionStageAAccountControl(input: {
             );
             throw error;
           }
-          const timedOut = [error, signal.reason].some(
+          const timedOut = [error, signal.reason, preparing.reason].some(
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
