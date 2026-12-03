@@ -21,27 +21,40 @@ export function readPendingAccountRecovery(
   inspection: Inspection,
   wanted: PendingAccountRecovery,
 ) {
+  const cut = readAccountRecoveryCut(inspection, wanted);
+  return cut?.kind === 'pending'
+    ? { message: cut.message, checkpointId: cut.checkpointId }
+    : null;
+}
+
+/** A matching durable cancellation is evidence even if its RPC reply was lost. */
+export function readAccountRecoveryCut(
+  inspection: Inspection,
+  wanted: PendingAccountRecovery,
+) {
   if (inspection.inheritedEventCount !== 0) return null;
   const pending = {
     'next-turn': [] as UserMessage[],
     'next-step': [] as UserMessage[],
   };
   let original: UserMessage | undefined;
+  let discarded = false;
   for (const event of inspection.events) {
     if (event.type === 'user/message' && event.data.id === wanted.messageId)
       return null;
     if (event.type !== 'agent/inbox/spliced') continue;
     const { target, start, inserted, removedCount = 0 } = event.data;
     const queue = pending[target];
+    if (!queue || start < 0 || start + removedCount > queue.length) return null;
     if (
-      !queue ||
-      start < 0 ||
-      start + removedCount > queue.length ||
       queue
         .slice(start, start + removedCount)
         .some(({ id }) => id === wanted.messageId)
-    )
-      return null;
+    ) {
+      if (!original || discarded || event.data.outcome !== 'canceled')
+        return null;
+      discarded = true;
+    }
     for (const message of inserted) {
       if (message.id !== wanted.messageId) continue;
       const { source } = message;
@@ -61,13 +74,15 @@ export function readPendingAccountRecovery(
   }
   if (
     !original ||
-    pending['next-turn'].length !== 1 ||
-    pending['next-turn'][0] !== original ||
-    pending['next-step'].length !== 0
+    (!discarded &&
+      (pending['next-turn'].length !== 1 ||
+        pending['next-turn'][0] !== original ||
+        pending['next-step'].length !== 0))
   )
     return null;
 
   return {
+    kind: discarded ? ('discarded' as const) : ('pending' as const),
     message: original,
     checkpointId: createHash('sha256')
       .update(JSON.stringify([wanted.nativeSessionId, wanted.cursor, original]))

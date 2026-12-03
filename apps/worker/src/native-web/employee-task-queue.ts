@@ -143,6 +143,11 @@ export interface DEntryTaskNativeInbox {
     signal: AbortSignal,
     markOffered: () => void,
   ): Promise<DEntryTaskInboxReceipt>;
+  discardTeamReturn?(
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskTerminalReceipt>;
 }
 
 /** A5 supplies its noninteractive occurrence and current business authority
@@ -537,6 +542,34 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
+        if (
+          !invoked &&
+          checkpoint &&
+          armed.source === 'delegation' &&
+          armed.input.teamReturnToLead === true &&
+          isDenied(error) &&
+          !signal.aborted &&
+          nativeInbox.discardTeamReturn
+        ) {
+          const retired = await nativeInbox
+            .discardTeamReturn(armed, checkpoint, signal)
+            .catch((cause: unknown) => {
+              input.onUncertainDispatch?.(armed, cause);
+              return null;
+            });
+          if (retired) {
+            assertWitness(armed, retired);
+            assertDEntryTaskNativeAcceptance(retired.acceptance);
+            await queue.terminal(
+              host,
+              armed,
+              retired.kind,
+              retired.receiptId,
+              retired.acceptance,
+            );
+            return true;
+          }
+        }
         if (
           !invoked &&
           checkpoint &&

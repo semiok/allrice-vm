@@ -49,6 +49,7 @@ import {
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
+  readAccountRecoveryCut,
   readPendingAccountRecovery,
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
@@ -293,6 +294,7 @@ export async function readNativeDelegationJournal(
 export function nativeDelegationReceipt(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   wanted: NativeDelegationInboxLookup,
+  nativeSessionId?: string,
 ) {
   if (
     !/^[a-f0-9]{64}$/.test(wanted.requestId) ||
@@ -330,7 +332,24 @@ export function nativeDelegationReceipt(
   });
   if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
     return null;
-  return facts && { ...facts, claimed };
+  const discarded =
+    !claimed &&
+    nativeSessionId !== undefined &&
+    wanted.messageId !== undefined &&
+    wanted.cursor !== undefined &&
+    readAccountRecoveryCut(inspection, {
+      nativeSessionId,
+      messageId: wanted.messageId,
+      requestId: wanted.requestId,
+      cursor: wanted.cursor,
+    })?.kind === 'discarded';
+  return (
+    facts && {
+      ...facts,
+      claimed,
+      ...(discarded && { discarded: true as const }),
+    }
+  );
 }
 
 export function nativeDelegationIssuer(
@@ -1410,16 +1429,20 @@ export async function apply(ctx: Context, config: Configuration) {
   type Resume = PendingAccountRecovery & {
     binding: DEntryEmployeeSessionBinding;
   };
+  function matchesRecoveryRoot(wanted: Resume) {
+    const { binding, nativeSessionId } = wanted;
+    return (
+      binding.nativeSessionId === nativeSessionId &&
+      binding.parentNativeSessionId === null &&
+      binding.organizationId === host.organizationId &&
+      binding.personId === host.personId &&
+      binding.vmId === host.vmId
+    );
+  }
+
   async function pendingResume(wanted: Resume, signal: AbortSignal) {
     const { binding, nativeSessionId } = wanted;
-    if (
-      binding.nativeSessionId !== nativeSessionId ||
-      binding.parentNativeSessionId !== null ||
-      binding.organizationId !== host.organizationId ||
-      binding.personId !== host.personId ||
-      binding.vmId !== host.vmId
-    )
-      return null;
+    if (!matchesRecoveryRoot(wanted)) return null;
     const fact = await guest.sessions.inspect(
       nativeSessionId,
       binding.nativeWorkspaceId,
@@ -1621,6 +1644,49 @@ export async function apply(ctx: Context, config: Configuration) {
       );
       return { messageId, cursor: args.cursor };
     },
+    'discard-team-return': async (
+      args: Resume & { checkpointId: string },
+      signal: AbortSignal,
+    ) => {
+      const id = args.nativeSessionId as SessionId;
+      if (!matchesRecoveryRoot(args) || !/^[a-f0-9]{64}$/.test(args.requestId))
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_DENIED');
+      const inspect = async () =>
+        readAccountRecoveryCut(
+          await readNativeDelegationJournal(ctx, id, signal),
+          args,
+        );
+      const cut = await inspect();
+      if (cut?.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      if (cut.kind === 'discarded')
+        return { messageId: cut.message.id, cursor: args.cursor };
+
+      const resolved = await ctx.sessionController.resolveAgent(id);
+      if ('error' in resolved) throw resolved.error;
+      const { agent } = resolved;
+      const pending = await pendingResume(args, signal);
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      if (
+        pending?.checkpointId !== args.checkpointId ||
+        agent.status !== 'idle' ||
+        !isDeepStrictEqual(agent.inbox.nextTurn[0], pending.message)
+      )
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      signal.throwIfAborted();
+      await ctx.sessionController.updateQueue({
+        sessionId: id,
+        itemId: pending.message.id,
+        action: { kind: 'remove' },
+      });
+      const discarded = await inspect();
+      if (
+        discarded?.kind !== 'discarded' ||
+        discarded.checkpointId !== args.checkpointId
+      )
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      return { messageId: discarded.message.id, cursor: args.cursor };
+    },
 
     'list-workspace-files': async (
       { id, path }: { id: string; path: string },
@@ -1733,6 +1799,7 @@ export async function apply(ctx: Context, config: Configuration) {
       nativeDelegationReceipt(
         await readNativeDelegationJournal(ctx, id as SessionId, signal),
         wanted,
+        id,
       ),
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },

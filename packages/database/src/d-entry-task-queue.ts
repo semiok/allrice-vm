@@ -71,7 +71,10 @@ import {
   readDEntryTeamReturns,
   type DEntryTeamReturn,
 } from './d-entry-team-returns.ts';
-import { getEmployeeInstance } from './employees/employee-instances.ts';
+import {
+  EmployeeInstanceError,
+  getEmployeeInstance,
+} from './employees/employee-instances.ts';
 import {
   lockTeamTaskSession,
   readTeamTaskPluginGrant,
@@ -452,32 +455,44 @@ export async function assertDEntryTeamReturnDisclosures(
   host: DEntryAccountHostKey,
   delivery: DEntryTeamReturn,
   disclosedMemberIds: readonly string[],
+  signal: AbortSignal,
+  allowRedaction = false,
 ) {
   const context = dEntryTeamReturnContext(host, delivery);
+  const authorized: string[] = [];
+  const workspaces = new Set<string>();
   for (const id of disclosedMemberIds) {
+    signal.throwIfAborted();
     const member = delivery.members.find((candidate) => candidate.id === id);
     if (
       !member ||
       !isDeepStrictEqual(member.authorization, delivery.authorization)
     )
       return deny();
-    const scope = { ...context, workspaceId: member.workspaceId };
-    if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
-    await getEmployeeInstance(scope, member.employeeInstanceId, tx);
-    const origin = await readDEntryEmployeeSessionOrigin(
-      { ...host, nativeSessionId: member.nativeSessionId },
-      tx,
-    );
-    if (
-      !origin ||
-      origin.binding.threadId !== member.threadId ||
-      origin.binding.workspaceId !== member.workspaceId ||
-      origin.binding.employeeInstanceId !== member.employeeInstanceId ||
-      origin.binding.parentNativeSessionId !== null
-    )
-      return deny();
-    await assertDEntryA2WriteOpen(tx, origin.binding);
-    const [thread] = await tx`select t.id from allrice_chat_sessions t
+    try {
+      const scope = { ...context, workspaceId: member.workspaceId };
+      if (!workspaces.has(member.workspaceId)) {
+        if (!(await readContentPrincipal(scope, tx, true))?.writable) deny();
+        workspaces.add(member.workspaceId);
+      }
+      signal.throwIfAborted();
+      await getEmployeeInstance(scope, member.employeeInstanceId, tx);
+      signal.throwIfAborted();
+      const origin = await readDEntryEmployeeSessionOrigin(
+        { ...host, nativeSessionId: member.nativeSessionId },
+        tx,
+      );
+      if (
+        !origin ||
+        origin.binding.threadId !== member.threadId ||
+        origin.binding.workspaceId !== member.workspaceId ||
+        origin.binding.employeeInstanceId !== member.employeeInstanceId ||
+        origin.binding.parentNativeSessionId !== null
+      )
+        deny();
+      await assertDEntryA2WriteOpen(tx, origin.binding);
+      signal.throwIfAborted();
+      const [thread] = await tx`select t.id from allrice_chat_sessions t
       join allrice_employee_instances e on e.id=t.employee_instance_id and e.archived_at is null
       join allrice_employee_assignments a on a.id=e.assignment_id and a.active
       where t.id=${member.threadId} and t.organization_id=${host.organizationId}
@@ -485,8 +500,22 @@ export async function assertDEntryTeamReturnDisclosures(
         and t.employee_instance_id=${member.employeeInstanceId}
         and t.archived_at is null and t.visibility='private' and t.execution_generation='4.0'
       for share of t,e,a`;
-    if (!thread) return deny();
+      if (!thread) deny();
+      authorized.push(id);
+    } catch (error) {
+      if (
+        !allowRedaction ||
+        !(
+          (error instanceof DataAccessError &&
+            ['authorization_denied', 'not_found'].includes(error.code)) ||
+          (error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived')
+        )
+      )
+        throw error;
+    }
   }
+  return authorized;
 }
 
 /** Exact account inbox acceptance and execution fence in the caller transaction. */
@@ -965,7 +994,7 @@ export function createDEntryTaskQueue(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization') #- '{delegation,callId}') =
+              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
                 ? tx`input - 'teamReturnDismissed' = ${tx.json(input.input)}::jsonb`
@@ -1870,6 +1899,7 @@ export function createDEntryTaskQueue(
             host,
             current,
             disclosedMemberIds,
+            signal,
           );
           return current.loginSessionId;
         },

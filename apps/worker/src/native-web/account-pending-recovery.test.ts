@@ -4,7 +4,10 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { expect, it } from 'vitest';
-import { readPendingAccountRecovery } from './account-pending-recovery.js';
+import {
+  readAccountRecoveryCut,
+  readPendingAccountRecovery,
+} from './account-pending-recovery.js';
 
 const requestId = randomUUID() as SessionRequestId;
 const original = createUserMessage({
@@ -92,6 +95,32 @@ it('refuses consumed, parked-with-other-work, inherited or already relocated mes
         time: 1,
         data: original,
       }),
+      wanted,
+    ),
+  ).toBeNull();
+});
+
+it('settles an exact native queue cancellation even after the RPC reply is lost', () => {
+  const cancelled: SessionEvent = {
+    ...removed,
+    data: { ...removed.data, outcome: 'canceled' },
+  };
+  const checkpointId = readPendingAccountRecovery(
+    events(insertion),
+    wanted,
+  )?.checkpointId;
+  expect(readAccountRecoveryCut(events(insertion, cancelled), wanted)).toEqual({
+    kind: 'discarded',
+    checkpointId,
+    message: original,
+  });
+  expect(
+    readPendingAccountRecovery(events(insertion, cancelled), wanted),
+  ).toBeNull();
+  expect(readAccountRecoveryCut(events(insertion, removed), wanted)).toBeNull();
+  expect(
+    readAccountRecoveryCut(
+      events(insertion, cancelled, { ...insertion, seq: SessionSeq(2) }),
       wanted,
     ),
   ).toBeNull();

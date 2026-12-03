@@ -105,7 +105,11 @@ import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import { readAccountGuestSession } from './production-account-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
-import { assertAccountTeamReturn } from './account-team-return-authority.js';
+import {
+  assertAccountTeamReturn,
+  prepareAccountTeamReturn,
+  teamReturnInstruction,
+} from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
@@ -358,6 +362,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       prepareOutsideDispatchFence?: true,
       taskQueue = queue,
       productionRecovery?: ReturnType<typeof createAccountRecoveryAuthority>,
+      discardTeamReturn?: DEntryTaskNativeInbox['discardTeamReturn'],
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -368,7 +373,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           dispatch,
           prepareDispatch: sessionAuthority.prepareDispatch,
         },
-        nativeInbox: { send, observe, resume, prepareOutsideDispatchFence },
+        nativeInbox: {
+          send,
+          observe,
+          resume,
+          discardTeamReturn,
+          prepareOutsideDispatchFence,
+        },
         onUncertainDispatch,
         recoveryAuthority: productionRecovery ?? {
           async withCurrent(
@@ -3967,11 +3978,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await db`update allrice_employee_assignments set active=true
         where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
     }
+    const report =
+      teamReturnInstruction +
+      '\n' +
+      JSON.stringify({
+        originatingRunId: lead.id,
+        reports: [
+          { delegationId: b.id, status: 'succeeded', result: '14' },
+          { delegationId: c.id, status: 'failed', result: 'C private detail' },
+        ],
+      });
     const returnToLead = (epoch: string, enabled = true) =>
       queue.enqueueTeamReturn(
         host,
         delivery,
-        '第一项 14，第二项失败',
+        report,
         epoch,
         [b.id, c.id],
         async () => enabled,
@@ -4028,6 +4049,79 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nativeSessionId: f.a.nativeSessionId,
       loginSessionId: f.context.sessionId,
     });
+
+    const dispatched = (await queue.arm(host, ticket, 'dispatch'))!;
+    const redacted = await db.begin((tx) =>
+      prepareAccountTeamReturn(tx, host, f.a, dispatched, signal, async () => ({
+        enabled: true,
+        revision: 1,
+      })),
+    );
+    expect(JSON.parse(redacted!.split('\n')[1]!)).toEqual({
+      originatingRunId: lead.id,
+      reports: [
+        { delegationId: b.id, status: 'succeeded', result: '14' },
+        { status: 'unavailable' },
+      ],
+    });
+    expect(
+      await db`select input->'teamReturnDisclosedMemberIds' as disclosed
+      from allrice_d_entry_task_queue where id=${first.id}`,
+    ).toEqual([{ disclosed: [b.id] }]);
+    const offered = acceptance(dispatched);
+    const received = { ...offered, receiptId: offered.messageId };
+    expect(await queue.accepted(host, dispatched, received)).toBe(true);
+    const successor = await f.takeover(true);
+    const [candidate] = await f.hostStore.readRecoveryCandidates(successor);
+    expect(candidate?.executionId).toBe(first.id);
+    await f.hostStore.recordRecovery(successor, candidate!, {
+      state: 'resume-native',
+      cursor: received.cursor,
+    });
+    const checkpointId = 'a'.repeat(64);
+    f.observe.mockResolvedValueOnce({
+      ...received,
+      kind: 'checkpoint',
+      checkpointId,
+      acceptance: received,
+    });
+    const readPreference = vi.fn(async () => ({ enabled: true, revision: 3 }));
+    const discard: NonNullable<
+      DEntryTaskNativeInbox['discardTeamReturn']
+    > = async (task, checkpoint) => {
+      expect(checkpoint.checkpointId).toBe(checkpointId);
+      expect(checkpoint.source.messageId).toBe(received.messageId);
+      return {
+        ...witness(task),
+        receiptId: received.receiptId,
+        kind: 'failed',
+        acceptance: received,
+      };
+    };
+    const removePending = vi.fn(discard);
+    const worker = f.worker(
+      successor,
+      undefined,
+      undefined,
+      undefined,
+      queue,
+      createAccountRecoveryAuthority(f.hostStore, readPreference),
+      removePending,
+    );
+    await worker.recoverOne(signal);
+    expect(readPreference).toHaveBeenCalledOnce();
+    expect(removePending).toHaveBeenCalledOnce();
+    expect(f.resume).not.toHaveBeenCalled();
+    expect(await f.state(first.id)).toBe('failed');
+    expect(await queue.readHostActivity(successor)).toMatchObject({
+      active: 0,
+      uncertain: 0,
+    });
+    const nextPrompt = await f.prompt(f.a);
+    expect(await queue.reserve(successor)).toMatchObject({
+      id: nextPrompt.id,
+      source: 'prompt',
+    });
     await changeTeamTaskPlugin(
       f.context,
       employee,
@@ -4035,7 +4129,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
       db,
     );
-    await expect(returnToLead(grant)).rejects.toMatchObject({
+    await expect(
+      queue.enqueueTeamReturn(
+        successor,
+        delivery,
+        report,
+        grant,
+        [b.id, c.id],
+        async () => true,
+        signal,
+      ),
+    ).rejects.toMatchObject({
       code: 'authorization_denied',
     });
   });
