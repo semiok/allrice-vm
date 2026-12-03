@@ -1556,12 +1556,20 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '选择文件', exact: true })
           .waitFor();
         await capture('add-skill-zip', sourceDialog);
-        await zipTab.press('ArrowRight');
-        expect(await employeeTab.getAttribute('aria-selected')).toBe('true');
+        await employeeTab.click();
         await sourceDialog
           .getByRole('button', { name: '去创建', exact: true })
           .waitFor();
+        expect(
+          await employeeTab.evaluate((tab) => tab.matches(':focus-visible')),
+        ).toBe(false);
         await capture('add-skill-employee', sourceDialog);
+        await zipTab.click();
+        await zipTab.press('ArrowRight');
+        expect(await employeeTab.getAttribute('aria-selected')).toBe('true');
+        expect(
+          await employeeTab.evaluate((tab) => tab.matches(':focus-visible')),
+        ).toBe(true);
         await page.keyboard.press('Escape');
         await sourceDialog.waitFor({ state: 'hidden' });
         expect(
