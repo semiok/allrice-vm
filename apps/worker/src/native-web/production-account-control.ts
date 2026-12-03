@@ -73,6 +73,7 @@ import {
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
+import type { TransactionSql } from 'postgres';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
@@ -100,7 +101,10 @@ import {
   readAccountRecoveryDecision,
   readAccountRecoveryPrompt,
 } from './production-account-recovery.js';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  nativePromptPreparationMs,
+} from './employee-session-authority.js';
 import {
   retryAccountPromptPreparation,
   type DEntryTaskNativeInbox,
@@ -1548,6 +1552,7 @@ export function createProductionStageAAccountControl(input: {
   async function modelForRoot(
     entry: Entry,
     binding: DEntryEmployeeSessionBinding,
+    tx?: TransactionSql,
   ) {
     const adapter = entry.adapter;
     const option = adapter?.accountModelSelection;
@@ -1556,11 +1561,17 @@ export function createProductionStageAAccountControl(input: {
       binding.parentNativeSessionId === null &&
       accountModelSelectionEnabled(adapter, binding.nativeSessionId)
       ? ((
-          await resolveAccountModelRoute(binding, option, {
-            provider: adapter.provider,
-            model: adapter.model,
-            reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
-          })
+          await resolveAccountModelRoute(
+            binding,
+            option,
+            {
+              provider: adapter.provider,
+              model: adapter.model,
+              reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+            },
+            false,
+            tx,
+          )
         )?.selected ?? null)
       : null;
   }
@@ -1679,9 +1690,9 @@ export function createProductionStageAAccountControl(input: {
                 args: prompt,
               } as const;
               stage = 'inbox-authority';
-              await withInboxAuthority(async (active) => {
+              await withInboxAuthority(async (active, tx) => {
                 stage = 'model-route';
-                const selected = await modelForRoot(entry, binding);
+                const selected = await modelForRoot(entry, binding, tx);
                 active.throwIfAborted();
                 if (selected) {
                   stage = 'sync-model';
@@ -1691,6 +1702,18 @@ export function createProductionStageAAccountControl(input: {
                     { id: binding.nativeSessionId, selected },
                     active,
                     owner,
+                    async (current) => {
+                      // PG pins the current physical VM and Host for this
+                      // write. Reentering the pool here can deadlock behind DDL.
+                      current.throwIfAborted();
+                      entry.stop.signal.throwIfAborted();
+                      owner.revoked.throwIfAborted();
+                      if (
+                        entries.get(entry.host.personId) !== entry ||
+                        entry.owner !== owner
+                      )
+                        throw unavailable();
+                    },
                   );
                 }
                 stage = 'inbox-offer';
@@ -1749,9 +1772,24 @@ export function createProductionStageAAccountControl(input: {
                 cursor: fact.cursor,
               };
             },
+            AbortSignal.any([
+              signal,
+              AbortSignal.timeout(nativePromptPreparationMs),
+            ]),
           );
         } catch (error) {
-          if (offered && !rejected) throw error;
+          if (offered && !rejected) {
+            console.warn(
+              '[person-vm] account native inbox result unconfirmed',
+              {
+                executionId: task.id,
+                stage,
+                elapsedMs: Math.round(performance.now() - started),
+                ...accountControlDiagnostic(error, signal),
+              },
+            );
+            throw error;
+          }
           const timedOut = [error, signal.reason].some(
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
@@ -1903,13 +1941,12 @@ export function createProductionStageAAccountControl(input: {
       async authorizePrompt(context, id, signal) {
         const origin = await currentOrigin(entry, id);
         if (!origin) throw denied();
-        await authority.dispatch(
+        await authority.prepareDispatch(
           context,
           entry.host,
           origin.binding,
           id,
           signal,
-          async () => {},
         );
         return origin.binding;
       },

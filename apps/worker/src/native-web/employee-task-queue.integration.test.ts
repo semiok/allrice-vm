@@ -1559,72 +1559,93 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     held.mockRestore();
   }, 30_000);
 
-  it('adopts the exact native splice after a lost inbox reply without replaying the prompt', async () => {
-    const f = await setup({ productionFence: true });
-    await f.queue.configureAccount(f.initial.personId, 1);
-    const requestId = randomUUID();
-    const first = await f.prompt(f.a, requestId);
-    const second = await f.prompt(f.a);
-    const worker = f.worker(f.initial, undefined, vi.fn(), true);
-    const events: SessionEvent[] = [];
-    const message = createUserMessage({
-      content: [{ type: 'text', text: 'retained native prompt' }],
-      source: { kind: 'user', rpcId: requestId as SessionRequestId },
-    });
-    f.send.mockRejectedValueOnce(new Error('lost native inbox reply'));
-    f.observe.mockImplementation(
-      createAccountTaskObserver({
-        host: f.initial,
-        readInbox: async (root, wanted) => {
-          expect(root).toBe(f.a.nativeSessionId);
-          return nativeInboxFacts(
-            { events, inheritedEventCount: SessionLogOffset(0) },
-            wanted,
-          );
+  it.each(['reply-lost', 'receipt-frozen'] as const)(
+    'adopts the exact native splice without replaying the prompt after %s',
+    async (mode) => {
+      const f = await setup({ productionFence: true });
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const requestId = randomUUID();
+      const first = await f.prompt(f.a, requestId);
+      const second = await f.prompt(f.a);
+      const worker = f.worker(f.initial, undefined, vi.fn(), true);
+      const events: SessionEvent[] = [];
+      const message = createUserMessage({
+        content: [{ type: 'text', text: 'retained native prompt' }],
+        source: { kind: 'user', rpcId: requestId as SessionRequestId },
+      });
+      const freeze = randomUUID();
+      if (mode === 'reply-lost') {
+        f.send.mockRejectedValueOnce(new Error('lost native inbox reply'));
+      } else {
+        f.send.mockImplementationOnce(async (task) => {
+          await isolated.db`update person_virtual_machines set lease_owner=${freeze},
+          lease_expires_at=clock_timestamp()+interval '30 seconds'
+          where person_id=${f.initial.personId}`;
+          return { ...acceptance(task), messageId: message.id, cursor: 0 };
+        });
+      }
+      f.observe.mockImplementation(
+        createAccountTaskObserver({
+          host: f.initial,
+          readInbox: async (root, wanted) => {
+            expect(root).toBe(f.a.nativeSessionId);
+            return nativeInboxFacts(
+              { events, inheritedEventCount: SessionLogOffset(0) },
+              wanted,
+            );
+          },
+          readCheckpoint: async () => null,
+          readTeam: async () => ({ busy: false, revision: 0 }),
+          readActivity: async () => ({ complete: true, work: new Set() }),
+        }),
+      );
+      const unsettled = mode === 'reply-lost' ? 'uncertain' : 'dispatching';
+      try {
+        await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+        expect(await f.state(first.id)).toBe(unsettled);
+      } finally {
+        if (mode === 'receipt-frozen')
+          await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+          where person_id=${f.initial.personId} and lease_owner=${freeze}`;
+      }
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe(unsettled);
+      await expect(worker.dispatchOne(signal)).resolves.toBe(false);
+      events.push(
+        {
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(0),
+          time: 0,
+          data: { target: 'next-turn', start: 0, inserted: [message] },
         },
-        readCheckpoint: async () => null,
-        readTeam: async () => ({ busy: false, revision: 0 }),
-        readActivity: async () => ({ complete: true, work: new Set() }),
-      }),
-    );
-    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
-    expect(await f.state(first.id)).toBe('uncertain');
-    await worker.observeRunning(signal);
-    expect(await f.state(first.id)).toBe('uncertain');
-    await expect(worker.dispatchOne(signal)).resolves.toBe(false);
-    events.push(
-      {
-        type: 'agent/inbox/spliced',
-        seq: SessionSeq(0),
-        time: 0,
-        data: { target: 'next-turn', start: 0, inserted: [message] },
-      },
-      { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
-      {
-        type: 'user/message',
-        seq: SessionSeq(2),
-        time: 2,
-        surfaceOp: 'append',
-        data: message,
-      },
-      {
-        type: 'turn/end',
-        seq: SessionSeq(3),
-        time: 3,
-        data: { turn: 1, reason: { kind: 'completed' } },
-      },
-    );
-    await worker.observeRunning(signal);
-    expect(await f.state(first.id)).toBe('running');
-    await worker.observeRunning(signal);
-    expect(await f.state(first.id)).toBe('succeeded');
-    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
-    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
-      first.id,
-      second.id,
-    ]);
-    expect(await f.state(second.id)).toBe('running');
-  }, 30_000);
+        { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: SessionSeq(2),
+          time: 2,
+          surfaceOp: 'append',
+          data: message,
+        },
+        {
+          type: 'turn/end',
+          seq: SessionSeq(3),
+          time: 3,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      );
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('running');
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('succeeded');
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+      expect(await f.state(second.id)).toBe('running');
+    },
+    30_000,
+  );
 
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
     const f = await setup({ productionFence: true });

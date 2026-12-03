@@ -39,7 +39,7 @@ export function createAccountTaskObserver(input: {
     const attempt = task.attempt;
     if (
       task.source === 'prompt' &&
-      task.state === 'uncertain' &&
+      (task.state === 'uncertain' || task.state === 'dispatching') &&
       !task.noAcceptance &&
       attempt?.operation === 'dispatch' &&
       !attempt.messageId &&

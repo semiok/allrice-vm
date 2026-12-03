@@ -26,6 +26,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
     scope: DEntryPrincipalControlScope,
     observer: NativePromptObservation,
   ) => Promise<T>,
+  preparationSignal = signal,
 ): Promise<T> {
   const adapterId = owner.modelAdapterId;
   if (!adapterId || issue.access !== 'execute')
@@ -35,7 +36,10 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   let observer: NativePromptObservation | undefined;
   let accepted = false;
   try {
-    const scope = await waitForPromptFact(activity.run(owner.revoked), signal);
+    const scope = await waitForPromptFact(
+      activity.run(owner.revoked),
+      preparationSignal,
+    );
     observer = owner.observeAccountPrompt(
       {
         adapterId,
@@ -47,7 +51,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
       features.memory,
       features.vocational,
     );
-    await waitForPromptFact(observer.ready, signal);
+    await waitForPromptFact(observer.ready, preparationSignal);
     signal.throwIfAborted();
     const receipt = await send(scope, observer);
     accepted = true;
