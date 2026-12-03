@@ -1,10 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import {
-  Button,
-  Modal,
-  Switch,
-  Tag,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaModule,
   brandMediaRelease,
@@ -19,6 +14,7 @@ import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
 } from './employee-plugin-carrier-http';
+import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
 import {
   vocationalSkillHeaders,
   type VocationalSkillScope,
@@ -306,44 +302,32 @@ export function EmployeeBrandMediaShelf({
       ),
     });
 
-  const launch =
-    enabled && open && scope.threadId ? (
-      <Button
-        type="button"
-        variant="primary"
-        disabled={busy || !!uncertain}
-        onClick={() => void openWorkspace()}
-      >
-        打开
-      </Button>
-    ) : null;
-  const action =
-    !enabled && writable ? (
-      <Button
-        type="button"
-        variant="outline"
-        disabled={disabled}
-        onClick={() => setEnabled(true)}
-      >
-        {binding ? '为当前员工启用' : '安装'}
-      </Button>
-    ) : null;
+  const canOpen = enabled && !!open && !!scope.threadId;
+  const action = canOpen
+    ? {
+        label: '打开',
+        disabled: busy || !!uncertain,
+        onClick: () => void openWorkspace(),
+      }
+    : !enabled && writable
+      ? {
+          label: binding ? '为当前员工启用' : '安装',
+          disabled,
+          onClick: () => setEnabled(true),
+        }
+      : undefined;
   return (
-    <article className={css.card}>
-      <div className={css.cardHeader}>
-        <Button
-          type="button"
-          size="sm"
-          className={css.cardTitle}
-          onClick={() => setDetails(true)}
-        >
-          {title}
-        </Button>
-        <Tag tone="outline">{status}</Tag>
-      </div>
-      <p>{description}</p>
-      <div className={css.catalogActions}>{launch ?? action}</div>
-      {details ? (
+    <>
+      <EmployeeVocationalPluginCard
+        title={title}
+        description={description}
+        status={status}
+        actions={action ? [action] : []}
+        onDetails={() => setDetails(true)}
+      >
+        {!details && feedback}
+      </EmployeeVocationalPluginCard>
+      {details && (
         <Modal
           open
           closeLabel="关闭"
@@ -355,10 +339,16 @@ export function EmployeeBrandMediaShelf({
             if (!busy) setDetails(false);
           }}
           footer={
-            <>
-              {action}
-              {launch}
-            </>
+            action && (
+              <Button
+                type="button"
+                variant={canOpen ? 'primary' : 'outline'}
+                disabled={action.disabled}
+                onClick={action.onClick}
+              >
+                {action.label}
+              </Button>
+            )
           }
         >
           <p>{description}</p>
@@ -366,9 +356,7 @@ export function EmployeeBrandMediaShelf({
           {enabled && toggle}
           {feedback}
         </Modal>
-      ) : (
-        feedback
       )}
-    </article>
+    </>
   );
 }

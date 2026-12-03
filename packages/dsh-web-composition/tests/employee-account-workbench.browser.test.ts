@@ -95,6 +95,7 @@ import {
   recordGuidePaints,
 } from './new-session-guide.browser-cases';
 import {
+  expectPluginCardLayout,
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
@@ -3759,7 +3760,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await openTeamCatalog();
             await teamCard.getByText('未安装', { exact: true }).waitFor();
             await teamCard
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '安装', exact: true })
               .click();
             await teamDialog
               .getByRole('button', { name: '仅安装', exact: true })
@@ -5794,6 +5795,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'false',
               );
               expect(await groups('应用插件').count()).toBe(0);
+              await typeTabs
+                .getByRole('tab', { name: '应用插件 2', exact: true })
+                .click();
+              await expectPluginCardLayout(catalog, ['打开', '打开']);
+              await captureVocationalCatalog('plugins-enabled');
 
               const teamAfter = await readTeamTaskPlugin(
                 context,
@@ -6062,7 +6068,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await antToggle.count()).toBe(0);
           await openTeamCatalog();
           await teamCard
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '安装', exact: true })
             .click();
           await teamDialog
             .getByRole('switch', { name: '数据分析', exact: true })

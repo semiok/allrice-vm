@@ -153,6 +153,7 @@ type CaptureAccountBrandMedia = (
   state:
     | 'empty'
     | 'installed'
+    | 'plugins-enabled'
     | 'workspace'
     | 'topics-empty'
     | 'topic-form'
@@ -166,6 +167,42 @@ type CaptureAccountBrandMedia = (
     | 'brand-topic'
     | 'brand-topic-details',
 ) => Promise<void>;
+
+export async function expectPluginCardLayout(
+  shelf: Locator,
+  labels: readonly [string, string],
+) {
+  const titles = ['品牌自媒体', '团队任务'] as const;
+  const cards = await Promise.all(
+    titles.map(async (title, index) => {
+      const card = shelf.getByRole('article').filter({ hasText: title });
+      await card.getByText('AllRice 官方', { exact: true }).waitFor();
+      const button = card.getByRole('button', {
+        name: labels[index],
+        exact: true,
+      });
+      await button.waitFor();
+      const description = await card.locator(':scope > p').boundingBox();
+      expect(description).not.toBeNull();
+      const appearance = await button.evaluate((node) => {
+        const style = getComputedStyle(node);
+        const bounds = node.getBoundingClientRect();
+        return {
+          y: bounds.y,
+          height: bounds.height,
+          border: Number.parseFloat(style.borderTopWidth),
+          borderStyle: style.borderTopStyle,
+          background: style.backgroundColor,
+        };
+      });
+      return { ...appearance, description: description!.height };
+    }),
+  );
+  const [brand, team] = cards;
+  expect(brand).toMatchObject({ height: 28, borderStyle: 'solid' });
+  expect(brand!.border).toBeGreaterThan(0);
+  expect(team).toEqual(brand);
+}
 
 export async function exerciseAccountBrandMedia({
   page,
@@ -202,6 +239,9 @@ export async function exerciseAccountBrandMedia({
   const card = shelf.locator('article').filter({
     has: page.getByRole('button', { name: '品牌自媒体', exact: true }),
   });
+  const teamCard = shelf.locator('article').filter({
+    has: page.getByRole('button', { name: '团队任务', exact: true }),
+  });
   const launch = card.getByRole('button', { name: '打开', exact: true });
   const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
   const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
@@ -216,11 +256,19 @@ export async function exerciseAccountBrandMedia({
   ).toBe(0);
   await capture('topbar');
   await openShelf();
-  const team = shelf.getByRole('button', { name: '团队任务', exact: true });
-  await team.waitFor();
   await card.getByText('未安装', { exact: true }).waitFor();
+  await teamCard.getByText('未安装', { exact: true }).waitFor();
+  expect(await card.getByRole('button').allTextContents()).toEqual([
+    '品牌自媒体',
+    '安装',
+  ]);
+  expect(await teamCard.getByRole('button').allTextContents()).toEqual([
+    '团队任务',
+    '安装',
+  ]);
+  await expectPluginCardLayout(shelf, ['安装', '安装']);
   await capture('empty');
-  await team.click();
+  await teamCard.getByRole('button', { name: '团队任务', exact: true }).click();
   const teamDetails = page.getByRole('dialog', {
     name: '团队任务',
     exact: true,
@@ -240,6 +288,7 @@ export async function exerciseAccountBrandMedia({
   const installedReply = await installed;
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
+  await expectPluginCardLayout(shelf, ['打开', '安装']);
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();

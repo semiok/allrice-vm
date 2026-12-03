@@ -17,6 +17,7 @@ import {
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
+import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
 import {
   VocationalSkillRequestError,
   type VocationalSkillScope,
@@ -225,12 +226,7 @@ export function EmployeeTeamTaskPlugin({
     }
   }
 
-  const enabledEmployees = employees.filter(({ id }) =>
-    view?.enabledEmployeeIds.includes(id),
-  );
-  const currentEnabled = enabledEmployees.some(
-    ({ id }) => id === scope.employeeInstanceId,
-  );
+  const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const title =
     dialog === 'install'
       ? '安装团队任务'
@@ -273,56 +269,42 @@ export function EmployeeTeamTaskPlugin({
       },
     });
 
+  const employeeAction = {
+    label: '启用到员工…',
+    disabled: saving,
+    onClick: () => configure('configure'),
+  };
+  const openAction = {
+    label: view?.installed ? '打开' : '安装',
+    disabled: saving,
+    onClick: () => void open(),
+  };
+  const actions = !view
+    ? []
+    : !view.installed
+      ? [openAction]
+      : currentEnabled
+        ? [employeeAction, openAction]
+        : [employeeAction];
   return (
-    <article className={css.card}>
-      <div className={css.cardHeader}>
-        <Button
-          type="button"
-          size="sm"
-          className={css.cardTitle}
-          onClick={() => setDialog('details')}
-        >
-          {teamTaskPlugin.name}
-        </Button>
-        {view && (
-          <span className={css.badge}>
-            {view.installed ? '已安装' : '未安装'}
-          </span>
-        )}
-      </div>
-      <p>{teamTaskPlugin.description}</p>
-      <div className={`${css.meta} ${styles.meta}`}>
-        AllRice 官方
-        {view?.installed &&
-          (enabledEmployees.length
-            ? ` · 已启用：${enabledEmployees.map(({ name }) => name).join('、')}`
-            : ' · 暂无员工启用')}
-      </div>
-      {notice && !dialog && notice}
-      {!view && !error && <p role="status">正在读取安装状态…</p>}
-      {view && (
-        <div className={css.catalogActions}>
-          {view.installed && (
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving}
-              onClick={() => configure('configure')}
-            >
-              启用到员工…
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={saving}
-            onClick={() => void open()}
-          >
-            打开
-          </Button>
-        </div>
-      )}
+    <>
+      <EmployeeVocationalPluginCard
+        title={teamTaskPlugin.name}
+        description={teamTaskPlugin.description}
+        status={
+          view &&
+          (view.installed
+            ? currentEnabled
+              ? '当前员工已启用'
+              : '未启用'
+            : '未安装')
+        }
+        actions={actions}
+        onDetails={() => setDialog('details')}
+      >
+        {!dialog && notice}
+        {!view && !error && <p role="status">正在读取安装状态…</p>}
+      </EmployeeVocationalPluginCard>
       {dialog && (
         <Modal
           open
@@ -457,6 +439,6 @@ export function EmployeeTeamTaskPlugin({
           {notice}
         </Modal>
       )}
-    </article>
+    </>
   );
 }
