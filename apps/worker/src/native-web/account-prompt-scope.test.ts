@@ -13,7 +13,7 @@ it('quarantines the Host and keeps the write fence until a failed job cancellati
     finish = resolve;
   });
   const joinJob = vi
-    .fn(async (_signal: AbortSignal) => exited)
+    .fn<(signal: AbortSignal) => Promise<void>>(async () => exited)
     .mockImplementationOnce(async () => {
       // Model a shutdown after the Host has been fenced and the first
       // provider join fails. Its abort must not certify a physical exit.
