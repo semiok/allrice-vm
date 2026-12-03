@@ -3516,9 +3516,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
+  const delegationRecoveryCases = [
+    'terminal',
+    'pending',
+    'uncertain',
+    'lost-resume',
+    'read-retry',
+    'rejected-write-retry',
+  ] as const;
+
   async function verifyDelegationRecovery(
-    recovery:
-      'terminal' | 'pending' | 'uncertain' | 'lost-resume' | 'read-retry',
+    recovery: (typeof delegationRecoveryCases)[number],
   ) {
     const pending =
       recovery === 'pending' ||
@@ -4195,14 +4203,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   }
 
-  it.each([
-    'terminal',
-    'pending',
-    'uncertain',
-    'lost-resume',
-    'read-retry',
-    'rejected-write-retry',
-  ] as const)(
+  it.each(delegationRecoveryCases)(
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
   );
