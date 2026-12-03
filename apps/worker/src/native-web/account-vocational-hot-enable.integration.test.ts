@@ -68,7 +68,6 @@ import {
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
-import { inboxFacts } from './account-guest-control.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
@@ -1658,19 +1657,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                   active,
                 );
-                const fact = inboxFacts.parse(
-                  await fixtureControl(
-                    'read-inbox',
-                    {
-                      id: task.nativeSessionId,
-                      requestId: task.requestId,
-                      messageId: started.ack.messageId,
-                      source: task.source,
-                      scopeId: task.attempt.attemptId,
-                    },
-                    active,
-                  ),
-                );
+                const fact = z
+                  .object({
+                    messageId: z.string(),
+                    cursor: z.number().int().nonnegative(),
+                  })
+                  .parse(
+                    await fixtureControl(
+                      'read-inbox',
+                      {
+                        id: task.nativeSessionId,
+                        requestId: task.requestId,
+                        messageId: started.ack.messageId,
+                        source: task.source,
+                        scopeId: task.attempt.attemptId,
+                      },
+                      active,
+                    ),
+                  );
                 const receipt = {
                   executionId: task.id,
                   attemptId: task.attempt.attemptId,

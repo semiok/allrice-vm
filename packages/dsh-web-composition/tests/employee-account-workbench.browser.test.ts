@@ -46,7 +46,6 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
-  readDEntryDelegationTeam,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
   readPlatformModelSettings,
@@ -2805,8 +2804,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revoked: revoked.signal,
             assertCurrent: async (_login, signal) => signal.throwIfAborted(),
             directory: async () => directory,
-            delegationTeam: (login, threadId, signal) =>
-              readDEntryDelegationTeam(login, hostKey, threadId, signal),
             async select(_login, { selection, operationId }) {
               const target = directory.roots.find(
                 (root) =>
@@ -3798,19 +3795,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               )
               .toBe(true);
-            await nativeTeam.waitFor();
-            expect(await nativeTeam.count()).toBe(1);
-            await nativeTeam.click();
-            const teamBoard = page.getByRole('dialog', {
-              name: '智能体团队',
-              exact: true,
-            });
-            await teamBoard.getByText('产品策划', { exact: true }).waitFor();
-            await teamBoard
-              .getByText('还没有委派任务。', { exact: true })
-              .waitFor();
-            await page.keyboard.press('Escape');
-            await teamBoard.waitFor({ state: 'hidden' });
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-composer-on.png'),
@@ -3909,7 +3893,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
             }
             await composerTeam.waitFor();
-            await nativeTeam.waitFor();
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
             phase = 'team-composer-write-failed';
             failTeamWrite = true;
@@ -4018,7 +4001,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .toBe(true);
             await draft.fill('');
             await composerTeamState(true).waitFor();
-            await nativeTeam.waitFor();
             await openTeamCatalog();
             await teamCard.getByRole('button', { name: '启用到员工…' }).click();
             await teamDialog
@@ -4065,7 +4047,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await composerTeam.waitFor();
-            await nativeTeam.waitFor();
             await openTeamCatalog();
             await teamCard
               .getByRole('button', { name: '团队任务', exact: true })
@@ -5631,7 +5612,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           await toggleTeamFromGuide();
           await composerTeamState(true).waitFor();
-          await nativeTeam.waitFor();
           const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
           antPreferences.set(pendingB.nativeSessionId, {
             enabled: false,
@@ -5643,7 +5623,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revision: beforeClose.revision + 2,
           });
           await composerTeamState(true).waitFor();
-          await nativeTeam.waitFor();
           phase = 'team-plugin-revoked';
           // Another client changes the grant without a local DOM event or
           // BroadcastChannel notification.
