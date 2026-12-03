@@ -12,12 +12,11 @@ import {
 } from './prompt-observation.js';
 
 /** Keep the caller's write fence through positive Guest scope or job exit.
- * The physical fallback has its own deadline and outlives caller cancellation. */
+ * Each exact exit check is bounded. Host shutdown cannot cancel the join. */
 export async function joinFailedAccountPrompt(input: {
   closeScope(): Promise<void>;
   joinJob(signal: AbortSignal): Promise<void>;
   quarantine(cause: unknown): void;
-  lifetime: AbortSignal;
   cleanupTimeoutMs: number;
 }) {
   try {
@@ -27,17 +26,11 @@ export async function joinFailedAccountPrompt(input: {
     input.quarantine(cause);
   }
   for (;;) {
-    input.lifetime.throwIfAborted();
     try {
-      await input.joinJob(
-        AbortSignal.any([
-          input.lifetime,
-          AbortSignal.timeout(input.cleanupTimeoutMs),
-        ]),
-      );
+      await input.joinJob(AbortSignal.timeout(input.cleanupTimeoutMs));
       return;
     } catch {
-      await delay(250, undefined, { signal: input.lifetime, ref: false });
+      await delay(250, undefined, { ref: false });
     }
   }
 }

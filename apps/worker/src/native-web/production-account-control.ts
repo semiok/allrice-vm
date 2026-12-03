@@ -1768,7 +1768,6 @@ export function createProductionStageAAccountControl(input: {
                             },
                           );
                         },
-                        lifetime: input.lifetime,
                         cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
                       });
                     }

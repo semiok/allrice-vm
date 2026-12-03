@@ -14,18 +14,23 @@ it('quarantines the Host and keeps the write fence until a failed job cancellati
   });
   const joinJob = vi
     .fn(async (_signal: AbortSignal) => exited)
-    .mockRejectedValueOnce(Error('fixture provider unavailable'));
+    .mockImplementationOnce(async () => {
+      // Model a shutdown after the Host has been fenced and the first
+      // provider join fails. Its abort must not certify a physical exit.
+      lifetime.abort();
+      throw Error('fixture provider unavailable');
+    });
   const releaseAuthority = vi.fn();
   const held = joinFailedAccountPrompt({
     closeScope,
     joinJob,
     quarantine,
-    lifetime: lifetime.signal,
     cleanupTimeoutMs: 3_000,
   }).finally(releaseAuthority);
   try {
     await vi.waitFor(() => expect(joinJob).toHaveBeenCalledTimes(2));
     expect(quarantine).toHaveBeenCalledExactlyOnceWith(scopeFailure);
+    expect(lifetime.signal.aborted).toBe(true);
     expect(releaseAuthority).not.toHaveBeenCalled();
     expect(joinJob.mock.calls[1]?.[0].aborted).toBe(false);
   } finally {
