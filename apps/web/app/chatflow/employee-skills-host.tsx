@@ -430,6 +430,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   onView: (view: EmployeeSkillsHostView) => void;
 }) {
   const readOnly = readOnlyCatalog !== undefined;
+  const vocational = onCreateSkillDraft !== undefined;
   const [view, setView] = useState<EmployeeSkillsView>({
     status: 'loading',
     label: copy.loading,
@@ -445,7 +446,6 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   const submission = useRef<AbortController | null>(null);
   const readSequence = useRef(0);
   const pending = useRef(false);
-  const rereadAfterWrite = useRef(false);
   const show = (next: Page) => {
     currentPage.current = next;
     setPage(next);
@@ -495,12 +495,13 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     void loadCatalog(controller.signal)
       .then((result) => {
         if (
-          result?.canInstall &&
+          result &&
           resumeAfterRead.current &&
           sequence === readSequence.current
         ) {
           resumeAfterRead.current = false;
-          if (!readOnly) show(initialPage(scope, writes, copy));
+          if (!readOnly && (!vocational || result.canInstall))
+            show(initialPage(scope, writes, copy));
         }
       })
       .catch((error: unknown) => {
@@ -528,31 +529,10 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     });
   }
 
-  function readOnEntry() {
-    rereadAfterWrite.current = false;
-    show(null);
-    resumeAfterRead.current = true;
-    retryCatalog();
-  }
-
-  useLayoutEffect(() => {
-    if (active === false || starting) return;
-    if (pending.current) {
-      rereadAfterWrite.current = true;
-      return;
-    }
-    readOnEntry();
+  useEffect(() => {
+    if (active !== false && !read.current) retryCatalog();
     // The keyed reader fixes every scope/header used by its requests.
   }, [active, activeEntry]);
-
-  function finishWrite() {
-    pending.current = false;
-    if (!rereadAfterWrite.current) return;
-    rereadAfterWrite.current = false;
-    if (!mounted.current || lifetimeSignal?.aborted) return;
-    const kind = currentPage.current?.kind;
-    if (kind === 'confirm' || kind === 'remove') readOnEntry();
-  }
 
   const returnFromSource = (source: SourcePage) => {
     read.current?.abort();
@@ -576,7 +556,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
 
   const resume = (write: EmployeeSkillUnsettledWrite) => {
-    if (!catalog.current?.canInstall || lifetimeSignal?.aborted) return;
+    if (vocational && (!catalog.current?.canInstall || lifetimeSignal?.aborted))
+      return;
     if (!sameScope(write, scope) || !write.payload) {
       show({ kind: 'unresolved', operation: write.operation });
       return;
@@ -606,9 +587,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   // A scoped composer draft does not require a successful import catalog read.
   // Both import actions still re-read the catalog before dispatching a preview.
   const canChooseSourceDuringReadError =
-    onCreateSkillDraft !== undefined &&
-    view.status === 'error' &&
-    view.onRetry !== undefined;
+    vocational && view.status === 'error' && view.onRetry !== undefined;
   const openSource = (
     skill?: EmployeePersonalSkill,
     tab?: EmployeeSkillSourceDraft['tab'],
@@ -621,7 +600,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     )
       return;
     const unresolved = blockingWrite(skill?.installationId);
-    if (current?.canInstall && unresolved) {
+    if (!vocational && unresolved) {
       resume(unresolved);
       return;
     }
@@ -653,6 +632,13 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           draft: { ...currentSource.draft, file: selectedZip },
         }
       : currentSource;
+    if (!vocational) {
+      const unresolved = blockingWrite(source.current?.installationId);
+      if (unresolved) {
+        resume(unresolved);
+        return;
+      }
+    }
     if (source.draft.tab === 'github' && !source.draft.github.trim()) {
       show({ ...source, error: '请先填写仓库链接。' });
       return;
@@ -679,14 +665,17 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       const fresh = await loadCatalog(controller.signal);
       if (!live() || !fresh) return;
       if (!fresh.canInstall) {
-        show(null);
+        if (vocational) show(null);
+        else revoke();
         return;
       }
       readingCatalog = false;
-      const unresolved = blockingWrite(source.current?.installationId);
-      if (unresolved) {
-        resume(unresolved);
-        return;
+      if (vocational) {
+        const unresolved = blockingWrite(source.current?.installationId);
+        if (unresolved) {
+          resume(unresolved);
+          return;
+        }
       }
       const current = source.current
         ? fresh.personalSkills.find(
@@ -763,13 +752,14 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         revoke();
         return;
       }
-      if (readingCatalog) catalogReadFailed();
+      if (vocational && readingCatalog) catalogReadFailed();
       show({
         ...source,
         reading: false,
-        error: readingCatalog
-          ? copy.catalogError
-          : sourceError(error, source.draft, copy),
+        error:
+          vocational && readingCatalog
+            ? copy.catalogError
+            : sourceError(error, source.draft, copy),
       });
     }
   };
@@ -873,7 +863,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           : sourceError(error, current.payload.source.draft, copy),
       });
     } finally {
-      finishWrite();
+      pending.current = false;
     }
   };
 
@@ -941,7 +931,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         }
         show({ ...current, pending: false, error: copy.catalogError });
       } finally {
-        finishWrite();
+        pending.current = false;
       }
       return;
     }
@@ -984,7 +974,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         error: unknown ? copy.submissionUnknown : copy.removalFailed,
       });
     } finally {
-      finishWrite();
+      pending.current = false;
     }
   };
 

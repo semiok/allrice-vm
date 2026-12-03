@@ -35,7 +35,6 @@ function App() {
   );
   const [viewer, setViewer] = useState(skillTestScope.scopeId);
   const [open, setOpen] = useState(true);
-  const keepMounted = new URLSearchParams(location.search).has('keep-mounted');
   const [notice, setNotice] = useState('');
   const writes = useRef<EmployeeSkillWriteStore>(new Map());
   const scope = {
@@ -87,7 +86,7 @@ function App() {
           {open ? '关闭夹具详情' : '重新打开夹具详情'}
         </button>
       </aside>
-      {(open || keepMounted) && (
+      {open && (
         <EmployeeSkillsHost
           scope={scope}
           ownerView={owner}
@@ -95,24 +94,21 @@ function App() {
           writes={writes.current}
           copy={skillFixtureCopy}
           onNotice={setNotice}
-          active={keepMounted ? open : undefined}
         >
-          {({ section, layer }) =>
-            open && (
-              <>
-                {!layer && (
-                  <article className={css.card}>
-                    <header>
-                      <h2>AI 员工详情</h2>
-                      <p>{employeeName}</p>
-                    </header>
-                    <div className={css.body}>{section}</div>
-                  </article>
-                )}
-                <EmployeeSkillLayerDialog layer={layer} />
-              </>
-            )
-          }
+          {({ section, layer }) => (
+            <>
+              {!layer && (
+                <article className={css.card}>
+                  <header>
+                    <h2>AI 员工详情</h2>
+                    <p>{employeeName}</p>
+                  </header>
+                  <div className={css.body}>{section}</div>
+                </article>
+              )}
+              <EmployeeSkillLayerDialog layer={layer} />
+            </>
+          )}
         </EmployeeSkillsHost>
       )}
       {notice && (
