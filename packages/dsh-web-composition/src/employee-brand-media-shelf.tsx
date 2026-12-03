@@ -1,0 +1,359 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Button,
+  Modal,
+  Switch,
+  Tag,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  EmployeeModuleBindingSchema,
+  type EmployeeModuleBinding,
+} from '@allrice/contracts';
+import { z } from 'zod';
+import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import { BrandMediaRequestError } from '../../../apps/web/app/chatflow/brand-media/frontend-request';
+import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
+import {
+  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
+} from './employee-plugin-carrier-http';
+import {
+  vocationalSkillHeaders,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
+import css from './employee-vocational-skills.module.css';
+
+type Entry = Awaited<
+  ReturnType<ReturnType<typeof createBrandMediaModuleClient>['catalog']>
+>['modules'][number];
+type Change = { id: string; enabled: boolean; revision: number | undefined };
+
+const receipt = z.object({
+  binding: EmployeeModuleBindingSchema,
+  replayed: z.boolean(),
+});
+const title = brandMediaModule.displayName;
+const description = '集中管理品牌内容的选题、稿件和发布排期。';
+
+function owns(
+  binding: EmployeeModuleBinding,
+  scope: VocationalSkillScope,
+  employeeInstanceId: string,
+) {
+  return (
+    binding.organizationId === scope.organizationId &&
+    binding.workspaceId === scope.workspaceId &&
+    binding.ownerId === scope.personId &&
+    binding.instanceId === employeeInstanceId
+  );
+}
+
+function isCurrentRelease({ release, revision }: EmployeeModuleBinding) {
+  return sameEmployeePluginGrant(
+    { release, revision },
+    { release: brandMediaRelease, revision },
+  );
+}
+
+export function EmployeeBrandMediaShelf({
+  scope,
+  signal,
+  employee,
+  canManage,
+  open,
+}: {
+  scope: VocationalSkillScope;
+  signal: AbortSignal;
+  employee?: { id: string; name: string };
+  canManage: boolean;
+  open?: (signal: AbortSignal) => Promise<void>;
+}) {
+  const employeeInstanceId = employee?.id ?? scope.employeeInstanceId;
+  const threadId = employee ? undefined : scope.threadId;
+  const client = useMemo(
+    () =>
+      createBrandMediaModuleClient({
+        workspaceId: scope.workspaceId,
+        instanceId: employeeInstanceId,
+        panelThreadId: threadId,
+        headers: vocationalSkillHeaders(scope),
+      }),
+    [scope, employeeInstanceId, threadId],
+  );
+  const [entry, setEntry] = useState<Entry | null>();
+  const [details, setDetails] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [error, setError] = useState('');
+  const [uncertain, setUncertain] = useState<Change>();
+  const operating = useRef(false);
+  const active = useRef<AbortSignal>(undefined);
+  useEffect(() => {
+    const owner = new AbortController();
+    active.current = AbortSignal.any([owner.signal, signal]);
+    setBusy(false);
+    setError('');
+    setUncertain(undefined);
+    operating.current = false;
+    const refresh = () => setRevision((value) => value + 1);
+    window.addEventListener(employeePluginDirectoryChanged, refresh, {
+      signal: active.current,
+    });
+    return () => owner.abort();
+  }, [client, signal]);
+
+  useEffect(() => {
+    if (!active.current) return;
+    const read = new AbortController();
+    const owned = AbortSignal.any([read.signal, active.current]);
+    setEntry(undefined);
+    void client.catalog(owned).then(
+      (catalog) => {
+        if (owned.aborted) return;
+        const result = catalog.modules.find(
+          ({ descriptor }) => descriptor.id === brandMediaRelease.moduleId,
+        );
+        setEntry(
+          result &&
+            (!result.binding || owns(result.binding, scope, employeeInstanceId))
+            ? result
+            : null,
+        );
+      },
+      () => {
+        if (!owned.aborted) setEntry(null);
+      },
+    );
+    return () => read.abort();
+  }, [client, scope, employeeInstanceId, signal, revision]);
+
+  const reload = () => setRevision((value) => value + 1);
+  const binding = entry?.binding;
+  const currentRelease = !!binding && isCurrentRelease(binding);
+  const enabled = !!entry?.enabled && currentRelease;
+  const writable =
+    canManage &&
+    (binding
+      ? currentRelease && (enabled || !!binding.revokedAt)
+      : entry?.available);
+  const disabled = busy || !!uncertain || !writable;
+
+  async function change(input: Change) {
+    const lifetime = active.current;
+    if (!canManage || operating.current || !lifetime || lifetime.aborted)
+      return;
+    operating.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const result = receipt.parse(
+        input.revision === undefined
+          ? await client.addFromPanel(input.id, lifetime)
+          : await client.setEnabled(
+              input.id,
+              input.enabled,
+              input.revision,
+              lifetime,
+            ),
+      ).binding;
+      lifetime.throwIfAborted();
+      if (
+        !owns(result, scope, employeeInstanceId) ||
+        !isCurrentRelease(result) ||
+        (result.revokedAt === null) !== input.enabled ||
+        (input.revision !== undefined && result.revision !== input.revision + 1)
+      )
+        throw Error('Unexpected employee module receipt');
+      setUncertain(undefined);
+      setEntry(undefined);
+      window.dispatchEvent(new Event(employeePluginDirectoryChanged));
+      if (threadId)
+        window.dispatchEvent(
+          new Event(employeePluginGrantChanged({ ...scope, threadId })),
+        );
+    } catch (cause) {
+      if (lifetime.aborted) return;
+      if (
+        cause instanceof BrandMediaRequestError &&
+        cause.status < 500 &&
+        cause.status !== 408
+      ) {
+        setUncertain(undefined);
+        setEntry(undefined);
+        reload();
+        setError('插件状态或权限已变化，请重新核对。');
+      } else {
+        setUncertain(input);
+        setError('暂时无法确认保存结果，请核对上次操作。');
+      }
+    } finally {
+      if (!lifetime.aborted) {
+        operating.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  function setEnabled(next: boolean) {
+    if (disabled) return;
+    void change({
+      id: crypto.randomUUID(),
+      enabled: next,
+      revision: binding?.revision,
+    });
+  }
+
+  async function openWorkspace() {
+    const lifetime = active.current;
+    if (
+      !scope.threadId ||
+      !open ||
+      !enabled ||
+      busy ||
+      uncertain ||
+      operating.current ||
+      !lifetime ||
+      lifetime.aborted
+    )
+      return;
+    operating.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await open(lifetime);
+    } catch {
+      if (!lifetime.aborted) {
+        reload();
+        setError('暂时无法打开品牌自媒体，请核对当前员工的权限。');
+      }
+    } finally {
+      if (!lifetime.aborted) {
+        operating.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  const status =
+    entry === undefined
+      ? '正在读取启用状态…'
+      : entry === null
+        ? '暂时无法读取启用状态。'
+        : enabled
+          ? '当前员工已启用'
+          : binding
+            ? '未启用'
+            : '未安装';
+  const feedback = (
+    <>
+      {error && (
+        <p role="alert" className={css.notice}>
+          {error}
+        </p>
+      )}
+      {uncertain ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || !canManage}
+          onClick={() => void change(uncertain)}
+        >
+          核对上次操作
+        </Button>
+      ) : entry === null ? (
+        <Button type="button" size="sm" variant="outline" onClick={reload}>
+          重试
+        </Button>
+      ) : enabled && !employee && !scope.threadId ? (
+        <p className={css.muted}>打开当前员工的对话后可进入品牌自媒体。</p>
+      ) : null}
+    </>
+  );
+  const toggle = (
+    <Switch
+      label={
+        employee ? `${employee.name} · ${title}` : `为当前员工启用 ${title}`
+      }
+      checked={enabled}
+      disabled={disabled}
+      onChange={setEnabled}
+    />
+  );
+  if (employee)
+    return (
+      <>
+        <span>{title}</span>
+        {toggle}
+        {feedback}
+      </>
+    );
+
+  const launch =
+    enabled && open && scope.threadId ? (
+      <Button
+        type="button"
+        variant="primary"
+        disabled={busy || !!uncertain}
+        onClick={() => void openWorkspace()}
+      >
+        打开
+      </Button>
+    ) : null;
+  const action =
+    !enabled && writable ? (
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled}
+        onClick={() => setEnabled(true)}
+      >
+        {binding ? '为当前员工启用' : '安装'}
+      </Button>
+    ) : null;
+  return (
+    <article className={css.card}>
+      <div className={css.cardHeader}>
+        <Button
+          type="button"
+          size="sm"
+          className={css.cardTitle}
+          onClick={() => setDetails(true)}
+        >
+          {title}
+        </Button>
+        <Tag tone="outline">{status}</Tag>
+      </div>
+      <p>{description}</p>
+      <div className={css.catalogActions}>{launch ?? action}</div>
+      {details ? (
+        <Modal
+          open
+          closeLabel="关闭"
+          title={title}
+          description={`应用插件 · AllRice 官方 · ${brandMediaRelease.contentVersion}`}
+          className={css.workflowDialog}
+          contentClassName={css.workflowDialogContent}
+          onClose={() => {
+            if (!busy) setDetails(false);
+          }}
+          footer={
+            <>
+              {action}
+              {launch}
+            </>
+          }
+        >
+          <p>{description}</p>
+          <p>{status}</p>
+          {enabled && toggle}
+          {feedback}
+        </Modal>
+      ) : (
+        feedback
+      )}
+    </article>
+  );
+}

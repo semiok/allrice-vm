@@ -7,6 +7,7 @@ import {
   BrandMediaWorkspaceContextSchema,
   brandMediaRelease,
   sameDEntryIdentity,
+  SetEmployeeModuleEnabledInputSchema,
   UuidSchema,
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
@@ -26,6 +27,7 @@ import {
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
   requireDEntryNativeIdentity,
+  setEmployeeInstanceModuleEnabled,
   uploadWorkbenchFile,
   watchDEntryNativeAuthority,
   WorkbenchFileError,
@@ -145,8 +147,8 @@ function hasLostUploadAuthority(error: unknown) {
   );
 }
 
-/** Install for this authenticated employee using the same live thread gate as
- * workspace writes. The existing module binding transaction owns the receipt. */
+/** Binding metadata uses employee panel authority. Workspace operations still
+ * require the live selection and binding revision. */
 export async function addEmployeeBrandMediaModule(
   request: Request,
   { params }: PanelRoute,
@@ -158,22 +160,25 @@ export async function addEmployeeBrandMediaModule(
       panelEmployeeInstanceId,
       true,
     );
-    if (
-      !scope.selection.threadId ||
-      !request.headers.get('x-allrice-expected-viewer-id')
-    )
+    if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');
-    const input = AddEmployeeModuleInputSchema.parse(await request.json());
+    const input = z
+      .union([
+        AddEmployeeModuleInputSchema,
+        SetEmployeeModuleEnabledInputSchema,
+      ])
+      .parse(await request.json());
     if (
       input.instanceId !== scope.selection.employeeInstanceId ||
       input.workspaceId !== scope.selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
     const { context, identity } = await scope.current();
-    const result = await addEmployeeInstanceModule(context, input, undefined, {
-      identity,
-      signal: request.signal,
-    });
+    const access = { identity, signal: request.signal };
+    const result =
+      'enabled' in input
+        ? await setEmployeeInstanceModuleEnabled(context, input, access)
+        : await addEmployeeInstanceModule(context, input, undefined, access);
     request.signal.throwIfAborted();
     return Response.json(result, { headers: workbenchFileHeaders });
   } catch (error) {

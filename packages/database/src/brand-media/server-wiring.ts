@@ -24,6 +24,7 @@ import {
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
   EmployeeModuleScopeSchema,
+  SetEmployeeModuleEnabledInputSchema,
   brandMediaModule,
   brandMediaPromptPreamble,
   brandMediaRelease,
@@ -54,6 +55,7 @@ import {
   readEmployeeModuleBinding,
   requireEmployeeModuleBinding,
   sameEmployeeModuleRelease,
+  setEmployeeModuleBindingEnabled,
 } from '../employees/employee-module-bindings.ts';
 import {
   assertBrandContentFile,
@@ -112,23 +114,22 @@ type Tx = postgres.TransactionSql;
 type Db = ReturnType<typeof getDatabase>;
 
 /** Built by the 4.0 HTTP adapter from the authenticated employee panel. */
-type DEntryBrandMediaThread = Readonly<{
+type DEntryBrandMediaPanel = Readonly<{
   identity: DEntryIdentity;
   signal: AbortSignal;
 }>;
 
-export type DEntryBrandMediaAccess = DEntryBrandMediaThread &
+export type DEntryBrandMediaAccess = DEntryBrandMediaPanel &
   Readonly<{ bindingRevision: number }>;
 
-async function holdDEntryBrandMediaThread(
+async function holdDEntryBrandMediaPanel(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
-  access: DEntryBrandMediaThread,
+  access: DEntryBrandMediaPanel,
 ) {
   access.signal.throwIfAborted();
-  const { threadId } = access.identity;
-  if (!threadId || !context.sessionId || (await isPlatformAdmin(context, tx)))
+  if (!context.sessionId || (await isPlatformAdmin(context, tx)))
     throw new DataAccessError('authorization_denied');
   const current = await requireEmployeePanelsAccess(
     {
@@ -139,18 +140,25 @@ async function holdDEntryBrandMediaThread(
     {
       workspaceId: scope.workspaceId,
       employeeInstanceId: scope.instanceId,
-      threadId,
+      threadId: access.identity.threadId ?? undefined,
     },
     tx,
+    { activeThread: true },
   );
   if (!sameDEntryIdentity(current, access.identity))
     throw new DataAccessError('authorization_denied');
-  // The panel authority holds this exact chat row and permits cold history.
-  // A live plugin command additionally requires an unarchived thread.
-  const [thread] = await tx`select id from allrice_chat_sessions
-    where id=${threadId} and archived_at is null`;
-  if (!thread) throw new DataAccessError('authorization_denied');
   access.signal.throwIfAborted();
+}
+
+async function holdDEntryBrandMediaThread(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  access: DEntryBrandMediaPanel,
+) {
+  if (!access.identity.threadId)
+    throw new DataAccessError('authorization_denied');
+  await holdDEntryBrandMediaPanel(tx, context, scope, access);
 }
 
 /** Uploads hold the current plugin grant through reservation and finalization. */
@@ -447,12 +455,12 @@ export async function addEmployeeInstanceModule(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
-  access?: DEntryBrandMediaThread,
+  access?: DEntryBrandMediaPanel,
 ) {
   const input = AddEmployeeModuleInputSchema.parse(raw);
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
-    if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
+    if (access) await holdDEntryBrandMediaPanel(tx, context, scope, access);
     if (!sameEmployeeModuleRelease(input.release, brandMediaRelease))
       throw new EmployeeModuleError('module_version_conflict');
     const response = await requestOnce(
@@ -485,6 +493,56 @@ export async function addEmployeeInstanceModule(
         throw new DataAccessError('authorization_denied');
       access.signal.throwIfAborted();
     }
+    return { binding: response.result, replayed: response.replayed };
+  });
+}
+
+export async function setEmployeeInstanceModuleEnabled(
+  context: BrandContentIdentity,
+  raw: unknown,
+  access: DEntryBrandMediaPanel,
+  db: Db = getDatabase(),
+) {
+  const input = SetEmployeeModuleEnabledInputSchema.parse(raw);
+  return transaction(db, async (tx) => {
+    const scope = await requireBrandContentScope(tx, context, input, true);
+    await holdDEntryBrandMediaPanel(tx, context, scope, access);
+    if (!sameEmployeeModuleRelease(input.release, brandMediaRelease))
+      throw new EmployeeModuleError('module_version_conflict');
+    const response = await requestOnce(
+      tx,
+      context,
+      scope,
+      input.requestId,
+      input,
+      input.enabled ? 'module.enable' : 'module.disable',
+      async () => {
+        const current = await readEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease.moduleId,
+        );
+        if (
+          !current ||
+          !sameEmployeeModuleRelease(current.release, brandMediaRelease) ||
+          current.revision !== input.expectedRevision + 1 ||
+          (current.revokedAt === null) !== input.enabled
+        )
+          throw new EmployeeModuleError('module_version_conflict');
+        return current;
+      },
+      () =>
+        setEmployeeModuleBindingEnabled(
+          tx,
+          scope,
+          brandMediaRelease,
+          input.expectedRevision,
+          input.enabled,
+        ),
+    );
+    if (!(await readContentPrincipal(context, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
+    access.signal.throwIfAborted();
     return { binding: response.result, replayed: response.replayed };
   });
 }

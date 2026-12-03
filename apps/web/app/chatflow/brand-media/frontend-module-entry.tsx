@@ -51,6 +51,17 @@ export function createBrandMediaModuleClient(
       workspaceId: scope.workspaceId,
       threadId: scope.panelThreadId,
     });
+  const panelModules =
+    '/api/v1/d-entry/panels/' +
+    encodeURIComponent(scope.instanceId) +
+    '/modules';
+  const panelBinding = panelModules + '?' + (selectedThread ?? workspace);
+  const bindingBody = (requestId: string) => ({
+    workspaceId: scope.workspaceId,
+    instanceId: scope.instanceId,
+    release: brandMediaRelease,
+    requestId,
+  });
   return {
     catalog: async (signal?: AbortSignal) =>
       catalogSchema.parse(
@@ -58,23 +69,34 @@ export function createBrandMediaModuleClient(
       ),
     add: (requestId: string, signal?: AbortSignal) =>
       request(
-        selectedThread
-          ? '/api/v1/d-entry/panels/' +
-              encodeURIComponent(scope.instanceId) +
-              '/modules?' +
-              selectedThread
-          : employeeModules,
+        selectedThread ? panelModules + '?' + selectedThread : employeeModules,
         {
           signal,
           method: 'POST',
-          body: JSON.stringify({
-            workspaceId: scope.workspaceId,
-            instanceId: scope.instanceId,
-            release: brandMediaRelease,
-            requestId,
-          }),
+          body: JSON.stringify(bindingBody(requestId)),
         },
       ),
+    addFromPanel: (requestId: string, signal: AbortSignal) =>
+      request(panelBinding, {
+        method: 'POST',
+        signal,
+        body: JSON.stringify(bindingBody(requestId)),
+      }),
+    setEnabled: (
+      requestId: string,
+      enabled: boolean,
+      expectedRevision: number,
+      signal: AbortSignal,
+    ) =>
+      request(panelBinding, {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({
+          ...bindingBody(requestId),
+          enabled,
+          expectedRevision,
+        }),
+      }),
   };
 }
 type BrandMediaModuleClient = ReturnType<typeof createBrandMediaModuleClient>;

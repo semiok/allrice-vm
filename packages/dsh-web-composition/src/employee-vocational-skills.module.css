@@ -263,6 +263,14 @@
   margin-block-start: var(--ar-space-3);
 }
 
+.skillDialog[role='dialog'] {
+  gap: var(--ar-space-3);
+}
+
+.skillDialogContent {
+  margin-block-start: var(--ar-space-3);
+}
+
 .skillFilters {
   display: flex;
   flex-wrap: wrap;

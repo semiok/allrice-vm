@@ -158,6 +158,8 @@ type CaptureAccountBrandMedia = (
     | 'topic-form'
     | 'topic-draft'
     | 'vocational'
+    | 'topbar'
+    | 'general-skill-detail'
     | 'brand-topic'
     | 'brand-topic-details',
 ) => Promise<void>;
@@ -185,41 +187,73 @@ export async function exerciseAccountBrandMedia({
   verifyTopic: () => Promise<void>;
   cancelNavigation: () => Promise<void>;
 }) {
-  const button = page.getByRole('button', { name: /^能力/ });
-  const dock = page.locator('[data-employee-capabilities]');
-  const pluginSection = dock.getByRole('region', { name: /^插件(?: |$)/ });
-  const launch = pluginSection.getByRole('button', { name: '打开 品牌自媒体' });
+  const navigation = page.getByRole('button', {
+    name: '职业技能',
+    exact: true,
+  });
+  const shelf = page.getByRole('region', { name: '职业技能' });
+  const applications = shelf.getByRole('tab', {
+    name: '应用插件 2',
+    exact: true,
+  });
+  const card = shelf.locator('article').filter({
+    has: page.getByRole('button', { name: '品牌自媒体', exact: true }),
+  });
+  const launch = card.getByRole('button', { name: '打开', exact: true });
+  const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
   const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
+  const openShelf = async () => {
+    await navigation.click();
+    await applications.click();
+  };
   await editor.fill('保留这份尚未发送的账号草稿。');
   const before = await editor.innerHTML();
-  await button.click();
-  await dock.waitFor();
+  expect(
+    await page.getByRole('button', { name: /^能力(?:$|[： ])/u }).count(),
+  ).toBe(0);
+  await capture('topbar');
+  await openShelf();
+  await shelf.getByRole('button', { name: '团队任务', exact: true }).waitFor();
+  await card.getByText('未安装', { exact: true }).waitFor();
   await capture('empty');
-  await pluginSection.getByText('还没有插件').waitFor();
-  const add = pluginSection.getByRole('button', { name: '添加插件' });
-  const picker = dock.getByRole('region', { name: '选择插件' });
-  await add.click();
-  const back = picker.getByRole('button', { name: '返回插件列表' });
-  await expect
-    .poll(() => back.evaluate((element) => element === document.activeElement))
-    .toBe(true);
-  await page.keyboard.press('Escape');
-  await expect
-    .poll(() => add.evaluate((element) => element === document.activeElement))
-    .toBe(true);
-  await add.click();
-  await picker.getByRole('checkbox', { name: '品牌自媒体' }).check();
   const installed = page.waitForResponse(
     (reply) =>
       reply.request().method() === 'POST' &&
       new URL(reply.url()).pathname ===
         '/api/v1/d-entry/panels/' + instanceId + '/modules',
   );
-  await picker.getByRole('button', { name: '添加', exact: true }).click();
+  await card.getByRole('button', { name: '安装', exact: true }).click();
   const installedReply = await installed;
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
   await capture('installed');
+
+  await shelf.getByRole('tab', { name: /^员工启停 /u }).click();
+  await shelf.getByRole('button', { name: '数据分析', exact: true }).click();
+  const employeeSwitch = shelf.getByRole('switch', {
+    name: '数据分析 · 品牌自媒体',
+    exact: true,
+  });
+  await expect
+    .poll(() => employeeSwitch.getAttribute('aria-checked'))
+    .toBe('true');
+  await employeeSwitch.click();
+  await expect
+    .poll(() => employeeSwitch.getAttribute('aria-checked'))
+    .toBe('false');
+  await applications.click();
+  await card.getByText('未启用', { exact: true }).waitFor();
+  await card.getByRole('button', { name: '品牌自媒体', exact: true }).click();
+  const details = page.getByRole('dialog', { name: '品牌自媒体', exact: true });
+  await details
+    .getByRole('button', { name: '为当前员工启用', exact: true })
+    .click();
+  await details.getByText('当前员工已启用', { exact: true }).waitFor();
+  await details.getByRole('button', { name: '关闭', exact: true }).click();
+  await back.click();
+  await shelf.waitFor({ state: 'hidden' });
+  const enabledDraft = await editor.innerHTML();
+  expect(enabledDraft).toBe(before);
   await openFromCatalog(capture);
   const topicsTab = workspace.getByRole('tab', { name: '选题库' });
   const ai = workspace.getByRole('button', {
@@ -239,7 +273,7 @@ export async function exerciseAccountBrandMedia({
 
   const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
   async function reopenTopics() {
-    if (!(await dock.isVisible())) await button.click();
+    await openShelf();
     await launch.click();
     await topicsTab.click();
   }
@@ -589,11 +623,8 @@ export async function exerciseAccountBrandMedia({
     .getByRole('dialog', { name: '修改排期' })
     .waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
-  if (!(await dock.isVisible())) await button.click();
-  await pluginSection.getByText('还没有插件').waitFor();
+  await openShelf();
+  await card.getByText('未启用', { exact: true }).waitFor();
   expect(await launch.count()).toBe(0);
-  await add.click();
-  await picker.getByText('暂无可添加的插件', { exact: true }).waitFor();
   await back.click();
-  await page.keyboard.press('Escape');
 }

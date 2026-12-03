@@ -1,9 +1,5 @@
-import { createElement } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
-import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
-import { readDEntryEmployeeSkills } from '../../../apps/web/app/chatflow/employee-skills-api';
-import type { EmployeeSkillWriteStore } from '../../../apps/web/app/chatflow/employee-skills-host';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
@@ -20,7 +16,6 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
-import { EmployeeBrandMediaLauncher } from './employee-brand-media';
 import {
   bindEmployeePanelsHttp,
   type EmployeePanelsSnapshot,
@@ -38,7 +33,6 @@ export function bindEmployeeAccountPanels(
   let snapshot: EmployeePanelsSnapshot | null = null;
   let focus = 0;
   const memoryWrites = new Map<string, MemoryWriteStore>();
-  const skillWrites = new Map<string, EmployeeSkillWriteStore>();
   let fileKeys: string[] | undefined;
   let fileUnread: number | null = null;
   let fileRead = false;
@@ -235,18 +229,6 @@ export function bindEmployeeAccountPanels(
     active.addEventListener('abort', stopObserving, { once: true });
     observeTurn();
 
-    const skillScope = {
-      scopeId: ownerKey,
-      workspaceId,
-      instanceId: employeeInstanceId,
-      headers,
-    };
-    let skills = skillWrites.get(ownerKey);
-    if (!skills) {
-      skills = new Map();
-      skillWrites.set(ownerKey, skills);
-    }
-    const employeeSkillWrites = skills;
     return {
       scopeKey,
       publicationManagement: { organizationId, employeeInstanceId, threadId },
@@ -284,41 +266,6 @@ export function bindEmployeeAccountPanels(
           readSource: personalEmployeeMemorySourceReader(headers),
         },
       },
-      workflow: ({ signal: tabSignal }) => ({
-        employeeName: employeeLabel(view) ?? employeeName,
-        scopeKey,
-        onRead() {},
-        showSkills: true,
-        children: null,
-        pluginAction: createElement(EmployeeBrandMediaLauncher, {
-          key: scopeKey,
-          employeeName: employeeLabel(view) ?? employeeName,
-          selection: { scope: view.root.target, signal: view.signal },
-          active: tabSignal,
-          carrier: () => ctx.get('allriceEmployeePluginCarrier'),
-        }),
-        skillsHost: {
-          scope: skillScope,
-          ownerView: true,
-          employeeName: employeeLabel(view) ?? employeeName,
-          writes: employeeSkillWrites,
-          copy: employeeSkillHostCopy,
-          backLabel: '返回能力列表',
-          readOnlyCatalog: async (caller) => {
-            const request = AbortSignal.any([active, tabSignal, caller]);
-            request.throwIfAborted();
-            const result = await readDEntryEmployeeSkills(
-              skillScope,
-              { threadId, expectedViewerId: personId },
-              request,
-            );
-            request.throwIfAborted();
-            return result;
-          },
-          scopeSignal: active,
-          lifetimeSignal: tabSignal,
-        },
-      }),
     };
   }
 
@@ -329,7 +276,6 @@ export function bindEmployeeAccountPanels(
       off();
       listeners.clear();
       memoryWrites.clear();
-      skillWrites.clear();
     };
   });
 

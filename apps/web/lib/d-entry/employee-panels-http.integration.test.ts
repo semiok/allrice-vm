@@ -3967,14 +3967,19 @@ suite(
           ),
         );
       };
-      const install = (threadId: string, headers?: HeadersInit) =>
+      const writeModule = (
+        threadId?: string,
+        input: Record<string, unknown> = {},
+        headers?: HeadersInit,
+        target = instanceId,
+      ) =>
         cookieScope.run(cookie, () =>
           addCapabilityModule(
             new Request(
-              `${base}/api/v1/d-entry/panels/${instanceId}/modules?${new URLSearchParams(
+              `${base}/api/v1/d-entry/panels/${target}/modules?${new URLSearchParams(
                 {
                   workspaceId: p.selection.workspaceId,
-                  threadId,
+                  ...(threadId && { threadId }),
                 },
               )}`,
               {
@@ -3988,28 +3993,30 @@ suite(
                   ...headers,
                 },
                 body: JSON.stringify({
-                  instanceId,
+                  instanceId: target,
                   workspaceId: p.selection.workspaceId,
                   release: brandMediaRelease,
                   requestId: randomUUID(),
+                  ...input,
                 }),
               },
             ),
             {
-              params: Promise.resolve({ panelEmployeeInstanceId: instanceId }),
+              params: Promise.resolve({ panelEmployeeInstanceId: target }),
             },
           ),
         );
       expect((await read('brand-media')).status).toBe(403);
-      expect((await install(legacy)).status).toBe(403);
+      expect((await writeModule(legacy)).status).toBe(403);
       expect(
-        (await install(native.id, { origin: 'https://other.example' })).status,
+        (await writeModule(native.id, {}, { origin: 'https://other.example' }))
+          .status,
       ).toBe(403);
       expect(await (await read('modules')).json()).toEqual({
         instanceId,
         modules: [],
       });
-      const result = await install(native.id);
+      const result = await writeModule();
       expect(result.status).toBe(200);
       const { binding } = await result.json();
       const installed = await read('modules');
@@ -4041,6 +4048,66 @@ suite(
         nextCursor: null,
       });
 
+      const foreign = await person();
+      await release(p, foreign);
+      const disabled = {
+        requestId: randomUUID(),
+        expectedRevision: binding.revision,
+        enabled: false,
+      };
+      expect((await writeModule(legacy, disabled)).status).toBe(403);
+      expect(
+        (
+          await writeModule(
+            undefined,
+            disabled,
+            undefined,
+            foreign.selection.employeeInstanceId,
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await writeModule(undefined, {
+            ...disabled,
+            release: { ...brandMediaRelease, contentVersion: '0.0.0' },
+          })
+        ).status,
+      ).toBe(409);
+      const disabledReply = await writeModule(undefined, disabled);
+      expect(disabledReply.status).toBe(200);
+      expect(await disabledReply.json()).toMatchObject({
+        binding: {
+          revision: binding.revision + 1,
+          revokedAt: expect.any(String),
+        },
+        replayed: false,
+      });
+      expect((await read('brand-media')).status).toBe(403);
+      expect((await writeModule(native.id)).status).toBe(403);
+      const replay = await writeModule(undefined, disabled);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({ replayed: true });
+      const enabledRequest = {
+        enabled: true,
+        expectedRevision: binding.revision + 1,
+      };
+      expect(
+        (
+          await writeModule(undefined, {
+            ...enabledRequest,
+            expectedRevision: binding.revision,
+          })
+        ).status,
+      ).toBe(409);
+      const enabledReply = await writeModule(undefined, enabledRequest);
+      expect(enabledReply.status).toBe(200);
+      expect(await enabledReply.json()).toMatchObject({
+        binding: { revision: binding.revision + 2, revokedAt: null },
+      });
+      expect((await writeModule(undefined, disabled)).status).toBe(409);
+      expect((await read('brand-media')).status).toBe(200);
+
       let cookieReads = 0;
       const originalRead = cookieBridge.read;
       cookieBridge.read = async () => {
@@ -4052,7 +4119,7 @@ suite(
             where organization_id=${p.context.organizationId} and workspace_id=${p.selection.workspaceId}
               and owner_id=${p.context.actor.id} and instance_id=${instanceId} and module_id=${brandMediaRelease.moduleId}
             returning revision`;
-          expect(changed).toEqual([{ revision: binding.revision + 1 }]);
+          expect(changed).toEqual([{ revision: binding.revision + 3 }]);
         }
         return value;
       };
@@ -4064,7 +4131,7 @@ suite(
       } finally {
         cookieBridge.read = originalRead;
       }
-      expect((await install(native.id)).status).toBe(403);
+      expect((await writeModule(native.id)).status).toBe(403);
       const revoked = await read('brand-media');
       expect(revoked.status).toBe(403);
       expect(await revoked.json()).not.toHaveProperty('items');
