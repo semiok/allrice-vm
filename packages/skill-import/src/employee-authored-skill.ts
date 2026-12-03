@@ -39,6 +39,8 @@ const authoredHeader = PersonalSkillCardSchema.required({
   .extend({
     whenToUse: z.string().max(2_000).optional(),
     metadata: z.record(z.string(), z.json()).optional(),
+    'disable-model-invocation': z.boolean().optional(),
+    'user-invocable': z.boolean().optional(),
   });
 
 export class AuthoredSkillValidationError extends Error {

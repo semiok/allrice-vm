@@ -90,7 +90,7 @@ it('names unsupported YAML fields and requires an upgrade summary', async () => 
       active,
     ),
   ).rejects.toMatchObject({
-    details: { invalidFields: ['disable-model-invocation'] },
+    details: { invalidFields: ['plugin'] },
   });
   await expect(
     prepareEmployeeAuthoredSkill(

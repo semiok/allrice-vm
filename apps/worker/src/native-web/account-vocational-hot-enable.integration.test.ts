@@ -1035,12 +1035,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         operation: 'create' | 'update',
         version: string,
         text: string,
+        invocable = true,
       ) => {
         const { callId, result } = await submitSkill({
           operation,
           installationId: null,
           changeSummary: operation === 'update' ? '增加异常检查' : null,
-          skillMd: buildSkill(version, text),
+          skillMd: buildSkill(version, text).replace(
+            'examples:',
+            `disable-model-invocation: ${!invocable}\nuser-invocable: true\nexamples:`,
+          ),
           files: [
             { path: 'templates/check.txt', content: text + 'x'.repeat(17_000) },
           ],
@@ -1094,7 +1098,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`select id from allrice_personal_skill_installations where name=${name}`,
       ).toEqual([]);
       expect((await create.confirm([randomUUID()])).status).toBe(404);
-      const installedSkill = await create.confirm([employee.id]);
+      const [installedSkill, concurrentReplay] = await Promise.all([
+        create.confirm([employee.id]),
+        create.confirm([employee.id]),
+      ]);
       expect(installedSkill.status).toBe(200);
       const first = await installedSkill.json();
       expect(first).toMatchObject({
@@ -1104,6 +1111,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           card: { version: '1.0.0' },
         },
       });
+      expect(concurrentReplay.status).toBe(200);
+      expect(await concurrentReplay.json()).toEqual(first);
       const duplicate = await create.confirm([employee.id]);
       expect(duplicate.status).toBe(200);
       expect(await duplicate.json()).toEqual(first);
@@ -1182,6 +1191,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         isError: false,
         text: expect.stringContaining(marker + ' upgraded'),
       });
+      const missingPin = await submitSkill({
+        operation: 'read_resource',
+        skillName: name,
+        resourcePath: 'templates/check.txt',
+        offset: 40,
+      });
+      expect(JSON.parse(missingPin.result!.text)).toMatchObject({
+        code: 'invalid_arguments',
+        missingFields: ['resourcePin'],
+      });
+      const hidden = await openDraft(
+        'update',
+        '1.2.0',
+        marker + ' user only',
+        false,
+      );
+      expect((await hidden.confirm([])).status).toBe(200);
+      const blocked = await submitSkill({
+        operation: 'read_resource',
+        skillName: name,
+        resourcePath: 'templates/check.txt',
+      });
+      expect(blocked.result?.isError).toBe(true);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();

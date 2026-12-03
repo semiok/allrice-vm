@@ -330,17 +330,26 @@ export async function executeVocationalCall(input: {
           installationId,
           changeSummary,
         } = parsed.data;
+        const missingFields = [
+          ...(!skillName ? ['skillName'] : []),
+          ...(!resourcePath ? ['resourcePath'] : []),
+          ...((offset ?? 0) > 0 && !resourcePin ? ['resourcePin'] : []),
+        ];
+        const invalidFields = [
+          ...(skillMd != null ? ['skillMd'] : []),
+          ...(files != null ? ['files'] : []),
+          ...(installationId != null ? ['installationId'] : []),
+          ...(changeSummary != null ? ['changeSummary'] : []),
+        ];
         if (
           !skillName ||
           !resourcePath ||
-          ((offset ?? 0) > 0 && !resourcePin) ||
-          skillMd ||
-          files ||
-          installationId ||
-          changeSummary
+          missingFields.length ||
+          invalidFields.length
         )
           throw new AuthoredSkillValidationError('invalid_arguments', {
-            invalidFields: ['skillName', 'resourcePath'],
+            missingFields,
+            invalidFields,
           });
         resource = {
           skill: skillName,
