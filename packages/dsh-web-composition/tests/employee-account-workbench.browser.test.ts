@@ -1122,6 +1122,16 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           { target, other, loginSessionId },
         );
 
+        let promptFrames = 0;
+        page.on('websocket', (socket) => {
+          if (new URL(socket.url()).pathname !== '/api/remote.mux') return;
+          socket.on('framesent', ({ payload }) => {
+            if (payload.toString().includes('session/prompt')) promptFrames++;
+          });
+        });
+        let skillCatalogAvailable = true;
+        let githubPreviewRequests = 0;
+        const githubPreviewReply = Promise.withResolvers<void>();
         const stored = new Map<string, 'installed' | 'upgraded'>();
         const posts: { draftId: string; enabledEmployeeIds: string[] }[] = [];
         const checksum = 'sha256:' + 'a'.repeat(64);
@@ -1254,6 +1264,8 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               },
             });
           } else if (url.pathname.endsWith('/skills/preview')) {
+            githubPreviewRequests++;
+            await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
           } else if (url.pathname.endsWith('/scene-skills')) {
             await route.fulfill({
@@ -1268,7 +1280,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               json: { instanceId: target.employeeInstanceId, modules: [] },
             });
           } else if (url.pathname.endsWith('/skills')) {
-            await route.fulfill({ json: employee });
+            await route.fulfill(
+              skillCatalogAvailable
+                ? { json: employee }
+                : { status: 503, json: {} },
+            );
           } else if (url.pathname.includes('/skills/authored/')) {
             const draftId = url.pathname.split('/').at(-1)!;
             const update = draftId === id(2);
@@ -1442,6 +1458,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           await typeTabs
             .getByRole('tab', { name: label, exact: true })
             .waitFor();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await shelf
+          .getByRole('button', { name: '产品策划', exact: true })
+          .click();
+        await expect.poll(() => shelf.getByRole('switch').count()).toBe(4);
+        await capture('employee-toggles', shelf);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
         expect(await filters.getByRole('tab').allTextContents()).toEqual([
           '全部 9',
@@ -1552,12 +1575,22 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             new URL(request.url()).pathname.endsWith('/skills/preview') &&
             request.method() === 'POST',
         );
-        await sourceDialog
-          .getByRole('button', { name: '读取仓库', exact: true })
-          .click();
-        expect((await githubRead).postDataJSON()).toMatchObject({
-          source: { kind: 'github', url: repository },
-        });
+        try {
+          await sourceDialog
+            .getByRole('button', { name: '读取仓库', exact: true })
+            .click();
+          expect((await githubRead).postDataJSON()).toMatchObject({
+            source: { kind: 'github', url: repository },
+          });
+          await sourceDialog.getByText('正在读取…', { exact: true }).waitFor();
+          expect(
+            await sourceDialog.evaluate((dialog) =>
+              dialog.contains(document.activeElement),
+            ),
+          ).toBe(true);
+        } finally {
+          githubPreviewReply.resolve();
+        }
         await sourceDialog.getByRole('alert').waitFor();
         await sourceDialog
           .getByRole('button', { name: '取消', exact: true })
@@ -1569,7 +1602,27 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('tab', { name: '我的添加 3', exact: true })
             .getAttribute('aria-selected'),
         ).toBe('true');
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        skillCatalogAvailable = false;
+        await page
+          .getByRole('button', { name: '职业技能', exact: true })
+          .click();
+        await shelf
+          .getByRole('button', { name: '重试添加表单', exact: true })
+          .waitFor();
         await add.click();
+        await githubUrl.fill(repository);
+        await sourceDialog
+          .getByRole('button', { name: '读取仓库', exact: true })
+          .click();
+        await sourceDialog
+          .getByText('技能读取失败，请重试。', { exact: true })
+          .waitFor();
+        expect(githubPreviewRequests).toBe(1);
+        expect(promptFrames).toBe(2);
         await employeeTab.click();
         await sourceDialog
           .getByRole('button', { name: '去创建', exact: true })
@@ -1583,6 +1636,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             '请帮我做一个技能。它要完成的工作是：\n我会提供：\n我希望得到：',
           );
         expect(posts).toHaveLength(2);
+        expect(promptFrames).toBe(2);
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
           join(artifacts, 'BROWSER.json'),

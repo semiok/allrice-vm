@@ -1079,8 +1079,10 @@ function VocationalView({
           value={section}
           onChange={(next) => {
             if (next === section) return;
-            if (next === 'workflows' || next === 'plugins')
-              reloadCapability(next);
+            if (next === 'workflows' && publishedWorkflows != null)
+              setWorkflowRead((read) => read + 1);
+            if (next === 'plugins' && brandAvailable != null)
+              setPluginRead((read) => read + 1);
             setSection(next);
           }}
           label="职业技能类型"

@@ -575,12 +575,23 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
   };
 
+  // A scoped composer draft does not require a successful import catalog read.
+  // Both import actions still re-read the catalog before dispatching a preview.
+  const canChooseSourceDuringReadError =
+    onCreateSkillDraft !== undefined &&
+    view.status === 'error' &&
+    view.onRetry !== undefined;
   const openSource = (
     skill?: EmployeePersonalSkill,
     tab?: EmployeeSkillSourceDraft['tab'],
   ) => {
     const current = catalog.current;
-    if (readOnly || !current?.canInstall) return;
+    if (
+      readOnly ||
+      lifetimeSignal?.aborted ||
+      (!current?.canInstall && (skill || !canChooseSourceDuringReadError))
+    )
+      return;
     const unresolved = blockingWrite(skill?.installationId);
     if (unresolved) {
       resume(unresolved);
@@ -725,7 +736,9 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       show({
         ...source,
         reading: false,
-        error: sourceError(error, source.draft, copy),
+        error: catalog.current
+          ? sourceError(error, source.draft, copy)
+          : copy.catalogError,
       });
     }
   };
@@ -1224,8 +1237,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       navigateHome,
       addSkill:
         !readOnly &&
-        view.status === 'ready' &&
-        view.catalog.canInstall &&
+        ((view.status === 'ready' && view.catalog.canInstall) ||
+          canChooseSourceDuringReadError) &&
         !layer
           ? (tab) => openSource(undefined, tab)
           : undefined,

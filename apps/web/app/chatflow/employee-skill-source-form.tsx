@@ -66,13 +66,14 @@ export function VocationalSkillSourceDialog({
             type="button"
             variant="primary"
             disabled={reading}
-            onClick={() => {
+            onClick={(event) => {
               if (creating) {
                 onBack();
                 onCreateSkillDraft();
               } else if (selected === 'zip') {
                 zipInput.current?.click();
               } else {
+                focusEmployeeSkillDialog(event.currentTarget);
                 onRead();
               }
             }}
@@ -132,7 +133,10 @@ export function VocationalSkillSourceDialog({
                 onChange={(event) => {
                   const file = event.currentTarget.files?.item(0);
                   event.currentTarget.value = '';
-                  if (file) onRead(file);
+                  if (file) {
+                    focusEmployeeSkillDialog(event.currentTarget);
+                    onRead(file);
+                  }
                 }}
               />
             </>
