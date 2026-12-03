@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import type {
   DEntryAccountHostKey,
   DEntryTaskQueueState,
+  DEntryTeamReturnAuthorization,
   RequestContext,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
+import { teamTaskPluginSettingKey } from './team-task-plugin.ts';
 
 export type DEntryTeamReturn = {
   runId: string;
@@ -13,10 +15,14 @@ export type DEntryTeamReturn = {
   threadId: string;
   nativeSessionId: string;
   loginSessionId: string;
+  authorization: DEntryTeamReturnAuthorization;
   members: {
     id: string;
     workspaceId: string;
     employeeInstanceId: string;
+    threadId: string;
+    nativeSessionId: string;
+    authorization: DEntryTeamReturnAuthorization | null;
     state: Extract<DEntryTaskQueueState, 'succeeded' | 'failed' | 'cancelled'>;
   }[];
 };
@@ -44,7 +50,7 @@ export function dEntryTeamReturnContext(
 }
 
 /**
- * The lead's original successful receipt closes the fan-out. Child admission
+ * The lead's original terminal receipt closes the fan-out. Child admission
  * holds a shared lock on that lead row while it is running, so no more members
  * can be admitted once this query can see its terminal state.
  */
@@ -57,11 +63,17 @@ export function readDEntryTeamReturns(
     select lead.id as "runId", lead.workspace_id as "workspaceId",
       lead.employee_instance_id as "employeeInstanceId", lead.thread_id as "threadId",
       lead.native_session_id as "nativeSessionId", lead.login_session_id as "loginSessionId",
+      (array_agg(member.input->'teamReturnAuthorization' order by member.position desc)
+        filter (where member.input ? 'teamReturnAuthorization'))[1] as authorization,
       jsonb_agg(jsonb_build_object(
         'id', member.id, 'workspaceId', member.workspace_id,
-        'employeeInstanceId', member.employee_instance_id, 'state', member.state
+        'employeeInstanceId', member.employee_instance_id, 'state', member.state,
+        'nativeSessionId', member.native_session_id, 'threadId', member.thread_id,
+        'authorization', member.input->'teamReturnAuthorization'
       ) order by member.position) as members
     from allrice_d_entry_task_queue lead
+    join allrice_settings plugin on plugin.scope_type='user' and plugin.scope_id=lead.person_id
+      and plugin.key=${teamTaskPluginSettingKey(host)} and plugin.value->>'installed'='true'
     join allrice_sessions login on login.id=lead.login_session_id and login.user_id=lead.person_id
     join allrice_chat_sessions thread on thread.id=lead.thread_id and thread.owner_id=lead.person_id
       and thread.organization_id=lead.organization_id and thread.workspace_id=lead.workspace_id
@@ -77,7 +89,13 @@ export function readDEntryTeamReturns(
       and member.input->'delegation'->>'runId'=lead.id::text
       and member.input->'delegation'->>'nativeSessionId'=lead.native_session_id
     where lead.person_id=${host.personId} and lead.organization_id=${host.organizationId}
-      and lead.vm_id=${host.vmId} and lead.source='prompt' and lead.state='succeeded'
+      and lead.vm_id=${host.vmId} and lead.source='prompt'
+      and (lead.state='succeeded' or (lead.state='failed' and exists (
+        select 1 from allrice_runs r where r.id=lead.id and r.state='failed'
+          and r.owner_id=lead.person_id and r.organization_id=lead.organization_id
+          and r.workspace_id=lead.workspace_id
+      )))
+      and lead.input->>'teamReturnDismissed' is distinct from 'true'
       and lead.native_message_id is not null
       and login.revoked_at is null and login.expires_at>clock_timestamp()
       ${
@@ -93,6 +111,11 @@ export function readDEntryTeamReturns(
       }
     group by lead.id
     having bool_and(member.state in ('succeeded','failed','cancelled'))
-      and bool_or(member.input->>'teamReturnVersion'='1')
+      and bool_or(member.input ? 'teamReturnAuthorization' and
+        plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+          'workspaceId', lead.workspace_id,
+          'employeeInstanceId', lead.employee_instance_id,
+          'epoch', member.input->'teamReturnAuthorization'->>'grantEpoch'
+        )))
     order by lead.position`;
 }

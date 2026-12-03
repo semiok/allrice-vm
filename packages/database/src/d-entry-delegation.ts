@@ -13,7 +13,10 @@ import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
-import { getEmployeeInstance } from './employees/employee-instances.ts';
+import {
+  EmployeeInstanceError,
+  getEmployeeInstance,
+} from './employees/employee-instances.ts';
 
 /** Retries of one delivery can have different native call IDs. Both the
  * queue key and provisional thread identify the same task in the source Run. */
@@ -209,11 +212,23 @@ export async function readDEntryDelegationTeam(
       if (!scopes.get(root.workspaceId)) return null;
       let employee = employees.get(root.employeeInstanceId);
       if (!employee) {
-        employee = await readDEntryDelegationEmployee(
-          scope,
-          root.employeeInstanceId,
-          tx,
-        );
+        try {
+          employee = await readDEntryDelegationEmployee(
+            scope,
+            root.employeeInstanceId,
+            tx,
+          );
+        } catch (error) {
+          if (
+            (error instanceof DataAccessError &&
+              (error.code === 'authorization_denied' ||
+                error.code === 'not_found')) ||
+            (error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived')
+          )
+            return null;
+          throw error;
+        }
         employees.set(root.employeeInstanceId, employee);
       }
       return {
@@ -266,7 +281,7 @@ export async function readDEntryDelegationTeam(
       where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
         and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
         and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
-      order by q.position desc limit 100`;
+      order by q.position desc`;
     const tasks = [];
     for (const member of members) {
       signal.throwIfAborted();

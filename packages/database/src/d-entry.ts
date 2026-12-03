@@ -297,9 +297,13 @@ export async function readDEntryEmployeeDirectory(
           sql,
           {
             ...(options.documentOnly &&
-              identity.threadId && { threadId: identity.threadId }),
+              identity.threadId && {
+                threadId: identity.threadId,
+                includeTeamSessions: true,
+              }),
             ...(options.accountVmId && {
               accountVmId: UuidSchema.parse(options.accountVmId),
+              includeTeamSessions: true,
             }),
           },
         );

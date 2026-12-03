@@ -21,6 +21,7 @@ import {
   DEntryDelegationOriginSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationToolInputSchema,
+  DEntryTeamReturnAuthorizationSchema,
   BrandMediaToolReadSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalMutationReceiptSchema,
@@ -42,6 +43,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  EmployeeInstanceError,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
@@ -295,8 +297,12 @@ export async function resolveAccountTeamReturn(
     context: RequestContext,
     id: string,
   ) => Promise<DEntryDelegationStatus>,
+  readPreference: (signal: AbortSignal) => Promise<unknown>,
 ) {
   signal.throwIfAborted();
+  const authorization = DEntryTeamReturnAuthorizationSchema.parse(
+    delivery.authorization,
+  );
   const context = dEntryTeamReturnContext(host, delivery);
   const grantEpoch = await getDatabase().begin(async (tx) => {
     await tx`set local lock_timeout = '500ms'`;
@@ -309,10 +315,25 @@ export async function resolveAccountTeamReturn(
       employeeInstanceId: delivery.employeeInstanceId,
     });
   });
-  if (!grantEpoch) return null;
+  const confirmPreference = async (checking: AbortSignal) =>
+    teamReturnPreferenceMatches(
+      await readPreference(checking),
+      authorization.preferenceRevision,
+    );
+  if (
+    grantEpoch !== authorization.grantEpoch ||
+    !(await confirmPreference(signal))
+  )
+    return null;
   const observations = await Promise.allSettled(
     delivery.members.map(async (member) => {
       try {
+        if (
+          member.authorization?.grantEpoch !== authorization.grantEpoch ||
+          member.authorization.preferenceRevision !==
+            authorization.preferenceRevision
+        )
+          return { status: 'unavailable', result: null };
         const status = await readStatus(context, member.id);
         const { employeeName } = await readDEntryDelegationEmployee(
           { ...context, workspaceId: status.workspaceId },
@@ -326,8 +347,11 @@ export async function resolveAccountTeamReturn(
         };
       } catch (error) {
         if (
-          error instanceof DataAccessError &&
-          (error.code === 'authorization_denied' || error.code === 'not_found')
+          (error instanceof DataAccessError &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found')) ||
+          (error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived')
         )
           return { status: 'unavailable', result: null };
         throw error;
@@ -341,6 +365,7 @@ export async function resolveAccountTeamReturn(
   signal.throwIfAborted();
   return {
     grantEpoch,
+    confirmPreference,
     disclosedMemberIds: results.flatMap(({ memberId }) =>
       memberId ? [memberId] : [],
     ),
@@ -354,6 +379,13 @@ export async function resolveAccountTeamReturn(
         })),
       ),
   };
+}
+
+function teamReturnPreferenceMatches(raw: unknown, revision: number) {
+  const state = z
+    .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+    .parse(raw);
+  return state.enabled && state.revision === revision;
 }
 
 export function runAccountTeamDelegation(
@@ -496,7 +528,10 @@ export function runAccountTeamDelegation(
           requestId,
           input: {
             delegation: issuer.proof,
-            teamReturnVersion: 1,
+            teamReturnAuthorization: {
+              grantEpoch: input.grantEpoch,
+              preferenceRevision: input.preferenceRevision,
+            },
             request: {
               sessionId: root.nativeSessionId,
               requestId,
@@ -2367,6 +2402,40 @@ export function createProductionStageAAccountControl(input: {
               await withInboxAuthority(async (active, tx) => {
                 const job = entry.job;
                 if (!job || entry.owner !== owner) throw unavailable();
+                if (task.input.teamReturnToLead === true) {
+                  const authorization =
+                    DEntryTeamReturnAuthorizationSchema.parse(
+                      task.input.teamReturnAuthorization,
+                    );
+                  await tx`set local lock_timeout = '500ms'`;
+                  await tx`set local statement_timeout = '1500ms'`;
+                  if (
+                    !(await lockTeamTaskSession(
+                      tx,
+                      entry.host,
+                      task.nativeSessionId,
+                    ))
+                  )
+                    throw new TeamTaskPluginConflict();
+                  if (
+                    (await readTeamTaskPluginGrant(tx, binding, true)) !==
+                      authorization.grantEpoch ||
+                    !teamReturnPreferenceMatches(
+                      await call(
+                        entry,
+                        'read-ant-collab-preference',
+                        {
+                          id: task.nativeSessionId,
+                          grantEpoch: authorization.grantEpoch,
+                        },
+                        AbortSignal.any([active, AbortSignal.timeout(500)]),
+                        owner,
+                      ),
+                      authorization.preferenceRevision,
+                    )
+                  )
+                    throw denied();
+                }
                 stage = 'model-route';
                 const selected = await modelForRoot(entry, binding, tx);
                 active.throwIfAborted();
@@ -2588,8 +2657,22 @@ export function createProductionStageAAccountControl(input: {
       store: input.store,
       lifetime: owner.revoked,
       resolveTeamReturn: (delivery, signal) =>
-        resolveAccountTeamReturn(entry.host, delivery, signal, (context, id) =>
-          delegationStatus(entry, owner, context, id, signal),
+        resolveAccountTeamReturn(
+          entry.host,
+          delivery,
+          signal,
+          (context, id) => delegationStatus(entry, owner, context, id, signal),
+          (active) =>
+            call(
+              entry,
+              'read-ant-collab-preference',
+              {
+                id: delivery.nativeSessionId,
+                grantEpoch: delivery.authorization.grantEpoch,
+              },
+              active,
+              owner,
+            ),
         ),
       async observeGoalWork(signal) {
         try {

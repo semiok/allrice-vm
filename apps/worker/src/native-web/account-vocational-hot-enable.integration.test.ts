@@ -1573,6 +1573,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 result: z.string().parse(result),
               };
             },
+            (checking) =>
+              nativeTeamControl(
+                'read-ant-collab-preference',
+                {
+                  id: delivery.nativeSessionId,
+                  grantEpoch: delivery.authorization.grantEpoch,
+                },
+                checking,
+              ),
           ),
         ports: {
           sessionNative: nativePort,

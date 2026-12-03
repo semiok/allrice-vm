@@ -41,6 +41,13 @@ export const DEntryDelegationOriginSchema = z.strictObject({
   nativeSessionId: z.string().min(1).max(256),
   callId: z.string().min(1).max(256),
 });
+export const DEntryTeamReturnAuthorizationSchema = z.strictObject({
+  grantEpoch: UuidSchema,
+  preferenceRevision: z.number().int().nonnegative(),
+});
+export type DEntryTeamReturnAuthorization = z.infer<
+  typeof DEntryTeamReturnAuthorizationSchema
+>;
 export type DEntryDelegationOrigin = z.infer<
   typeof DEntryDelegationOriginSchema
 >;

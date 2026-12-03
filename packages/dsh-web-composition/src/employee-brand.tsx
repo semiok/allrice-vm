@@ -47,7 +47,9 @@ function bindAccent(ctx: Context) {
   let release: (() => void) | undefined;
   const update = () => {
     const tree = port.getSnapshot()?.tree;
-    const session = tree?.sessions.find((item) => item.id === tree.activeId);
+    const session =
+      tree?.sessions.find((item) => item.id === tree.activeId) ??
+      tree?.workspace.sessions.find((item) => item.id === tree.activeId);
     const employee = document.documentElement.hasAttribute(
       'data-allrice-outer-sidebar',
     )

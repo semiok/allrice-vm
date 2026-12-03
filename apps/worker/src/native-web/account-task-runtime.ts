@@ -87,6 +87,7 @@ export function createAccountTaskRuntime(input: {
     text: string;
     grantEpoch: string;
     disclosedMemberIds: string[];
+    confirmPreference: (signal: AbortSignal) => Promise<boolean>;
   } | null>;
   authorizePrompt(
     context: RequestContext,
@@ -256,8 +257,11 @@ export function createAccountTaskRuntime(input: {
                 result.text,
                 result.grantEpoch,
                 result.disclosedMemberIds,
+                result.confirmPreference,
                 signal,
               );
+            else
+              await queue.dismissTeamReturn(input.host, delivery.runId, signal);
           } catch (error) {
             pending(error, delivery.runId);
           }

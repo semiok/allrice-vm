@@ -42,7 +42,7 @@ type Employee = Account &
   Pick<DEntryIdentity, 'workspaceId' | 'employeeInstanceId'>;
 type Setting = z.infer<typeof storedSchema>;
 type Store = ReturnType<typeof getDatabase>;
-const key = ({ organizationId }: Account) =>
+export const teamTaskPluginSettingKey = ({ organizationId }: Account) =>
   'vocational.plugin.' + teamTaskPlugin.id + ':' + organizationId;
 
 export class TeamTaskPluginConflict extends Error {}
@@ -54,7 +54,7 @@ async function readSetting(
 ): Promise<Setting> {
   const [row] = await tx<{ value: unknown }[]>`
     select value from allrice_settings
-    where scope_type='user' and scope_id=${account.personId} and key=${key(account)}
+    where scope_type='user' and scope_id=${account.personId} and key=${teamTaskPluginSettingKey(account)}
     ${lock === 'share' ? tx`for share` : lock === 'update' ? tx`for update` : tx``}`;
   return row ? storedSchema.parse(row.value) : uninstalled;
 }
@@ -62,7 +62,7 @@ async function readSetting(
 /** The worker passes its already authenticated root employee, never a page
  * selector. SHARE serializes command admission with employee disable/uninstall. */
 export async function readTeamTaskPluginGrant(
-  tx: TransactionSql,
+  tx: TransactionSql | Sql,
   employee: Employee,
   lock = false,
 ) {
@@ -193,7 +193,7 @@ export function changeTeamTaskPlugin(
       );
     }
     // Concurrent initial installs cannot both allocate revision 1.
-    await tx`select pg_advisory_xact_lock(hashtextextended(${key(identity) + ':' + identity.personId},0))`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${teamTaskPluginSettingKey(identity) + ':' + identity.personId},0))`;
     const current = await readSetting(tx, identity, 'update');
     if (
       current.revision !== change.revision ||
@@ -228,7 +228,7 @@ export function changeTeamTaskPlugin(
     signal.throwIfAborted();
     const [setting] = await tx<{ id: string }[]>`
       insert into allrice_settings(scope_type,scope_id,key,value,updated_by)
-      values('user',${identity.personId},${key(identity)},${tx.json(next)},${identity.personId})
+      values('user',${identity.personId},${teamTaskPluginSettingKey(identity)},${tx.json(next)},${identity.personId})
       on conflict(scope_type,scope_id,key) do update
       set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()
       returning id`;

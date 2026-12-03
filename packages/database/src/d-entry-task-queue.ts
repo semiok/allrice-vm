@@ -14,6 +14,7 @@ import {
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
   DEntryTaskQueueViewSchema,
+  DEntryTeamReturnAuthorizationSchema,
   UuidSchema,
   type DEntryAccountHostKey,
   sameDEntryAccountHost,
@@ -71,7 +72,11 @@ import {
   type DEntryTeamReturn,
 } from './d-entry-team-returns.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
-import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
+import {
+  lockTeamTaskSession,
+  readTeamTaskPluginGrant,
+  TeamTaskPluginConflict,
+} from './team-task-plugin.ts';
 
 export {
   dEntryGoalRoundFromModelReceipt,
@@ -468,6 +473,16 @@ export async function readLockedDEntryTaskModelAdmission(
       and q.native_message_id=${messageId} and q.native_cursor<=${cursor}
       and f.stage in ('accepted','streaming') and f.superseded_by is null
       for share of q,f`;
+  if (row?.input.teamReturnToLead === true) {
+    const proof = DEntryTeamReturnAuthorizationSchema.safeParse(
+      row.input.teamReturnAuthorization,
+    );
+    if (
+      !proof.success ||
+      (await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch
+    )
+      return null;
+  }
   return row ?? null;
 }
 
@@ -908,9 +923,11 @@ export function createDEntryTaskQueue(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnVersion') #- '{delegation,callId}') =
-                ((${tx.json(input.input)}::jsonb - 'teamReturnVersion') #- '{delegation,callId}')`
-              : tx`input=${tx.json(input.input)}`
+              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization') #- '{delegation,callId}') =
+                ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
+              : source === 'prompt'
+                ? tx`input - 'teamReturnDismissed' = ${tx.json(input.input)}::jsonb`
+                : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       return prior;
@@ -1745,6 +1762,7 @@ export function createDEntryTaskQueue(
       text: string,
       grantEpoch: string,
       disclosedMemberIds: readonly string[],
+      confirmPreference: (signal: AbortSignal) => Promise<boolean>,
       signal: AbortSignal,
     ) {
       const requestId = dEntryTeamReturnRequestId(delivery.runId);
@@ -1754,6 +1772,7 @@ export function createDEntryTaskQueue(
           requestId,
           input: {
             teamReturnToLead: true,
+            teamReturnAuthorization: delivery.authorization,
             delegation: {
               runId: delivery.runId,
               nativeSessionId: delivery.nativeSessionId,
@@ -1769,6 +1788,17 @@ export function createDEntryTaskQueue(
         },
         'delegation',
         async (tx, binding) => {
+          await tx`set local lock_timeout = '500ms'`;
+          await tx`set local statement_timeout = '1500ms'`;
+          if (!(await lockTeamTaskSession(tx, host, binding.nativeSessionId)))
+            throw new TeamTaskPluginConflict();
+          // Check the Guest preference before taking the Host row fence.
+          if (
+            !(await confirmPreference(
+              AbortSignal.any([signal, AbortSignal.timeout(500)]),
+            ))
+          )
+            return deny();
           await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
           const [current] = await readDEntryTeamReturns(
             tx,
@@ -1780,7 +1810,8 @@ export function createDEntryTaskQueue(
             !isDeepStrictEqual(current, delivery) ||
             binding.threadId !== current.threadId ||
             binding.workspaceId !== current.workspaceId ||
-            binding.employeeInstanceId !== current.employeeInstanceId
+            binding.employeeInstanceId !== current.employeeInstanceId ||
+            grantEpoch !== current.authorization.grantEpoch
           )
             return deny();
           const context = dEntryTeamReturnContext(host, current);
@@ -1795,16 +1826,57 @@ export function createDEntryTaskQueue(
             const member = current.members.find(
               (candidate) => candidate.id === id,
             );
-            if (!member) return deny();
+            if (
+              !member ||
+              !isDeepStrictEqual(member.authorization, delivery.authorization)
+            )
+              return deny();
             const scope = { ...context, workspaceId: member.workspaceId };
             if (!(await readContentPrincipal(scope, tx, true))?.writable)
               return deny();
             await getEmployeeInstance(scope, member.employeeInstanceId, tx);
+            const origin = await readDEntryEmployeeSessionOrigin(
+              { ...host, nativeSessionId: member.nativeSessionId },
+              tx,
+            );
+            if (
+              !origin ||
+              origin.binding.threadId !== member.threadId ||
+              origin.binding.workspaceId !== member.workspaceId ||
+              origin.binding.employeeInstanceId !== member.employeeInstanceId ||
+              origin.binding.parentNativeSessionId !== null
+            )
+              return deny();
+            await assertDEntryA2WriteOpen(tx, origin.binding);
+            const [thread] = await tx`select id from allrice_chat_sessions
+              where id=${member.threadId} and organization_id=${host.organizationId}
+                and workspace_id=${member.workspaceId} and owner_id=${host.personId}
+                and employee_instance_id=${member.employeeInstanceId}
+                and archived_at is null and visibility='private' and execution_generation='4.0'
+              for share`;
+            if (!thread) return deny();
           }
           return current.loginSessionId;
         },
         signal,
       );
+    },
+
+    async dismissTeamReturn(
+      host: DEntryTaskHost,
+      runId: string,
+      signal: AbortSignal,
+    ) {
+      return transaction(async (tx) => {
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '1500ms'`;
+        await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+        signal.throwIfAborted();
+        await tx`update allrice_d_entry_task_queue
+          set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
+          where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')`;
+      });
     },
 
     /** Return only acknowledgement state for the original current login.
@@ -2224,7 +2296,10 @@ export function createDEntryTaskQueue(
             (count(*) filter (where state='uncertain'))::integer as uncertain
           from allrice_d_entry_task_queue where person_id=${host.personId}
             and organization_id=${host.organizationId} and vm_id=${host.vmId}`;
-        return row!;
+        await tx`set local statement_timeout = '1500ms'`;
+        const pendingReturn =
+          (await readDEntryTeamReturns(tx, host)).length > 0;
+        return { ...row!, queued: row!.queued + Number(pendingReturn) };
       }
       if (!freezeOwner) {
         if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');

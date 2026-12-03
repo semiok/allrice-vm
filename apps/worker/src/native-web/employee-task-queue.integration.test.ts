@@ -3841,7 +3841,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           requestId,
           input: {
             delegation: issuer,
-            teamReturnVersion: 1,
+            teamReturnAuthorization: {
+              grantEpoch: grant!,
+              preferenceRevision: 1,
+            },
             request: { content: [{ type: 'text', text: instructions }] },
           },
         },
@@ -3930,7 +3933,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
     await c.turn.settle('failed');
     expect(await readDEntryTeamReturns(db, host)).toEqual([]);
-    await leadTurn.settle('succeeded');
+    await leadTurn.settle('failed');
     expect(await readDEntryTeamReturns(db, host)).toEqual([]);
     await b.turn.settle('succeeded');
     const pending = await readDEntryTeamReturns(db, host);
@@ -3946,24 +3949,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }),
     ]);
     const delivery = pending[0]!;
-    const returnToLead = (epoch: string) =>
+    expect(await queue.readHostActivity(host)).toMatchObject({
+      queued: 1,
+      active: 0,
+    });
+    const returnToLead = (epoch: string, enabled = true) =>
       queue.enqueueTeamReturn(
         host,
         delivery,
         '第一项 14，第二项失败',
         epoch,
         [b.id, c.id],
+        async () => enabled,
         signal,
       );
     await expect(returnToLead(randomUUID())).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    await expect(returnToLead(grant, false)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${b.root.threadId}`;
+    await expect(returnToLead(grant)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await db`update allrice_chat_sessions set archived_at=null where id=${b.root.threadId}`;
     const [first, replay] = await Promise.all([
       returnToLead(grant),
       returnToLead(grant),
     ]);
     expect(replay.id).toBe(first.id);
     expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+    await db`update allrice_employee_assignments set active=false
+      where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
+    expect(
+      (
+        await readDEntryDelegationTeam(f.context, host, f.a.threadId, signal)
+      ).tasks.map(({ id }) => id),
+    ).toEqual([b.id]);
     expect(await queue.reserve(host)).toMatchObject({
       id: first.id,
       source: 'delegation',
@@ -4242,9 +4265,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(target.state).toBe('queued');
     const afterPublication = await ordinaryDirectory();
     expect(afterPublication.sessions.some(({ id }) => id === b.threadId)).toBe(
-      true,
+      false,
     );
-    expect(groupSize(afterPublication)).toBe(2);
+    expect(groupSize(afterPublication)).toBe(1);
     expect(
       (await directory()).workspace.sessions.some(
         ({ id }) => id === b.threadId,
