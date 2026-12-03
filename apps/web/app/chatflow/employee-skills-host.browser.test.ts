@@ -1005,7 +1005,28 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         .getByRole('button', { name: '关闭夹具详情', includeHidden: true })
         .evaluate((button) => (button as HTMLButtonElement).click());
       catalogs.set(id, readable);
-      await reopenDetails.click();
+      const reopenRead = deferred();
+      await page.route(
+        '**/api/v1/employee-instances/*/skills?*',
+        async (route) => {
+          await reopenRead.promise;
+          await route.fallback();
+        },
+        { times: 1 },
+      );
+      const requested = page.waitForRequest(
+        (request) =>
+          request.method() === 'GET' &&
+          new URL(request.url()).pathname === apiBase,
+      );
+      try {
+        await reopenDetails.click();
+        await requested;
+        expect(await layer.count()).toBe(0);
+        expect(writes(requests)).toHaveLength(1);
+      } finally {
+        reopenRead.resolve();
+      }
       await ready(page);
       expect(await layer.count()).toBe(0);
       expect(await page.getByRole('button', { name: '添加技能' }).count()).toBe(
@@ -1014,6 +1035,66 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       expect(writes(requests)).toHaveLength(1);
 
       catalogs.set(id, writable);
+      await closeDetails.click();
+      await reopenDetails.click();
+      await layer.getByText(unknownCopy, { exact: true }).waitFor();
+      await layer.getByRole('button', { name: '重试', exact: true }).click();
+      await layer.getByText('已更新“翻译校对”', { exact: true }).waitFor();
+      expect(writes(requests)).toHaveLength(2);
+      expect(writes(requests)[1]?.body).toEqual(writes(requests)[0]?.body);
+    });
+  });
+
+  it('revalidates a reopened confirmation after the in-flight write settles unknown', async () => {
+    const options = {
+      scenario: 'unknown-receipt',
+      keepMounted: true,
+      holdConfirm: true,
+    } as const;
+    await withFixture(options, async (f) => {
+      const { page, catalogs, requests } = f;
+      const layer = dialog(page);
+      const closeDetails = page.getByRole('button', {
+        name: '关闭夹具详情',
+        includeHidden: true,
+      });
+      const reopenDetails = page.getByRole('button', {
+        name: '重新打开夹具详情',
+      });
+      await readUpdate(page);
+      await layer
+        .getByRole('button', { name: '确认更新', exact: true })
+        .click();
+      await expect.poll(() => writes(requests).length).toBe(1);
+      await closeDetails.evaluate((button) =>
+        (button as HTMLButtonElement).click(),
+      );
+      await reopenDetails.click();
+      const resolveCatalog = deferred();
+      await page.route(
+        '**/api/v1/employee-instances/*/skills?*',
+        async (route) => {
+          await resolveCatalog.promise;
+          const catalog = catalogs.get(skillTestId(7))!;
+          await route.fulfill({ json: { ...catalog, canInstall: false } });
+        },
+        { times: 1 },
+      );
+      const requested = page.waitForRequest(
+        (request) =>
+          request.method() === 'GET' &&
+          new URL(request.url()).pathname === apiBase,
+      );
+      try {
+        f.confirmRelease.resolve();
+        await requested;
+        expect(await layer.count()).toBe(0);
+        expect(writes(requests)).toHaveLength(1);
+      } finally {
+        resolveCatalog.resolve();
+      }
+      await ready(page);
+      expect(await layer.count()).toBe(0);
       await closeDetails.click();
       await reopenDetails.click();
       await layer.getByText(unknownCopy, { exact: true }).waitFor();

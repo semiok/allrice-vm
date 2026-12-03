@@ -445,6 +445,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   const submission = useRef<AbortController | null>(null);
   const readSequence = useRef(0);
   const pending = useRef(false);
+  const rereadAfterWrite = useRef(false);
   const show = (next: Page) => {
     currentPage.current = next;
     setPage(next);
@@ -527,20 +528,31 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     });
   }
 
-  useLayoutEffect(() => {
-    if (active === false || pending.current || starting) return;
-    const needsFreshWriteAccess =
-      !readOnly &&
-      (catalog.current?.canInstall === false ||
-        [...writes.values()].some((write) => sameScope(write, scope)));
-    if (read.current && !read.current.signal.aborted && !needsFreshWriteAccess)
-      return;
-    // On reopening, do not publish a saved confirmation before this read.
+  function readOnEntry() {
+    rereadAfterWrite.current = false;
     show(null);
     resumeAfterRead.current = true;
     retryCatalog();
+  }
+
+  useLayoutEffect(() => {
+    if (active === false || starting) return;
+    if (pending.current) {
+      rereadAfterWrite.current = true;
+      return;
+    }
+    readOnEntry();
     // The keyed reader fixes every scope/header used by its requests.
   }, [active, activeEntry]);
+
+  function finishWrite() {
+    pending.current = false;
+    if (!rereadAfterWrite.current) return;
+    rereadAfterWrite.current = false;
+    if (!mounted.current || lifetimeSignal?.aborted) return;
+    const kind = currentPage.current?.kind;
+    if (kind === 'confirm' || kind === 'remove') readOnEntry();
+  }
 
   const returnFromSource = (source: SourcePage) => {
     read.current?.abort();
@@ -861,7 +873,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           : sourceError(error, current.payload.source.draft, copy),
       });
     } finally {
-      pending.current = false;
+      finishWrite();
     }
   };
 
@@ -929,7 +941,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         }
         show({ ...current, pending: false, error: copy.catalogError });
       } finally {
-        pending.current = false;
+        finishWrite();
       }
       return;
     }
@@ -972,7 +984,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         error: unknown ? copy.submissionUnknown : copy.removalFailed,
       });
     } finally {
-      pending.current = false;
+      finishWrite();
     }
   };
 
