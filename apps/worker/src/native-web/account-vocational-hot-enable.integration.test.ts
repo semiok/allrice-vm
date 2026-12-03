@@ -1549,6 +1549,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const bothStarted = deferred<void>();
       const releaseScores = deferred<void>();
       const summaryText = deferred<string>();
+      let leadThawAt = 0;
       const nativePort: DEntryEmployeeSessionNativePort = {
         ...receiverSessions,
         async inspect(id, workspaceId, active) {
@@ -1655,6 +1656,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         dEntryTeamReturnRequestId(issuedDelegation.runId),
                       );
                       expect(root.nativeSessionId).toBe(sessionId);
+                      expect(Date.now()).toBeGreaterThanOrEqual(leadThawAt);
                       const received = z
                         .array(
                           z.object({
@@ -1717,6 +1719,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   active,
                   report,
                 );
+                if (report) {
+                  // The native Inbox has accepted this report, but model
+                  // egress cannot precede its A4 acceptance. Freeze one
+                  // disclosed member in that window and keep the same call.
+                  const [freeze] = await db<{ until_ms: number }[]>`
+                    insert into allrice_d_entry_a2_revocation_freezes
+                      (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+                    values (${host.organizationId},'instance',${receiver.root.workspaceId},
+                      ${receiver.root.employeeInstanceId},1,clock_timestamp()+interval '1 second')
+                    returning (extract(epoch from retry_until)*1000)::float8 as until_ms`;
+                  leadThawAt = freeze!.until_ms;
+                }
                 const fact = z
                   .object({
                     messageId: z.string(),

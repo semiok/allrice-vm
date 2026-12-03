@@ -3803,13 +3803,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'arm-commit-retry',
   ] as const;
 
-  it.each(['switch-changed', 'login-revoked'] as const)(
+  const teamReturnRecoveryCases = [
+    'switch-changed',
+    'login-revoked',
+    'lead-archived',
+    'second-host-takeover',
+  ] as const;
+
+  it.each(teamReturnRecoveryCases)(
     'coalesces team deliveries and recovers the pending return after %s',
     verifyTeamReturnRevocation,
   );
 
   async function verifyTeamReturnRevocation(
-    revocation: 'switch-changed' | 'login-revoked',
+    revocation: (typeof teamReturnRecoveryCases)[number],
   ) {
     const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate();
@@ -4155,19 +4162,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
 
     const dispatched = (await queue.arm(host, ticket, 'dispatch'))!;
-    const redacted = await prepareAccountTeamReturn(
-      (use) =>
-        db
-          .begin(async (tx) => ({ prepared: await use(signal, tx) }))
-          .then(({ prepared }) => prepared),
-      host,
-      f.a,
-      dispatched,
-      async () => ({
-        enabled: true,
-        revision: 1,
-      }),
-    );
+    const prepare = () =>
+      prepareAccountTeamReturn(
+        (use) =>
+          db
+            .begin(async (tx) => ({ prepared: await use(signal, tx) }))
+            .then(({ prepared }) => prepared),
+        host,
+        f.a,
+        dispatched,
+        async () => ({
+          enabled: true,
+          revision: 1,
+        }),
+      );
+    await db`update allrice_employee_assignments set active=true
+      where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
+    const preparedBeforeRevocation = await prepare();
+    await db`update allrice_employee_assignments set active=false
+      where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
+    await expect(
+      db.begin((tx) => preparedBeforeRevocation!.assertBeforeOffer(tx, signal)),
+    ).rejects.toBeInstanceOf(NativePromptReprepare);
+    const redacted = await prepare();
     expect(JSON.parse(redacted!.text.split('\n')[1]!)).toEqual({
       originatingRunId: lead.id,
       reports: [
@@ -4189,7 +4206,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
     if (revocation === 'login-revoked') await revokeSession(f.login.token);
-    const successor = await f.takeover(true);
+    if (revocation === 'lead-archived')
+      await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
+    let successor = await f.takeover(true);
     const [candidate] = await f.hostStore.readRecoveryCandidates(successor);
     expect(candidate?.executionId).toBe(first.id);
     await expect(
@@ -4200,12 +4219,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cursor: received.cursor,
     });
     const checkpointId = 'a'.repeat(64);
-    f.observe.mockResolvedValueOnce({
-      ...received,
-      kind: 'checkpoint',
-      checkpointId,
-      acceptance: received,
-    });
+    let cancelled = false;
+    f.observe.mockImplementation(async (task) =>
+      cancelled
+        ? {
+            ...witness(task),
+            receiptId: received.receiptId,
+            kind: 'failed',
+            acceptance: received,
+          }
+        : {
+            ...witness(task),
+            kind: 'team-return-pending',
+            receiptId: received.messageId,
+            checkpointId,
+          },
+    );
     let preferenceRevision = 1;
     const readPreference = vi.fn(async () => ({
       enabled: true,
@@ -4223,9 +4252,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         acceptance: received,
       };
     };
-    const removePending = vi
-      .fn(discard)
-      .mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'));
+    const removePending = vi.fn(discard).mockImplementationOnce(async () => {
+      cancelled = revocation === 'login-revoked';
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    });
+    if (revocation === 'second-host-takeover') {
+      const adopted = await queue.recoverNext(successor);
+      if (adopted?.kind !== 'reconcile') throw Error('Missing first recovery');
+      expect(
+        await queue.arm(successor, adopted.task, 'resume', {
+          checkpointId,
+          source: {
+            ...dispatched.attempt!,
+            receiptId: received.receiptId,
+            messageId: received.messageId,
+            cursor: received.cursor,
+          },
+          evidenceId: received.receiptId,
+        }),
+      ).toBeTruthy();
+      successor = await f.takeover(true);
+      const [interrupted] = await f.hostStore.readRecoveryCandidates(successor);
+      expect(interrupted).toMatchObject({
+        stage: 'dispatching',
+        executionId: first.id,
+      });
+      await f.hostStore.recordRecovery(successor, interrupted!, {
+        state: 'needs-reconciliation',
+      });
+      f.resume.mockImplementationOnce(async (task) => ({
+        ...witness(task),
+        kind: 'accepted',
+        receiptId: received.receiptId,
+        messageId: received.messageId,
+        cursor: received.cursor,
+      }));
+    } else {
+      f.observe.mockResolvedValueOnce({
+        ...received,
+        kind: 'checkpoint',
+        checkpointId,
+        acceptance: received,
+      });
+    }
     const worker = f.worker(
       successor,
       undefined,
@@ -4235,6 +4304,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       createAccountRecoveryAuthority(f.hostStore, readPreference),
       removePending,
     );
+    if (revocation === 'second-host-takeover') {
+      await worker.recoverOne(signal);
+      expect(f.resume).toHaveBeenCalledOnce();
+      expect(removePending).not.toHaveBeenCalled();
+      f.observe.mockImplementationOnce(async (task) => ({
+        ...witness(task),
+        kind: 'succeeded',
+        receiptId: received.receiptId,
+        acceptance: received,
+      }));
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('succeeded');
+      return;
+    }
     if (revocation === 'switch-changed') {
       // B was actually disclosed. A pending A2 freeze of B must hold the
       // report for another check without trying to erase it.
@@ -4268,7 +4351,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         removePending,
       )
       .observeRunning(signal);
-    expect(removePending).toHaveBeenCalledTimes(2);
+    expect(removePending).toHaveBeenCalledTimes(cancelled ? 1 : 2);
     expect(f.resume).not.toHaveBeenCalled();
     expect(await f.state(first.id)).toBe('failed');
     expect(await queue.readHostActivity(successor)).toMatchObject({
@@ -4279,7 +4362,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const current = { ...f.context, sessionId: login.id };
     const nextPrompt = await queue.enqueuePrompt(
       current,
-      f.a,
+      revocation === 'lead-archived' ? f.b : f.a,
       { requestId: randomUUID(), input: { text: 'next prompt' } },
       signal,
     );

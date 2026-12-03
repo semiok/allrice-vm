@@ -15,6 +15,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   DataAccessError,
+  DEntryA2WriteFrozenError,
   getDatabase,
   getEmployeeInstance,
   readAccountBrandMediaGrant,
@@ -55,6 +56,7 @@ import {
   scheduledRunId,
 } from './production-scheduled-model.js';
 import type { NativeRunJournalOwners } from './production-native-run-reconciliation.js';
+import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import {
   assertAccountTeamReturn,
   type ReadTeamReturnPreference,
@@ -597,6 +599,8 @@ export function createProductionAccountModel(
             readTeamReturnPreference,
           );
         } catch (error) {
+          if (error instanceof DEntryA2WriteFrozenError)
+            throw new AccountAuthorityLeaseBusy();
           if (
             error instanceof DataAccessError &&
             error.code === 'authorization_denied'

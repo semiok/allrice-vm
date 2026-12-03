@@ -174,11 +174,10 @@ export async function readDEntryDelegationTeam(
     !context.sessionId
   )
     throw deny();
-  return getDatabase().begin(async (tx) => {
+  return getDatabase().begin('isolation level repeatable read', async (tx) => {
     signal.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
-    await assertDEntryAccountHostWriter(tx, host, true);
     type Root = {
       workspaceId: string;
       employeeInstanceId: string;
@@ -294,6 +293,8 @@ export async function readDEntryDelegationTeam(
           description: (member.description ?? '').slice(0, 1000),
         });
     }
+    signal.throwIfAborted();
+    await assertDEntryAccountHostWriter(tx, host, true, true);
     signal.throwIfAborted();
     return DEntryDelegationTeamSchema.parse({
       lead,

@@ -2275,7 +2275,11 @@ export function createProductionStageAAccountControl(input: {
         readInbox(entry, root, wanted, signal, owner),
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
-        const binding = await taskOrigin(entry, task);
+        const binding = await taskOrigin(
+          entry,
+          task,
+          task.input.teamReturnToLead === true,
+        );
         return readCheckpoint(binding, task.requestId, acceptance, signal);
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
@@ -2315,7 +2319,12 @@ export function createProductionStageAAccountControl(input: {
         const recovered = inboxFacts
           .extend({
             claimed: z.boolean(),
-            discarded: z.literal(true).optional(),
+            recoveryCut: z
+              .strictObject({
+                kind: z.enum(['pending', 'discarded']),
+                checkpointId: z.hex().length(64),
+              })
+              .optional(),
           })
           .nullable()
           .parse(
@@ -2330,11 +2339,21 @@ export function createProductionStageAAccountControl(input: {
         if (
           task.input.teamReturnToLead === true &&
           attempt.operation === 'resume' &&
-          recovered?.discarded &&
+          task.checkpoint &&
+          recovered?.recoveryCut?.checkpointId ===
+            task.checkpoint.checkpointId &&
           resumed?.messageId === recovered.messageId &&
           resumed.cursor === recovered.cursor
         ) {
           const receiptId = recovered.messageId;
+          if (recovered.recoveryCut.kind === 'pending')
+            return {
+              kind: 'team-return-pending' as const,
+              executionId: task.id,
+              attemptId: attempt.attemptId,
+              receiptId,
+              checkpointId: recovered.recoveryCut.checkpointId,
+            };
           return {
             kind: 'failed' as const,
             executionId: task.id,

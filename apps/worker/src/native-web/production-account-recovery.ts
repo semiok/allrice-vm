@@ -6,11 +6,13 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountHostWriter,
   DataAccessError,
   dEntryTeamReturnRequestId,
   getDatabase,
   hasUnsettledDEntryRootEffects,
   readContentPrincipal,
+  readCurrentPersonVmWakeEmployee,
   withDEntryBusinessAuthority,
   type DEntryAccountHostStore,
   type DEntryTaskCheckpoint,
@@ -39,6 +41,31 @@ function login(
     memberships: [],
     authenticatedAt: new Date().toISOString(),
   };
+}
+
+async function teamReturnLeadCurrent(
+  binding: DEntryEmployeeSessionBinding,
+  context: RequestContext,
+) {
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      await tx`set local statement_timeout = '1500ms'`;
+      if (!(await readContentPrincipal(context, tx))?.writable) return false;
+      const employee = await readCurrentPersonVmWakeEmployee(
+        tx,
+        binding,
+        binding.employeeInstanceId,
+      );
+      if (employee?.workspaceId !== binding.workspaceId) return false;
+      const [thread] = await tx`select id from allrice_chat_sessions
+        where id=${binding.threadId} and organization_id=${binding.organizationId}
+          and workspace_id=${binding.workspaceId} and owner_id=${binding.personId}
+          and employee_instance_id=${binding.employeeInstanceId} and archived_at is null
+          and visibility='private' and execution_generation='4.0'`;
+      return Boolean(thread);
+    },
+  );
 }
 
 export async function readAccountRecoveryPrompt(
@@ -154,13 +181,13 @@ export function createAccountRecoveryAuthority(
         !sameCheckpoint(task.checkpoint, checkpoint)
       )
         throw denied();
+      const teamReturn = task.input.teamReturnToLead === true;
       if (
-        task.input.teamReturnToLead === true &&
-        !(
-          await readContentPrincipal(
-            login(binding, task.id, task.loginSessionId),
-          )
-        )?.writable
+        teamReturn &&
+        !(await teamReturnLeadCurrent(
+          binding,
+          login(binding, task.id, task.loginSessionId),
+        ))
       )
         throw new AccountTeamReturnRevoked();
       return withDEntryBusinessAuthority(
@@ -216,10 +243,16 @@ export function createAccountRecoveryAuthority(
             active,
             readTeamReturnPreference,
           );
+          // Team return has no A3 write in this callback. Only the final
+          // exact Guest resume needs the shared Host fence.
+          if (teamReturn)
+            await assertDEntryAccountHostWriter(tx, host, true, true);
           active.throwIfAborted();
           return operation(active);
         },
-        (use) => store.withWriter(host, ({ tx }) => use(tx)),
+        teamReturn
+          ? undefined
+          : (use) => store.withWriter(host, ({ tx }) => use(tx)),
       );
     },
   };

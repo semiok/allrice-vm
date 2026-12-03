@@ -332,7 +332,7 @@ export function nativeDelegationReceipt(
   });
   if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
     return null;
-  const discarded =
+  const recoveryCut =
     !claimed &&
     nativeSessionId !== undefined &&
     wanted.messageId !== undefined &&
@@ -342,12 +342,17 @@ export function nativeDelegationReceipt(
       messageId: wanted.messageId,
       requestId: wanted.requestId,
       cursor: wanted.cursor,
-    })?.kind === 'discarded';
+    });
   return (
     facts && {
       ...facts,
       claimed,
-      ...(discarded && { discarded: true as const }),
+      ...(recoveryCut && {
+        recoveryCut: {
+          kind: recoveryCut.kind,
+          checkpointId: recoveryCut.checkpointId,
+        },
+      }),
     }
   );
 }

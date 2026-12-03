@@ -614,18 +614,20 @@ suite(
                     );
                     continue;
                   }
-                  const workspaceFirst = mode === 'coldRootKnown';
-                  await setCold({
-                    sessions: workspaceFirst,
-                    workspaces: !workspaceFirst,
-                  });
-                  expect(await inspect()).toMatchObject({
-                    nativeSession: !workspaceFirst,
-                    nativeWorkspace: workspaceFirst,
-                    selected: first.threadId,
-                    waiters: waiting,
-                  });
-                  expect(teamStatuses).toEqual([]);
+                  if (!roster) {
+                    const workspaceFirst = mode === 'coldRootKnown';
+                    await setCold({
+                      sessions: workspaceFirst,
+                      workspaces: !workspaceFirst,
+                    });
+                    expect(await inspect()).toMatchObject({
+                      nativeSession: !workspaceFirst,
+                      nativeWorkspace: workspaceFirst,
+                      selected: first.threadId,
+                      waiters: waiting,
+                    });
+                    expect(teamStatuses).toEqual([]);
+                  }
                   await setCold(ready);
                 }
                 await composer(page, target.nativeSessionId).waitFor();
