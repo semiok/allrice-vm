@@ -46,6 +46,7 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
+  readDEntryDelegationTeam,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
   readPlatformModelSettings,
@@ -2804,6 +2805,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revoked: revoked.signal,
             assertCurrent: async (_login, signal) => signal.throwIfAborted(),
             directory: async () => directory,
+            delegationTeam: (login, threadId, signal) =>
+              readDEntryDelegationTeam(login, hostKey, threadId, signal),
             async select(_login, { selection, operationId }) {
               const target = directory.roots.find(
                 (root) =>
@@ -3797,6 +3800,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .toBe(true);
             await nativeTeam.waitFor();
             expect(await nativeTeam.count()).toBe(1);
+            await nativeTeam.click();
+            const teamBoard = page.getByRole('dialog', {
+              name: '智能体团队',
+              exact: true,
+            });
+            await teamBoard.getByText('产品策划', { exact: true }).waitFor();
+            await teamBoard
+              .getByText('还没有委派任务。', { exact: true })
+              .waitFor();
+            await page.keyboard.press('Escape');
+            await teamBoard.waitFor({ state: 'hidden' });
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-composer-on.png'),
