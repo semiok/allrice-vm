@@ -124,8 +124,8 @@ export function VocationalSkillSourceDialog({
               <p>选择一个 .zip 文件，查看其中的技能后确认安装。</p>
               <input
                 ref={zipInput}
-                className={css.fileInput}
                 type="file"
+                hidden
                 accept=".zip"
                 aria-label="选择 ZIP 文件"
                 disabled={reading}
