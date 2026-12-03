@@ -104,10 +104,10 @@
       "category": "技能与工作法",
       "tags": ["SOP", "技能编写", "预览"],
       "tier": "builtin",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:216e0f84e7ddbf00a411f01d5be709fafaefbe1de935e0f89dd178fccbeb837c",
-      "contentChecksum": "sha256:5c8bd98a1f3d6ccb82a2512541cf3356a787e0439f2e108f62a56bb8b14d639f",
+      "sourceChecksum": "sha256:2e0a7e82bb96655de51196f7f26c1f84806eec486a77b96534ebd4c38bc3a3ea",
+      "contentChecksum": "sha256:233515b34c269e844493b40c0989515b3c5fc746f2aa64cd399f7374f46f636e",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",

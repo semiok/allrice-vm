@@ -212,7 +212,7 @@ export interface EmployeeSkillsHostView {
   layer: EmployeeSkillLayer | null;
   renderSection: (onNavigate?: () => void) => ReactNode;
   navigateHome: () => void;
-  addSkill?: () => void;
+  addSkill?: (tab?: EmployeeSkillSourceDraft['tab']) => void;
   retryAddSkill?: () => void;
 }
 const EmployeeSkillsContext = createContext<EmployeeSkillsHostView | null>(
@@ -562,7 +562,10 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
   };
 
-  const openSource = (skill?: EmployeePersonalSkill) => {
+  const openSource = (
+    skill?: EmployeePersonalSkill,
+    tab?: EmployeeSkillSourceDraft['tab'],
+  ) => {
     const current = catalog.current;
     if (readOnly || !current?.canInstall) return;
     const unresolved = blockingWrite(skill?.installationId);
@@ -575,7 +578,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       current: skill,
       reading: false,
       draft: {
-        tab: skill?.source.kind === 'attachment' ? 'zip' : 'github',
+        tab: tab ?? (skill?.source.kind === 'attachment' ? 'zip' : 'github'),
         github:
           skill?.source.kind === 'github' ? skill.source.requestedUrl : '',
         file: null,
@@ -1186,7 +1189,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         view.status === 'ready' &&
         view.catalog.canInstall &&
         !layer
-          ? () => openSource()
+          ? (tab) => openSource(undefined, tab)
           : undefined,
       retryAddSkill:
         !readOnly && view.status === 'error' ? view.onRetry : undefined,

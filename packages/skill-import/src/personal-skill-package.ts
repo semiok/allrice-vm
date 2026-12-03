@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import {
   SkillResourcePathSchema,
+  PersonalSkillResourcePathSchema,
   personalSkillLimits,
 } from '@allrice/contracts';
 import { PersonalSkillError, skillBytesChecksum } from '@allrice/database';
@@ -62,7 +63,13 @@ export async function inspectPersonalSkillPackage(
   signal?: AbortSignal,
   candidatePaths?: readonly string[],
 ): Promise<PersonalSkillPackageCandidate[]> {
-  return inspectSkillPackage(files, parsePersonalSkill, signal, candidatePaths);
+  return inspectSkillPackage(
+    files,
+    parsePersonalSkill,
+    signal,
+    candidatePaths,
+    true,
+  );
 }
 
 /** Shared byte/resource safety; the parser owns its exact content contract. */
@@ -73,6 +80,7 @@ export async function inspectSkillPackage<
   parse: (bytes: Uint8Array) => Promise<T>,
   signal?: AbortSignal,
   candidatePaths?: readonly string[],
+  personal = false,
 ): Promise<SkillPackageCandidate<T>[]> {
   signal?.throwIfAborted();
   const names = new Set<string>();
@@ -151,8 +159,15 @@ export async function inspectSkillPackage<
     for (const entry of files) {
       if (!entry.path.startsWith(prefix)) continue;
       const path = entry.path.slice(prefix.length);
-      if (!/^(?:references|assets|scripts)\//u.test(path)) continue;
-      if (!SkillResourcePathSchema.safeParse(path).success) {
+      if (
+        !/^(?:references|assets|scripts)\//u.test(path) &&
+        !(personal && path.startsWith('templates/'))
+      )
+        continue;
+      const pathSchema = personal
+        ? PersonalSkillResourcePathSchema
+        : SkillResourcePathSchema;
+      if (!pathSchema.safeParse(path).success) {
         candidate.issues.push({ code: 'invalid_resource_path', path });
         continue;
       }
@@ -184,7 +199,9 @@ export async function inspectSkillPackage<
       const referenced = new Set(
         Array.from(
           candidate.parsed.definition.content.matchAll(
-            /(?<![\w:/])((?:references|assets|scripts)\/[A-Za-z0-9_./-]+)/gu,
+            personal
+              ? /(?<![\w:/])((?:references|assets|scripts|templates)\/[A-Za-z0-9_./-]+)/gu
+              : /(?<![\w:/])((?:references|assets|scripts)\/[A-Za-z0-9_./-]+)/gu,
           ),
           (match) => match[1]!.replace(/[.]+$/u, ''),
         ),

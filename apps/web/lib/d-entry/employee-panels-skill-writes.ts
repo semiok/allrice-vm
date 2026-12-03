@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import {
+  EmployeeAuthoredSkillConfirmSchema,
+  EmployeeAuthoredSkillConfirmResultSchema,
   PersonalSkillConfirmRequestSchema,
   PersonalSkillRemoveRequestSchema,
   PersonalSkillRemoveResponseSchema,
@@ -6,6 +9,8 @@ import {
   OfficialSkillWriteSchema,
   sameDEntryIdentity,
   vocationalManagedTools,
+  localFileMediaType,
+  personalSkillLimits,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -18,12 +23,21 @@ import {
   managePersonalSkill,
   manageVocationalSkill,
   requireEmployeePanelsAccess,
+  readEmployeeAuthoredSkillDraft,
+  runtimePolicyDigest,
+  skillBytesChecksum,
 } from '@allrice/database';
-import { FileArchiveError } from '@allrice/file-archives';
-import { SkillPreviewError } from '@allrice/skill-import';
+import { FileArchiveError, readFileArchive } from '@allrice/file-archives';
+import {
+  inspectPersonalSkillPackage,
+  SkillPreviewError,
+} from '@allrice/skill-import';
 import { apiProblem } from '../api-problem';
 import { employeeHubErrorResponse } from '../employeehub/responses';
-import { confirmPersonalSkillSource } from '../skills/personal-skill-confirm';
+import {
+  confirmPersonalSkillSource,
+  publishPersonalSkillArchive,
+} from '../skills/personal-skill-confirm';
 import { previewPersonalSkillSource } from '../skills/personal-skill-preview';
 import {
   readSkillConfirmationRequest,
@@ -52,7 +66,7 @@ const vocationalSkillDependencies = {
 async function requireSkillWrite(
   request: Request,
   instanceId: string,
-  { vocational = false } = {},
+  { vocational = false, write = true } = {},
 ) {
   const dependencies = vocational
     ? vocationalSkillDependencies
@@ -60,7 +74,7 @@ async function requireSkillWrite(
   const scope = await requireEmployeePanelsContext(
     request,
     instanceId,
-    true,
+    write,
     dependencies,
   );
   if (
@@ -87,7 +101,13 @@ async function requireSkillWrite(
       throw new DataAccessError('authorization_denied');
     request.signal.throwIfAborted();
   };
-  return { context, requireCurrentAccess };
+  return {
+    context,
+    identity,
+    threadId: scope.selection.threadId,
+    assertCurrent: scope.current,
+    requireCurrentAccess,
+  };
 }
 
 function skillWriteError(
@@ -310,5 +330,164 @@ export async function disableEmployeePanelSkill(
     );
   } catch (error) {
     return skillWriteError(error, 'disable');
+  }
+}
+
+type DraftRoute = {
+  params: Promise<{ panelEmployeeInstanceId: string; draftId: string }>;
+};
+
+async function authoredSkillScope(request: Request, { params }: DraftRoute) {
+  const { panelEmployeeInstanceId, draftId } = await params;
+  const scope = await requireSkillWrite(request, panelEmployeeInstanceId, {
+    vocational: true,
+    write: request.method === 'POST',
+  });
+  return {
+    ...scope,
+    draftId,
+    draftScope: {
+      instanceId: scope.identity.employeeInstanceId,
+      employeeVersionId: scope.identity.employeeVersionId,
+      employeeRevision: scope.identity.employeeRevision,
+      threadId: scope.threadId,
+    },
+  };
+}
+
+export async function readEmployeePanelAuthoredSkill(
+  request: Request,
+  route: DraftRoute,
+) {
+  try {
+    const { context, draftScope, draftId, assertCurrent } =
+      await authoredSkillScope(request, route);
+    const { view } = await readEmployeeAuthoredSkillDraft(
+      context,
+      draftScope,
+      draftId,
+    );
+    await assertCurrent();
+    return Response.json(view, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return skillWriteError(error, 'read');
+  }
+}
+
+export async function confirmEmployeePanelAuthoredSkill(
+  request: Request,
+  route: DraftRoute,
+) {
+  try {
+    const {
+      context,
+      draftScope,
+      draftId,
+      assertCurrent,
+      requireCurrentAccess,
+    } = await authoredSkillScope(request, route);
+    const input = EmployeeAuthoredSkillConfirmSchema.parse(
+      await readSkillConfirmationRequest(request, 16_384),
+    );
+    const enabledEmployeeIds = input.enabledEmployeeIds.sort();
+    const draft = await readEmployeeAuthoredSkillDraft(
+      context,
+      draftScope,
+      draftId,
+      { archive: true },
+    );
+    const status =
+      draft.target.operation === 'install' ? 'installed' : 'upgraded';
+    if (draft.receipt) {
+      await assertCurrent();
+      if (
+        runtimePolicyDigest(enabledEmployeeIds) !==
+        runtimePolicyDigest(draft.enabledEmployeeIds)
+      )
+        throw new PersonalSkillError('conflict');
+      return Response.json(
+        EmployeeAuthoredSkillConfirmResultSchema.parse({
+          status,
+          skill: draft.receipt.skill,
+        }),
+        { headers: workbenchFileHeaders },
+      );
+    }
+    if (
+      !draft.bytes ||
+      draft.view.status !== 'pending' ||
+      skillBytesChecksum(draft.bytes) !== draft.digest
+    )
+      throw new SkillPreviewError('preview_expired');
+    const signal = AbortSignal.any([
+      request.signal,
+      AbortSignal.timeout(15_000),
+    ]);
+    const [candidate] = await inspectPersonalSkillPackage(
+      await readFileArchive(draft.bytes, {
+        signal,
+        maximumFiles: personalSkillLimits.packageResources + 1,
+      }),
+      signal,
+      ['SKILL.md'],
+    );
+    if (!candidate?.parsed || candidate.issues.length)
+      throw new SkillPreviewError('source_invalid');
+    const definition = {
+      ...candidate.parsed.definition,
+      card: draft.view.card,
+    };
+    if (runtimePolicyDigest(definition) !== draft.definitionDigest)
+      throw new SkillPreviewError('preview_invalid');
+    const objectId = randomUUID();
+    const manifest = {
+      schemaVersion: 1 as const,
+      archiveObjectId: objectId,
+      sourcePath: 'SKILL.md',
+      resources: candidate.resources.map(({ path, byteLength, checksum }) => ({
+        path,
+        byteLength,
+        checksum,
+        mediaType: localFileMediaType(path),
+      })),
+    };
+    const result = await publishPersonalSkillArchive(
+      context,
+      {
+        instanceId: draftScope.instanceId,
+        requestId: draftId,
+        attestationDigest: draft.digest,
+        target: draft.target,
+        source: {
+          kind: 'employee_authored',
+          draftId,
+          objectId,
+          fileName: 'SKILL.md',
+          employeeInstanceId: draftScope.instanceId,
+          employeeName: draft.view.employeeName,
+          originalChecksum: draft.digest,
+          byteLength: draft.bytes.byteLength,
+        },
+        originalText: candidate.parsed.originalText,
+        resourceManifest: {
+          ...manifest,
+          checksum: runtimePolicyDigest(manifest),
+        },
+        definition,
+        authored: { threadId: draftScope.threadId, enabledEmployeeIds },
+      },
+      draft.bytes,
+      signal,
+      requireCurrentAccess,
+    );
+    return Response.json(
+      EmployeeAuthoredSkillConfirmResultSchema.parse({
+        status,
+        skill: result.skill,
+      }),
+      { headers: workbenchFileHeaders },
+    );
+  } catch (error) {
+    return skillWriteError(error, 'confirm');
   }
 }

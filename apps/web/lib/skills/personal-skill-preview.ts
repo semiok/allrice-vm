@@ -128,11 +128,11 @@ export async function previewPersonalSkillSource(
     item: {
       name: definition.name,
       description: definition.description,
-      ...(typeof definition.metadata?.displayName === 'string'
-        ? { displayName: definition.metadata.displayName }
+      ...(candidate.parsed.card?.title
+        ? { displayName: candidate.parsed.card.title }
         : {}),
-      ...(typeof definition.metadata?.version === 'string'
-        ? { version: definition.metadata.version }
+      ...(candidate.parsed.card?.version
+        ? { version: candidate.parsed.card.version }
         : {}),
       ...(definition.whenToUse ? { whenToUse: definition.whenToUse } : {}),
       invocation: definition.invocation,

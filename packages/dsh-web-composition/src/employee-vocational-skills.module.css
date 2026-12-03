@@ -249,3 +249,9 @@
 .workflowDialogContent > .workflowContinuation {
   margin-block-start: var(--ar-space-3);
 }
+
+.skillFilters {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin-block-end: var(--ar-space-3);
+}

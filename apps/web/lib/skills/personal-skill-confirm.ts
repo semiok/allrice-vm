@@ -15,6 +15,7 @@ import {
   createStorageMetadata,
   runtimePolicyDigest,
   skillBytesChecksum,
+  type PersonalSkillBrowserInput,
 } from '@allrice/database';
 import { readFileArchive } from '@allrice/file-archives';
 import {
@@ -89,9 +90,28 @@ export async function confirmPersonalSkillSource(
           },
     originalText: candidate.parsed.originalText,
     definition: candidate.parsed.definition,
+    card: candidate.parsed.card,
     resourceManifest: { ...payload, checksum: runtimePolicyDigest(payload) },
     ...(vocational && { accountOnly: true as const }),
   };
+  return publishPersonalSkillArchive(
+    context,
+    confirmation,
+    bytes,
+    bounded,
+    requireCurrentAccess,
+  );
+}
+
+export async function publishPersonalSkillArchive(
+  context: RequestContext,
+  confirmation: PersonalSkillBrowserInput,
+  bytes: Uint8Array,
+  signal: AbortSignal,
+  requireCurrentAccess?: Parameters<typeof confirmPersonalSkillBrowser>[2],
+) {
+  const { archiveObjectId: objectId } = confirmation.resourceManifest;
+  const checksum = skillBytesChecksum(bytes);
   const completed = await preparePersonalSkillBrowserConfirmation(
     context,
     confirmation,
@@ -103,17 +123,20 @@ export async function confirmPersonalSkillSource(
   try {
     pending = await createStorageMetadata(context, {
       id: objectId,
-      workspaceId: input.workspaceId,
+      workspaceId: context.workspaceId!,
       category: 'memory',
       mediaType: 'application/zip',
       sizeBytes: bytes.length,
-      checksum: input.digest,
+      checksum,
       visibility: 'private',
       retentionUntil: null,
       immutable: false,
     });
-    await storage.put(pending.object, new Blob([bytes]).stream());
-    bounded.throwIfAborted();
+    await storage.put(
+      pending.object,
+      new Blob([Uint8Array.from(bytes)]).stream(),
+    );
+    signal.throwIfAborted();
     return PersonalSkillConfirmResponseSchema.parse(
       await confirmPersonalSkillBrowser(
         context,

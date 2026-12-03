@@ -209,9 +209,10 @@ export function nativeWebSkillSource(
       requireCurrent,
     });
     for (const pin of await personal.listPackagePins(signal)) {
-      const { definition, manifest } = await personal.readPackage(pin, signal);
+      const { definition, manifest, employeeAuthored } =
+        await personal.readPackage(pin, signal);
       if (
-        manifest?.resources.length ||
+        (manifest?.resources.length && !(account && employeeAuthored)) ||
         (!definition.invocation.userInvocable &&
           !definition.invocation.modelInvocable) ||
         (name && name !== definition.name)

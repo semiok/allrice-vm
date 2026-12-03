@@ -1,15 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import {
   allRiceToolManifest,
+  accountVocationalToolRefs,
+  employeeSkillAuthorRef,
+  employeeSkillAuthorTool,
+  EmployeeSkillAuthorArgumentsSchema,
   vocationalManagedToolNames,
   vocationalManagedTools,
 } from '@allrice/contracts';
 import {
   getDatabase,
+  EmployeeSkillDraftError,
   dEntryFrozenCloudCommandArguments,
   readActiveOfficialSkills,
+  resolveAccountAuthoredSkillResource,
   runtimePolicyDigest,
+  stageEmployeeAuthoredSkill,
 } from '@allrice/database';
+import {
+  AuthoredSkillValidationError,
+  prepareEmployeeAuthoredSkill,
+} from '@allrice/skill-import';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import type {
   NativeMemoryToolObservation,
@@ -26,6 +37,7 @@ import {
   vocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
+import { readResolvedSkillResource } from '../personal-skill-storage.js';
 import type { createProductionAccountModel } from './production-account-model.js';
 import {
   matchNativeToolObservation,
@@ -89,31 +101,43 @@ const vocationalToolSpecifications: Partial<
   },
 };
 
+const authorDeclaration = {
+  ref: employeeSkillAuthorRef,
+  name: employeeSkillAuthorTool,
+  description:
+    '新建或升级当前员工自写的通用技能。先用原生 skill 查看 skill-creator。create/update 只生成待本人确认的预览。skillMd 的 YAML 必填 name（英文 kebab-case）、title（中文）、description（一句话）、version（三段数字）、examples（1 至 2 条），可选 category。正文写适用条件、做法、交付和检查。files 只接受 references/、templates/、assets/、scripts/ 下的 UTF-8 文件内容。update 保留 slug、提高版本并写明 changeSummary，installationId 未知时传 null。遇到 missingFields/invalidFields 请自修后重新提交。让用户在卡片确认。使用已启用的自写技能时，可用 read_resource 按 skillName 和 resourcePath 读取包内文字；分段结果用 nextOffset 续读。资源不会自动运行。',
+  parameters: z.toJSONSchema(EmployeeSkillAuthorArgumentsSchema, {
+    io: 'input',
+  }),
+};
 export const vocationalTools: NonNullable<
   NativeWebModelAdapter['vocationalTools']
-> = vocationalManagedToolNames.map((ref) => {
-  const manifest = allRiceToolManifest.find(
-    ({ canonicalName }) => canonicalName === ref,
-  );
-  const definition = riceToolDefinitions.find(({ name }) => name === ref);
-  if (
-    !definition ||
-    !manifest ||
-    !('dshWireName' in manifest) ||
-    !manifest.dshWireName
-  )
-    throw Error(`Missing vocational tool definition: ${ref}`);
-  const spec = vocationalToolSpecifications[ref];
-  const declaration = {
-    ref,
-    name: 'mcp__allrice__vocational_' + manifest.dshWireName,
-    description: spec?.description ?? definition.description,
-    parameters: spec
-      ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
-      : definition.inputSchema,
-  };
-  return { ...declaration, version: runtimePolicyDigest(declaration) };
-});
+> = [
+  ...vocationalManagedToolNames.map((ref) => {
+    const manifest = allRiceToolManifest.find(
+      ({ canonicalName }) => canonicalName === ref,
+    );
+    const definition = riceToolDefinitions.find(({ name }) => name === ref);
+    if (
+      !definition ||
+      !manifest ||
+      !('dshWireName' in manifest) ||
+      !manifest.dshWireName
+    )
+      throw Error(`Missing vocational tool definition: ${ref}`);
+    const spec = vocationalToolSpecifications[ref];
+    const declaration = {
+      ref,
+      name: 'mcp__allrice__vocational_' + manifest.dshWireName,
+      description: spec?.description ?? definition.description,
+      parameters: spec
+        ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
+        : definition.inputSchema,
+    };
+    return { ...declaration, version: runtimePolicyDigest(declaration) };
+  }),
+  { ...authorDeclaration, version: runtimePolicyDigest(authorDeclaration) },
+];
 
 const byName = new Map(vocationalTools.map((tool) => [tool.name, tool]));
 
@@ -216,7 +240,7 @@ export async function prepareVocationalAdmission(
     )
       throw unavailable();
     const selected = skills.flatMap(({ source, revision }) =>
-      source.requiredToolRefs.some((ref) => ref === definition.ref) &&
+      accountVocationalToolRefs(source).some((ref) => ref === definition.ref) &&
       source.requiredToolRefs.every((ref) => declared.has(ref))
         ? [{ id: source.id, revision }]
         : [],
@@ -288,6 +312,54 @@ export async function executeVocationalCall(input: {
   }
   const db = getDatabase();
   const session = account.session;
+  let draft:
+    Awaited<ReturnType<typeof prepareEmployeeAuthoredSkill>> | undefined;
+  let resource: { skill: string; path: string; offset: number } | undefined;
+  if (tool.ref === employeeSkillAuthorRef) {
+    try {
+      const parsed = EmployeeSkillAuthorArgumentsSchema.safeParse(args);
+      if (parsed.success && parsed.data.operation === 'read_resource') {
+        const {
+          skillName,
+          resourcePath,
+          offset,
+          skillMd,
+          files,
+          installationId,
+          changeSummary,
+        } = parsed.data;
+        if (
+          !skillName ||
+          !resourcePath ||
+          skillMd ||
+          files ||
+          installationId ||
+          changeSummary
+        )
+          throw new AuthoredSkillValidationError('invalid_arguments', {
+            invalidFields: ['skillName', 'resourcePath'],
+          });
+        resource = {
+          skill: skillName,
+          path: resourcePath,
+          offset: offset ?? 0,
+        };
+      } else {
+        draft = await prepareEmployeeAuthoredSkill(args, signal);
+      }
+    } catch (error) {
+      if (!(error instanceof AuthoredSkillValidationError))
+        return report('proof')(error);
+      return {
+        outcome: 'result' as const,
+        text: JSON.stringify({
+          kind: 'skill-validation-error',
+          code: error.code,
+          ...error.details,
+        }),
+      };
+    }
+  }
   const requestId = randomUUID();
   const native = {
     source: 'dsh-native-tool-operation-v1' as const,
@@ -359,6 +431,85 @@ export async function executeVocationalCall(input: {
       select ${witnessId},${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
         'harness.native',${transaction.json({ ...native, kind: 'witness', nativeSessionId: session.nativeSessionId })}
       from allrice_run_events where run_id=${run.runId}`;
+    if (draft || resource) {
+      const { skills } = await readActiveOfficialSkills(
+        account.context,
+        session.employeeInstanceId,
+        signal,
+        transaction,
+        vocationalManagedTools,
+      );
+      if (
+        !skills.some(
+          ({ source, revision }) =>
+            accountVocationalToolRefs(source).includes(
+              employeeSkillAuthorRef,
+            ) &&
+            skillPins.some(
+              (pin) => pin.id === source.id && pin.revision === revision,
+            ),
+        )
+      )
+        throw unavailable();
+    }
+    if (resource) {
+      const { skill, path, offset } = resource;
+      const resolve = (tx: typeof transaction) =>
+        resolveAccountAuthoredSkillResource(
+          tx,
+          account.context,
+          session.employeeInstanceId,
+          skill,
+          path,
+        );
+      const selected = await resolve(transaction);
+      return async () => {
+        const value = await readResolvedSkillResource(
+          selected,
+          async () => {
+            await account.assertAdmission(signal);
+            return db.begin(resolve);
+          },
+          storageRoot,
+          signal,
+        );
+        const content = new TextDecoder('utf-8', { fatal: true }).decode(
+          Buffer.from(value.contentBase64, 'base64'),
+        );
+        if (offset > content.length) throw unavailable();
+        let end = Math.min(offset + 16_384, content.length);
+        const last = content.charCodeAt(end - 1);
+        if (end < content.length && last >= 0xd800 && last <= 0xdbff) end--;
+        return {
+          kind: 'skill-resource',
+          skill,
+          path,
+          content: content.slice(offset, end),
+          nextOffset: end < content.length ? end : null,
+        };
+      };
+    }
+    if (draft) {
+      const draftId = await stageEmployeeAuthoredSkill(
+        transaction,
+        account.context,
+        session,
+        { runId: run.runId, witnessId, callId: fact.callId },
+        {
+          operation: draft.args.operation,
+          installationId: draft.args.installationId,
+          name: draft.definition.name,
+          description: draft.definition.description,
+          card: draft.card,
+          definitionDigest: runtimePolicyDigest(draft.definition),
+          changeSummary: draft.args.changeSummary ?? undefined,
+          archive: draft.archive,
+          attachmentCount: draft.resources.length,
+        },
+        signal,
+      );
+      return async () => ({ kind: 'allrice-employee-skill-draft-v1', draftId });
+    }
     const execute = await prepareDEntryVocationalBackend({
       runId: run.runId,
       workerId,
@@ -404,7 +555,11 @@ export async function executeVocationalCall(input: {
       }
     };
   });
-  const dispatch = await prepared.catch(report('admission'));
+  const dispatch = await prepared.catch((error: unknown) => {
+    if (error instanceof EmployeeSkillDraftError)
+      return async () => ({ kind: 'skill-validation-error', code: error.code });
+    return report('admission')(error);
+  });
   signal.throwIfAborted();
   const result = await dispatch().catch(report('dispatch'));
   await account.assertAdmission(signal).catch(report('delivery'));

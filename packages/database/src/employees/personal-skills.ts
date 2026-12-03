@@ -895,9 +895,13 @@ async function manageSkillBinding(
       if (args.operation === 'enable') {
         if (requireWorkbench) {
           const [version] =
-            await tx`select resource_manifest from allrice_personal_skill_versions
+            await tx`select resource_manifest,source->>'kind' as source_kind from allrice_personal_skill_versions
             where id=${row.current_version_id} and installation_id=${row.id}`;
-          if (!version || version.resource_manifest?.resources?.length)
+          if (
+            !version ||
+            (version.resource_manifest?.resources?.length &&
+              version.source_kind !== 'employee_authored')
+          )
             throw new PersonalSkillError('source_invalid');
           const base = await readCurrentEmployeeBaseSkills(tx, instance);
           if (base.nativeSkills.some(({ name }) => name === row.name))
@@ -1187,4 +1191,46 @@ export async function resolvePersonalSkillResource(input: {
       bindingEpoch: skill.personal.bindingEpoch,
     };
   });
+}
+
+/** The account Host has already authenticated the native call. A file can
+ * only be read through the current, enabled version of an authored Skill. */
+export async function resolveAccountAuthoredSkillResource(
+  tx: ContentTx,
+  context: RequestContext,
+  instanceId: string,
+  skill: string,
+  path: string,
+) {
+  const [version] =
+    await tx`select v.id,v.version,v.resource_manifest,v.package_checksum,
+      v.definition_checksum,b.id binding_id,b.epoch
+    from allrice_personal_skill_installations i
+    join allrice_personal_skill_versions v on v.id=i.current_version_id
+      and v.installation_id=i.id and v.organization_id=i.organization_id and v.owner_id=i.owner_id
+    join allrice_personal_skill_bindings b on b.installation_id=i.id and b.enabled
+      and b.organization_id=i.organization_id and b.owner_id=i.owner_id
+    where i.organization_id=${context.organizationId} and i.owner_id=${owner(context)}
+      and i.state='installed' and i.name=${skill}
+      and b.workspace_id=${context.workspaceId} and b.instance_id=${instanceId}
+      and v.source->>'kind'='employee_authored'`;
+  if (!version?.package_checksum) return unavailable();
+  const manifest = validPackage(
+    version.resource_manifest,
+    version.package_checksum,
+    version.definition_checksum,
+  );
+  const resource = manifest?.resources.find((file) => file.path === path);
+  if (!manifest || !resource) return unavailable();
+  return {
+    object: await packageObject(tx, context, manifest.archiveObjectId),
+    sourcePath: manifest.sourcePath,
+    resource,
+    skill,
+    version: String(version.version),
+    versionId: version.id as string,
+    packageChecksum: version.package_checksum as string,
+    bindingId: version.binding_id as string,
+    bindingEpoch: version.epoch as number,
+  };
 }

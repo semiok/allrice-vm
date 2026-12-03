@@ -30,16 +30,16 @@ async function boundedBody(request: Request, limit: number) {
 
 /** Confirmation carries the previously bounded ZIP in a signed base64url
  * payload. Reject oversized requests before JSON allocation. */
-export async function readSkillConfirmationRequest(request: Request) {
+export async function readSkillConfirmationRequest(
+  request: Request,
+  limit = Math.ceil((personalSkillLimits.archiveBytes * 4) / 3) + 65_536,
+) {
   if (
     request.headers.get('content-type')?.split(';', 1)[0]?.trim() !==
     'application/json'
   )
     throw new SkillPreviewError('preview_invalid');
-  const bytes = await boundedBody(
-    request,
-    Math.ceil((personalSkillLimits.archiveBytes * 4) / 3) + 65_536,
-  );
+  const bytes = await boundedBody(request, limit);
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch (error) {

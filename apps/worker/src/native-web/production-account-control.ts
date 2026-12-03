@@ -31,6 +31,8 @@ import {
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   vocationalManagedTools,
+  accountVocationalToolRefs,
+  employeeSkillAuthorRef,
   type DEntryAccountHostKey,
   type DEntryAccountHostStop,
   type DEntryEmployeeSessionBinding,
@@ -361,7 +363,17 @@ export async function readAccountGuestSession(input: {
       binding,
       peerEmployeeIds,
       vocational: [
-        ...new Set(skills.flatMap(({ source }) => source.requiredToolRefs)),
+        ...new Set(
+          skills.flatMap(({ source }) =>
+            accountVocationalToolRefs(source).filter(
+              (ref) =>
+                ref !== employeeSkillAuthorRef ||
+                input.adapter?.vocationalTools?.some(
+                  (tool) => tool.ref === ref,
+                ),
+            ),
+          ),
+        ),
       ],
     };
   });

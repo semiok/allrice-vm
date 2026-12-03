@@ -7,6 +7,7 @@ import {
   IconChevronRightOutlineRegular,
   IconPlusOutlineRegular,
   Modal,
+  SegmentedControl,
   SegmentedTabs,
   Switch,
   Tag,
@@ -54,6 +55,7 @@ import {
 import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
 import type { TeamTaskPluginChange } from '@allrice/contracts/team-task-plugin';
 import { EmployeeTeamTaskPlugin } from './employee-team-task-plugin';
+import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import css from './employee-vocational-skills.module.css';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
@@ -66,6 +68,12 @@ const sections = [
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
+const skillFilters = [
+  { value: 'all', label: '全部' },
+  { value: 'installed', label: '已安装' },
+  { value: 'mine', label: '我的添加' },
+] as const;
+type SkillFilter = (typeof skillFilters)[number]['value'];
 type EmployeeCapabilityView =
   | {
       section: 'workflows';
@@ -211,9 +219,14 @@ export function bindEmployeeVocationalSkills(
       />
     );
   }
-  return ctx.slots.inject('main', () =>
+  const main = ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: vocationalSkillsPanel }, Panel),
   );
+  const card = bindEmployeeAuthoredSkillCard(ctx, selection);
+  return () => {
+    card();
+    main();
+  };
 }
 
 function VocationalPage({
@@ -280,6 +293,7 @@ type CardDetail = Readonly<{
   builtinName?: string;
   official?: OfficialSkillView;
   workflow?: VocationalWorkflowRef;
+  examples?: string[];
 }>;
 
 function VocationalView({
@@ -309,6 +323,7 @@ function VocationalView({
 }) {
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>('skills');
+  const [skillFilter, setSkillFilter] = useState<SkillFilter>('all');
   const [capability, setCapability] = useState<EmployeeCapabilityView>();
   const [catalog, setCatalog] = useState<VocationalCatalog>();
   const [loadFailed, setLoadFailed] = useState(false);
@@ -551,7 +566,11 @@ function VocationalView({
             (binding) => binding.instanceId === employee.id && binding.enabled,
           );
     const disabled = !catalog?.canManage || busy || !!uncertain;
-    if ('resourceCount' in item && item.resourceCount)
+    if (
+      'resourceCount' in item &&
+      item.resourceCount &&
+      item.source.kind !== 'employee_authored'
+    )
       return (
         <span className={css.catalogActions}>
           <span className={css.muted}>未生效 · 含资源文件</span>
@@ -852,7 +871,22 @@ function VocationalView({
     }
     if (!catalog) return catalogFeedback();
     if (section === 'skills') {
-      const items: CardDetail[] = [
+      const personal: CardDetail[] = catalog.library.map((item) => ({
+        id: item.id,
+        title: item.card?.title ?? item.name,
+        description: item.description,
+        source:
+          item.source.kind === 'employee_authored'
+            ? `AI 员工创作 · ${item.source.employeeName}`
+            : item.source.kind === 'github'
+              ? 'GitHub 导入'
+              : 'ZIP 上传',
+        version: item.card?.version ?? item.version,
+        examples: item.card?.examples,
+        installationId: item.id,
+        status: skillStatus(item),
+      }));
+      const all: CardDetail[] = [
         ...officialCards('skills'),
         ...catalog.platform.map((item) => ({
           id: 'platform:' + item.id,
@@ -863,23 +897,41 @@ function VocationalView({
           builtinName: item.name,
           version: item.version,
         })),
-        ...catalog.library.map((item) => ({
-          id: item.id,
-          title: item.name,
-          description: item.description,
-          source:
-            item.source.kind === 'github'
-              ? '自行添加 · GitHub'
-              : '自行添加 · 文件',
-          version: item.version,
-          installationId: item.id,
-          status: skillStatus(item),
-        })),
+        ...personal,
       ];
-      return items.length ? (
-        cards(items)
-      ) : (
-        <p className={css.empty}>暂无可用技能。</p>
+      const items =
+        skillFilter === 'mine'
+          ? personal
+          : skillFilter === 'installed'
+            ? all.filter(({ status }) => status === '已安装')
+            : all;
+      const filtersId = id + '-skills';
+      return (
+        <>
+          <SegmentedControl
+            id={filtersId}
+            label="通用技能筛选"
+            options={skillFilters}
+            value={skillFilter}
+            onChange={setSkillFilter}
+            className={css.skillFilters}
+          />
+          <div
+            role="tabpanel"
+            id={`${filtersId}-${skillFilter}-panel`}
+            aria-labelledby={`${filtersId}-${skillFilter}`}
+          >
+            {items.length ? (
+              cards(items)
+            ) : (
+              <p className={css.empty}>
+                {skillFilter === 'mine'
+                  ? '还没有添加的技能。'
+                  : '暂无可用技能。'}
+              </p>
+            )}
+          </div>
+        </>
       );
     }
     return (
@@ -935,19 +987,48 @@ function VocationalView({
                   请员工创建
                 </Button>
               )}
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                icon={<IconPlusOutlineRegular />}
-                disabled={!host?.addSkill || busy || !!uncertain}
-                onClick={() => {
-                  setNotice('');
-                  host?.addSkill?.();
-                }}
-              >
-                添加技能
-              </Button>
+              {skillFilter === 'mine' ? (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!host?.addSkill || busy || !!uncertain}
+                    onClick={() => {
+                      setNotice('');
+                      host?.addSkill?.('zip');
+                    }}
+                  >
+                    上传 ZIP
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    disabled={!host?.addSkill || busy || !!uncertain}
+                    onClick={() => {
+                      setNotice('');
+                      host?.addSkill?.('github');
+                    }}
+                  >
+                    导入 GitHub
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  icon={<IconPlusOutlineRegular />}
+                  disabled={!host?.addSkill || busy || !!uncertain}
+                  onClick={() => {
+                    setNotice('');
+                    host?.addSkill?.();
+                  }}
+                >
+                  添加技能
+                </Button>
+              )}
             </div>
           )
         }
@@ -1127,6 +1208,16 @@ function VocationalView({
               {selection.version ? ` · ${selection.version}` : ''}
             </p>
             <p>{selection.description}</p>
+            {!!selection.examples?.length && (
+              <>
+                <h3>示例任务</h3>
+                <ul>
+                  {selection.examples.map((example, index) => (
+                    <li key={index}>{example}</li>
+                  ))}
+                </ul>
+              </>
+            )}
             {selection.official && (
               <>
                 <h3>怎么操作</h3>
@@ -1182,9 +1273,12 @@ function VocationalView({
               ) : (
                 <div className={css.workflowBody}>{workflowBody}</div>
               ))}
-            {skill && 'resourceCount' in skill && !!skill.resourceCount && (
-              <p>此技能包含资源文件，当前工作台无法使用。</p>
-            )}
+            {skill &&
+              'resourceCount' in skill &&
+              !!skill.resourceCount &&
+              skill.source.kind !== 'employee_authored' && (
+                <p>此技能包含资源文件，当前工作台无法使用。</p>
+              )}
             {skill?.state === 'installed' && (
               <ul className={css.bindings}>
                 {employees.map((employee) => (

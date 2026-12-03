@@ -234,3 +234,4 @@ export * from './employee-file-mention.ts';
 export * from './d-entry-account-host.ts';
 
 export * from './vocational-skills.ts';
+export * from './employee-authored-skill.ts';

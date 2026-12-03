@@ -966,6 +966,401 @@ async function buildManagedAccountAssets() {
   );
 }
 
+suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
+  it(
+    'shows native install and upgrade cards, then filters the three personal sources',
+    { timeout: 120_000 },
+    async () => {
+      const host = await startInstalledProfile(
+        new URL('./fixtures/account-workbench-client.js', import.meta.url),
+        {
+          expectedDshVersion: '0.2.1-rc.2',
+          stockLayout: true,
+          hostFixture: {
+            source: new URL(
+              './fixtures/authored-skill-browser-host.js',
+              import.meta.url,
+            ),
+            patch: [
+              {
+                id: 'agent-default-model',
+                config: {
+                  provider: 'account-workbench-fixture',
+                  model: 'authored-fixture',
+                },
+              },
+            ],
+          },
+        },
+      );
+      const artifacts = await createBrowserArtifacts();
+      const browser = await chromium
+        .launch({
+          headless: true,
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        })
+        .catch(async (error: unknown) => {
+          await host.close();
+          throw error;
+        });
+      try {
+        const root = await vi.waitFor(
+          async () =>
+            z
+              .object({
+                nativeSessionId: z.string(),
+                nativeWorkspaceId: z.string(),
+              })
+              .parse(
+                JSON.parse(
+                  await readFile(
+                    join(host.root, 'fixture-plugin/authored-skill.json'),
+                    'utf8',
+                  ),
+                ),
+              ),
+          { timeout: 15_000 },
+        );
+        const login = await browser.newPage();
+        await login.goto(host.authUrl);
+        const proceed = login.getByRole('button', {
+          name: /^(Continue|继续)$/,
+        });
+        if (await proceed.isVisible()) await proceed.click();
+        const page = await browser.newPage({
+          storageState: await login.context().storageState(),
+          viewport: { width: 1440, height: 900 },
+          reducedMotion: 'reduce',
+          deviceScaleFactor: 1,
+        });
+        await login.close();
+        page.setDefaultTimeout(7000);
+        const id = (n: number) =>
+          `d3010000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+        const target = {
+          ...root,
+          organizationId: id(20),
+          personId: id(21),
+          workspaceId: id(22),
+          employeeInstanceId: id(23),
+          threadId: id(24),
+          vmId: id(25),
+        };
+        const other = id(26);
+        const loginSessionId = id(27);
+        await page.addInitScript(
+          ({ target, other, loginSessionId }) => {
+            window.__a6Sockets = [];
+            const Socket = window.WebSocket;
+            window.WebSocket = class extends Socket {
+              constructor(url: string | URL, protocols?: string | string[]) {
+                super(url, protocols);
+                if (new URL(this.url).pathname === '/api/remote.mux')
+                  window.__a6Sockets.push(this);
+              }
+            };
+            const lifetime = new AbortController();
+            const employees = [
+              { id: target.employeeInstanceId, name: '产品策划' },
+              { id: other, name: '运营助理' },
+            ].map(({ id, name }) => ({
+              id,
+              employeeId: id,
+              isDefault: id === target.employeeInstanceId,
+              versions: [],
+              currentVersion: {
+                id,
+                manifest: { name, appearance: { accentColor: 'amber' } },
+              },
+            }));
+            const directory = {
+              workspace: {
+                viewerId: target.personId,
+                organizationId: target.organizationId,
+                workspaceId: target.workspaceId,
+                canAdminister: false,
+                employeeProfiles: [],
+                employees,
+                sessionModels: [],
+                sessions: [
+                  {
+                    id: target.threadId,
+                    title: '技能起草与确认',
+                    ownerId: target.personId,
+                    employeeAssignmentId: target.employeeInstanceId,
+                    employeeVersionId: target.employeeInstanceId,
+                    visibility: 'private',
+                    archivedAt: null,
+                    updatedAt: '2026-12-01T15:00:00Z',
+                  },
+                ],
+              },
+              roots: [{ target, signal: lifetime.signal }],
+            };
+            window.__a6Admission = {
+              principal: {
+                organizationId: target.organizationId,
+                personId: target.personId,
+                vmId: target.vmId,
+              },
+              loginSessionId,
+              signal: lifetime.signal,
+              initial: target,
+              sidebar: { createEmployee() {}, openEmployeeSettings() {} },
+              getDirectory: () =>
+                directory as unknown as ReturnType<
+                  EmployeeAccountWorkbenchPort['getDirectory']
+                >,
+              subscribeDirectory: () => () => {},
+              async openThread() {
+                throw new Error('Fixture has one Session');
+              },
+            };
+          },
+          { target, other, loginSessionId },
+        );
+
+        const stored = new Map<string, 'installed' | 'upgraded'>();
+        const posts: { draftId: string; enabledEmployeeIds: string[] }[] = [];
+        const checksum = 'sha256:' + 'a'.repeat(64);
+        const receiptTime = '2026-12-03T12:00:00.000Z';
+        const file = { originalChecksum: checksum, byteLength: 512 };
+        const authored = (draftId: string) => ({
+          kind: 'employee_authored',
+          draftId,
+          employeeInstanceId: target.employeeInstanceId,
+          employeeName: '产品策划',
+          objectId: id(80),
+          fileName: 'SKILL.md',
+          ...file,
+        });
+        const item = (
+          n: number,
+          name: string,
+          title: string,
+          source: unknown,
+        ) => ({
+          id: id(n),
+          name,
+          description: '用清晰的步骤整理输入并核对交付结果。',
+          card: {
+            title,
+            version: '1.0.0',
+            examples: ['检查本周数据和项目摘要'],
+          },
+          revision: 1,
+          state: 'installed',
+          versionId: id(n + 10),
+          version: 1,
+          source,
+          definitionChecksum: checksum,
+          compatibility: 'instruction_format_checked',
+          businessVerification: 'not_verified',
+          bindings: [],
+          createdAt: receiptTime,
+          updatedAt: receiptTime,
+        });
+        const fresh = item(
+          31,
+          'weekly-report-check',
+          '周报核对',
+          authored(id(1)),
+        );
+        const github = item(32, 'literature-notes', '文献笔记', {
+          kind: 'github',
+          requestedUrl: 'https://github.com/example/literature-notes',
+          owner: 'example',
+          repository: 'literature-notes',
+          resolvedRef: 'main',
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourcePath: '',
+          fileName: 'literature-notes.zip',
+          ...file,
+          license: { status: 'unknown' },
+        });
+        const zip = item(33, 'table-layout', '表格整理', {
+          kind: 'attachment',
+          objectId: id(81),
+          fileName: 'table-layout.zip',
+          ...file,
+        });
+        await page.route('**/api/v1/d-entry/panels/**', async (route) => {
+          const url = new URL(route.request().url());
+          const employee = {
+            instanceId: target.employeeInstanceId,
+            canInstall: true,
+            personalSkills: [],
+            platformSkills: [],
+          };
+          if (url.pathname.endsWith('/vocational-skills')) {
+            await route.fulfill({
+              json: {
+                employee,
+                library: [...(stored.has(id(1)) ? [fresh] : []), github, zip],
+              },
+            });
+          } else if (url.pathname.endsWith('/skills')) {
+            await route.fulfill({ json: employee });
+          } else if (url.pathname.includes('/skills/authored/')) {
+            const draftId = url.pathname.split('/').at(-1)!;
+            const update = draftId === id(2);
+            if (route.request().method() === 'POST') {
+              const body = route.request().postDataJSON() as {
+                enabledEmployeeIds: string[];
+              };
+              posts.push({ draftId, ...body });
+              const status = update ? 'upgraded' : 'installed';
+              stored.set(draftId, status);
+              await route.fulfill({
+                json: {
+                  status,
+                  skill: { ...fresh, source: authored(draftId) },
+                },
+              });
+            } else {
+              await route.fulfill({
+                json: {
+                  id: draftId,
+                  callId: draftId,
+                  operation: update ? 'update' : 'install',
+                  name: fresh.name,
+                  description: '核对周报中的关键数字并列出差异。',
+                  card: { ...fresh.card, version: update ? '1.1.0' : '1.0.0' },
+                  employeeName: '产品策划',
+                  expiresAt: receiptTime,
+                  attachmentCount: 1,
+                  status: stored.get(draftId) ?? 'pending',
+                  employees: [
+                    {
+                      id: target.employeeInstanceId,
+                      name: '产品策划',
+                      enabled: update,
+                    },
+                    { id: other, name: '运营助理', enabled: false },
+                  ],
+                  ...(update && {
+                    previousVersion: '1.0.0',
+                    changeSummary: '增加异常记录和报告模板。',
+                  }),
+                },
+              });
+            }
+          } else await route.fulfill({ status: 404, json: {} });
+        });
+        await routeManagedAccountEntry(page, host.origin);
+        await page.goto(host.origin);
+        await page.waitForFunction(() => !!window.__a6Observed);
+        expect(
+          await page.evaluate(
+            async () => (await window.__a6Runtime.started).state,
+          ),
+        ).toBe('ready');
+        const editor = page.locator(
+          `[data-conversation-session="${target.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+        );
+        async function send(text: string) {
+          await editor.fill(text);
+          await page
+            .getByRole('button', { name: '发送消息', exact: true })
+            .click();
+        }
+        async function capture(name: string, section: Locator) {
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 1440 ? 900 : 844,
+            });
+            for (const theme of ['light', 'dark'] as const) {
+              await page.evaluate(
+                (theme) => window.__a6Observed!.setTheme(theme),
+                theme,
+              );
+              await page.waitForFunction(
+                (dark) =>
+                  document.body.hasAttribute('data-ds-dark-theme') === dark,
+                theme === 'dark',
+              );
+              await section.scrollIntoViewIfNeeded();
+              await page.evaluate(() => document.fonts.ready);
+              expect(
+                await page.evaluate(() => document.documentElement.scrollWidth),
+              ).toBe(width);
+              expect((await section.boundingBox())?.width).toBeLessThanOrEqual(
+                width,
+              );
+              await page.screenshot({
+                animations: 'disabled',
+                path: join(artifacts, `${name}-${width}-${theme}.png`),
+              });
+            }
+          }
+          await page.setViewportSize({ width: 1440, height: 900 });
+        }
+        await send('请把周报核对写成通用技能。');
+        const preview = page.getByRole('region', { name: '技能预览' });
+        const install = preview.getByRole('button', { name: '确认安装' });
+        await install.waitFor();
+        expect(posts).toEqual([]);
+        await preview.getByRole('checkbox', { name: '产品策划' }).check();
+        await capture('preview-install', preview);
+        await install.click();
+        await preview.getByText('已安装', { exact: true }).waitFor();
+        expect(posts).toEqual([
+          { draftId: id(1), enabledEmployeeIds: [target.employeeInstanceId] },
+        ]);
+        await send('请升级技能，增加异常检查。');
+        const upgrade = preview.getByRole('button', { name: '确认升级' });
+        await upgrade.waitFor();
+        await preview.getByText(/增加异常记录和报告模板/).waitFor();
+        await preview.getByRole('checkbox', { name: '运营助理' }).check();
+        await capture(
+          'preview-upgrade',
+          preview.filter({
+            has: page.getByRole('button', { name: '确认升级' }),
+          }),
+        );
+        await upgrade.click();
+        await preview.getByText('已升级', { exact: true }).waitFor();
+        expect(posts.at(-1)).toEqual({
+          draftId: id(2),
+          enabledEmployeeIds: [other],
+        });
+
+        await page
+          .getByRole('button', { name: '职业技能', exact: true })
+          .click();
+        const shelf = page.getByRole('region', { name: '职业技能' });
+        await shelf.getByRole('tab', { name: '我的添加', exact: true }).click();
+        await shelf
+          .getByText('AI 员工创作 · 产品策划', { exact: false })
+          .waitFor();
+        await shelf.getByText('GitHub 导入', { exact: false }).waitFor();
+        await shelf.getByText('ZIP 上传', { exact: false }).waitFor();
+        expect(await shelf.locator('article').count()).toBe(3);
+        await capture('my-additions', shelf);
+        await shelf.getByRole('tab', { name: '已安装', exact: true }).click();
+        expect(await shelf.locator('article').count()).toBe(3);
+        console.info('Authored Skill screenshots ' + artifacts);
+        await writeFile(
+          join(artifacts, 'BROWSER.json'),
+          JSON.stringify({
+            chromium: browser.version(),
+            dpr: 1,
+            headless: true,
+          }) + '\n',
+        );
+      } finally {
+        try {
+          await browser.close();
+        } finally {
+          await host.close();
+        }
+      }
+    },
+  );
+});
+
 async function routeManagedAccountEntry(page: Page, origin: string) {
   const files = await buildManagedAccountAssets();
   const directory = '/a6-managed-test/';
