@@ -3521,12 +3521,12 @@ export function createProductionStageAAccountControl(input: {
       address(entry, prior.nativeSessionId),
     );
     if (!origin || origin.binding.parentNativeSessionId !== null) return null;
-    const requestId = await readAccountRecoveryPrompt(
+    const recoveryInput = await readAccountRecoveryPrompt(
       origin.binding,
       prior,
       signal,
     );
-    if (requestId) {
+    if (recoveryInput) {
       const proof = z
         .object({ checkpointId: z.hex().length(64) })
         .nullable()
@@ -3537,7 +3537,7 @@ export function createProductionStageAAccountControl(input: {
             {
               binding: origin.binding,
               nativeSessionId: prior.nativeSessionId,
-              requestId,
+              ...recoveryInput,
               messageId: prior.messageId,
               cursor: prior.cursor,
             },

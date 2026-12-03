@@ -129,7 +129,10 @@ export async function readAccountRecoveryPrompt(
     return null;
   }
   signal.throwIfAborted();
-  return original.request_id;
+  return {
+    requestId: original.request_id,
+    ...(original.team_return && { teamReturn: true as const }),
+  };
 }
 
 export async function readAccountRecoveryDecision(

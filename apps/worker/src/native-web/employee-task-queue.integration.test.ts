@@ -2251,9 +2251,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const replacement = await f.takeover(true);
     const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
     expect(prior?.executionId).toBe(ticket.id);
-    await expect(readAccountRecoveryPrompt(f.a, prior!, signal)).resolves.toBe(
+    await expect(
+      readAccountRecoveryPrompt(f.a, prior!, signal),
+    ).resolves.toEqual({
       requestId,
-    );
+    });
     await expect(
       readAccountRecoveryPrompt(f.a, { ...prior!, cursor: 8 }, signal),
     ).resolves.toBeNull();
@@ -4240,7 +4242,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(candidate?.executionId).toBe(first.id);
     await expect(
       readAccountRecoveryPrompt(f.a, candidate!, signal),
-    ).resolves.toBe(ticket.requestId);
+    ).resolves.toEqual({ requestId: ticket.requestId, teamReturn: true });
     await f.hostStore.recordRecovery(successor, candidate!, {
       state: 'resume-native',
       cursor: received.cursor,
