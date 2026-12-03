@@ -998,6 +998,7 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
+    await releaseToolContext;
     if (!toolContext) throw Error('Missing native scope for delegation tools');
     const ant = createAccountAntCollab(
       toolContext,
@@ -1188,7 +1189,7 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       await ant.close();
       await colleague.dispose();
       await owner.dispose();
-      releaseToolContext();
+      await releaseToolContext.dispose();
     }
   } finally {
     vi.unstubAllGlobals();

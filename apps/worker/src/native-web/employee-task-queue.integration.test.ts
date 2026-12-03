@@ -3468,7 +3468,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       db,
     );
     let preference = { enabled: false, revision: 0 };
-    let epoch = randomUUID();
+    let epoch: string = randomUUID();
     const readPreference = vi.fn(async () => preference);
     const issue = vi.fn<
       Parameters<
