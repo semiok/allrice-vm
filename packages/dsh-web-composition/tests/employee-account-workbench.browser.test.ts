@@ -3605,8 +3605,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               openingStream.release();
               await (await stream).finished();
-              if (status === 200)
+              if (status === 200) {
                 await guide.locator('[data-guide-pages="1"]').waitFor();
+                // Ready and EOF can arrive on separate frames. Check paints
+                // after the guide has consumed the stream closure.
+                await page.evaluate(recordGuidePaints);
+              }
               const paints = await collectGuidePaints(
                 page,
                 roots[0]!.nativeSessionId,
@@ -3616,7 +3620,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(paints.home).toEqual([]);
                 expect(await appsPage.isVisible()).toBe(true);
               } else {
-                expect(paints.home.at(-1)).toEqual(singleGuide);
+                expect(paints.home).toEqual([singleGuide]);
                 expect(await appsCard.count()).toBe(0);
               }
               expect(await brandRow.count()).toBe(0);
