@@ -105,50 +105,73 @@ export async function previewPersonalSkillInstallTarget(
     : null;
 }
 
+type AuthoredReceiptScope = {
+  instanceId: string;
+  threadId: string;
+  requestId: string;
+  enabledEmployeeIds: readonly string[];
+};
+
+async function requireCurrentAuthoredSkillReceipt(
+  tx: ContentTx,
+  context: RequestContext,
+  employee: Awaited<ReturnType<typeof getEmployeeInstance>>,
+  origin: AuthoredReceiptScope,
+  previousSkill: unknown,
+) {
+  const [draft] = await tx`select id from allrice_employee_authored_skill_drafts
+    where id=${origin.requestId} and organization_id=${context.organizationId}
+      and workspace_id=${context.workspaceId} and owner_id=${owner(context)}
+      and employee_instance_id=${employee.id} and thread_id=${origin.threadId}
+      and login_session_id=${context.sessionId ?? null} and employee_version_id=${employee.source.employeeVersionId}
+      and employee_revision=${employee.revision} and archive is null`;
+  if (!draft) throw new DataAccessError('authorization_denied');
+  const previous = PersonalSkillItemSchema.parse(previousSkill);
+  const [current] = await personalSkillItems(context, tx, previous.id);
+  if (
+    current?.state !== 'installed' ||
+    current.versionId !== previous.versionId ||
+    current.revision !== previous.revision ||
+    runtimePolicyDigest(current.bindings) !==
+      runtimePolicyDigest(previous.bindings)
+  )
+    throw new PersonalSkillError('conflict');
+  for (const employeeInstanceId of origin.enabledEmployeeIds)
+    await requireEmployeePanelsAccess(
+      context,
+      { workspaceId: context.workspaceId, employeeInstanceId },
+      tx,
+    );
+  return current;
+}
+
 export async function replayEmployeeAuthoredSkillConfirmation(
   context: RequestContext,
-  origin: {
-    instanceId: string;
-    threadId: string;
-    requestId: string;
-    enabledEmployeeIds: readonly string[];
-  },
+  origin: AuthoredReceiptScope,
   requireCurrentAccess: PersonalSkillWriteAuthority,
 ) {
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + context.organizationId},0))`;
-    const employee = await getEmployeeInstance(context, origin.instanceId, tx);
+    let employee = await getEmployeeInstance(context, origin.instanceId, tx);
     await tx`select id from allrice_employee_assignments where id=${employee.assignmentId} for share`;
     await tx`select id from allrice_employee_instances where id=${employee.id} for share`;
+    employee = await getEmployeeInstance(context, origin.instanceId, tx);
     await requireCurrentAccess(context, employee.id, tx);
     const [receipt] =
-      await tx`select r.response,r.request_input->'enabledEmployeeIds'=${tx.json([...origin.enabledEmployeeIds])}::jsonb matches
-      from allrice_personal_skill_receipts r join allrice_employee_authored_skill_drafts d on d.id=r.request_id
-        and d.organization_id=r.organization_id and d.owner_id=r.owner_id
-      where r.organization_id=${context.organizationId} and r.owner_id=${owner(context)}
-        and r.request_id=${origin.requestId} and r.request_input->>'purpose'='d-entry-authored-skill-confirm-v1'
-        and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${employee.id}
-        and d.login_session_id=${context.sessionId ?? null} and d.thread_id=${origin.threadId}`;
+      await tx`select response,request_input->'enabledEmployeeIds'=${tx.json([...origin.enabledEmployeeIds])}::jsonb matches
+      from allrice_personal_skill_receipts where organization_id=${context.organizationId}
+      and owner_id=${owner(context)} and request_id=${origin.requestId}
+      and request_input->>'purpose'='d-entry-authored-skill-confirm-v1'`;
     if (!receipt?.matches) throw new PersonalSkillError('conflict');
-    const previous = PersonalSkillItemSchema.parse(receipt.response.skill);
-    const [current] = await personalSkillItems(context, tx, previous.id);
-    if (
-      current?.state !== 'installed' ||
-      current.versionId !== previous.versionId ||
-      current.revision !== previous.revision ||
-      runtimePolicyDigest(current.bindings) !==
-        runtimePolicyDigest(previous.bindings)
-    )
-      throw new PersonalSkillError('conflict');
-    for (const employeeInstanceId of origin.enabledEmployeeIds)
-      await requireEmployeePanelsAccess(
-        context,
-        { workspaceId: context.workspaceId, employeeInstanceId },
-        tx,
-      );
-    return current;
+    return requireCurrentAuthoredSkillReceipt(
+      tx,
+      context,
+      employee,
+      origin,
+      receipt.response.skill,
+    );
   });
 }
 
@@ -272,6 +295,21 @@ async function browserOperation(
     if (prior) {
       if (!prior.matches) throw new PersonalSkillError('conflict');
       const result = prior.response;
+      if (authored) {
+        const skill = await requireCurrentAuthoredSkillReceipt(
+          tx,
+          context,
+          instance,
+          {
+            ...authored,
+            instanceId,
+            requestId,
+            enabledEmployeeIds: selected,
+          },
+          result.skill,
+        );
+        return { ...result, skill };
+      }
       const old = PersonalSkillItemSchema.parse(result.skill);
       const [current] = await personalSkillItems(context, tx, old.id);
       const binding = current?.bindings.find(
@@ -283,13 +321,11 @@ async function browserOperation(
         current.state !== 'installed' ||
         current.versionId !== old.versionId ||
         (!accountOnly &&
-          !authored &&
           (!binding?.enabled || binding.epoch !== previous?.epoch))
       )
         throw new PersonalSkillError('conflict');
       if (
         input.target.operation === 'update' &&
-        !authored &&
         runtimePolicyDigest(await updateImpact(old.id)) !==
           runtimePolicyDigest(result.affectedBindings)
       )

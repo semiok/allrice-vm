@@ -1186,6 +1186,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           fileName: 'table-layout.zip',
           ...file,
         });
+        await page.route('**/api/v1/me/native-task-queue?*', (route) =>
+          route.fulfill({
+            json: { tasks: [], activeLimit: 4, nextCursor: null },
+          }),
+        );
         await page.route('**/api/v1/d-entry/panels/**', async (route) => {
           const url = new URL(route.request().url());
           const employee = {

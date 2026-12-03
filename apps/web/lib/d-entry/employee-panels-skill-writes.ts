@@ -489,6 +489,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       signal,
       requireCurrentAccess,
     );
+    await assertCurrent();
     return Response.json(
       EmployeeAuthoredSkillConfirmResultSchema.parse({
         status,
