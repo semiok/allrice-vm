@@ -126,6 +126,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       theme?: 'light' | 'dark';
       scenario?: Scenario;
       empty?: boolean;
+      keepMounted?: boolean;
       shared?: boolean;
       holdConfirm?: boolean;
       height?: number;
@@ -385,7 +386,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       await route.abort();
     });
     await page.goto(
-      `${origin}/chatflow?theme=${theme}${options.shared ? '&shared=1' : ''}`,
+      `${origin}/chatflow?theme=${theme}${options.shared ? '&shared=1' : ''}${options.keepMounted ? '&keep-mounted=1' : ''}`,
     );
     await page
       .getByRole('heading', { name: 'AI 员工详情', exact: true })
@@ -939,7 +940,8 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
   });
 
   it('requires a writable catalog to restore an unknown confirmation', async () => {
-    await withFixture({ scenario: 'unknown-receipt' }, async (f) => {
+    const options = { scenario: 'unknown-receipt', keepMounted: true } as const;
+    await withFixture(options, async (f) => {
       const { page, catalogs, requests, setCatalogUnavailable } = f;
       const layer = dialog(page);
       const readError = '技能读取失败，请重试。';
@@ -969,18 +971,30 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       await page.getByText(readError, { exact: true }).waitFor();
       const id = skillTestId(7);
       const writable = catalogs.get(id)!;
-      catalogs.set(id, {
+      const readable = {
         ...writable,
         canInstall: false,
         personalSkills: writable.personalSkills.map((skill) => ({
           ...skill,
           canUninstall: false,
         })),
-      });
+      };
+      catalogs.set(id, readable);
       setCatalogUnavailable(false);
       await page.getByRole('button', { name: '重试', exact: true }).click();
       await ready(page);
       expect(await layer.count()).toBe(0);
+      expect(writes(requests)).toHaveLength(1);
+
+      catalogs.set(id, writable);
+      await closeDetails.click();
+      await reopenDetails.click();
+      await layer.getByText(unknownCopy, { exact: true }).waitFor();
+      await layer.getByRole('button', { name: '取消', exact: true }).click();
+      catalogs.set(id, readable);
+      await layer.getByRole('button', { name: '读取', exact: true }).click();
+      await layer.waitFor({ state: 'hidden' });
+      await ready(page);
       expect(writes(requests)).toHaveLength(1);
 
       catalogs.set(id, writable);
