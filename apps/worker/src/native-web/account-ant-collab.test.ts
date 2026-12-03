@@ -327,6 +327,18 @@ describe('scoped native Ant Collaboration composition', () => {
         revision: 1,
         grantEpoch: f.epoch,
       });
+      expect(f.service.read(f.a.id, f.epoch)).toEqual({
+        enabled: false,
+        revision: 1,
+      });
+      expect(f.service.read(f.a.id, f.epoch, true)).toEqual({
+        enabled: true,
+        revision: 1,
+      });
+      expect(f.service.read(f.a.id, randomUUID(), true)).toEqual({
+        enabled: false,
+        revision: 1,
+      });
       f.readGrant.mockRejectedValueOnce(Error('Authority unavailable'));
       await f.service.restore(f.a.id);
       await f.service.set(f.a.id, { enabled: true, revision: 1 }, f.epoch);

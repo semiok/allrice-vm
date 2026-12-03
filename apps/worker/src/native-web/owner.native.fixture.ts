@@ -602,14 +602,14 @@ export async function setupNativeWebFixture(
                  if (body.command === 'set-ant-collab')
                    return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
                  if (body.command === 'read-ant-collab-preference')
-                   return Response.json({ value: antCollab.read(id, grantEpoch) });
+                   return Response.json({ value: antCollab.read(id, grantEpoch, body.args.storedOnly === true) });
                  if (body.command === 'read-inbox')
                    return Response.json({
                      value: nativeInboxFacts(await readNativeDelegationJournal(ctx, id, signal), body.args),
                    });
                  if (body.command === 'read-delegation-result')
                    return Response.json({
-                     value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId),
+                     value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
                    });
                  if (body.command === 'fixture-enroll') {
                    if (!config.employees.some(employee => employee.employeeInstanceId === id))

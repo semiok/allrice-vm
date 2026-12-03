@@ -1561,6 +1561,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   id: row.native_session_id,
                   messageId: row.native_message_id,
                   requestId: row.request_id,
+                  forTeamReturn: true,
                 },
                 active,
               );
@@ -1579,6 +1580,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 {
                   id: delivery.nativeSessionId,
                   grantEpoch: delivery.authorization.grantEpoch,
+                  storedOnly: true,
                 },
                 checking,
               ),
@@ -1761,6 +1763,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
           { timeout: 10_000, interval: 50 },
         );
+        const [returned] = await db`
+          select q.id,q.native_message_id,q.request_id,r.state as run_state
+          from allrice_d_entry_task_queue q join allrice_runs r on r.id=q.id
+          where q.person_id=${user} and q.request_id=${dEntryTeamReturnRequestId(issuedDelegation.runId)}
+        `;
+        expect(returned?.run_state).toBe('succeeded');
+        const persisted = await fixtureControl(
+          'read-delegation-result',
+          {
+            id: sessionId,
+            messageId: returned!.native_message_id,
+            requestId: returned!.request_id,
+          },
+          signal,
+        );
+        expect(persisted).toBe('小蓝哥报了 14，小红妹报了 5，加总为 19。');
         expect(
           await db`select r.state, o.origin->'source' source
           from allrice_runs r join allrice_d_entry_business_run_origins o on o.run_id=r.id
@@ -1787,6 +1805,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           },
         ]);
+        console.info(
+          'Team Task native closure',
+          JSON.stringify({
+            leadRunId: issuedDelegation.runId,
+            returnedRunId: returned!.id,
+            currentConversation: session.threadId,
+            memberThreads: [receiver.root.threadId, second.root.threadId],
+            summary: persisted,
+          }),
+        );
       } finally {
         releaseScores.resolve();
         await runtime.close();

@@ -16,6 +16,10 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
+import {
+  assertAccountTeamReturn,
+  type ReadTeamReturnPreference,
+} from './account-team-return-authority.js';
 
 const denied = () => new DataAccessError('authorization_denied');
 
@@ -110,6 +114,7 @@ export async function readAccountRecoveryDecision(
 
 export function createAccountRecoveryAuthority(
   store: DEntryAccountHostStore,
+  readTeamReturnPreference?: ReadTeamReturnPreference,
 ): DEntryTaskRecoveryAuthority {
   return {
     async withCurrent(host, binding, task, checkpoint, signal, operation) {
@@ -174,6 +179,14 @@ export function createAccountRecoveryAuthority(
             for share of q,f`;
           if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
             throw denied();
+          await assertAccountTeamReturn(
+            tx,
+            host,
+            binding,
+            task,
+            active,
+            readTeamReturnPreference,
+          );
           active.throwIfAborted();
           return operation(active);
         },

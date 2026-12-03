@@ -447,6 +447,48 @@ export type AuthorizeQueuedSchedule = (
   requestId: string,
 ) => Promise<void>;
 
+export async function assertDEntryTeamReturnDisclosures(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  delivery: DEntryTeamReturn,
+  disclosedMemberIds: readonly string[],
+) {
+  const context = dEntryTeamReturnContext(host, delivery);
+  for (const id of disclosedMemberIds) {
+    const member = delivery.members.find((candidate) => candidate.id === id);
+    if (
+      !member ||
+      !isDeepStrictEqual(member.authorization, delivery.authorization)
+    )
+      return deny();
+    const scope = { ...context, workspaceId: member.workspaceId };
+    if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
+    await getEmployeeInstance(scope, member.employeeInstanceId, tx);
+    const origin = await readDEntryEmployeeSessionOrigin(
+      { ...host, nativeSessionId: member.nativeSessionId },
+      tx,
+    );
+    if (
+      !origin ||
+      origin.binding.threadId !== member.threadId ||
+      origin.binding.workspaceId !== member.workspaceId ||
+      origin.binding.employeeInstanceId !== member.employeeInstanceId ||
+      origin.binding.parentNativeSessionId !== null
+    )
+      return deny();
+    await assertDEntryA2WriteOpen(tx, origin.binding);
+    const [thread] = await tx`select t.id from allrice_chat_sessions t
+      join allrice_employee_instances e on e.id=t.employee_instance_id and e.archived_at is null
+      join allrice_employee_assignments a on a.id=e.assignment_id and a.active
+      where t.id=${member.threadId} and t.organization_id=${host.organizationId}
+        and t.workspace_id=${member.workspaceId} and t.owner_id=${host.personId}
+        and t.employee_instance_id=${member.employeeInstanceId}
+        and t.archived_at is null and t.visibility='private' and t.execution_generation='4.0'
+      for share of t,e,a`;
+    if (!thread) return deny();
+  }
+}
+
 /** Exact account inbox acceptance and execution fence in the caller transaction. */
 export async function readLockedDEntryTaskModelAdmission(
   tx: Sql | TransactionSql,
@@ -1773,6 +1815,7 @@ export function createDEntryTaskQueue(
           input: {
             teamReturnToLead: true,
             teamReturnAuthorization: delivery.authorization,
+            teamReturnMemberIds: [...disclosedMemberIds],
             delegation: {
               runId: delivery.runId,
               nativeSessionId: delivery.nativeSessionId,
@@ -1822,40 +1865,12 @@ export function createDEntryTaskQueue(
             return deny();
           await assertDEntryA2WriteOpen(tx, binding);
           await getEmployeeInstance(context, binding.employeeInstanceId, tx);
-          for (const id of disclosedMemberIds) {
-            const member = current.members.find(
-              (candidate) => candidate.id === id,
-            );
-            if (
-              !member ||
-              !isDeepStrictEqual(member.authorization, delivery.authorization)
-            )
-              return deny();
-            const scope = { ...context, workspaceId: member.workspaceId };
-            if (!(await readContentPrincipal(scope, tx, true))?.writable)
-              return deny();
-            await getEmployeeInstance(scope, member.employeeInstanceId, tx);
-            const origin = await readDEntryEmployeeSessionOrigin(
-              { ...host, nativeSessionId: member.nativeSessionId },
-              tx,
-            );
-            if (
-              !origin ||
-              origin.binding.threadId !== member.threadId ||
-              origin.binding.workspaceId !== member.workspaceId ||
-              origin.binding.employeeInstanceId !== member.employeeInstanceId ||
-              origin.binding.parentNativeSessionId !== null
-            )
-              return deny();
-            await assertDEntryA2WriteOpen(tx, origin.binding);
-            const [thread] = await tx`select id from allrice_chat_sessions
-              where id=${member.threadId} and organization_id=${host.organizationId}
-                and workspace_id=${member.workspaceId} and owner_id=${host.personId}
-                and employee_instance_id=${member.employeeInstanceId}
-                and archived_at is null and visibility='private' and execution_generation='4.0'
-              for share`;
-            if (!thread) return deny();
-          }
+          await assertDEntryTeamReturnDisclosures(
+            tx,
+            host,
+            current,
+            disclosedMemberIds,
+          );
           return current.loginSessionId;
         },
         signal,

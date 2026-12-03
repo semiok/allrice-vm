@@ -3914,11 +3914,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toBe(true);
             await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
-            if (dockEvidence)
-              await page.screenshot({
-                path: join(dockEvidence, 'team-on.png'),
-                animations: 'disabled',
-              });
+            if (dockEvidence) {
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.emulateMedia({ colorScheme: theme });
+                  await page.evaluate(
+                    (value) => window.__a6Observed!.setTheme(value),
+                    theme,
+                  );
+                  const primary = teamGuide.getByRole('button', {
+                    name: '填入示例到对话',
+                  });
+                  await expectDefaultGuidePrimary(primary);
+                  expect(
+                    await teamGuide.evaluate(
+                      (dialog) =>
+                        dialog.scrollWidth <= dialog.clientWidth &&
+                        document.documentElement.scrollWidth ===
+                          window.innerWidth,
+                    ),
+                  ).toBe(true);
+                  await page.screenshot({
+                    path: join(
+                      dockEvidence,
+                      `team-guide-${width}-${theme}.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.emulateMedia({ colorScheme: 'light' });
+              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+            }
             await page.keyboard.press('Escape');
             await teamGuide.waitFor({ state: 'hidden' });
             await expect

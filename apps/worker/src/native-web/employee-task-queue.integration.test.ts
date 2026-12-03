@@ -1,5 +1,6 @@
 import {
   changeTeamTaskPlugin,
+  lockTeamTaskSession,
   readTeamTaskPluginGrant,
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
@@ -104,6 +105,7 @@ import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import { readAccountGuestSession } from './production-account-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
+import { assertAccountTeamReturn } from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
@@ -118,7 +120,10 @@ import {
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
 import { PersonVmError } from '@allrice/person-vm';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  NativePromptReprepare,
+} from './employee-session-authority.js';
 import {
   accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
@@ -3953,6 +3958,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       queued: 1,
       active: 0,
     });
+    const aAssignment = f.a.employeeInstanceId;
+    await db`update allrice_employee_assignments set active=false
+      where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
+    try {
+      expect(await queue.readHostActivity(host)).toMatchObject({ queued: 0 });
+    } finally {
+      await db`update allrice_employee_assignments set active=true
+        where id=(select assignment_id from allrice_employee_instances where id=${aAssignment})`;
+    }
     const returnToLead = (epoch: string, enabled = true) =>
       queue.enqueueTeamReturn(
         host,
@@ -3980,14 +3994,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ]);
     expect(replay.id).toBe(first.id);
     expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+    const ticket = (await queue.reserve(host))!;
+    expect(ticket.id).toBe(first.id);
+    const recheck = (revision: number) =>
+      db.begin((tx) =>
+        assertAccountTeamReturn(tx, host, f.a, ticket, signal, async () => ({
+          enabled: true,
+          revision,
+        })),
+      );
+    await recheck(1);
+    await expect(recheck(3)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await db.begin(async (tx) => {
+      await lockTeamTaskSession(tx, host, f.a.nativeSessionId, true);
+      await expect(recheck(1)).rejects.toBeInstanceOf(NativePromptReprepare);
+    });
+    await recheck(1);
     await db`update allrice_employee_assignments set active=false
       where id=(select assignment_id from allrice_employee_instances where id=${c.root.employeeInstanceId})`;
+    await expect(recheck(1)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
     expect(
       (
         await readDEntryDelegationTeam(f.context, host, f.a.threadId, signal)
       ).tasks.map(({ id }) => id),
     ).toEqual([b.id]);
-    expect(await queue.reserve(host)).toMatchObject({
+    expect(ticket).toMatchObject({
       id: first.id,
       source: 'delegation',
       nativeSessionId: f.a.nativeSessionId,

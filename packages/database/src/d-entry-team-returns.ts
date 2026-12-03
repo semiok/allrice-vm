@@ -22,6 +22,7 @@ export type DEntryTeamReturn = {
     employeeInstanceId: string;
     threadId: string;
     nativeSessionId: string;
+    description: string | null;
     authorization: DEntryTeamReturnAuthorization | null;
     state: Extract<DEntryTaskQueueState, 'succeeded' | 'failed' | 'cancelled'>;
   }[];
@@ -69,6 +70,7 @@ export function readDEntryTeamReturns(
         'id', member.id, 'workspaceId', member.workspace_id,
         'employeeInstanceId', member.employee_instance_id, 'state', member.state,
         'nativeSessionId', member.native_session_id, 'threadId', member.thread_id,
+        'description', member.input->'request'->'content'->0->>'text',
         'authorization', member.input->'teamReturnAuthorization'
       ) order by member.position) as members
     from allrice_d_entry_task_queue lead
@@ -82,6 +84,12 @@ export function readDEntryTeamReturns(
     join allrice_employee_instances employee on employee.id=lead.employee_instance_id
       and employee.owner_id=lead.person_id and employee.organization_id=lead.organization_id
       and employee.workspace_id=lead.workspace_id and employee.archived_at is null
+    join allrice_employee_assignments assignment on assignment.id=employee.assignment_id
+      and assignment.organization_id=lead.organization_id and assignment.workspace_id=lead.workspace_id
+      and assignment.user_id=lead.person_id and assignment.active
+    join allrice_employees definition on definition.id=assignment.employee_id
+      and definition.organization_id=lead.organization_id and definition.workspace_id=lead.workspace_id
+      and definition.status='active'
     join allrice_d_entry_task_queue member on member.person_id=lead.person_id
       and member.organization_id=lead.organization_id and member.vm_id=lead.vm_id
       and member.source='delegation' and member.employee_instance_id<>lead.employee_instance_id
@@ -98,6 +106,11 @@ export function readDEntryTeamReturns(
       and lead.input->>'teamReturnDismissed' is distinct from 'true'
       and lead.native_message_id is not null
       and login.revoked_at is null and login.expires_at>clock_timestamp()
+      and not exists(
+        select 1 from allrice_platform_employee_tenant_assignments withdrawn
+        where withdrawn.organization_id=lead.organization_id and withdrawn.workspace_id=lead.workspace_id
+          and withdrawn.tenant_employee_id=definition.id and not withdrawn.active
+      )
       ${
         runId
           ? sql`and lead.id=${runId}`

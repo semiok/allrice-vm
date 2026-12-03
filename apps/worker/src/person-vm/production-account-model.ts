@@ -14,6 +14,7 @@ import {
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
+  DataAccessError,
   getDatabase,
   getEmployeeInstance,
   readAccountBrandMediaGrant,
@@ -54,6 +55,10 @@ import {
   scheduledRunId,
 } from './production-scheduled-model.js';
 import type { NativeRunJournalOwners } from './production-native-run-reconciliation.js';
+import {
+  assertAccountTeamReturn,
+  type ReadTeamReturnPreference,
+} from '../native-web/account-team-return-authority.js';
 
 export type AccountNativeModelGuest = Pick<
   NativeWebOwner,
@@ -81,6 +86,7 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
     key: DEntryAccountHostKey;
     guest: AccountNativeModelGuest;
     sessions: DEntryEmployeeSessionNativePort;
+    readTeamReturnPreference?: ReadTeamReturnPreference;
     openAiSolHigh?(): boolean;
     readAcceptedMessage(
       nativeSessionId: string,
@@ -147,6 +153,7 @@ export function createProductionAccountModel(
       key,
       guest,
       sessions,
+      readTeamReturnPreference,
       openAiSolHigh,
       readAcceptedMessage,
       readGoalAttempt,
@@ -547,6 +554,7 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
     const teamEmployee = root.binding;
+    const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -561,6 +569,25 @@ export function createProductionAccountModel(
         signal.throwIfAborted();
       }
       await assertTeamGrant(signal, tx);
+      if (teamReturnTask && tx) {
+        try {
+          await assertAccountTeamReturn(
+            tx,
+            key,
+            teamEmployee,
+            teamReturnTask,
+            signal,
+            readTeamReturnPreference,
+          );
+        } catch (error) {
+          if (
+            error instanceof DataAccessError &&
+            error.code === 'authorization_denied'
+          )
+            return denied();
+          throw error;
+        }
+      }
     }
     async function assertTeamGrant(
       signal: AbortSignal,
@@ -693,7 +720,7 @@ export function createProductionAccountModel(
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
-        wanted.teamGrantEpoch || wanted.brandMediaGrant
+        teamReturnTask || wanted.teamGrantEpoch || wanted.brandMediaGrant
           ? assertPluginGrants
           : undefined,
       readAttempt,

@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
   createDEntryDelegationToolInput,
+  DEntryDelegationReturnTextLimit,
   DEntryDelegationToolName,
 } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
@@ -385,6 +386,7 @@ export function nativeDelegationResult(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   messageId: string,
   requestId: string,
+  forTeamReturn = false,
 ) {
   if (
     nativeInboxFacts(inspection, { messageId, requestId, source: 'prompt' })
@@ -410,7 +412,21 @@ export function nativeDelegationResult(
         .map((part) => part.text)
         .join('\n')
         .trim();
-      if (text) result = text.slice(0, 2048);
+      if (!text) continue;
+      if (!forTeamReturn) result = text.slice(0, 2048);
+      else if (text.length <= DEntryDelegationReturnTextLimit) result = text;
+      else {
+        const omitted = '\n… 中间内容已省略，完整结果见同事会话 …\n';
+        const head = Math.floor(
+          (DEntryDelegationReturnTextLimit - omitted.length) / 2,
+        );
+        result =
+          text.slice(0, head) +
+          omitted +
+          text.slice(
+            -(DEntryDelegationReturnTextLimit - head - omitted.length),
+          );
+      }
     }
   }
   return null;
@@ -1482,17 +1498,22 @@ export async function apply(ctx: Context, config: Configuration) {
         z,
       ),
     'read-ant-collab-preference': (
-      args: { id: string; grantEpoch: string },
+      args: { id: string; grantEpoch: string; storedOnly?: boolean },
       signal: AbortSignal,
     ) => {
-      const { id, grantEpoch } = z
-        .strictObject({ id: z.string().min(1).max(256), grantEpoch: z.uuid() })
+      const { id, grantEpoch, storedOnly } = z
+        .strictObject({
+          id: z.string().min(1).max(256),
+          grantEpoch: z.uuid(),
+          storedOnly: z.literal(true).optional(),
+        })
         .parse(args);
       signal.throwIfAborted();
       if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
       // The Worker already holds the authorization transaction. This local
       // read must not call back into its PostgreSQL pool or restore a tool.
-      return ant.read(id, grantEpoch);
+      // A team return can resume on a cold Host before any tool is mounted.
+      return ant.read(id, grantEpoch, storedOnly);
     },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
@@ -1649,7 +1670,13 @@ export async function apply(ctx: Context, config: Configuration) {
         id,
         messageId,
         requestId,
-      }: { id: string; messageId: string; requestId: string },
+        forTeamReturn,
+      }: {
+        id: string;
+        messageId: string;
+        requestId: string;
+        forTeamReturn?: true;
+      },
       signal: AbortSignal,
     ) => {
       const origin = await readSession(id, signal);
@@ -1659,6 +1686,7 @@ export async function apply(ctx: Context, config: Configuration) {
         await ctx.sessionController.inspect(id as SessionId, signal),
         messageId,
         requestId,
+        forTeamReturn === true,
       );
     },
     'has-attachment-receipts': async (

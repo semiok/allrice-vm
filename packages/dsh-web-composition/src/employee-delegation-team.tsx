@@ -37,6 +37,13 @@ const statuses: Record<DEntryTaskQueueState, [string, StateDotState]> = {
 
 type Person = DEntryDelegationTeam['lead'];
 
+function memberTaskPriority(state: DEntryTaskQueueState) {
+  if (statuses[state][1] === 'ongoing') return 2;
+  if (state === 'queued' || state === 'reserved' || state === 'uncertain')
+    return 1;
+  return 0;
+}
+
 function Status({ status: [label, dot] }: { status: [string, StateDotState] }) {
   return (
     <span className={css.status}>
@@ -185,9 +192,14 @@ export function bindEmployeeDelegationTeam(
           string,
           DEntryDelegationTeam['tasks'][number]
         >();
-        for (const task of view?.tasks ?? [])
-          if (!members.has(task.employeeInstanceId))
+        for (const task of view?.tasks ?? []) {
+          const current = members.get(task.employeeInstanceId);
+          if (
+            !current ||
+            memberTaskPriority(task.state) > memberTaskPriority(current.state)
+          )
             members.set(task.employeeInstanceId, task);
+        }
 
         return (
           <>

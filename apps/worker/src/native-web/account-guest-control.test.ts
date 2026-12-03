@@ -618,6 +618,28 @@ it('projects only completed text from the accepted delegation turn', () => {
   expect(
     nativeDelegationResult(log(events, 5), prompt.id, original.requestId),
   ).toBeNull();
+  const long = [
+    ...events.slice(0, 3),
+    {
+      ...assistant,
+      data: {
+        ...assistant.data,
+        message: createAssistantMessage({
+          content: [
+            { type: 'text', text: 'Data '.repeat(3_000) + 'Result: 14' },
+          ],
+          source: { provider: 'fixture', model: 'fixture' },
+        }),
+      },
+    },
+    ...events.slice(4),
+  ];
+  expect(
+    nativeDelegationResult(log(long), prompt.id, original.requestId),
+  ).toHaveLength(2048);
+  expect(
+    nativeDelegationResult(log(long), prompt.id, original.requestId, true),
+  ).toMatch(/中间内容已省略[\s\S]*Result: 14$/);
 });
 
 it('delivers the original namespace receipt after transient response loss', async () => {
