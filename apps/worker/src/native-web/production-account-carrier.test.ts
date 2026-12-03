@@ -32,6 +32,148 @@ const nativeWorkspace = {
 };
 
 describe('account browser directory', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('republishes both catalog entries for a selected root on the open mux', async () => {
+    const colleague = {
+      ...root,
+      employeeInstanceId: 'colleague-employee',
+      threadId: 'colleague-thread',
+      nativeWorkspaceId: 'colleague-workspace',
+      nativeSessionId: 'colleague-session',
+    };
+    const workspace = {
+      workspaceId: colleague.nativeWorkspaceId,
+      sessionIds: [colleague.nativeSessionId],
+    };
+    const session = { sessionId: colleague.nativeSessionId };
+    const lifetime = new AbortController();
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const attached = new Set<string>();
+    async function* frame(scopeId: string, endpoint: string, value: object) {
+      yield { scopeId, value };
+      // The carrier registers the observer before pulling the next frame.
+      attached.add(endpoint);
+      await finished;
+    }
+    let workspaceReads = 0;
+    type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+    const native = {
+      host: root,
+      revoked: lifetime.signal,
+      assertCurrent: vi.fn(),
+      owner: {
+        acquirePrincipal: ({ scopeId }: { scopeId: string }) => ({
+          async run() {
+            return {
+              revoked: lifetime.signal,
+              stream: () =>
+                frame(scopeId, '$events', {
+                  type: 'ready',
+                  clientId: 'client',
+                  host: { home: '/work' },
+                }),
+              streamPage: () =>
+                frame(scopeId, 'workspace/follow', {
+                  type: 'baseline',
+                  value: {
+                    items: [workspaceReads++ ? workspace : nativeWorkspace],
+                    archivedSessionIds: [],
+                    pinnedSessionIds: [],
+                  },
+                }),
+              async invokePage() {
+                return { value: { items: [session] }, attachments: [] };
+              },
+            };
+          },
+          async close() {},
+        }),
+      },
+    } as unknown as Awaited<ReturnType<OpenNative>>;
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'sealed-fixture',
+    } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
+      roots: [root, colleague],
+    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockImplementation(
+      async (_context, target) =>
+        ({
+          rootNativeSessionId:
+            target.threadId === colleague.threadId
+              ? colleague.nativeSessionId
+              : root.nativeSessionId,
+          rootOriginDigest: 'fixture-origin',
+        }) as Awaited<
+          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+        >,
+    );
+    const open = createProductionAccountCarrier(async () => native);
+    const input = {
+      initial: root,
+      workspaceId: root.workspaceId,
+      signal: lifetime.signal,
+    } as Parameters<typeof open>[0];
+    const received: unknown[] = [];
+    const carrier = await open(input);
+    const mux = carrier
+      .mux({
+        signal: lifetime.signal,
+        current: async () => input.context,
+        publish: vi.fn(),
+        send: async (value) => {
+          received.push(JSON.parse(value));
+        },
+        incoming: (async function* () {
+          for (const endpoint of ['$events', 'workspace/follow']) {
+            yield {
+              type: 'open' as const,
+              streamId: endpoint,
+              endpoint,
+              payload: { args: {} },
+            };
+          }
+          await finished;
+        })(),
+      })
+      .catch((error) => {
+        if (!lifetime.signal.aborted) throw error;
+      });
+    try {
+      await expect.poll(() => attached.size).toBe(2);
+      carrier.setSelection?.(colleague);
+      await expect
+        .poll(() => received)
+        .toContainEqual({
+          type: 'item',
+          streamId: '$events',
+          value: { type: 'emit', event: 'api-session/added', args: [session] },
+        });
+      await expect
+        .poll(() => received)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'workspace/follow',
+          value: { type: 'upsert', workspace },
+        });
+    } finally {
+      lifetime.abort();
+      finish();
+      await mux;
+      await carrier.close();
+    }
+  });
+
   it('projects Host-wide Workspace and Session catalogs against current A1 origins', () => {
     for (const type of ['baseline', 'replace']) {
       expect(
