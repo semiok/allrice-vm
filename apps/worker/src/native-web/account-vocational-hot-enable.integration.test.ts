@@ -33,6 +33,7 @@ import {
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
   readActiveOfficialSkills,
+  readDEntryAccountDirectory,
   readDEntryDelegationTeam,
   dEntryTeamReturnRequestId,
   requireEmployeePanelsAccess,
@@ -86,6 +87,7 @@ import { prepareAccountTeamReturn } from './account-team-return-authority.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
+import { createBrowserArtifacts } from '../../../../packages/dsh-web-composition/tests/browser-artifacts.ts';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes hot-enabled market and authored Skills alongside memory and Team Tasks on the same running rc.2 conversation',
@@ -1826,6 +1828,86 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         );
         expect(persisted).toBe('小蓝哥报了 14，小红妹报了 5，加总为 19。');
+        if (process.env.ALLRICE_RUN_TEAM_TASK_HISTORY_SCREENSHOTS === '1') {
+          const { chromium } = await import('playwright-core');
+          const browser = await chromium.launch({
+            headless: true,
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+          });
+          try {
+            const initial = {
+              workspaceId: session.workspaceId,
+              employeeInstanceId: session.employeeInstanceId,
+              threadId: session.threadId,
+            };
+            const [directory, board, team, auth] = await Promise.all([
+              readDEntryAccountDirectory(context, initial, host.vmId, signal),
+              readDEntryDelegationTeam(context, host, session.threadId, signal),
+              teamControl(),
+              fixture.scope.readNativeWebAuth!(fixture.launch.auth, signal),
+            ]);
+            const account = JSON.stringify({
+              initial,
+              directory,
+              board,
+              team,
+              principal: {
+                organizationId: host.organizationId,
+                personId: host.personId,
+                vmId: host.vmId,
+              },
+            });
+            const page = await browser.newPage({ reducedMotion: 'reduce' });
+            await page.addInitScript({
+              content: `
+                const { initial, directory, board, team, principal } = ${account};
+                const signal = new AbortController().signal;
+                const roots = directory.roots.map(target => ({ target, signal }));
+                window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
+                  initial, signal, principal, sidebar: {},
+                  getDirectory: () => ({ workspace: directory.workspace, roots }),
+                  subscribeDirectory: () => () => {},
+                  openThread: async ({ threadId }) => threadId,
+                  readDelegationTeam: async () => board,
+                  antCollab: async () => team,
+                };
+              `,
+            });
+            await page.goto(auth.authenticatedUrl).catch(() => {
+              throw Error('Isolated rc.2 browser handoff did not load');
+            });
+            const confirm = page.getByRole('button', {
+              name: /^(Continue|继续)$/,
+            });
+            if (await confirm.isVisible()) await confirm.click();
+            await page
+              .getByText(persisted as string, { exact: true })
+              .waitFor({ timeout: 10_000 });
+            const output = await createBrowserArtifacts();
+            for (const width of [1440, 390]) {
+              await page.setViewportSize({ width, height: 900 });
+              for (const theme of ['light', 'dark'] as const) {
+                await page.emulateMedia({ colorScheme: theme });
+                await page.waitForFunction(
+                  (dark) =>
+                    document.body.hasAttribute('data-ds-dark-theme') === dark,
+                  theme === 'dark',
+                );
+                await page.screenshot({
+                  path: join(output, `team-summary-${width}-${theme}.png`),
+                  animations: 'disabled',
+                });
+              }
+            }
+            console.info(
+              'Team Task retained native browser evidence:',
+              output,
+              browser.version(),
+            );
+          } finally {
+            await browser.close();
+          }
+        }
         expect(
           await db`select r.state, o.origin->'source' source
           from allrice_runs r join allrice_d_entry_business_run_origins o on o.run_id=r.id
