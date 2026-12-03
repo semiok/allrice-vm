@@ -94,7 +94,10 @@ import { createAccountTaskRuntime } from './account-task-runtime.js';
 import type { NativeInboxLookup } from './account-guest-control.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
-import { withAccountPromptScope } from './account-prompt-scope.js';
+import {
+  joinFailedAccountPrompt,
+  withAccountPromptScope,
+} from './account-prompt-scope.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
 import {
   createAccountRecoveryAuthority,
@@ -1699,6 +1702,8 @@ export function createProductionStageAAccountControl(input: {
               } as const;
               stage = 'inbox-authority';
               await withInboxAuthority(async (active, tx) => {
+                const job = entry.job;
+                if (!job || entry.owner !== owner) throw unavailable();
                 stage = 'model-route';
                 const selected = await modelForRoot(entry, binding, tx);
                 active.throwIfAborted();
@@ -1735,38 +1740,31 @@ export function createProductionStageAAccountControl(input: {
                       'code' in error &&
                       typeof error.code === 'string' &&
                       isCertainNativePromptRejection(invocation, error.code);
-                    // An unacknowledged close is not a Guest join. Only this
-                    // exact pinned job can be cancelled through the provider.
+                    // A failed scope close can outlive the local control
+                    // callback. Quarantine this exact runtime until native exit.
                     if (!rejected) {
-                      try {
-                        await scope.close();
-                      } catch (cause) {
-                        stage = 'inbox-join';
-                        const job = entry.job;
-                        if (
-                          !job ||
-                          entries.get(entry.host.personId) !== entry ||
-                          entry.owner !== owner
-                        )
-                          throw new PersonVmError('CLEANUP_INCOMPLETE', {
-                            cause,
-                          });
-                        console.warn(
-                          '[person-vm] native inbox scope close unconfirmed',
-                          {
-                            executionId: task.id,
-                            ...accountControlDiagnostic(cause),
-                          },
-                        );
-                        await job.cancelAndWait(
-                          AbortSignal.any([
-                            input.lifetime,
-                            AbortSignal.timeout(
-                              input.configuration.cleanupTimeoutMs,
-                            ),
-                          ]),
-                        );
-                      }
+                      await joinFailedAccountPrompt({
+                        closeScope: () => scope.close(),
+                        joinJob: (signal) => job.cancelAndWait(signal),
+                        quarantine(cause) {
+                          stage = 'inbox-join';
+                          const failure = new PersonVmError(
+                            'CLEANUP_INCOMPLETE',
+                            { cause },
+                          );
+                          entry.failure = failure;
+                          entry.stop.abort(failure);
+                          console.warn(
+                            '[person-vm] native inbox scope close unconfirmed',
+                            {
+                              executionId: task.id,
+                              ...accountControlDiagnostic(cause),
+                            },
+                          );
+                        },
+                        lifetime: input.lifetime,
+                        cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+                      });
                     }
                     throw error;
                   });
