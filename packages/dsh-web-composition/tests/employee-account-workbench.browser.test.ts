@@ -5880,6 +5880,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       () => document.documentElement.scrollWidth,
                     ),
                   ).toBe(width);
+                  if (state === 'employee-controls') {
+                    const first = (await page
+                      .getByRole('button', { name: '产品策划', exact: true })
+                      .boundingBox())!;
+                    const second = (await page
+                      .getByRole('button', { name: '数据分析', exact: true })
+                      .boundingBox())!;
+                    if (width === 1440) {
+                      expect(second.y).toBe(first.y);
+                      expect(second.x).toBeGreaterThan(first.x + first.width);
+                      expect(second.width).toBeLessThan(560);
+                    } else {
+                      expect(second.x).toBe(first.x);
+                      expect(second.y).toBeGreaterThan(first.y + first.height);
+                    }
+                  }
                   if (state === 'vocational') {
                     const nav = page.getByRole('button', {
                       name: '职业技能',

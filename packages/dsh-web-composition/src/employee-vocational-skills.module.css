@@ -169,7 +169,19 @@
 
 .people {
   display: grid;
-  gap: var(--ar-space-2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--ar-space-3);
+}
+
+.peopleNotice {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 767px) {
+  .people {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .person {
@@ -207,6 +219,10 @@
   overflow-wrap: anywhere;
 }
 
+.person .personHeader:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
 .personHeader > svg {
   flex: none;
   color: var(--dsw-alias-label-secondary);
@@ -228,6 +244,24 @@
 
 .personCapabilities :is(ul, p) {
   margin-block: 0;
+}
+
+.personCapabilities .bindings {
+  gap: 0;
+}
+
+.personCapabilities .bindings li {
+  padding: var(--ar-space-1) var(--ar-space-2);
+  min-block-size: 32px;
+}
+
+.personCapabilities .bindings li + li {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}
+
+.personCapabilities .bindings li:hover {
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .personCapabilities .pluginBinding {

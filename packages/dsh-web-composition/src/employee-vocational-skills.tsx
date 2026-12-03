@@ -992,7 +992,7 @@ function VocationalView({
         back={back}
         renderEmployees={({ view, saving, feedback, setEnabled }) => (
           <div className={css.people}>
-            {feedback}
+            {feedback && <div className={css.peopleNotice}>{feedback}</div>}
             {employees.map((employee) => {
               const open = expanded === employee.id;
               const detailsId = id + '-employee-' + employee.id;
