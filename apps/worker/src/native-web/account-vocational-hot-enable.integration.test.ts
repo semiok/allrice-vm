@@ -507,10 +507,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   name === DEntryDelegationToolName,
               ) ?? false,
             ).toBe(teamOnThisTurn);
-            if (turn.delegated)
+            if (turn.armed?.nativeSessionId !== sessionId)
               expect(
-                body.tools?.map(({ name }: { name: string }) => name) ?? [],
-              ).not.toContain(employeeSkillAuthorTool);
+                body.tools?.some(
+                  ({ name }: { name: string }) =>
+                    name === employeeSkillAuthorTool,
+                ) ?? false,
+              ).toBe(!turn.delegated);
             const seen = (body.tools ?? [])
               .map(({ name }: { name: string }) => name)
               .filter((name: string) => marketNames.has(name))

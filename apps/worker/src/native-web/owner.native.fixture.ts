@@ -293,7 +293,19 @@ export async function setupNativeWebFixture(
         },
         profiles: [
           principalProfile,
-          ...(isolated.additionalAccountEmployees ?? []),
+          ...(isolated.additionalAccountEmployees ?? []).map(
+            ({
+              workspaceId,
+              employeeInstanceId,
+              employeeRevision,
+              employeeVersionId,
+            }) => ({
+              workspaceId,
+              employeeInstanceId,
+              employeeRevision,
+              employeeVersionId,
+            }),
+          ),
         ],
         presets: [],
         seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
