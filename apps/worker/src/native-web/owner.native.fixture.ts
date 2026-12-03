@@ -885,7 +885,7 @@ export async function setupNativeWebFixture(
       receipts: number;
     }
   >();
-  let authRead = false;
+  let authenticatedUrl: string | undefined;
   let kills = 0,
     waitSignal: AbortSignal | undefined,
     job!: PersonVmManagedJob,
@@ -1049,7 +1049,7 @@ export async function setupNativeWebFixture(
       try {
         const [text] = await Promise.all([read, release]);
         const auth = parseNativeWebAuth(text, request);
-        authRead = true;
+        authenticatedUrl = auth.authenticatedUrl;
         if (trace) trace.receipts++;
         return auth;
       } finally {
@@ -1089,7 +1089,7 @@ export async function setupNativeWebFixture(
       () => 'unavailable',
     );
     throw new Error(
-      `Isolated CLI startup failed (auth: ${authRead}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})${vocationalStartup.length ? '\n' + vocationalStartup.join('\n') : ''}`,
+      `Isolated CLI startup failed (auth: ${Boolean(authenticatedUrl)}, patch: ${patchRead}, exit: ${child?.exitCode}, events: ${checkpoints}, signals: ${[...diagnostics].join(', ')})${vocationalStartup.length ? '\n' + vocationalStartup.join('\n') : ''}`,
       { cause: error },
     );
   });
@@ -1112,6 +1112,11 @@ export async function setupNativeWebFixture(
     scope,
     seal,
     launch,
+    browserUrl() {
+      if (!authenticatedUrl)
+        throw Error('Isolated browser authentication unavailable');
+      return authenticatedUrl;
+    },
     async observedProfilePatch() {
       return {
         expected: await realpath(profilePatch),

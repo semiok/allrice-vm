@@ -1877,11 +1877,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeInstanceId: session.employeeInstanceId,
               threadId: session.threadId,
             };
-            const [directory, board, team, auth] = await Promise.all([
+            const [directory, board, team] = await Promise.all([
               readDEntryAccountDirectory(context, initial, host.vmId, signal),
               readDEntryDelegationTeam(context, host, session.threadId, signal),
               teamControl(),
-              fixture.scope.readNativeWebAuth!(fixture.launch.auth, signal),
             ]);
             const account = JSON.stringify({
               initial,
@@ -1910,7 +1909,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 };
               `,
             });
-            await page.goto(auth.authenticatedUrl).catch(() => {
+            await page.goto(fixture.browserUrl()).catch(() => {
               throw Error('Isolated rc.2 browser handoff did not load');
             });
             const confirm = page.getByRole('button', {
