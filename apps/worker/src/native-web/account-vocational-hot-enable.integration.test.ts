@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
+import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import {
@@ -32,6 +33,8 @@ import {
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
   readActiveOfficialSkills,
+  readDEntryDelegationTeam,
+  dEntryTeamReturnRequestId,
   requireEmployeePanelsAccess,
   updateEmployeeInstance,
   type DEntryTaskClaim,
@@ -43,6 +46,7 @@ import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import {
   readOfficialSkillBody,
@@ -71,10 +75,13 @@ import {
   readAccountGuestSession,
   readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
+  resolveAccountTeamReturn,
   runAccountTeamDelegation,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
 
@@ -163,18 +170,31 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expectedOwnerId: user,
         workspaceId: workspace,
         requestId: randomUUID(),
-        profile: { name: 'Market hot-enable employee' },
+        profile: { name: '小明哥' },
       });
       const colleague = await createEmployeeInstance(context, {
         expectedOwnerId: user,
         workspaceId: workspace,
         requestId: randomUUID(),
-        profile: { name: 'Delegation receiver' },
+        profile: { name: '小蓝哥' },
       });
       const colleagueProfile = await requireEmployeePanelsAccess(context, {
         workspaceId: workspace,
         employeeInstanceId: colleague.id,
       });
+      const secondColleague = await createEmployeeInstance(context, {
+        expectedOwnerId: user,
+        workspaceId: workspace,
+        requestId: randomUUID(),
+        profile: { name: '小红妹' },
+      });
+      const secondColleagueProfile = await requireEmployeePanelsAccess(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: secondColleague.id,
+        },
+      );
       const thread = await createChatSession(
         context,
         {
@@ -255,33 +275,42 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const resultSeen = vi.fn();
       let teamEnabled = false;
       const rootsBySession = new Map<string, DEntryEmployeeSessionBinding>();
-      let delivery:
-        | {
-            root: DEntryEmployeeSessionBinding;
-            ticket: DEntryTaskEnqueue;
-            id: string;
-          }
-        | undefined;
-      const received = () => delivery;
-      let turn: {
+      type Delivery = {
+        root: DEntryEmployeeSessionBinding;
+        ticket: DEntryTaskEnqueue;
+        id: string;
+      };
+      const deliveries = new Map<string, Delivery>();
+      type NativeCall = { name: string; args: unknown };
+      type Turn = {
         expected: boolean;
         upstreamUnavailable: boolean;
         frames: number;
         callId: string;
-        armed?: DEntryTaskClaim;
+        armed: DEntryTaskClaim;
         accepted?: boolean;
         messageId?: string;
         delegated?: true;
+        runtimeDispatch?: true;
         beforeTool?: () => Promise<void>;
-        nativeCall?: { name: string; args: unknown };
-        nativeResult?: { isError: boolean; text: string };
+        nativeCalls: NativeCall[];
+        nativeResults: { isError: boolean; text: string }[];
+        reply?: (messages: unknown) => string | Promise<string>;
       };
+      const turns = new Map<string, Turn>();
       const issued = new Map<string, ModelCallBinding | null>();
       const server = createServer((request, response) => {
         void (async () => {
           if (request.url === '/v1/reference') {
-            const armed = turn.armed;
-            if (!armed) throw Error('Missing armed A4 task');
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const bytes = Buffer.concat(chunks);
+            const { sessionId } = z
+              .object({ sessionId: z.string() })
+              .parse(JSON.parse(bytes.toString()));
+            const turn = turns.get(sessionId);
+            if (!turn) throw Error('Missing armed A4 task');
+            const { armed } = turn;
             if (!turn.accepted) {
               const attempt = await fixture.owner.readNativeAttemptFor(
                 context,
@@ -297,20 +326,36 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 observed.occurrence.requestId !== armed.requestId
               )
                 throw Error('Expected an adopted native human prompt');
-              expect(
-                await queue.accepted(host, armed, {
-                  receiptId: observed.occurrence.messageId,
-                  messageId: observed.occurrence.messageId,
-                  // The inbox acceptance precedes the assistant's model attempt.
-                  cursor: observed.sequence,
-                }),
-              ).toBe(true);
+              if (turn.runtimeDispatch)
+                await vi.waitFor(
+                  async () => {
+                    const [row] =
+                      await db`select state from allrice_d_entry_task_queue
+                    where id=${armed.id}`;
+                    expect(row?.state).toBe('running');
+                  },
+                  { timeout: 5_000, interval: 20 },
+                );
+              else
+                expect(
+                  await queue.accepted(host, armed, {
+                    receiptId: observed.occurrence.messageId,
+                    messageId: observed.occurrence.messageId,
+                    // The inbox acceptance precedes the assistant's model attempt.
+                    cursor: observed.sequence,
+                  }),
+                ).toBe(true);
               turn.accepted = true;
               turn.messageId = observed.occurrence.messageId;
             }
             if (!resolveReference)
               throw Error('Missing production model reference route');
-            const resolved = await resolveReference(request, binding, signal);
+            const input = Object.assign(Readable.from([bytes]), {
+              headers: request.headers,
+              method: request.method,
+              url: request.url,
+            }) as IncomingMessage;
+            const resolved = await resolveReference(input, binding, signal);
             if (!resolved) throw Error('Production model reference denied');
             await resolved.dispatch(response, signal);
             return;
@@ -331,7 +376,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             expect(body.generation).toBe(host.generation);
             if (body.command === 'delegate') {
-              expect(body.args.id).toBe(turn.armed?.nativeSessionId);
+              expect(turns.get(body.args.id)?.armed.nativeSessionId).toBe(
+                body.args.id,
+              );
               const { id, callId, messageId, grantEpoch, preferenceRevision } =
                 body.args;
               const request = DEntryDelegationToolInputSchema.parse(
@@ -378,7 +425,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         active,
                         requireGrant,
                       );
-                      delivery = { root, ticket, id: task.id };
+                      deliveries.set(task.id, { root, ticket, id: task.id });
                       return task;
                     },
                   },
@@ -400,6 +447,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             const input = AccountGuestReadSessionRequestSchema.parse(body);
             const { id } = input.args;
+            const turn = turns.get(id);
             if (
               input.args.vocational &&
               turn?.frames === 1 &&
@@ -444,7 +492,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(modelCall).not.toBeUndefined();
           issued.delete(String(reference));
           let callQuote = false;
-          if (modelCall) {
+          const turn = modelCall && turns.get(modelCall.native.rootSessionId);
+          if (modelCall && !turn) throw Error('Missing native model turn');
+          if (modelCall && turn) {
             const stream = new AbortController();
             response.once('close', () => stream.abort());
             const active = AbortSignal.any([signal, stream.signal]);
@@ -523,23 +573,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             callQuote = turn.expected && turn.frames === 1;
             if (turn.expected) await readTeamStatus();
-            if (turn.nativeCall && turn.frames === 1) {
+            const next = turn.nativeCalls[turn.frames - 1];
+            if (next)
               expect(body.tools).toEqual(
                 expect.arrayContaining([
-                  expect.objectContaining({ name: turn.nativeCall.name }),
+                  expect.objectContaining({ name: next.name }),
                 ]),
               );
-            }
-            if (turn.nativeCall && turn.frames === 2) {
+            if (turn.frames > 1 && turn.frames <= turn.nativeCalls.length + 1) {
+              const index = turn.frames - 2;
+              const callId = index ? turn.callId + '-' + index : turn.callId;
               const result = body.messages.find(
                 (message: { role: string; toolCallId?: string }) =>
-                  message.role === 'tool' && message.toolCallId === turn.callId,
+                  message.role === 'tool' && message.toolCallId === callId,
               );
               expect(result?.content[0]?.type).toBe('text');
-              turn.nativeResult = {
+              turn.nativeResults.push({
                 isError: result.isError,
                 text: result.content[0].text,
-              };
+              });
             }
             if (turn.expected && !callQuote) {
               const result = body.messages.find(
@@ -565,21 +617,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           const tool = callQuote
             ? { name: quote.name, args: quoteArgs }
-            : modelCall && turn.frames === 1
-              ? turn.nativeCall
+            : turn
+              ? turn.nativeCalls[turn.frames - 1]
               : undefined;
+          const callIndex = (turn?.frames ?? 1) - 1;
           const chunk = tool
             ? {
                 type: 'tool-call-delta',
                 index: 0,
-                id: turn.callId,
+                id: callIndex ? turn!.callId + '-' + callIndex : turn!.callId,
                 name: tool.name,
                 argumentsDelta: JSON.stringify(tool.args),
               }
             : {
                 type: 'text-delta',
                 index: 0,
-                text: 'Isolated prompt finished.',
+                text:
+                  (await turn?.reply?.(body.messages)) ??
+                  'Isolated prompt finished.',
               };
           response.writeHead(200, { 'content-type': 'application/x-ndjson' });
           response.end(
@@ -623,7 +678,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           accountHost: true,
           accountVocationalControl: true,
-          additionalAccountEmployees: [colleagueProfile],
+          additionalAccountEmployees: [
+            colleagueProfile,
+            secondColleagueProfile,
+          ],
           nativeMemoryEnabled: true,
           identity,
           loginSessionId,
@@ -986,61 +1044,34 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       cleanup.push(async () => {
         skillProbe.mockRestore();
       });
-      async function prompt(
-        expected: boolean,
-        upstreamUnavailable = false,
-        nativeCall?: { name: string; args: unknown },
-        options?: {
-          receiver?: DEntryEmployeeSessionBinding;
-          delivery?: NonNullable<typeof delivery>;
-          beforeTool?: () => Promise<void>;
-        },
+      async function beginTurn(
+        armed: DEntryTaskClaim,
+        root: DEntryEmployeeSessionBinding,
+        parameters: Pick<
+          Turn,
+          | 'expected'
+          | 'upstreamUnavailable'
+          | 'beforeTool'
+          | 'nativeCalls'
+          | 'reply'
+          | 'runtimeDispatch'
+        >,
+        active: AbortSignal,
       ) {
-        const root = options?.delivery?.root ?? options?.receiver ?? session;
         const selected = await requireEmployeePanelsAccess(context, {
           workspaceId: root.workspaceId,
           employeeInstanceId: root.employeeInstanceId,
           threadId: root.threadId,
         });
-        turn = {
-          expected,
-          upstreamUnavailable,
+        const turn: Turn = {
+          ...parameters,
+          armed,
           frames: 0,
           callId: randomUUID(),
-          nativeCall,
-          ...(options?.delivery && { delegated: true }),
-          beforeTool: options?.beforeTool,
+          nativeResults: [],
+          ...(armed.source === 'delegation' && { delegated: true }),
         };
-        const requestId = options?.delivery?.ticket.requestId ?? randomUUID();
-        const input = {
-          request: options?.delivery?.ticket.input.request ?? {
-            sessionId: root.nativeSessionId,
-            requestId,
-            mode: 'queue' as const,
-            content: [
-              {
-                type: 'text' as const,
-                text: nativeCall
-                  ? '请准备或使用这项通用技能。'
-                  : '只用已启用的 market_quote 查 AAPL。',
-              },
-            ],
-          },
-        };
-        const ticket =
-          options?.delivery ??
-          (await queue.enqueuePrompt(
-            context,
-            root,
-            { requestId, input },
-            signal,
-          ));
-        const reserved = await queue.reserve(host);
-        if (!reserved) throw Error('Expected A4 task reservation');
-        expect(reserved.id).toBe(ticket.id);
-        const armed = await queue.arm(host, reserved, 'dispatch');
-        if (!armed) throw Error('Expected A4 dispatch');
-        turn.armed = armed;
+        turns.set(root.nativeSessionId, turn);
         const dispatch = new AbortController();
         const issue: DEntryPrincipalIssue = {
           scopeId: armed.attempt!.attemptId,
@@ -1056,9 +1087,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           fixture.owner,
           issue,
           context,
-          requestId,
+          armed.requestId,
           { memory: true, vocational: true },
-          AbortSignal.any([signal, dispatch.signal]),
+          AbortSignal.any([active, dispatch.signal]),
           async (scope, observer) => {
             await scope.invoke(
               {
@@ -1067,24 +1098,36 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 args: TYPERT_REMOTE.methods['session/prompt']
                   .input({ strict: true })
                   .create()
-                  .parse(input),
+                  .parse({ request: armed.input.request }),
               },
-              signal,
+              active,
             );
-            expect(await observer.readInsertedMessageId(signal)).toBeTruthy();
+            expect(await observer.readInsertedMessageId(active)).toBeTruthy();
             return { kind: 'accepted', settled: observer.settled };
           },
         );
         dispatch.abort();
         if (ack.kind !== 'accepted')
           throw Error('Native inbox denied the prompt');
+        return { root, selected, turn, ack };
+      }
+
+      async function finishTurn({
+        root,
+        selected,
+        turn,
+        ack,
+      }: Awaited<ReturnType<typeof beginTurn>>) {
+        const { armed } = turn;
         await expect(
           Promise.race([
             waitForPromptFact(ack.settled, signal),
             firstError.promise,
           ]),
         ).resolves.toBe('ended');
-        expect(turn.frames).toBe(expected || nativeCall ? 2 : 1);
+        expect(turn.frames).toBe(
+          turn.expected ? 2 : turn.nativeCalls.length + 1,
+        );
 
         const journalOwner = {
           ...binding,
@@ -1119,12 +1162,79 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             owner: journalOwner,
           }),
         ).toBe(true);
+        turns.delete(root.nativeSessionId);
+        return terminal;
+      }
+
+      async function claim(id: string) {
+        const reserved = await queue.reserve(host);
+        if (!reserved) throw Error('Expected A4 task reservation');
+        expect(reserved.id).toBe(id);
+        const armed = await queue.arm(host, reserved, 'dispatch');
+        if (!armed) throw Error('Expected A4 dispatch');
+        return armed;
+      }
+
+      async function prompt(
+        expected: boolean,
+        upstreamUnavailable = false,
+        nativeCall?: NativeCall,
+        options?: {
+          receiver?: DEntryEmployeeSessionBinding;
+          beforeTool?: () => Promise<void>;
+          moreCalls?: NativeCall[];
+          prompt?: string;
+          reply?: Turn['reply'];
+        },
+      ) {
+        const root = options?.receiver ?? session;
+        const requestId = randomUUID();
+        const input = {
+          request: {
+            sessionId: root.nativeSessionId,
+            requestId,
+            mode: 'queue' as const,
+            content: [
+              {
+                type: 'text' as const,
+                text:
+                  options?.prompt ??
+                  (nativeCall
+                    ? '请准备或使用这项通用技能。'
+                    : '只用已启用的 market_quote 查 AAPL。'),
+              },
+            ],
+          },
+        };
+        const ticket = await queue.enqueuePrompt(
+          context,
+          root,
+          { requestId, input },
+          signal,
+        );
+        const armed = await claim(ticket.id);
+        const active = await beginTurn(
+          armed,
+          root,
+          {
+            expected,
+            upstreamUnavailable,
+            nativeCalls: nativeCall
+              ? [nativeCall, ...(options?.moreCalls ?? [])]
+              : [],
+            beforeTool: options?.beforeTool,
+            reply: options?.reply,
+          },
+          signal,
+        );
+        const terminal = await finishTurn(active);
         expect(
           await queue.terminal(host, armed, 'succeeded', randomUUID()),
         ).toBe(true);
         return {
-          callId: turn.callId,
-          result: turn.nativeResult,
+          callId: active.turn.callId,
+          result: active.turn.nativeResults[0],
+          results: active.turn.nativeResults,
           runId: armed.id,
           terminal,
         };
@@ -1140,7 +1250,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           operation: 'install',
           revision: 0,
-          employeeIds: [employee.id, colleague.id],
+          employeeIds: [employee.id, colleague.id, secondColleague.id],
         },
         signal,
         db,
@@ -1291,78 +1401,373 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).resolves.toMatchObject({ enabled: true, revision: 1 });
       teamEnabled = true;
       await readTeamStatus();
-      const instruction = 'Independently check the report table.';
-      const issuedDelegation = await prompt(false, false, {
+      const instruction = '请独立报一个整数。';
+      const delegate = (employeeInstanceId: string) => ({
         name: DEntryDelegationToolName,
         args: {
           operation: 'delegate',
-          employeeInstanceId: colleague.id,
+          employeeInstanceId,
           instructions: instruction,
         },
       });
-      const receiver = received();
-      if (!receiver || !issuedDelegation.result)
-        throw Error('No delegation left the genuine rc.2 root');
-      expect(issuedDelegation.result.isError).toBe(false);
-      expect(JSON.parse(issuedDelegation.result.text)).toEqual({
-        state: 'queued',
-        delegationId: receiver.id,
-      });
-      expect(receiver.root.nativeSessionId).not.toBe(sessionId);
-      expect(receiver.root.employeeInstanceId).toBe(colleague.id);
-      const { requestId: deliveryRequest, operationId: deliveryRoot } =
-        dEntryDelegationDeliveryIds(
-          issuedDelegation.runId,
-          colleague.id,
-          instruction,
-        );
-      expect(receiver.ticket.requestId).toBe(deliveryRequest);
-      expect(receiver.root.nativeSessionId).toBe(deliveryRoot);
-      expect(receiver.root.threadId).toBe(deliveryRoot);
-      const receiverFact = await inspectReceiver(
-        receiver.root.nativeSessionId,
-        receiver.root.nativeWorkspaceId,
-        signal,
-      );
-      expect(receiverFact).toMatchObject({
-        nativeSessionId: deliveryRoot,
-        nativeWorkspaceId: receiver.root.nativeWorkspaceId,
-        agentPreset: dEntryEmployeeAgentPresetId(
-          colleague.id,
-          colleague.revision,
-          colleague.source.employeeVersionId,
-        ),
-        cwd: expect.stringContaining(join('colleagues', colleague.id)),
-        started: false,
-      });
-      await teamControl(
+      const issuedDelegation = await prompt(
+        false,
+        false,
         {
-          ...(await teamControl(undefined, receiver.root.nativeSessionId)),
-          enabled: true,
+          name: DEntryDelegationToolName,
+          args: {
+            operation: 'list',
+            employeeInstanceId: null,
+            instructions: null,
+          },
         },
-        receiver.root.nativeSessionId,
-      );
-      const receivedTurn = await prompt(false, false, undefined, {
-        delivery: receiver,
-      });
-      expect(receivedTurn.runId).toBe(receiver.id);
-      expect(receivedTurn.terminal.reason).toBe('completed');
-      expect(
-        await db`select r.state, o.origin->'source' source
-        from allrice_runs r join allrice_d_entry_business_run_origins o on o.run_id=r.id
-        where r.id=${receiver.id}`,
-      ).toMatchObject([
         {
-          state: 'succeeded',
-          source: {
-            kind: 'delegation',
-            issuer: {
-              runId: issuedDelegation.runId,
-              nativeSessionId: sessionId,
+          prompt: '请小蓝哥和小红妹各报一个数，再把结果相加。',
+          moreCalls: [delegate(colleague.id), delegate(secondColleague.id)],
+          reply: () => '已请两位同事各报一个数。',
+        },
+      );
+      const roster = JSON.parse(issuedDelegation.results[0]!.text);
+      expect(roster.colleagues).toEqual(
+        expect.arrayContaining([
+          { id: colleague.id, name: '小蓝哥' },
+          { id: secondColleague.id, name: '小红妹' },
+        ]),
+      );
+      expect(issuedDelegation.results.map(({ isError }) => isError)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      const [receiver, second] = issuedDelegation.results
+        .slice(1)
+        .map(({ text }) => {
+          const receipt = z
+            .object({ state: z.literal('queued'), delegationId: z.string() })
+            .parse(JSON.parse(text));
+          const delivery = deliveries.get(receipt.delegationId);
+          if (!delivery)
+            throw Error('No delegation left the genuine rc.2 root');
+          return delivery;
+        }) as [Delivery, Delivery];
+      const scores = new Map([
+        [receiver.id, 14],
+        [second.id, 5],
+      ]);
+      for (const [delivery, target] of [
+        [receiver, colleague],
+        [second, secondColleague],
+      ] as const) {
+        expect(delivery.root.nativeSessionId).not.toBe(sessionId);
+        expect(delivery.root.employeeInstanceId).toBe(target.id);
+        const { requestId: deliveryRequest, operationId: deliveryRoot } =
+          dEntryDelegationDeliveryIds(
+            issuedDelegation.runId,
+            target.id,
+            instruction,
+          );
+        expect(delivery.ticket.requestId).toBe(deliveryRequest);
+        expect(delivery.root.nativeSessionId).toBe(deliveryRoot);
+        expect(delivery.root.threadId).toBe(deliveryRoot);
+        expect(
+          await inspectReceiver(
+            delivery.root.nativeSessionId,
+            delivery.root.nativeWorkspaceId,
+            signal,
+          ),
+        ).toMatchObject({
+          nativeSessionId: deliveryRoot,
+          nativeWorkspaceId: delivery.root.nativeWorkspaceId,
+          agentPreset: dEntryEmployeeAgentPresetId(
+            target.id,
+            target.revision,
+            target.source.employeeVersionId,
+          ),
+          cwd: expect.stringContaining(join('colleagues', target.id)),
+          started: false,
+        });
+        await teamControl(
+          {
+            ...(await teamControl(undefined, delivery.root.nativeSessionId)),
+            enabled: true,
+          },
+          delivery.root.nativeSessionId,
+        );
+      }
+
+      const executing = new Map<
+        string,
+        {
+          active: Awaited<ReturnType<typeof beginTurn>>;
+          receipt: {
+            executionId: string;
+            attemptId: string;
+            receiptId: string;
+            messageId: string;
+            cursor: number;
+          };
+        }
+      >();
+      const workersStarted = new Set<string>();
+      const bothStarted = deferred<void>();
+      const releaseScores = deferred<void>();
+      const summaryText = deferred<string>();
+      const nativePort: DEntryEmployeeSessionNativePort = {
+        ...receiverSessions,
+        async inspect(id, workspaceId, active) {
+          if (id !== sessionId)
+            return receiverSessions.inspect(id, workspaceId, active);
+          return {
+            nativeSessionId: sessionId,
+            nativeWorkspaceId: session.nativeWorkspaceId,
+            parentNativeSessionId: null,
+            cwd: session.cwd,
+            agentPreset: session.preset.agentPreset,
+            liveAgentPreset: session.preset.agentPreset,
+            started: true,
+            subagent: false,
+          };
+        },
+      };
+      const unexpected = async () => {
+        throw Error('Unexpected authority path in isolated Team Task');
+      };
+      const runtime = createAccountTaskRuntime({
+        host,
+        lifetime: signal,
+        store: createDEntryAccountHostStore(db),
+        authorizePrompt: unexpected,
+        businessProof: {
+          assertSource: unexpected,
+          assertBuiltinModule: unexpected,
+          assertScheduleAdmission: unexpected,
+        },
+        resolveTeamReturn: (delivery, active) =>
+          resolveAccountTeamReturn(
+            host,
+            delivery,
+            active,
+            async (login, id) => {
+              expect(login.sessionId).toBe(loginSessionId);
+              const [row] = await db`
+              select state,native_session_id,native_message_id,request_id,workspace_id,employee_instance_id,thread_id
+              from allrice_d_entry_task_queue where id=${id} and person_id=${user}
+            `;
+              if (!row) throw Error('Unbound test delegation');
+              const result = await fixtureControl(
+                'read-delegation-result',
+                {
+                  id: row.native_session_id,
+                  messageId: row.native_message_id,
+                  requestId: row.request_id,
+                },
+                active,
+              );
+              return {
+                id,
+                state: row.state,
+                workspaceId: row.workspace_id,
+                employeeInstanceId: row.employee_instance_id,
+                threadId: row.thread_id,
+                result: z.string().parse(result),
+              };
+            },
+          ),
+        ports: {
+          sessionNative: nativePort,
+          sessionAuthority: createEmployeeSessionAuthority(nativePort),
+          recoveryAuthority: { withCurrent: unexpected },
+          nativeInbox: {
+            prepareOutsideDispatchFence: true,
+            resume: unexpected,
+            async send(task, active) {
+              const root = rootsBySession.get(task.nativeSessionId);
+              if (!root || !task.attempt)
+                throw Error('Missing admitted team root');
+              const score = scores.get(task.id);
+              const started = await beginTurn(
+                task,
+                root,
+                {
+                  expected: false,
+                  upstreamUnavailable: false,
+                  runtimeDispatch: true,
+                  nativeCalls: [],
+                  async reply(messages) {
+                    if (score !== undefined) {
+                      workersStarted.add(root.nativeSessionId);
+                      if (workersStarted.size === 2) bothStarted.resolve();
+                      await waitForPromptFact(releaseScores.promise, active);
+                      return String(score);
+                    }
+                    expect(task.requestId).toBe(
+                      dEntryTeamReturnRequestId(issuedDelegation.runId),
+                    );
+                    expect(root.nativeSessionId).toBe(sessionId);
+                    const received = z
+                      .array(
+                        z.object({
+                          content: z.array(
+                            z.object({
+                              type: z.string(),
+                              text: z.string().optional(),
+                            }),
+                          ),
+                        }),
+                      )
+                      .parse(messages);
+                    const report = received
+                      .flatMap(({ content }) => content)
+                      .find(({ text }) =>
+                        text?.startsWith('团队任务的结果已返回。'),
+                      )?.text;
+                    if (!report)
+                      throw Error('Missing coalesced native result message');
+                    const results = z
+                      .array(
+                        z.object({
+                          employee: z.string(),
+                          status: z.literal('succeeded'),
+                          result: z.string(),
+                        }),
+                      )
+                      .parse(JSON.parse(report.split('\n')[1]!));
+                    expect(results.map(({ result }) => Number(result))).toEqual(
+                      [14, 5],
+                    );
+                    const sum = results.reduce(
+                      (total, { result }) => total + Number(result),
+                      0,
+                    );
+                    const response =
+                      results
+                        .map(
+                          ({ employee, result }) => employee + '报了 ' + result,
+                        )
+                        .join('，') +
+                      '，加总为 ' +
+                      sum +
+                      '。';
+                    summaryText.resolve(response);
+                    return response;
+                  },
+                },
+                active,
+              );
+              const attempt = await fixture.owner.readNativeAttemptFor(
+                context,
+                {
+                  kind: 'session',
+                  sessionId: SessionId(task.nativeSessionId),
+                },
+                active,
+              );
+              const accepted = attempt?.observation?.human;
+              if (!accepted || accepted.occurrence.requestId !== task.requestId)
+                throw Error('Missing native team inbox receipt');
+              const receipt = {
+                executionId: task.id,
+                attemptId: task.attempt.attemptId,
+                receiptId: accepted.occurrence.messageId,
+                messageId: accepted.occurrence.messageId,
+                cursor: accepted.sequence,
+              };
+              executing.set(task.id, { active: started, receipt });
+              return { kind: 'accepted', ...receipt };
+            },
+            async observe(task) {
+              const current = executing.get(task.id);
+              if (!current) return { kind: 'unknown' };
+              const terminal = await finishTurn(current.active);
+              expect(terminal.reason).toBe('completed');
+              executing.delete(task.id);
+              return {
+                kind: 'succeeded',
+                ...current.receipt,
+                acceptance: current.receipt,
+              };
             },
           },
         },
-      ]);
+      });
+      try {
+        await Promise.race([
+          waitForPromptFact(bothStarted.promise, signal),
+          firstError.promise,
+        ]);
+        const board = await readDEntryDelegationTeam(
+          context,
+          host,
+          session.threadId,
+          signal,
+        );
+        expect(board.tasks).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              employeeName: '小蓝哥',
+              state: 'running',
+              threadId: receiver.root.threadId,
+            }),
+            expect.objectContaining({
+              employeeName: '小红妹',
+              state: 'running',
+              threadId: second.root.threadId,
+            }),
+          ]),
+        );
+        releaseScores.resolve();
+        await expect(
+          Promise.race([
+            waitForPromptFact(summaryText.promise, signal),
+            firstError.promise,
+          ]),
+        ).resolves.toBe('小蓝哥报了 14，小红妹报了 5，加总为 19。');
+        await vi.waitFor(
+          async () => {
+            expect(
+              await db`select state,native_session_id,login_session_id
+            from allrice_d_entry_task_queue
+            where person_id=${user} and request_id=${dEntryTeamReturnRequestId(issuedDelegation.runId)}`,
+            ).toEqual([
+              {
+                state: 'succeeded',
+                native_session_id: sessionId,
+                login_session_id: loginSessionId,
+              },
+            ]);
+          },
+          { timeout: 10_000, interval: 50 },
+        );
+        expect(
+          await db`select r.state, o.origin->'source' source
+          from allrice_runs r join allrice_d_entry_business_run_origins o on o.run_id=r.id
+          where r.id in ${db([receiver.id, second.id])}`,
+        ).toMatchObject([
+          {
+            state: 'succeeded',
+            source: {
+              kind: 'delegation',
+              issuer: {
+                runId: issuedDelegation.runId,
+                nativeSessionId: sessionId,
+              },
+            },
+          },
+          {
+            state: 'succeeded',
+            source: {
+              kind: 'delegation',
+              issuer: {
+                runId: issuedDelegation.runId,
+                nativeSessionId: sessionId,
+              },
+            },
+          },
+        ]);
+      } finally {
+        releaseScores.resolve();
+        await runtime.close();
+      }
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({ enabled: true, revision: 1 });
@@ -1534,7 +1939,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal,
             db,
           );
-          expect(revokedTeam.enabledEmployeeIds).toEqual([colleague.id]);
+          expect(revokedTeam.enabledEmployeeIds).toEqual(
+            expect.arrayContaining([colleague.id, secondColleague.id]),
+          );
           teamEnabled = false;
         },
       );

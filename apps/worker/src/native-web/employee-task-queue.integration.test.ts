@@ -3862,7 +3862,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             receiver.employeeInstanceId,
           );
           await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-          values (${delivery.id},${host.organizationId},${root.workspaceId},${host.personId},'running','{}')`;
+          values (${delivery.id},${host.organizationId},${root.workspaceId},${host.personId},'running',${tx.json(
+            {
+              generation: '4.0',
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+              vmId: root.vmId,
+              rootSessionId: root.nativeSessionId,
+            },
+          )})`;
           await recordDEntryBusinessRunOrigin(tx, scope, delivery.id, source);
         },
       );
