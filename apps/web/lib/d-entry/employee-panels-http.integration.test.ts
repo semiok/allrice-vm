@@ -4016,9 +4016,13 @@ suite(
         instanceId,
         modules: [],
       });
-      const result = await writeModule();
+      const installRequest = { requestId: randomUUID() };
+      const result = await writeModule(undefined, installRequest);
       expect(result.status).toBe(200);
       const { binding } = await result.json();
+      const repeatedInstall = await writeModule(undefined, installRequest);
+      expect(repeatedInstall.status).toBe(200);
+      expect(await repeatedInstall.json()).toEqual({ binding, replayed: true });
       const installed = await read('modules');
       expect(installed.status).toBe(200);
       const identity = await requireDEntryNativeIdentity(p.context, {
@@ -4106,6 +4110,7 @@ suite(
         binding: { revision: binding.revision + 2, revokedAt: null },
       });
       expect((await writeModule(undefined, disabled)).status).toBe(409);
+      expect((await writeModule(undefined, installRequest)).status).toBe(409);
       expect((await read('brand-media')).status).toBe(200);
 
       let cookieReads = 0;

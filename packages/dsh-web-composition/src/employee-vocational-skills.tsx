@@ -966,7 +966,6 @@ function VocationalView({
                 ))}
                 <li>
                   <EmployeeBrandMediaShelf
-                    key={employee.threadId}
                     scope={scope}
                     signal={scopeSignal}
                     employee={employee}
@@ -1361,6 +1360,12 @@ function VocationalView({
     const canManage = !!skill && !!catalog?.canManage;
     const disabled = busy || !!uncertain;
     const unsupported = hasUnsupportedResources(skill);
+    const builtinAvailable =
+      item.state !== 'builtin' ||
+      !item.official ||
+      catalog?.official
+        .find(({ id }) => id === item.official?.id)
+        ?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
     const examples = (
       item.official?.details.exampleTasks ??
       item.examples ??
@@ -1436,6 +1441,7 @@ function VocationalView({
                   disabled ||
                   !useNativeSkill ||
                   unsupported ||
+                  !builtinAvailable ||
                   (item.state !== 'builtin' && !canManage)
                 }
                 onClick={bring}

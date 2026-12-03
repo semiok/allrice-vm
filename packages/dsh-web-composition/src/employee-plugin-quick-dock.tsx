@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type CSSProperties,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
@@ -16,13 +15,8 @@ import {
   Modal,
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import {
-  brandMediaRelease,
-  employeeColorForeground,
-  employeeColorPalette,
-} from '@allrice/contracts';
+import { brandMediaRelease } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { employeeAccent } from '../../../apps/web/app/chatflow/employee-navigation';
 import type { Employee } from '../../../apps/web/app/chatflow/chatflow-types';
 import type {
   EmployeeAccountActiveRoot,
@@ -44,6 +38,7 @@ import {
   morePluginShortcuts,
 } from './employee-plugin-shortcuts';
 import css from './employee-plugin-quick-dock.module.css';
+import vocationalCss from './employee-vocational-skills.module.css';
 
 const dockSlot = 'conversation.input.dock';
 const brand = {
@@ -111,18 +106,9 @@ declare module '@deepseek-ai/cordis' {
 }
 
 function SelectedEmployee({ employee }: { employee: Employee }) {
-  const { name, appearance } = employee.currentVersion.manifest;
-  const accent = employeeAccent(name, appearance?.accentColor);
+  const { name } = employee.currentVersion.manifest;
   return (
-    <div
-      className={css.employee}
-      style={
-        {
-          '--ar-collaborator-tone': employeeColorPalette[accent].value,
-          '--ar-collaborator-on-tone': employeeColorForeground(accent),
-        } as CSSProperties
-      }
-    >
+    <div className={css.employee}>
       <div className={css.caption}>当前协作员工</div>
       <div className={css.employeeIdentity}>
         <span className={css.avatar} aria-hidden="true">
@@ -603,7 +589,7 @@ export function bindEmployeePluginQuickDock(
             open
             title={shown.plugin.title}
             onClose={close}
-            className={css.modal}
+            className={`${css.modal} ${vocationalCss.pluginTheme}`}
           >
             <div className={css.guide}>
               <header className={css.guideHeader}>

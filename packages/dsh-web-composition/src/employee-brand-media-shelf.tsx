@@ -75,6 +75,8 @@ export function EmployeeBrandMediaShelf({
   const client = useMemo(
     () =>
       createBrandMediaModuleClient({
+        organizationId: scope.organizationId,
+        ownerId: scope.personId,
         workspaceId: scope.workspaceId,
         instanceId: employeeInstanceId,
         panelThreadId: threadId,
@@ -249,7 +251,7 @@ export function EmployeeBrandMediaShelf({
   const feedback = (
     <>
       {error && (
-        <p role="alert" className={css.notice}>
+        <p role="alert" className={css.muted}>
           {error}
         </p>
       )}
@@ -277,6 +279,7 @@ export function EmployeeBrandMediaShelf({
       label={
         employee ? `${employee.name} · ${title}` : `为当前员工启用 ${title}`
       }
+      className={css.pluginTheme}
       checked={enabled}
       disabled={disabled}
       onChange={setEnabled}
@@ -334,7 +337,7 @@ export function EmployeeBrandMediaShelf({
           closeLabel="关闭"
           title={title}
           description={`应用插件 · AllRice 官方 · ${brandMediaRelease.contentVersion}`}
-          className={css.workflowDialog}
+          className={`${css.workflowDialog} ${css.pluginTheme}`}
           contentClassName={css.workflowDialogContent}
           onClose={() => {
             if (!busy) setDetails(false);

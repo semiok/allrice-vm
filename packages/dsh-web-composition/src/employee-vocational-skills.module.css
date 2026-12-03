@@ -263,6 +263,12 @@
   margin-block-start: var(--ar-space-3);
 }
 
+/* The native controls may otherwise inherit an employee accent. */
+.pluginTheme {
+  --dsw-alias-brand-primary: var(--dsw-alias-label-primary);
+  --dsw-focus-ring-color: var(--dsw-alias-label-secondary);
+}
+
 .skillDialog[role='dialog'] {
   gap: var(--ar-space-3);
 }

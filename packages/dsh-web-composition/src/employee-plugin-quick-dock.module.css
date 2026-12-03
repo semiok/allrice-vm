@@ -132,6 +132,10 @@
   border-block-end: 1px solid var(--dsw-alias-border-l3);
 }
 
+.moreGrid .icon {
+  color: var(--dsw-alias-label-secondary);
+}
+
 .guideIcon {
   display: inline-grid;
   flex: none;
@@ -201,9 +205,6 @@
 }
 
 .employee {
-  --ar-collaborator-tone: var(--dsw-alias-brand-primary);
-  --ar-collaborator-on-tone: var(--dsw-alias-label-primary-foreground);
-
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
@@ -237,8 +238,8 @@
   inline-size: 32px;
   block-size: 32px;
   border-radius: var(--dsw-radius-md);
-  background: var(--ar-collaborator-tone);
-  color: var(--ar-collaborator-on-tone);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-m-18);
 }
 
@@ -257,8 +258,8 @@
 }
 
 .error {
-  color: var(--ar-danger-text);
-  background: var(--ar-danger-soft);
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-2);
   border-radius: var(--dsw-radius-sm);
   padding: var(--ar-space-2);
 }

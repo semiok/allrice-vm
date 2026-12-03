@@ -23,6 +23,7 @@ import {
   BrandMediaWorkspaceCommandSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
+  EmployeeModuleBindingSchema,
   EmployeeModuleScopeSchema,
   SetEmployeeModuleEnabledInputSchema,
   brandMediaModule,
@@ -470,7 +471,17 @@ export async function addEmployeeInstanceModule(
       input.requestId,
       input,
       'module.add',
-      async () => requireEmployeeModuleBinding(tx, scope, brandMediaRelease),
+      async (raw) => {
+        const previous = EmployeeModuleBindingSchema.safeParse(raw);
+        if (!previous.success)
+          throw new EmployeeModuleError('module_version_conflict');
+        return requireEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease,
+          previous.data.revision,
+        );
+      },
       async () => {
         // A maintenance deletion must not make an old panel precondition
         // current again. Prior installs remain in the idempotency ledger.

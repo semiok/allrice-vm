@@ -99,7 +99,10 @@ export function createBrandMediaModuleClient(
       }),
   };
 }
-type BrandMediaModuleClient = ReturnType<typeof createBrandMediaModuleClient>;
+type BrandMediaModuleClient = Pick<
+  ReturnType<typeof createBrandMediaModuleClient>,
+  'catalog' | 'add'
+>;
 
 type PluginDirectory = { key: string; enabled: boolean } & (
   | { status: 'loading' }

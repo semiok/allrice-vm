@@ -226,7 +226,7 @@ export function EmployeeTeamTaskPlugin({
           : teamTaskPlugin.name;
   const notice = error ? (
     <>
-      <p role="alert" className={css.notice}>
+      <p role="alert" className={css.muted}>
         {error}
       </p>
       <Button
@@ -301,7 +301,7 @@ export function EmployeeTeamTaskPlugin({
           description={
             dialog === 'details' ? '应用插件 · AllRice 官方' : undefined
           }
-          className={styles.modal}
+          className={`${styles.modal} ${css.pluginTheme}`}
           contentClassName={styles.content}
           onClose={() => {
             if (!saving) setDialog(undefined);
