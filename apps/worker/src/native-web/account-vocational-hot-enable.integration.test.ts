@@ -61,6 +61,10 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../d-entry/account-stream-authority.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import {
   createProductionNativeMemorySource,
@@ -524,7 +528,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(Boolean(teamDispatch)).toBe(
               teamOnThisTurn || turn.armed?.input.teamReturnToLead === true,
             );
-            if (teamDispatch) await db.begin((tx) => teamDispatch(tx));
+            if (teamDispatch) {
+              const check = () => db.begin((tx) => teamDispatch(tx));
+              if (turn.armed?.input.teamReturnToLead === true) {
+                // The local provider fixture stands in for the transport.
+                // Apply its predispatch retry policy to the real write guard.
+                await awaitAccountAuthorityRead(active, async () => {
+                  try {
+                    await check();
+                  } catch (error) {
+                    if (error instanceof AccountAuthorityLeaseBusy)
+                      leadFreezeObserved = true;
+                    throw error;
+                  }
+                });
+              } else {
+                await check();
+              }
+            }
             expect(
               body.tools?.some(
                 ({ name }: { name: string }) =>
@@ -1550,6 +1571,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const releaseScores = deferred<void>();
       const summaryText = deferred<string>();
       let leadThawAt = 0;
+      let leadFreezeObserved = false;
       const nativePort: DEntryEmployeeSessionNativePort = {
         ...receiverSessions,
         async inspect(id, workspaceId, active) {
@@ -1656,6 +1678,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         dEntryTeamReturnRequestId(issuedDelegation.runId),
                       );
                       expect(root.nativeSessionId).toBe(sessionId);
+                      expect(leadFreezeObserved).toBe(true);
                       expect(Date.now()).toBeGreaterThanOrEqual(leadThawAt);
                       const received = z
                         .array(
@@ -1727,7 +1750,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     insert into allrice_d_entry_a2_revocation_freezes
                       (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
                     values (${host.organizationId},'instance',${receiver.root.workspaceId},
-                      ${receiver.root.employeeInstanceId},1,clock_timestamp()+interval '1 second')
+                      ${receiver.root.employeeInstanceId},1,clock_timestamp()+interval '2 seconds')
                     returning (extract(epoch from retry_until)*1000)::float8 as until_ms`;
                   leadThawAt = freeze!.until_ms;
                 }
