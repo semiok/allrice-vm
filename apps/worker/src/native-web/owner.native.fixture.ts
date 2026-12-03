@@ -497,10 +497,12 @@ export async function setupNativeWebFixture(
     await writeFile(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
+       import { mkdir } from 'node:fs/promises';
+       import { join } from 'node:path';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
-       import { assertNativeEmployeeAgent } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
+       import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
@@ -508,7 +510,7 @@ export async function setupNativeWebFixture(
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['connection', 'fileUploads'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets', 'sessionProjections'] : []),
-         ...(${isolated.accountVocationalControl === true} ? ['sessionController'] : [])];
+         ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'workspaceRegistry'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
@@ -573,6 +575,7 @@ export async function setupNativeWebFixture(
                  readAccountGuestTeamGrant(config, lifetime.signal, id, signal, z, forExecution),
              });
              ctx.effect(() => () => antCollab.close());
+             const sessions = createNativeEmployeeSessionPort(ctx, config.plugins);
              ctx.connection.fetch.register({
                path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
                async fetch(request) {
@@ -589,6 +592,28 @@ export async function setupNativeWebFixture(
                    return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
                  if (body.command === 'read-ant-collab-preference')
                    return Response.json({ value: antCollab.read(id, grantEpoch) });
+                 if (body.command === 'fixture-enroll') {
+                   if (!config.employees.some(employee => employee.employeeInstanceId === id))
+                     return new Response(null, {status: 403});
+                   const cwd = join(${JSON.stringify(configuration.workdir)}, 'colleagues', id);
+                   await mkdir(cwd, { recursive: true });
+                   const workspace = await ctx.workspaceRegistry.create(cwd);
+                   return Response.json({ value: { id: workspace.id, cwd: workspace.path } });
+                 }
+                 if (body.command === 'ensure-preset') {
+                   await sessions.ensurePreset(body.args.preset, signal);
+                   return Response.json({ value: null });
+                 }
+                 if (body.command === 'create-session')
+                   return Response.json({ value: await sessions.create(body.args) });
+                 if (body.command === 'inspect-session')
+                   return Response.json({
+                     value: await sessions.inspect(id, body.args.workspaceId, signal),
+                   });
+                 if (body.command === 'select-blank-preset') {
+                   await sessions.selectBlankPreset(id, body.args.agentPreset, signal);
+                   return Response.json({ value: null });
+                 }
                  return new Response(null, {status: 404});
                },
              });

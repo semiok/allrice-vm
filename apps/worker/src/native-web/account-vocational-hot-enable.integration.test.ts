@@ -21,6 +21,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
+  dEntryDelegationDeliveryIds,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
@@ -36,6 +37,7 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -70,6 +72,7 @@ import {
   readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
   runAccountTeamDelegation,
+  withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
@@ -267,6 +270,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         callId: string;
         armed?: DEntryTaskClaim;
         accepted?: boolean;
+        messageId?: string;
         delegated?: true;
         beforeTool?: () => Promise<void>;
         nativeCall?: { name: string; args: unknown };
@@ -302,6 +306,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }),
               ).toBe(true);
               turn.accepted = true;
+              turn.messageId = observed.occurrence.messageId;
             }
             if (!resolveReference)
               throw Error('Missing production model reference route');
@@ -351,57 +356,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         { id, grantEpoch },
                         active,
                       ),
-                    async openReceiver(
-                      receiver,
-                      selection,
-                      _operationId,
-                      active,
-                    ) {
-                      const native = await fixture.owner.createRootFor(
-                        receiver,
-                        {},
-                        active,
-                      );
-                      if (!native.ok)
-                        throw Error('Missing native colleague root');
-                      const address = {
-                        ...exact,
-                        ...selection,
-                        cwd: '/work/employees/' + selection.employeeInstanceId,
-                        nativeWorkspaceId: randomUUID(),
-                      };
-                      const preset = {
-                        employeeRevision: colleague.revision,
-                        employeeVersionId: colleague.source.employeeVersionId,
-                        agentPreset: dEntryEmployeeAgentPresetId(
-                          colleague.id,
-                          colleague.revision,
-                          colleague.source.employeeVersionId,
-                        ),
-                      };
-                      const root = await db.begin(async (tx) => {
-                        await claimDEntryEmployeeSessionRoot(tx, address, {
-                          ...preset,
-                          instructions: 'Delegated native turn',
-                        });
-                        return pinDEntryEmployeeSession(tx, {
-                          ...address,
-                          nativeSessionId: native.value.sessionId,
-                          parentNativeSessionId: null,
-                          preset,
-                        });
-                      });
-                      rootsBySession.set(root.nativeSessionId, root);
-                      return root;
-                    },
+                    receiver: receiverNative,
                     async enqueue(
                       nativeSessionId,
                       ticket,
                       active,
                       requireGrant,
                     ) {
-                      const root = rootsBySession.get(nativeSessionId);
-                      if (!root) throw Error('Expected the receiver root');
+                      const origin = await readCurrentAccountGuestSessionOrigin(
+                        host,
+                        nativeSessionId,
+                      );
+                      if (!origin)
+                        throw Error('Expected the pinned receiver root');
+                      const root = origin.binding;
+                      rootsBySession.set(root.nativeSessionId, root);
                       const task = await queue.enqueueDelegation(
                         host,
                         root,
@@ -513,6 +482,38 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     name === employeeSkillAuthorTool,
                 ) ?? false,
               ).toBe(!turn.delegated);
+            if (turn.delegated && turn.frames === 1) {
+              const task = turn.armed;
+              const receiver = task && rootsBySession.get(task.nativeSessionId);
+              if (!receiver || !turn.messageId)
+                throw Error('Missing accepted delegation');
+              const { epoch } = await readAccountGuestTeamGrant(receiver);
+              if (!epoch)
+                throw Error('The receiver needs a current Team grant');
+              const id = receiver.nativeSessionId;
+              const issue = vi.fn(async () => null);
+              await expect(
+                withAccountTeamDelegationAuthority(
+                  {
+                    host,
+                    id,
+                    callId: randomUUID(),
+                    messageId: turn.messageId,
+                    grantEpoch: epoch,
+                    preferenceRevision: 1,
+                  },
+                  active,
+                  (checking) =>
+                    nativeTeamControl(
+                      'read-ant-collab-preference',
+                      { id, grantEpoch: epoch },
+                      checking,
+                    ),
+                  issue,
+                ),
+              ).rejects.toMatchObject({ code: 'authorization_denied' });
+              expect(issue).not.toHaveBeenCalled();
+            }
             const seen = (body.tools ?? [])
               .map(({ name }: { name: string }) => name)
               .filter((name: string) => marketNames.has(name))
@@ -766,6 +767,94 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             output += String(Reflect.get(item, 'data'));
         }
       }
+      async function fixtureControl(
+        command: string,
+        args: object,
+        active: AbortSignal,
+        verify = (checking: AbortSignal) =>
+          fixture.current(context, binding, checking),
+      ) {
+        const reply = await fixture.owner.readAccountControl(
+          '3'.repeat(64),
+          JSON.stringify({ generation: host.generation, command, args }),
+          verify,
+          active,
+        );
+        if (!reply || typeof reply !== 'object' || !('value' in reply))
+          throw Error(
+            'Missing authenticated native control result for ' + command,
+          );
+        return reply.value;
+      }
+      const receiverWorkspaces = new Map<
+        string,
+        { cwd: string; employeeId: string }
+      >();
+      const inspectReceiver = async (
+        id: string,
+        workspaceId: string,
+        active: AbortSignal,
+      ) =>
+        (await fixtureControl(
+          'inspect-session',
+          { id, workspaceId },
+          active,
+        )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>;
+      const receiverSessions: DEntryEmployeeSessionNativePort = {
+        async ensurePreset(preset, active = signal) {
+          await fixtureControl('ensure-preset', { preset }, active);
+        },
+        async create(args) {
+          return (await fixtureControl(
+            'create-session',
+            args,
+            signal,
+          )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['create']>>;
+        },
+        async inspect(id, workspaceId, active) {
+          const enrolled = receiverWorkspaces.get(workspaceId);
+          const fact = await inspectReceiver(id, workspaceId, active);
+          // Translate only the registered local test mount to its Guest path.
+          if (
+            !enrolled ||
+            fact.cwd !== enrolled.cwd ||
+            fact.nativeWorkspaceId !== workspaceId
+          )
+            throw Error(
+              'The receiver is outside the enrolled native workspace',
+            );
+          return { ...fact, cwd: '/work/employees/' + enrolled.employeeId };
+        },
+        async selectBlankPreset(id, agentPreset, active = signal) {
+          await fixtureControl(
+            'select-blank-preset',
+            { id, agentPreset },
+            active,
+          );
+        },
+      };
+      const receiverNative: NonNullable<
+        Parameters<typeof runAccountTeamDelegation>[2]['receiver']
+      > = {
+        opening: new Set(),
+        sessions: receiverSessions,
+        async enrollEmployee(_context, selected, active) {
+          const { employeeInstanceId } = selected;
+          const registered = (await fixtureControl(
+            'fixture-enroll',
+            { id: employeeInstanceId },
+            active,
+          )) as { id: string; cwd: string };
+          expect(
+            registered.cwd.endsWith(join('colleagues', employeeInstanceId)),
+          ).toBe(true);
+          receiverWorkspaces.set(registered.id, {
+            cwd: registered.cwd,
+            employeeId: employeeInstanceId,
+          });
+          return registered.id;
+        },
+      };
       const modelExecution = createProductionNativeModelExecution(
         undefined,
         undefined,
@@ -782,7 +871,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return null;
             },
             sessions: {
-              async inspect(id: string) {
+              async inspect(
+                id: string,
+                workspaceId: string,
+                active: AbortSignal,
+              ) {
+                if (id !== sessionId)
+                  return receiverSessions.inspect(id, workspaceId, active);
                 const native = rootsBySession.get(id);
                 if (!native) throw Error('Unknown native session');
                 return {
@@ -1069,15 +1164,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(origin?.binding).toEqual(rootsBySession.get(args.id));
           signal.throwIfAborted();
         }
-        const reply = await fixture.owner.readAccountControl(
-          '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
-          exactRoot,
-          signal,
-        );
-        if (!reply || typeof reply !== 'object' || !('value' in reply))
-          throw Error('No authenticated rc.2 Team status result');
-        return reply.value;
+        return fixtureControl(command, args, signal, exactRoot);
       }
       async function teamControl(
         state?: Awaited<ReturnType<typeof runAccountTeamTaskControl>>,
@@ -1204,12 +1291,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).resolves.toMatchObject({ enabled: true, revision: 1 });
       teamEnabled = true;
       await readTeamStatus();
+      const instruction = 'Independently check the report table.';
       const issuedDelegation = await prompt(false, false, {
         name: DEntryDelegationToolName,
         args: {
           operation: 'delegate',
           employeeInstanceId: colleague.id,
-          instructions: 'Independently check the report table.',
+          instructions: instruction,
         },
       });
       const receiver = received();
@@ -1222,6 +1310,31 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       expect(receiver.root.nativeSessionId).not.toBe(sessionId);
       expect(receiver.root.employeeInstanceId).toBe(colleague.id);
+      const { requestId: deliveryRequest, operationId: deliveryRoot } =
+        dEntryDelegationDeliveryIds(
+          issuedDelegation.runId,
+          colleague.id,
+          instruction,
+        );
+      expect(receiver.ticket.requestId).toBe(deliveryRequest);
+      expect(receiver.root.nativeSessionId).toBe(deliveryRoot);
+      expect(receiver.root.threadId).toBe(deliveryRoot);
+      const receiverFact = await inspectReceiver(
+        receiver.root.nativeSessionId,
+        receiver.root.nativeWorkspaceId,
+        signal,
+      );
+      expect(receiverFact).toMatchObject({
+        nativeSessionId: deliveryRoot,
+        nativeWorkspaceId: receiver.root.nativeWorkspaceId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          colleague.id,
+          colleague.revision,
+          colleague.source.employeeVersionId,
+        ),
+        cwd: expect.stringContaining(join('colleagues', colleague.id)),
+        started: false,
+      });
       await teamControl(
         {
           ...(await teamControl(undefined, receiver.root.nativeSessionId)),
@@ -1419,12 +1532,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           where id=${employee.assignmentId}`;
       });
       expect((await earlier.confirm([employee.id])).status).toBe(404);
+      const revisionOnly = await openDraft('create', '1.0.0', marker);
       const edited = await updateEmployeeInstance(context, employee.id, {
         workspaceId: workspace,
         expectedRevision: employee.revision,
         requestId: randomUUID(),
         profile: { name: 'Employee profile updated after native enrollment' },
       });
+      expect(edited.source.employeeVersionId).toBe(newVersionId);
+      expect((await revisionOnly.confirm([employee.id])).status).toBe(404);
       const create = await openDraft('create', '1.0.0', marker);
       expect(edited.revision).toBeGreaterThan(session.preset.employeeRevision);
       expect(

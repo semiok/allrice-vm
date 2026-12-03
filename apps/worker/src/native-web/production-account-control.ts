@@ -290,12 +290,15 @@ export function runAccountTeamDelegation(
   signal: AbortSignal,
   ports: {
     readPreference: Parameters<typeof withAccountTeamDelegationAuthority>[2];
-    openReceiver?(
-      context: RequestContext,
-      selection: Awaited<ReturnType<typeof openDEntryAccountThread>>,
-      operationId: string,
-      signal: AbortSignal,
-    ): Promise<DEntryEmployeeSessionBinding>;
+    receiver?: {
+      enrollEmployee(
+        context: RequestContext,
+        identity: DEntryIdentity,
+        signal: AbortSignal,
+      ): Promise<string>;
+      sessions: DEntryEmployeeSessionNativePort;
+      opening: Set<string>;
+    };
     enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
   },
 ) {
@@ -349,7 +352,8 @@ export function runAccountTeamDelegation(
           return { colleagues };
         });
       }
-      if (!ports.openReceiver) throw unavailable();
+      const receiver = ports.receiver;
+      if (!receiver) throw unavailable();
       const target = await getDatabase().begin((tx) =>
         readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
       );
@@ -384,12 +388,35 @@ export function runAccountTeamDelegation(
           await requireGrant(tx, current.binding);
         },
       );
-      const root = await ports.openReceiver(
+      const identity = await requireDEntryNativeIdentity(context, selection);
+      const nativeWorkspaceId = await receiver.enrollEmployee(
         context,
-        selection,
-        operationId,
+        identity,
         signal,
       );
+      if (receiver.opening.has(operationId)) throw unavailable();
+      receiver.opening.add(operationId);
+      const root = await createEmployeeSessionAuthority(
+        receiver.sessions,
+        host,
+        true,
+      )
+        .open(
+          context,
+          host,
+          {
+            ...selection,
+            personId: host.personId,
+            organizationId: host.organizationId,
+            vmId: host.vmId,
+            nativeWorkspaceId,
+            cwd: '/work/employees/' + selection.employeeInstanceId,
+          },
+          signal,
+          undefined,
+          operationId,
+        )
+        .finally(() => receiver.opening.delete(operationId));
       const task = await ports.enqueue(
         root.nativeSessionId,
         {
@@ -943,40 +970,12 @@ export function createProductionStageAAccountControl(input: {
                 throw denied();
             },
           ),
-        openReceiver:
-          enrollEmployee &&
-          (async (context, selection, operationId, signal) => {
-            const identity = await requireDEntryNativeIdentity(
-              context,
-              selection,
-            );
-            const nativeWorkspaceId = await enrollEmployee.call(
-              guest,
-              context,
-              identity,
-              signal,
-            );
-            const opening = (entry.openingDelegationRoots ??= new Set());
-            if (opening.has(operationId)) throw unavailable();
-            opening.add(operationId);
-            return createEmployeeSessionAuthority(guest.sessions, host, true)
-              .open(
-                context,
-                host,
-                {
-                  ...selection,
-                  personId: host.personId,
-                  organizationId: host.organizationId,
-                  vmId: host.vmId,
-                  nativeWorkspaceId,
-                  cwd: '/work/employees/' + selection.employeeInstanceId,
-                },
-                signal,
-                undefined,
-                operationId,
-              )
-              .finally(() => opening.delete(operationId));
-          }),
+        receiver: enrollEmployee && {
+          enrollEmployee: (context, identity, signal) =>
+            enrollEmployee.call(guest, context, identity, signal),
+          sessions: guest.sessions,
+          opening: (entry.openingDelegationRoots ??= new Set()),
+        },
         enqueue: (...args) =>
           taskRuntime(entry, guest, owner).enqueueDelegation(...args),
       },
