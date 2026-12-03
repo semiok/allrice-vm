@@ -30,7 +30,7 @@ import {
   createStageAAccountPersonVm,
   type StageAAccountControlPort,
 } from '../native-web/account-runtime.js';
-import { nativeSetupError } from '../native-web/startup-diagnostic.js';
+import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
@@ -75,12 +75,16 @@ export function createProductionAccountWorkbench(input: {
     reportFailure: () =>
       console.warn('[person-vm] account schedule retirement unconfirmed'),
   });
-  const report = (error: unknown) =>
+  const report: NonNullable<RuntimeOptions['onSupervisorError']> = (
+    error,
+    diagnostic,
+  ) =>
     console.warn('[person-vm] account Host reconciliation unconfirmed', {
       at: new Date().toISOString(),
       code:
         error instanceof PersonVmError ? error.code : 'ACCOUNT_CONTROL_FAILED',
-      ...nativeSetupError(error),
+      ...diagnostic,
+      ...accountControlDiagnostic(error),
     });
 
   async function readPhysicalStop(

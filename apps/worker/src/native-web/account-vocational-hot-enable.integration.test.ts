@@ -29,6 +29,7 @@ import {
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
@@ -61,6 +62,7 @@ import {
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
+import { runAccountTeamTaskControl } from './account-team-task-control.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes a hot-enabled market Skill alongside sealed memory on the same running rc.2 conversation',
@@ -191,7 +193,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
       let revision = 0;
       async function change(operation: 'install' | 'enable' | 'disable') {
-        const updated = await manageOfficialVocationalSkill(
+        const updating = manageOfficialVocationalSkill(
           context,
           {
             source: 'official',
@@ -209,6 +211,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
           vocationalManagedTools,
         );
+        const [updated] = await Promise.all([updating, readTeamStatus()]);
         revision = updated.revision;
         expect(updated.enabledEmployeeIds.includes(employee.id)).toBe(
           operation === 'enable',
@@ -336,6 +339,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               turn.expected ? definitions.map(({ name }) => name).sort() : [],
             );
             callQuote = turn.expected && turn.frames === 1;
+            if (turn.expected) await readTeamStatus();
             if (turn.expected && !callQuote) {
               const result = body.messages.find(
                 (message: { role: string; toolCallId?: string }) =>
@@ -664,6 +668,57 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(true);
       }
 
+      const teamIdentity = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+      });
+      const teamInstall = await changeTeamTaskPlugin(
+        context,
+        teamIdentity,
+        { operation: 'install', revision: 0, employeeIds: [employee.id] },
+        signal,
+        db,
+      );
+      let teamReadCount = 0;
+      async function readTeamStatus() {
+        const checking = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+        function exactRoot() {
+          return readCurrentAccountGuestSessionOrigin(host, sessionId).then(
+            (origin) => {
+              expect(origin?.binding).toEqual(session);
+              checking.throwIfAborted();
+            },
+          );
+        }
+        const result = await runAccountTeamTaskControl({
+          host,
+          store: createDEntryAccountHostStore(db),
+          context,
+          rootSessionId: sessionId,
+          state: undefined,
+          signal: checking,
+          assertCurrent: exactRoot,
+          async invoke(command, args) {
+            expect(command).toBe('read-ant-collab');
+            const reply = await fixture.owner.readAccountControl(
+              '3'.repeat(64),
+              JSON.stringify({ generation: host.generation, command, args }),
+              exactRoot,
+              checking,
+            );
+            if (!reply || typeof reply !== 'object' || !('value' in reply))
+              throw Error('No authenticated rc.2 Team status result');
+            return reply.value;
+          },
+        });
+        expect(result).toEqual({
+          enabled: false,
+          revision: 0,
+          grantEpoch: expect.any(String),
+        });
+        teamReadCount++;
+      }
+      expect(teamInstall.installed).toBe(true);
       await prompt(false);
       await change('install');
       await prompt(false);
@@ -710,6 +765,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       await change('disable');
       await prompt(false);
+      expect(teamReadCount).toBeGreaterThanOrEqual(7);
       expect(grantReads.every(({ failure }) => !failure)).toBe(true);
       expect(
         grantReads.some(({ refs }) =>

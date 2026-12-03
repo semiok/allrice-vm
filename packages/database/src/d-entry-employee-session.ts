@@ -12,7 +12,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
-import { getDatabase } from './core/client.ts';
+import { createDedicatedDatabase, getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
@@ -96,6 +96,7 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     active: AbortSignal,
   ) => Promise<T>,
   sql = getDatabase(),
+  nativeDispatch = false,
 ): Promise<T> {
   if (
     !context.sessionId ||
@@ -157,15 +158,22 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     active.throwIfAborted();
     return operation(tx, current, active);
   }
+  // A native dispatch can wait on Guest calls that read through the
+  // process pool. Don't lend it the same connection those calls need.
+  const dedicated = nativeDispatch ? createDedicatedDatabase(sql) : undefined;
   let joined: Promise<T> | undefined;
-  const result = sql
-    .begin(async (tx) => ({ value: await (joined = admit(tx)) }))
-    .then(({ value }) => value)
-    .catch((error: unknown) => {
-      connectionEnded.abort(error);
-      throw error;
-    });
-  return joinCallerSave(result, () => joined);
+  try {
+    const result = (dedicated ?? sql)
+      .begin(async (tx) => ({ value: await (joined = admit(tx)) }))
+      .then(({ value }) => value)
+      .catch((error: unknown) => {
+        connectionEnded.abort(error);
+        throw error;
+      });
+    return await joinCallerSave(result, () => joined);
+  } finally {
+    await dedicated?.end({ timeout: 5 });
+  }
 }
 
 /** A page retry learns the committed root from the business thread. */

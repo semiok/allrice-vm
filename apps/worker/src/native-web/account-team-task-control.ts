@@ -15,6 +15,7 @@ import {
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
 import type { z } from 'zod';
+import { accountControlDiagnostic } from './startup-diagnostic.js';
 
 type AccountTeamTaskState = z.infer<typeof accountAntCollabStateSchema>;
 
@@ -37,7 +38,6 @@ export async function runAccountTeamTaskControl(input: {
 }) {
   const { host, store, context, rootSessionId, state, signal } = input;
   const denied = () => new DataAccessError('authorization_denied');
-  await input.assertCurrent();
   const verify = () =>
     withDEntryBusinessAuthority(
       {
@@ -68,23 +68,38 @@ export async function runAccountTeamTaskControl(input: {
       // Guest call. Only a toggle needs the exclusive Host writer.
       state ? (run) => store.withWriter(host, ({ tx }) => run(tx)) : undefined,
     );
-  const epoch = await verify();
-  if (state && state.grantEpoch !== epoch) throw denied();
-  const invoke = () =>
-    input.invoke(state ? 'set-ant-collab' : 'read-ant-collab', {
-      id: rootSessionId,
+  const began = performance.now();
+  let phase = 'authority-before';
+  try {
+    await input.assertCurrent();
+    const epoch = await verify();
+    if (state && state.grantEpoch !== epoch) throw denied();
+    const invoke = () =>
+      input.invoke(state ? 'set-ant-collab' : 'read-ant-collab', {
+        id: rootSessionId,
+        grantEpoch: epoch,
+        ...(state && {
+          state: { enabled: state.enabled, revision: state.revision },
+        }),
+      });
+    phase = 'guest-control';
+    const reply = state
+      ? await withTeamTaskSessionMutation(host, rootSessionId, signal, invoke)
+      : await invoke();
+    phase = 'authority-after';
+    if ((await verify()) !== epoch) throw denied();
+    await input.assertCurrent();
+    return accountAntCollabStateSchema.parse({
+      ...(reply as object),
       grantEpoch: epoch,
-      ...(state && {
-        state: { enabled: state.enabled, revision: state.revision },
-      }),
     });
-  const reply = state
-    ? await withTeamTaskSessionMutation(host, rootSessionId, signal, invoke)
-    : await invoke();
-  if ((await verify()) !== epoch) throw denied();
-  await input.assertCurrent();
-  return accountAntCollabStateSchema.parse({
-    ...(reply as object),
-    grantEpoch: epoch,
-  });
+  } catch (error) {
+    if (!state)
+      console.warn('[person-vm] account Team read failed', {
+        phase,
+        elapsedMs: Math.round(performance.now() - began),
+        ...accountControlDiagnostic(error, signal),
+      });
+    throw error;
+  }
 }

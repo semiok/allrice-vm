@@ -60,6 +60,7 @@ export function createEmployeeSessionAuthority(
     target: DEntryEmployeeSessionTarget,
     signal: AbortSignal,
     operation: Parameters<typeof withDEntryEmployeeSessionAuthority<T>>[4],
+    nativeDispatch = false,
   ) {
     if (accountHost && !sameDEntryAccountVm(accountHost, host)) return deny();
     return withDEntryEmployeeSessionAuthority(
@@ -73,6 +74,8 @@ export function createEmployeeSessionAuthority(
         active.throwIfAborted();
         return operation(tx, current, active);
       },
+      undefined,
+      nativeDispatch,
     );
   }
 
@@ -278,6 +281,61 @@ export function createEmployeeSessionAuthority(
           return pinDEntryEmployeeSession(tx, child);
         },
       );
+    },
+
+    /** Prepare the exact principal without retaining a physical or Host pin
+     * while the Guest establishes its control scope and observers. */
+    async prepareDispatch(
+      context: RequestContext,
+      host: PersonVmBinding,
+      target: DEntryEmployeeSessionTarget,
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ) {
+      const { binding, preset } = await read(
+        context,
+        host,
+        target,
+        nativeSessionId,
+        signal,
+      );
+      await prepare(context, host, target, binding, preset, signal);
+      const snapshot = await withAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async (tx, current) => ({
+          ...current,
+          context: await readCurrentWorkspaceWriteContext(
+            context,
+            target.workspaceId,
+            tx,
+          ),
+        }),
+      );
+      return {
+        ...snapshot,
+        withInboxAuthority<T>(send: (active: AbortSignal) => Promise<T>) {
+          return withAuthority(
+            context,
+            host,
+            target,
+            signal,
+            async (_tx, current, active) => {
+              if (
+                current.employeeRevision !== snapshot.employeeRevision ||
+                current.employeeVersionId !== snapshot.employeeVersionId
+              )
+                return deny();
+              await gate.assertPreset(binding, active);
+              active.throwIfAborted();
+              return send(active);
+            },
+            true,
+          );
+        },
+      };
     },
 
     /** Only cancellation-aware native reads and the exact inbox ACK are

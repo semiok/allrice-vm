@@ -38,6 +38,7 @@ import {
 } from './account-guest-artifacts.js';
 import {
   createAccountHostSupervisor,
+  type AccountHostReconciliationStage,
   type DEntryAccountHostProcessPort,
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
@@ -167,7 +168,13 @@ export function createStageAAccountRuntime(input: {
   lifetime: AbortSignal;
   accountStore?: ReturnType<typeof createDEntryAccountHostStore>;
   requireCutover?: boolean;
-  onSupervisorError?: (error: unknown) => void;
+  onSupervisorError?: (
+    error: unknown,
+    diagnostic?: {
+      stage: AccountHostReconciliationStage;
+      elapsedMs: number;
+    },
+  ) => void;
   /** Runs once the exact Guest is authenticated and its A3 writer is published. */
   onReady?(
     control: StageAAccountGuestControl,
@@ -603,7 +610,10 @@ export function createStageAAccountRuntime(input: {
       void watchAccount(binding.personId, report).catch(report);
   }
 
-  function watchAccount(personId: string, onError: (error: unknown) => void) {
+  function watchAccount(
+    personId: string,
+    onError: NonNullable<typeof input.onSupervisorError>,
+  ) {
     lifetime.throwIfAborted();
     const existing = watches.get(personId);
     if (existing) return existing;
