@@ -3915,6 +3915,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
             if (dockEvidence) {
+              const closeTeamGuide = teamGuide.getByRole('button', {
+                name: '关闭',
+                exact: true,
+              });
+              const expandSidebar = page.getByRole('button', {
+                name: '展开侧边栏',
+                exact: true,
+              });
+              await closeTeamGuide.click();
               for (const width of [1440, 390]) {
                 await page.setViewportSize({ width, height: 900 });
                 for (const theme of ['light', 'dark'] as const) {
@@ -3923,6 +3932,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     (value) => window.__a6Observed!.setTheme(value),
                     theme,
                   );
+                  if (await expandSidebar.isVisible())
+                    await expandSidebar.click();
+                  await openTeamGuide();
                   const primary = teamGuide.getByRole('button', {
                     name: '填入示例到对话',
                   });
@@ -3942,11 +3954,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ),
                     animations: 'disabled',
                   });
+                  await closeTeamGuide.click();
                 }
               }
               await page.setViewportSize({ width: 1440, height: 900 });
               await page.emulateMedia({ colorScheme: 'light' });
               await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+              if (await expandSidebar.isVisible()) await expandSidebar.click();
+              await openTeamGuide();
             }
             await page.keyboard.press('Escape');
             await teamGuide.waitFor({ state: 'hidden' });

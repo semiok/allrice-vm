@@ -517,7 +517,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 active,
               );
             const teamOnThisTurn = teamEnabled && !turn.delegated;
-            expect(Boolean(teamDispatch)).toBe(teamOnThisTurn);
+            expect(Boolean(teamDispatch)).toBe(
+              teamOnThisTurn || turn.armed?.input.teamReturnToLead === true,
+            );
             if (teamDispatch) await db.begin((tx) => teamDispatch(tx));
             expect(
               body.tools?.some(
@@ -925,6 +927,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return {
             key: host,
             guest: fixture.owner,
+            readTeamReturnPreference(
+              id: string,
+              grantEpoch: string,
+              active: AbortSignal,
+            ) {
+              return nativeTeamControl(
+                'read-ant-collab-preference',
+                { id, grantEpoch, storedOnly: true },
+                active,
+              );
+            },
             async readAcceptedMessage() {
               return null;
             },
@@ -1637,15 +1650,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         )?.text;
                       if (!report)
                         throw Error('Missing coalesced native result message');
-                      const results = z
-                        .array(
-                          z.object({
-                            employee: z.string(),
-                            status: z.literal('succeeded'),
-                            result: z.string(),
-                          }),
-                        )
+                      const returned = z
+                        .object({
+                          originatingRunId: z.uuid(),
+                          reports: z.array(
+                            z.object({
+                              delegationId: z.uuid(),
+                              employee: z.string(),
+                              threadId: z.uuid(),
+                              task: z.string().min(1),
+                              status: z.literal('succeeded'),
+                              result: z.string(),
+                            }),
+                          ),
+                        })
                         .parse(JSON.parse(report.split('\n')[1]!));
+                      expect(returned.originatingRunId).toBe(
+                        issuedDelegation.runId,
+                      );
+                      const results = returned.reports;
                       expect(
                         results.map(({ result }) => Number(result)),
                       ).toEqual([14, 5]);
