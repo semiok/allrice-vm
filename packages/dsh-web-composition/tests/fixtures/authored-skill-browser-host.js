@@ -1,8 +1,9 @@
+import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { argv } from 'node:process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 
 const require = createRequire(argv[1]);
 const { LlmAdapter, isAgentLoopRequest } = await import(
@@ -17,9 +18,63 @@ export const inject = [
   'tools',
   'sessionController',
   'workspaceRegistry',
+  'webServer',
 ];
 
 export function apply(ctx) {
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/api/v1/d-entry/panels',
+      async handler(incoming, outgoing) {
+        const destination = await readFile(
+          join(fixture, 'authored-panel-origin.txt'),
+          'utf8',
+        ).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        });
+        const { pathname, search } = new URL(incoming.url, 'http://127.0.0.1');
+        if (
+          !destination ||
+          !/^\/api\/v1\/d-entry\/panels\/[^/]+\/skills\/authored\/[^/]+$/.test(
+            pathname,
+          ) ||
+          !['GET', 'POST'].includes(incoming.method)
+        ) {
+          outgoing.writeHead(404).end();
+          return;
+        }
+        const target = new URL(destination);
+        if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1')
+          throw Error('Authored Skill fixture requires a loopback listener');
+        const headers = { 'x-fixture-authored-browser-request': '1' };
+        for (const key of [
+          'cookie',
+          'content-type',
+          'x-allrice-expected-viewer-id',
+          'x-allrice-organization-id',
+          'x-allrice-workspace-id',
+        ])
+          if (incoming.headers[key]) headers[key] = incoming.headers[key];
+        if (incoming.headers.origin === 'http://' + incoming.headers.host)
+          headers.origin = target.origin;
+        const chunks = [];
+        for await (const chunk of incoming) chunks.push(chunk);
+        const response = await globalThis.fetch(
+          new URL(pathname + search, target),
+          {
+            method: incoming.method,
+            headers,
+            ...(chunks.length && { body: Buffer.concat(chunks) }),
+          },
+        );
+        outgoing
+          .writeHead(response.status, Object.fromEntries(response.headers))
+          .end(Buffer.from(await response.arrayBuffer()));
+      },
+    }),
+  );
   const ids = [
     'd3010000-0000-4000-8000-000000000001',
     'd3010000-0000-4000-8000-000000000002',
@@ -67,7 +122,13 @@ export function apply(ctx) {
       return [{ provider, id: 'authored-fixture', name: 'Author fixture' }];
     }
     async *stream(request) {
-      const next = ids[settled.size];
+      const plan = await readFile(join(fixture, 'authored-drafts.json'), 'utf8')
+        .then(JSON.parse)
+        .catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return ids.map((id) => ({ callId: id, draftId: id }));
+        });
+      const next = plan[settled.size];
       const lastUser = request.messages.findLastIndex(
         ({ role }) => role === 'user',
       );
@@ -80,9 +141,9 @@ export function apply(ctx) {
       const call = delegationRequested
         ? { id: delegationId, name: delegation, arguments: '{}' }
         : next && {
-            id: next,
+            id: next.callId,
             name: tool,
-            arguments: JSON.stringify({ draftId: next }),
+            arguments: JSON.stringify({ draftId: next.draftId }),
           };
       await writeFile(
         join(fixture, 'authored-model.json'),
@@ -90,7 +151,7 @@ export function apply(ctx) {
           agentLoop: isAgentLoopRequest(request),
           lastUser,
           lastTool,
-          next,
+          next: next?.callId,
           tools: request.tools?.map(({ name }) => name),
         }),
       );
