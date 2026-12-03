@@ -500,7 +500,7 @@ export async function setupNativeWebFixture(
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
        import {createAccountShellExecutor,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, nativeInboxFacts, readNativeDelegationJournal, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
@@ -603,6 +603,14 @@ export async function setupNativeWebFixture(
                    return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
                  if (body.command === 'read-ant-collab-preference')
                    return Response.json({ value: antCollab.read(id, grantEpoch) });
+                 if (body.command === 'read-inbox')
+                   return Response.json({
+                     value: nativeInboxFacts(await readNativeDelegationJournal(ctx, id, signal), body.args),
+                   });
+                 if (body.command === 'read-delegation-result')
+                   return Response.json({
+                     value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId),
+                   });
                  if (body.command === 'fixture-enroll') {
                    if (!config.employees.some(employee => employee.employeeInstanceId === id))
                      return new Response(null, {status: 403});

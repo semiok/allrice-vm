@@ -269,6 +269,26 @@ export function nativeInboxFacts(
   };
 }
 
+export async function readNativeDelegationJournal(
+  ctx: Pick<Context, 'sessions' | 'sessionPersistence'>,
+  id: SessionId,
+  signal: AbortSignal,
+) {
+  const live = ctx.sessions.get(id);
+  if (live && !(await ctx.sessions.flush(live)))
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+  const stored = await ctx.sessionPersistence.open(id, 'read', { signal });
+  try {
+    const { events } = await stored.read(0, undefined, { signal });
+    if (stored.header.id !== id || live !== ctx.sessions.get(id))
+      throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+    signal.throwIfAborted();
+    return { events, inheritedEventCount: stored.inheritedEventCount };
+  } finally {
+    await stored.close();
+  }
+}
+
 export function nativeDelegationReceipt(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   wanted: NativeDelegationInboxLookup,
@@ -1414,22 +1434,6 @@ export async function apply(ctx: Context, config: Configuration) {
     return proof;
   }
 
-  async function readDelegationJournal(id: SessionId, signal: AbortSignal) {
-    const live = ctx.sessions.get(id);
-    if (live && !(await ctx.sessions.flush(live)))
-      throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
-    const stored = await ctx.sessionPersistence.open(id, 'read', { signal });
-    try {
-      const { events } = await stored.read(0, undefined, { signal });
-      if (stored.header.id !== id || live !== ctx.sessions.get(id))
-        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
-      signal.throwIfAborted();
-      return { events, inheritedEventCount: stored.inheritedEventCount };
-    } finally {
-      await stored.close();
-    }
-  }
-
   const commands = {
     prove: async () => ({
       host,
@@ -1699,7 +1703,7 @@ export async function apply(ctx: Context, config: Configuration) {
       signal: AbortSignal,
     ) =>
       nativeDelegationReceipt(
-        await readDelegationJournal(id as SessionId, signal),
+        await readNativeDelegationJournal(ctx, id as SessionId, signal),
         wanted,
       ),
     'read-inbox': async (
@@ -1710,7 +1714,10 @@ export async function apply(ctx: Context, config: Configuration) {
       // A cold inspect fills interrupted turns for display. Only the original
       // persisted events can establish a delegation terminal.
       if (args.source === 'delegation')
-        return nativeInboxFacts(await readDelegationJournal(id, signal), args);
+        return nativeInboxFacts(
+          await readNativeDelegationJournal(ctx, id, signal),
+          args,
+        );
       const live = ctx.sessions.get(id);
       const snapshot = await ctx.sessionController.inspect(id, signal);
       const facts = nativeInboxFacts(snapshot, args);
