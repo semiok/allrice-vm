@@ -1263,6 +1263,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         args: {
           id: string;
           grantEpoch: string;
+          storedOnly?: true;
           state?: { enabled: boolean; revision: number };
         },
         signal: AbortSignal,
