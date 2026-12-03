@@ -186,6 +186,7 @@ const prompt = createUserMessage({
   source: {
     kind: 'user',
     rpcId: 'issued-request' as SessionRequestId,
+    principal: { kind: 'allrice-d-entry', scopeId: 'fixture-scope' },
   },
 });
 
@@ -256,6 +257,46 @@ it('rejects another request, a mislabeled schedule and inherited events', () => 
     }),
   ).toBeNull();
   expect(nativeInboxFacts(log(events, events.length), original)).toBeNull();
+});
+
+it('recovers a lost inbox reply only from one exact local request origin', () => {
+  const request = {
+    source: 'prompt',
+    requestId: original.requestId,
+    scopeId: 'fixture-scope',
+  } as const;
+  const matching = [insertion, start, used, completed];
+  const ambiguous = createUserMessage({
+    content: [{ type: 'text', text: 'different native message' }],
+    source: prompt.source,
+  });
+  expect(nativeInboxFacts(log(matching), request)).toMatchObject({
+    messageId: prompt.id,
+    cursor: 0,
+    terminal: 'succeeded',
+  });
+  expect(nativeInboxFacts(log(matching, matching.length), request)).toBeNull();
+  expect(
+    nativeInboxFacts(log(matching), { ...request, scopeId: 'other-scope' }),
+  ).toBeNull();
+  expect(nativeInboxFacts(log([used]), request)).toBeNull();
+  expect(
+    nativeInboxFacts(log(matching), {
+      ...request,
+      requestId: 'different-request',
+    }),
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(
+      log([
+        {
+          ...insertion,
+          data: { ...insertion.data, inserted: [prompt, ambiguous] },
+        },
+      ]),
+      request,
+    ),
+  ).toBeNull();
 });
 
 it('does not attach another turn terminal to the accepted message', () => {

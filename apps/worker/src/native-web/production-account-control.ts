@@ -32,10 +32,8 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  databaseErrorCode,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
-  DEntryEmployeeVmUnavailableError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
@@ -43,6 +41,7 @@ import {
   getDatabase,
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
+  lockDEntryAccountModelSelection,
   pinDEntryEmployeeSession,
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
@@ -50,6 +49,7 @@ import {
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
@@ -91,21 +91,29 @@ import type {
   StageAAccountGuestControl,
 } from './account-runtime.js';
 import type { DEntryAccountHostProcessPort } from './account-host-supervisor.js';
-import {
-  accountTaskDatabaseUnavailable,
-  createAccountTaskRuntime,
-} from './account-task-runtime.js';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
+import type { NativeInboxLookup } from './account-guest-control.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
-import { withAccountPromptScope } from './account-prompt-scope.js';
+import {
+  joinFailedAccountPrompt,
+  withAccountPromptScope,
+} from './account-prompt-scope.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
 import {
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
   readAccountRecoveryPrompt,
 } from './production-account-recovery.js';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
-import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
+import {
+  createEmployeeSessionAuthority,
+  nativePromptPreparationMs,
+  type EmployeeInboxTransaction,
+} from './employee-session-authority.js';
+import {
+  retryAccountPromptPreparation,
+  type DEntryTaskNativeInbox,
+} from './employee-task-queue.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
@@ -463,6 +471,7 @@ type Entry = {
   adapter?: NativeWebModelAdapter;
   web: WebGuest;
   stop: AbortController;
+  exactStop?: AbortController;
   profiles: Map<string, EmployeeProfile>;
   job?: PersonVmManagedJob;
   opening?: Promise<void>;
@@ -556,7 +565,10 @@ export function createProductionStageAAccountControl(input: {
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
-    const vm = await input.vmStore.read(binding.personId);
+    const vm = await waitForPromptFact(
+      input.vmStore.read(binding.personId),
+      signal,
+    );
     if (
       !vm?.instanceId ||
       !sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId }) ||
@@ -590,7 +602,10 @@ export function createProductionStageAAccountControl(input: {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
-    const row = await input.store.read(entry.host.personId);
+    const row = await waitForPromptFact(
+      input.store.read(entry.host.personId),
+      signal,
+    );
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (
@@ -699,11 +714,7 @@ export function createProductionStageAAccountControl(input: {
   function readInbox(
     entry: Entry,
     id: string,
-    wanted: Readonly<{
-      messageId: string;
-      source: 'prompt' | 'schedule' | 'recovery';
-      requestId?: string;
-    }>,
+    wanted: NativeInboxLookup,
     signal: AbortSignal,
     owner: NativeWebOwner,
   ) {
@@ -743,10 +754,8 @@ export function createProductionStageAAccountControl(input: {
     const invoke = (command: string, args: object, signal: AbortSignal) =>
       call(entry, command, args, signal, owner);
     const sessions: DEntryEmployeeSessionNativePort = {
-      async ensurePreset(preset) {
-        z.null().parse(
-          await invoke('ensure-preset', { preset }, owner.revoked),
-        );
+      async ensurePreset(preset, signal = owner.revoked) {
+        z.null().parse(await invoke('ensure-preset', { preset }, signal));
       },
       async create(args) {
         return z
@@ -779,9 +788,9 @@ export function createProductionStageAAccountControl(input: {
           liveAgentPreset: value.liveAgentPreset,
         };
       },
-      async selectBlankPreset(id, preset) {
+      async selectBlankPreset(id, preset, signal = owner.revoked) {
         z.null().parse(
-          await invoke('select-blank-preset', { id, preset }, owner.revoked),
+          await invoke('select-blank-preset', { id, preset }, signal),
         );
       },
     };
@@ -1100,6 +1109,10 @@ export function createProductionStageAAccountControl(input: {
     reason: 'shutdown' | 'job-joined' | 'vm-stopped',
     signal: AbortSignal,
   ) {
+    // Both callers verify the original binding and an exact native exit
+    // before handing it to retirement. Normal Worker shutdown is not proof.
+    if (reason !== 'shutdown')
+      (entry.exactStop ??= new AbortController()).abort();
     if (!entry.retiring) {
       entry.retiring = (async () => {
         entry.stop.abort(new PersonVmError('LEASE_LOST'));
@@ -1553,21 +1566,30 @@ export function createProductionStageAAccountControl(input: {
   async function modelForRoot(
     entry: Entry,
     binding: DEntryEmployeeSessionBinding,
+    tx?: EmployeeInboxTransaction,
   ) {
     const adapter = entry.adapter;
     const option = adapter?.accountModelSelection;
-    return adapter &&
-      option &&
-      binding.parentNativeSessionId === null &&
-      accountModelSelectionEnabled(adapter, binding.nativeSessionId)
-      ? ((
-          await resolveAccountModelRoute(binding, option, {
-            provider: adapter.provider,
-            model: adapter.model,
-            reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
-          })
-        )?.selected ?? null)
-      : null;
+    if (
+      !adapter ||
+      !option ||
+      binding.parentNativeSessionId !== null ||
+      !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
+    )
+      return null;
+    if (tx) await lockDEntryAccountModelSelection(tx, binding);
+    const route = await resolveAccountModelRoute(
+      binding,
+      option,
+      {
+        provider: adapter.provider,
+        model: adapter.model,
+        reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+      },
+      false,
+      tx,
+    );
+    return route?.selected ?? null;
   }
 
   function taskRuntime(
@@ -1600,12 +1622,19 @@ export function createProductionStageAAccountControl(input: {
         let rejected = false;
         let stage = 'authority';
         const started = performance.now();
+        const preparing = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(nativePromptPreparationMs),
+        ]);
         try {
           if (!owner.modelAdapterId || !authority?.withInboxAuthority)
             throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
           stage = 'session-origin';
-          const binding = await taskOrigin(entry, task);
+          const binding = await waitForPromptFact(
+            taskOrigin(entry, task),
+            preparing,
+          );
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
@@ -1634,7 +1663,7 @@ export function createProductionStageAAccountControl(input: {
                       binding,
                       receipts: receipts.slice(offset, offset + 32),
                     },
-                    signal,
+                    preparing,
                     owner,
                   ),
                 );
@@ -1648,10 +1677,8 @@ export function createProductionStageAAccountControl(input: {
             }
             if (!staged) return noAcceptance(retryable);
           }
-          stage = 'model-route';
-          const selected = await modelForRoot(entry, binding);
           stage = 'prompt-scope';
-          const scopeId = randomUUID();
+          const scopeId = attempt.attemptId;
           return await withAccountPromptScope(
             owner,
             {
@@ -1679,41 +1706,114 @@ export function createProductionStageAAccountControl(input: {
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
             },
             signal,
-            async (scope, observer) => {
+            async (scope, observer, markInboxAccepted) => {
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
                 args: prompt,
               } as const;
               stage = 'inbox-authority';
-              await withInboxAuthority(async (active) => {
+              await withInboxAuthority(async (active, tx) => {
+                const job = entry.job;
+                if (!job || entry.owner !== owner) throw unavailable();
+                stage = 'model-route';
+                const selected = await modelForRoot(entry, binding, tx);
+                active.throwIfAborted();
                 if (selected) {
                   stage = 'sync-model';
+                  await readCurrentWorkspaceWriteContext(
+                    authority.context,
+                    binding.workspaceId,
+                    tx,
+                  );
+                  active.throwIfAborted();
                   await call(
                     entry,
                     'sync-model',
                     { id: binding.nativeSessionId, selected },
                     active,
                     owner,
+                    async (current) => {
+                      // PG pins the current physical VM and Host for this
+                      // write. Reentering the pool here can deadlock behind DDL.
+                      current.throwIfAborted();
+                      entry.stop.signal.throwIfAborted();
+                      owner.revoked.throwIfAborted();
+                      if (
+                        entries.get(entry.host.personId) !== entry ||
+                        entry.owner !== owner
+                      )
+                        throw unavailable();
+                    },
                   );
                 }
+                stage = 'inbox-authority';
+                await readCurrentWorkspaceWriteContext(
+                  authority.context,
+                  binding.workspaceId,
+                  tx,
+                );
+                active.throwIfAborted();
                 stage = 'inbox-offer';
                 offered = true;
                 await scope
                   .invoke(invocation, active)
-                  .catch((error: unknown) => {
+                  .catch(async (error: unknown) => {
                     rejected =
                       !!error &&
                       typeof error === 'object' &&
                       'code' in error &&
                       typeof error.code === 'string' &&
                       isCertainNativePromptRejection(invocation, error.code);
+                    // A failed scope close can outlive the local control
+                    // callback. Quarantine this exact runtime until native exit.
+                    if (!rejected) {
+                      await joinFailedAccountPrompt({
+                        closeScope: () => scope.close(),
+                        async joinJob(signal) {
+                          await job.cancelAndWait(signal);
+                        },
+                        quarantine(cause) {
+                          stage = 'inbox-join';
+                          const failure = new PersonVmError(
+                            'CLEANUP_INCOMPLETE',
+                            { cause },
+                          );
+                          entry.failure = failure;
+                          entry.stop.abort(failure);
+                          console.warn(
+                            '[person-vm] native inbox scope close unconfirmed',
+                            {
+                              executionId: task.id,
+                              ...accountControlDiagnostic(cause),
+                            },
+                          );
+                        },
+                        cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+                        exactStop: AbortSignal.any([
+                          (entry.exactStop ??= new AbortController()).signal,
+                          owner.jobExited,
+                        ]),
+                      });
+                    }
                     throw error;
                   });
+                markInboxAccepted();
               });
               stage = 'inbox-receipt';
-              const messageId = await observer.readInsertedMessageId(signal);
-              if (!messageId) throw unavailable();
+              const messageId = await observer
+                .readInsertedMessageId(signal)
+                .catch((error: unknown) => {
+                  signal.throwIfAborted();
+                  console.warn(
+                    '[person-vm] native prompt insertion receipt unavailable',
+                    {
+                      executionId: task.id,
+                      ...accountControlDiagnostic(error, signal),
+                    },
+                  );
+                  return undefined;
+                });
               const fact = await readInbox(
                 entry,
                 task.nativeSessionId,
@@ -1721,46 +1821,47 @@ export function createProductionStageAAccountControl(input: {
                   requestId: task.requestId,
                   messageId,
                   source: 'prompt',
+                  scopeId,
                 },
                 signal,
                 owner,
               );
-              if (!fact || fact.messageId !== messageId) throw unavailable();
+              if (
+                !fact ||
+                (messageId !== undefined && fact.messageId !== messageId)
+              )
+                throw unavailable();
               return {
                 kind: 'accepted',
                 executionId: task.id,
                 attemptId: attempt.attemptId,
-                receiptId: messageId,
-                messageId,
+                receiptId: fact.messageId,
+                messageId: fact.messageId,
                 cursor: fact.cursor,
               };
             },
+            preparing,
           );
         } catch (error) {
-          if (offered && !rejected) throw error;
-          const timedOut = [error, signal.reason].some(
+          if (offered && !rejected) {
+            console.warn(
+              '[person-vm] account native inbox result unconfirmed',
+              {
+                executionId: task.id,
+                stage,
+                elapsedMs: Math.round(performance.now() - started),
+                ...accountControlDiagnostic(error, signal),
+              },
+            );
+            throw error;
+          }
+          const timedOut = [error, signal.reason, preparing.reason].some(
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
           const diagnostic = accountControlDiagnostic(error, signal);
-          const authorityContended =
-            stage === 'inbox-authority' &&
-            (error instanceof DEntryEmployeeVmUnavailableError ||
-              error instanceof DEntryAccountHostFenceError ||
-              ['55P03', '57014', '40001', '40P01'].includes(
-                databaseErrorCode(error) ?? '',
-              ));
           const retryable =
-            !offered &&
-            (timedOut ||
-              authorityContended ||
-              accountTaskDatabaseUnavailable(error) ||
-              (error instanceof PersonVmError &&
-                [
-                  'PROVIDER_FAILED',
-                  'RUNTIME_NOT_READY',
-                  'LEASE_CONFLICT',
-                ].includes(error.code)));
+            !offered && (timedOut || retryAccountPromptPreparation(error));
           // The scope is still tracked independently if its join failed.
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
@@ -1905,13 +2006,12 @@ export function createProductionStageAAccountControl(input: {
       async authorizePrompt(context, id, signal) {
         const origin = await currentOrigin(entry, id);
         if (!origin) throw denied();
-        await authority.dispatch(
+        await authority.prepareDispatch(
           context,
           entry.host,
           origin.binding,
           id,
           signal,
-          async () => {},
         );
         return origin.binding;
       },

@@ -6,6 +6,8 @@ import type {
 import {
   assertDEntryTaskNativeAcceptance,
   DataAccessError,
+  databaseErrorCode,
+  DEntryAccountHostFenceError,
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
   IdentityError,
@@ -22,7 +24,49 @@ import {
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
-import type { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import type {
+  createEmployeeSessionAuthority,
+  EmployeeInboxTransaction,
+} from './employee-session-authority.js';
+import { NativePromptReprepare } from './employee-session-authority.js';
+import { PersonVmError } from '@allrice/person-vm';
+import { accountControlDiagnostic } from './startup-diagnostic.js';
+
+export function accountTaskDatabaseUnavailable(error: unknown) {
+  const code = databaseErrorCode(error);
+  return (
+    code?.startsWith('08') ||
+    code?.startsWith('CONNECTION_') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      '53300',
+      'CONNECT_TIMEOUT',
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+    ].includes(code ?? '')
+  );
+}
+
+/** A transient failure can retry only before the native inbox is offered. */
+export function retryAccountPromptPreparation(error: unknown) {
+  return (
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    error instanceof DEntryEmployeeVmUnavailableError ||
+    error instanceof DEntryAccountHostFenceError ||
+    error instanceof NativePromptReprepare ||
+    accountTaskDatabaseUnavailable(error) ||
+    ['55P03', '57014', '40001', '40P01'].includes(
+      databaseErrorCode(error) ?? '',
+    ) ||
+    (error instanceof PersonVmError &&
+      ['PROVIDER_FAILED', 'RUNTIME_NOT_READY', 'LEASE_CONFLICT'].includes(
+        error.code,
+      ))
+  );
+}
 
 type Witness = Readonly<{
   executionId: string;
@@ -62,7 +106,9 @@ type PromptAuthority = Pick<
   'employeeRevision' | 'employeeVersionId'
 > & {
   context: RequestContext;
-  withInboxAuthority?<T>(send: (active: AbortSignal) => Promise<T>): Promise<T>;
+  withInboxAuthority?<T>(
+    send: (active: AbortSignal, tx: EmployeeInboxTransaction) => Promise<T>,
+  ): Promise<T>;
 };
 
 export interface DEntryTaskNativeInbox {
@@ -166,7 +212,10 @@ export function createEmployeeTaskDispatcher(input: {
   } = input;
   const readOrigin = input.readOrigin ?? readDEntryEmployeeSessionOrigin;
   const gate = createDEntryEmployeeSessionGate(input.sessionNative);
-  const unofferedArms = new Map<string, DEntryTaskClaim>();
+  const unoffered = new Map<
+    string,
+    { ticket: DEntryTaskClaim; proof: DEntryTaskNoAcceptance }
+  >();
 
   async function guardedSend(
     task: DEntryTaskClaim,
@@ -204,13 +253,28 @@ export function createEmployeeTaskDispatcher(input: {
       if (nativeInbox.prepareOutsideDispatchFence) {
         if (!sessionAuthority.prepareDispatch)
           throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-        const authority = await sessionAuthority.prepareDispatch(
-          context,
-          host,
-          binding,
-          task.nativeSessionId,
-          signal,
-        );
+        const started = performance.now();
+        const authority = await sessionAuthority
+          .prepareDispatch(context, host, binding, task.nativeSessionId, signal)
+          .catch((error: unknown) => {
+            console.warn('[person-vm] native prompt preparation failed', {
+              executionId: task.id,
+              stage: 'prepare-dispatch-authority',
+              elapsedMs: Math.round(performance.now() - started),
+              ...accountControlDiagnostic(error, signal),
+            });
+            if (!signal.aborted && retryAccountPromptPreparation(error))
+              return null;
+            throw error;
+          });
+        if (!authority)
+          return {
+            kind: 'not-accepted' as const,
+            executionId: task.id,
+            attemptId: task.attempt!.attemptId,
+            receiptId: task.attempt!.attemptId,
+            retryable: true,
+          };
         return send(signal, authority);
       }
       return sessionAuthority.dispatch(
@@ -285,7 +349,10 @@ export function createEmployeeTaskDispatcher(input: {
       retryable: receipt.retryable,
       receiptId: receipt.receiptId,
     };
-    await queue.noteNoAcceptance(host, task, proof);
+    if (task.attempt?.operation === 'dispatch')
+      unoffered.set(task.id, { ticket: task, proof });
+    if (await queue.noteNoAcceptance(host, task, proof))
+      unoffered.delete(task.id);
     if (task.attempt?.operation === 'resume')
       await queue.uncertain(host, task, receipt.receiptId);
     else await settleUnacceptedDispatch(task, proof);
@@ -309,17 +376,20 @@ export function createEmployeeTaskDispatcher(input: {
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
         if (!checkpoint)
-          unofferedArms.set(task.id, {
-            ...task,
-            attempt: {
-              attemptId: task.claimId,
-              operation: 'dispatch',
-              instanceId: host.instanceId,
-              leaseEpoch: host.leaseEpoch,
-              generation: host.generation,
-              receiptId: null,
-              messageId: null,
-              cursor: null,
+          unoffered.set(task.id, {
+            proof: { retryable: true, receiptId: null },
+            ticket: {
+              ...task,
+              attempt: {
+                attemptId: task.claimId,
+                operation: 'dispatch',
+                instanceId: host.instanceId,
+                leaseEpoch: host.leaseEpoch,
+                generation: host.generation,
+                receiptId: null,
+                messageId: null,
+                cursor: null,
+              },
             },
           });
         throw error;
@@ -352,12 +422,17 @@ export function createEmployeeTaskDispatcher(input: {
       }
       return true;
     } catch (error) {
+      // A confirmed no-offer or rejection can outlive a failed PG receipt
+      // write. Retry that exact proof before considering the ticket again.
+      if (unoffered.has(armed.id)) throw error;
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
         if (invoked || checkpoint) {
-          const recorded = await queue.uncertain(host, armed);
-          if (recorded && input.onUncertainDispatch && !signal.aborted) {
+          await queue.uncertain(host, armed);
+          // A temporary freeze can leave the original durable dispatching
+          // record in place. The same Host will read back its exact receipt.
+          if (input.onUncertainDispatch && !signal.aborted) {
             input.onUncertainDispatch(armed, error);
             return true;
           }
@@ -365,10 +440,17 @@ export function createEmployeeTaskDispatcher(input: {
           const proof = { retryable: !isDenied(error), receiptId: null };
           // The frozen VM may reject the A3 writer until idle stop unwinds.
           // Persist the local no-call proof first, without releasing quota.
-          await queue.noteNoAcceptance(host, armed, proof);
+          unoffered.set(armed.id, { ticket: armed, proof });
+          if (await queue.noteNoAcceptance(host, armed, proof))
+            unoffered.delete(armed.id);
           await settleUnacceptedDispatch(armed, proof);
         }
       } catch (settlementError) {
+        if (
+          unoffered.has(armed.id) ||
+          accountTaskDatabaseUnavailable(settlementError)
+        )
+          throw settlementError;
         throw new AggregateError(
           [error, settlementError],
           'D_ENTRY_TASK_SETTLEMENT_FAILED',
@@ -465,11 +547,8 @@ export function createEmployeeTaskDispatcher(input: {
     async dispatchOne(signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
-      for (const [id, ticket] of unofferedArms) {
-        const recorded = await queue.noteNoAcceptance(host, ticket, {
-          retryable: true,
-          receiptId: null,
-        });
+      for (const [id, { ticket, proof }] of unoffered) {
+        const recorded = await queue.noteNoAcceptance(host, ticket, proof);
         if (!recorded) {
           // A missing CAS can mean rollback, another generation, or a
           // temporarily frozen writer. Only discard after a current read.
@@ -482,7 +561,7 @@ export function createEmployeeTaskDispatcher(input: {
           if (same && !same.noAcceptance && !same.attempt?.messageId)
             return false;
         }
-        unofferedArms.delete(id);
+        unoffered.delete(id);
       }
       const unaccepted = await queue.readUnacceptedDispatch(host);
       if (unaccepted?.noAcceptance)
@@ -511,11 +590,24 @@ export function createEmployeeTaskDispatcher(input: {
         (task) =>
           task.source !== 'goal' &&
           (task.state === 'running' ||
+            (task.state === 'dispatching' &&
+              task.source === 'prompt' &&
+              !unoffered.has(task.id) &&
+              !task.noAcceptance &&
+              !task.attempt?.messageId) ||
             task.state === 'recovering' ||
             task.state === 'uncertain'),
       );
       const observations = observedAttempts.map(async (task) => {
         const observed = await observeInbox(task, active);
+        if (
+          (task.state === 'uncertain' || task.state === 'dispatching') &&
+          observed.kind === 'accepted'
+        ) {
+          assertWitness(task, observed);
+          await queue.accepted(host, task, observed);
+          return;
+        }
         if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
         assertWitness(task, observed);
         assertDEntryTaskNativeAcceptance(observed.acceptance);

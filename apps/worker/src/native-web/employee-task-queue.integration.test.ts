@@ -100,13 +100,12 @@ import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
-import {
-  accountTaskDatabaseUnavailable,
-  createAccountTaskRuntime,
-} from './account-task-runtime.js';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
+import { PersonVmError } from '@allrice/person-vm';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
+  accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
@@ -1533,6 +1532,128 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).resolves.toBe(true);
     expect(await f.state(ticket.id)).toBe('succeeded');
   }, 30_000);
+
+  it('keeps the same dispatcher alive when prompt preflight loses a lock', async () => {
+    const f = await setup({ productionFence: true });
+    const held = vi
+      .spyOn(f.sessionAuthority, 'prepareDispatch')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('fixture lock timeout'), {
+          name: 'PostgresError',
+          code: '55P03',
+        }),
+      );
+    const worker = f.worker(f.initial, undefined, undefined, true);
+    const ticket = await f.prompt(f.a);
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await f.state(ticket.id)).toBe('queued');
+    await vi.waitFor(
+      async () => expect(await worker.dispatchOne(signal)).toBe(true),
+      {
+        timeout: 5_000,
+      },
+    );
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.send.mock.lastCall?.[0].id).toBe(ticket.id);
+    expect(await f.state(ticket.id)).toBe('running');
+    held.mockRestore();
+  }, 30_000);
+
+  it.each(['reply-lost', 'receipt-frozen', 'reply-lost-and-frozen'] as const)(
+    'adopts the exact native splice without replaying the prompt after %s',
+    async (mode) => {
+      const f = await setup({ productionFence: true });
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const requestId = randomUUID();
+      const first = await f.prompt(f.a, requestId);
+      const second = await f.prompt(f.a);
+      const worker = f.worker(f.initial, undefined, vi.fn(), true);
+      const events: SessionEvent[] = [];
+      let message!: ReturnType<typeof createUserMessage>;
+      const freeze = randomUUID();
+      f.send.mockImplementationOnce(async (task) => {
+        message = createUserMessage({
+          content: [{ type: 'text', text: 'retained native prompt' }],
+          source: {
+            kind: 'user',
+            rpcId: requestId as SessionRequestId,
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: task.attempt!.attemptId,
+            },
+          },
+        });
+        if (mode !== 'reply-lost')
+          await isolated.db`update person_virtual_machines set lease_owner=${freeze},
+          lease_expires_at=clock_timestamp()+interval '30 seconds'
+          where person_id=${f.initial.personId}`;
+        if (mode !== 'receipt-frozen')
+          throw new PersonVmError('PROVIDER_FAILED');
+        return { ...acceptance(task), messageId: message.id, cursor: 0 };
+      });
+      f.observe.mockImplementation(
+        createAccountTaskObserver({
+          host: f.initial,
+          readInbox: async (root, wanted) => {
+            expect(root).toBe(f.a.nativeSessionId);
+            return nativeInboxFacts(
+              { events, inheritedEventCount: SessionLogOffset(0) },
+              wanted,
+            );
+          },
+          readCheckpoint: async () => null,
+          readTeam: async () => ({ busy: false, revision: 0 }),
+          readActivity: async () => ({ complete: true, work: new Set() }),
+        }),
+      );
+      const unsettled = mode === 'reply-lost' ? 'uncertain' : 'dispatching';
+      try {
+        await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+        expect(await f.state(first.id)).toBe(unsettled);
+      } finally {
+        if (mode !== 'reply-lost')
+          await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+          where person_id=${f.initial.personId} and lease_owner=${freeze}`;
+      }
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe(unsettled);
+      await expect(worker.dispatchOne(signal)).resolves.toBe(false);
+      events.push(
+        {
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(0),
+          time: 0,
+          data: { target: 'next-turn', start: 0, inserted: [message] },
+        },
+        { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: SessionSeq(2),
+          time: 2,
+          surfaceOp: 'append',
+          data: message,
+        },
+        {
+          type: 'turn/end',
+          seq: SessionSeq(3),
+          time: 3,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      );
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('running');
+      await worker.observeRunning(signal);
+      expect(await f.state(first.id)).toBe('succeeded');
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+      expect(await f.state(second.id)).toBe('running');
+    },
+    30_000,
+  );
 
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
     const f = await setup({ productionFence: true });

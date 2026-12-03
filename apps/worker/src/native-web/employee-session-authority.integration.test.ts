@@ -212,6 +212,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(n.select).toHaveBeenCalledExactlyOnceWith(
         a.nativeSessionId,
         a.preset.agentPreset,
+        signal,
       );
       n.sessions.set(a.nativeSessionId, {
         ...observedA,
