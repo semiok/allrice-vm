@@ -169,6 +169,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       postWriteReads = 0,
       latest: PersonalSkillPreviewResponse | null = null,
       original: PersonalSkillConfirmResponse | null = null;
+    let catalogUnavailable = false;
     page.on('pageerror', (error) => errors.push(error.message));
     const json = (
       route: Route,
@@ -225,7 +226,10 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           return;
         }
 
-        if (scenario === 'catalog-error' && reads === 1) {
+        if (
+          catalogUnavailable ||
+          (scenario === 'catalog-error' && reads === 1)
+        ) {
           await json(route, skillTestProblem(), 503);
           return;
         }
@@ -397,6 +401,9 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       postReadRequested,
       postReadRelease,
       postReadSent,
+      setCatalogUnavailable(unavailable: boolean) {
+        catalogUnavailable = unavailable;
+      },
       async close() {
         late.resolve();
         confirmRelease.resolve();
@@ -928,6 +935,62 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           .getByText('已更新“翻译校对”', { exact: true })
           .count(),
       ).toBe(0);
+    });
+  });
+
+  it('requires a writable catalog to restore an unknown confirmation', async () => {
+    await withFixture({ scenario: 'unknown-receipt' }, async (f) => {
+      const { page, catalogs, requests, setCatalogUnavailable } = f;
+      const layer = dialog(page);
+      const readError = '技能读取失败，请重试。';
+      const closeDetails = page.getByRole('button', { name: '关闭夹具详情' });
+      const reopenDetails = page.getByRole('button', {
+        name: '重新打开夹具详情',
+      });
+      await readUpdate(page);
+      await layer
+        .getByRole('button', { name: '确认更新', exact: true })
+        .click();
+      await layer.getByText(unknownCopy, { exact: true }).waitFor();
+      await layer.getByRole('button', { name: '取消', exact: true }).click();
+      setCatalogUnavailable(true);
+      await layer.getByRole('button', { name: '读取', exact: true }).click();
+      await layer.getByText(readError, { exact: true }).waitFor();
+      await layer.getByRole('button', { name: '取消', exact: true }).click();
+      await layer.waitFor({ state: 'hidden' });
+      await page.getByText(readError, { exact: true }).waitFor();
+      expect(await page.getByRole('button', { name: '添加技能' }).count()).toBe(
+        0,
+      );
+      expect(writes(requests)).toHaveLength(1);
+
+      await closeDetails.click();
+      await reopenDetails.click();
+      await page.getByText(readError, { exact: true }).waitFor();
+      const id = skillTestId(7);
+      const writable = catalogs.get(id)!;
+      catalogs.set(id, {
+        ...writable,
+        canInstall: false,
+        personalSkills: writable.personalSkills.map((skill) => ({
+          ...skill,
+          canUninstall: false,
+        })),
+      });
+      setCatalogUnavailable(false);
+      await page.getByRole('button', { name: '重试', exact: true }).click();
+      await ready(page);
+      expect(await layer.count()).toBe(0);
+      expect(writes(requests)).toHaveLength(1);
+
+      catalogs.set(id, writable);
+      await closeDetails.click();
+      await reopenDetails.click();
+      await layer.getByText(unknownCopy, { exact: true }).waitFor();
+      await layer.getByRole('button', { name: '重试', exact: true }).click();
+      await layer.getByText('已更新“翻译校对”', { exact: true }).waitFor();
+      expect(writes(requests)).toHaveLength(2);
+      expect(writes(requests)[1]?.body).toEqual(writes(requests)[0]?.body);
     });
   });
 

@@ -499,7 +499,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           sequence === readSequence.current
         ) {
           resumeAfterRead.current = false;
-          if (!readOnly) show(initialPage(scope, writes, copy));
+          if (!readOnly && result.canInstall)
+            show(initialPage(scope, writes, copy));
         }
       })
       .catch((error: unknown) => {
@@ -514,13 +515,18 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           revoke();
           return;
         }
-        setView({
-          status: 'error',
-          message: copy.catalogError,
-          onRetry: retryCatalog,
-        });
+        catalogReadFailed();
       });
   };
+
+  function catalogReadFailed() {
+    catalog.current = null;
+    setView({
+      status: 'error',
+      message: copy.catalogError,
+      onRetry: retryCatalog,
+    });
+  }
 
   useEffect(() => {
     if (active !== false && !read.current) retryCatalog();
@@ -549,6 +555,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
 
   const resume = (write: EmployeeSkillUnsettledWrite) => {
+    if (!catalog.current?.canInstall || lifetimeSignal?.aborted) return;
     if (!sameScope(write, scope) || !write.payload) {
       show({ kind: 'unresolved', operation: write.operation });
       return;
@@ -735,6 +742,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         revoke();
         return;
       }
+      if (readingCatalog) catalogReadFailed();
       show({
         ...source,
         reading: false,
@@ -763,11 +771,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         revoke();
         return;
       }
-      setView({
-        status: 'error',
-        message: copy.catalogError,
-        onRetry: retryCatalog,
-      });
+      catalogReadFailed();
     });
   };
 
