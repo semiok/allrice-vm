@@ -308,7 +308,7 @@ function attachAntTools(
 
 type DelegationToolScope = {
   createScope: typeof createScope;
-  delegationTool(epoch: string): ToolDefinition;
+  delegationTool(epoch: string, revision: number): ToolDefinition;
 };
 
 function attachDelegationTool(
@@ -316,12 +316,13 @@ function attachDelegationTool(
   mode: DelegationToolScope,
   rootId: string,
   epoch: string,
+  revision: number,
   caller: AbortSignal,
   isEnabled: () => boolean,
 ) {
   const closing = new AbortController();
   const signal = AbortSignal.any([closing.signal, caller]);
-  const definition = mode.delegationTool(epoch);
+  const definition = mode.delegationTool(epoch, revision);
   const definitions = new Map([[definition.name, definition]]);
   let registration:
     { agent: Agent; remove(): void; dispose(): Promise<void> } | undefined;
@@ -354,7 +355,13 @@ function attachDelegationTool(
       dispose: () => scope.dispose(),
     };
   }
-  const stop = ctx.on('agent/created', ({ agent }) => register(agent));
+  const stopCreate = ctx.on('agent/created', async ({ agent }) => {
+    register(agent);
+    return undefined;
+  });
+  const stopDispose = ctx.on('agent/disposed', ({ agent }) => {
+    if (registration?.agent === agent) unmount();
+  });
   const agent = ctx.agents.get(rootId as SessionId);
   if (agent) register(agent);
   function available(agent: Agent) {
@@ -384,7 +391,8 @@ function attachDelegationTool(
     },
     close() {
       closing.abort();
-      stop();
+      stopCreate();
+      stopDispose();
       unmount();
       return {
         removed: Promise.resolve(),
@@ -486,6 +494,7 @@ export function createAccountAntCollab(
           delegation,
           rootId,
           epoch,
+          preference(rootId).revision,
           active.signal,
           isEnabled,
         )

@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import {
+  DEntryDelegationToolInputSchema,
+  DEntryDelegationToolName,
+} from '@allrice/contracts';
+import { createScope } from '@deepseek-ai/dsh-scope';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime, {
@@ -961,6 +966,223 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       releaseReference();
       await team.close();
       await handle.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+it('publishes only the current employee’s delegation tool and withdraws it from the native model on disable or uninstall', async () => {
+  const ctx = new Context();
+  const path = await mkdtemp(
+    join(tmpdir(), 'allrice-account-delegation-loop-'),
+  );
+  const lifetime = new AbortController();
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    const epoch = randomUUID();
+    let grant: string | null = null;
+    const records = new Map<string, ReturnType<AntCollabStore['get']>>();
+    const called = vi.fn();
+    const ant = createAccountAntCollab(
+      ctx,
+      {
+        createScope,
+        delegationTool: (installedEpoch, revision) => ({
+          name: DEntryDelegationToolName,
+          description: 'List colleagues before delegating.',
+          parameters: { type: 'object', additionalProperties: true },
+          output: {
+            schema: { type: 'object' },
+            render: (_args, value) => [
+              { type: 'text', text: JSON.stringify(value) },
+            ],
+          },
+          async execute(args) {
+            called({
+              installedEpoch,
+              revision,
+              request: DEntryDelegationToolInputSchema.parse(args),
+            });
+            return { colleagues: [] };
+          },
+        }),
+      },
+      {
+        get: (id) => records.get(id),
+        async reconcile() {},
+        async compareAndSet(id, expected, value) {
+          expect(records.get(id)?.revision ?? 0).toBe(expected);
+          records.set(id, value);
+        },
+      },
+      {
+        signal: lifetime.signal,
+        readGrant: async () => grant,
+      },
+    );
+    const id = SessionId(randomUUID());
+    const employeeInstanceId = randomUUID();
+    const draftBinding = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      vmId: randomUUID(),
+      threadId: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId,
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId: id,
+      parentNativeSessionId: null,
+      cwd: '/work/employees/' + employeeInstanceId,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: 'fixture',
+      },
+    };
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      antCollab: ant,
+      joinContextSections,
+      readCurrent: async () => ({
+        binding: draftBinding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+    const calls: GatewayModelInput[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text: 'done' },
+            {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'text', text: 'done' },
+            },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+        },
+        prepareTeamModelRequest,
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+    const owner = await ctx.agents.create({
+      sessionId: id,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const colleague = await ctx.agents.create({
+      sessionId: SessionId(randomUUID()),
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    async function send(ownerAgent: Agent, expected: string[]) {
+      ownerAgent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: '继续处理资料。' }],
+          source: { kind: 'user' },
+        }),
+        'next-turn',
+        true,
+      );
+      await ownerAgent.whenIdle();
+      expect((calls.at(-1)?.tools ?? []).map(({ name }) => name)).toEqual(
+        expected,
+      );
+      expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
+        'spawn_teammate',
+      );
+    }
+    try {
+      await expect(
+        ant.set(id, { enabled: true, revision: 0 }, epoch),
+      ).rejects.toThrow();
+      await send(owner.agent, []);
+      grant = epoch;
+      await send(owner.agent, []);
+      await ant.set(id, { enabled: true, revision: 0 }, epoch);
+      await send(owner.agent, [DEntryDelegationToolName]);
+      await send(colleague.agent, []);
+      expect(
+        ctx.tools.get(DEntryDelegationToolName, colleague.agent),
+      ).toBeUndefined();
+
+      const step = new AbortController().signal;
+      await ctx.systemPrompt.assemble({
+        scope: owner.agent,
+        agent: owner.agent,
+        signal: step,
+      });
+      const execute = (signal: AbortSignal) =>
+        ctx.tools.execute({
+          agent: owner.agent,
+          signal,
+          name: DEntryDelegationToolName,
+          callId: ToolCallId(randomUUID()),
+          arguments: {
+            operation: 'list',
+            employeeInstanceId: null,
+            instructions: null,
+          },
+        });
+      await expect(execute(step)).resolves.not.toMatchObject({ isError: true });
+      expect(called).toHaveBeenCalledExactlyOnceWith({
+        installedEpoch: epoch,
+        revision: 1,
+        request: {
+          operation: 'list',
+          employeeInstanceId: undefined,
+          instructions: undefined,
+        },
+      });
+      await ant.set(id, { enabled: false, revision: 1 }, epoch);
+      await expect(execute(step)).resolves.toMatchObject({ isError: true });
+      await send(owner.agent, []);
+      expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
+        DEntryDelegationToolName,
+      );
+      await ant.set(id, { enabled: true, revision: 2 }, epoch);
+      await expect(execute(step)).resolves.toMatchObject({ isError: true });
+      grant = null;
+      await send(owner.agent, []);
+      expect(
+        ctx.tools.get(DEntryDelegationToolName, owner.agent),
+      ).toBeUndefined();
+      expect(called).toHaveBeenCalledOnce();
+    } finally {
+      await ant.close();
+      await colleague.dispose();
+      await owner.dispose();
     }
   } finally {
     vi.unstubAllGlobals();

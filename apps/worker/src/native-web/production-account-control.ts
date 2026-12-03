@@ -3,7 +3,6 @@ import {
   TeamTaskPluginConflict,
   withTeamTaskSessionRead,
 } from '@allrice/database/team-task-plugin';
-import type { TransactionSql } from 'postgres';
 import {
   createHash,
   createHmac,
@@ -60,7 +59,6 @@ import {
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
-  readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
   readPersonAutomationRoster,
   readLockedDEntryTaskModelAdmission,
@@ -366,6 +364,7 @@ const reverseRequest = z.discriminatedUnion('command', [
       callId: nativeId,
       messageId: nativeId,
       grantEpoch: z.uuid(),
+      preferenceRevision: z.int().nonnegative(),
       request: DEntryDelegationToolInputSchema,
     }),
   }),
@@ -418,17 +417,6 @@ const reverseRequest = z.discriminatedUnion('command', [
         grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
         input: nativeBrandMediaReadInput,
       }),
-    }),
-  }),
-  z.strictObject({
-    command: z.literal('admit-ant-collab'),
-    generation: z.uuid(),
-    args: reverseWriteArgs.extend({
-      lead: nativeId,
-      grantEpoch: z.uuid(),
-      requestId: nativeId,
-      messageId: nativeId,
-      cursor: z.int().nonnegative(),
     }),
   }),
   z.strictObject({
@@ -667,13 +655,14 @@ export function createProductionStageAAccountControl(input: {
     callId: string,
     messageId: string,
     grantEpoch: string,
+    preferenceRevision: number,
     request: z.infer<typeof DEntryDelegationToolInputSchema>,
     signal: AbortSignal,
   ) {
     const { host, guest, owner } = entry;
     if (!guest?.enrollEmployee || !owner) throw unavailable();
     const requireGrant = async (
-      tx: TransactionSql,
+      tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
       binding: DEntryEmployeeSessionBinding,
     ) => {
       await assertDEntryA2WriteOpen(tx, binding);
@@ -711,7 +700,8 @@ export function createProductionStageAAccountControl(input: {
       .parse(
         await call(entry, 'read-ant-collab', { id, grantEpoch }, signal, owner),
       );
-    if (!preference.enabled) throw denied();
+    if (!preference.enabled || preference.revision !== preferenceRevision)
+      throw denied();
     if (request.operation === 'list') {
       const roster = await readPersonAutomationRoster(issuer.context, signal);
       await getDatabase().begin((tx) => requireGrant(tx, issuer.binding));
@@ -2421,69 +2411,6 @@ export function createProductionStageAAccountControl(input: {
             response.writeHead(204).end();
             return;
           }
-          if (body.command === 'admit-ant-collab') {
-            if (!origin) throw denied();
-            const wanted = body.args;
-            await input.store.withWriter(entry.host, async ({ tx }) => {
-              await lockDEntryA2AttachmentOperation(tx, wanted.operationId);
-              active.throwIfAborted();
-              const root = await readDEntryEmployeeSessionRoot(
-                tx,
-                origin.binding,
-              );
-              if (!root || root.binding.nativeSessionId !== wanted.lead)
-                throw denied();
-              const task = await readLockedDEntryTaskModelAdmission(
-                tx,
-                entry.host,
-                root.binding,
-                'prompt',
-                wanted.messageId,
-                wanted.cursor,
-              );
-              if (
-                !task?.login_session_id ||
-                task.request_id !== wanted.requestId
-              )
-                throw denied();
-              const context: RequestContext = {
-                requestId: randomUUID(),
-                sessionId: task.login_session_id,
-                actor: { type: 'user', id: entry.host.personId },
-                organizationId: entry.host.organizationId,
-                workspaceId: root.binding.workspaceId,
-                memberships: [],
-                authenticatedAt: new Date().toISOString(),
-              };
-              await withDEntryBusinessAuthority(
-                {
-                  address: root.binding,
-                  host: entry.host,
-                  source: { kind: 'human', context },
-                },
-                active,
-                async (_scope, _tx, checked) => {
-                  if (
-                    (await readTeamTaskPluginGrant(tx, root.binding, true)) !==
-                    wanted.grantEpoch
-                  )
-                    throw denied();
-                  checked.throwIfAborted();
-                  await recordDEntryA2Write(
-                    tx,
-                    entry.host,
-                    job.jobId,
-                    origin.binding,
-                    wanted.operationId,
-                  );
-                },
-                (use) => use(tx),
-              );
-            });
-            await verify(active);
-            response.writeHead(204).end();
-            return;
-          }
           if (body.command === 'discard-terminal-a2-write') {
             const { operationId } = body.args;
             const terminals = terminalAdmissions(entry);
@@ -2613,7 +2540,13 @@ export function createProductionStageAAccountControl(input: {
           if (!latest) throw denied();
           let value = latest.binding;
           if (body.command === 'delegate') {
-            const { callId, messageId, grantEpoch, request } = body.args;
+            const {
+              callId,
+              messageId,
+              grantEpoch,
+              preferenceRevision,
+              request,
+            } = body.args;
             try {
               const receipt = await withTeamTaskSessionRead(
                 entry.host,
@@ -2626,6 +2559,7 @@ export function createProductionStageAAccountControl(input: {
                     callId,
                     messageId,
                     grantEpoch,
+                    preferenceRevision,
                     request,
                     active,
                   ),

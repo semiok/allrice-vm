@@ -26,7 +26,7 @@ const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
 export const name = 'allrice-account-subprocess';
 // Retained Guests need the bounded PTY authority retry before publishing a carrier.
 export const accountGuestProviderProof =
-  'account-attachment-a2-terminal-team-follow-goal-profile-v8';
+  'account-attachment-a2-terminal-team-follow-goal-profile-v9';
 
 export function hasAccountTerminalProvider(ctx: Context) {
   return providers.has(ctx.root);

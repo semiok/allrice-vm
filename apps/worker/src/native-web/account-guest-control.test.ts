@@ -1,5 +1,8 @@
 import { getEventListeners } from 'node:events';
-import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  DEntryDelegationToolInputSchema,
+} from '@allrice/contracts';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   createAssistantMessage,
@@ -21,6 +24,34 @@ import { accountModelAdapterForGuest } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 
+it('allows explicit null list options and requires both actual delegation inputs', () => {
+  expect(
+    DEntryDelegationToolInputSchema.parse({
+      operation: 'list',
+      employeeInstanceId: null,
+      instructions: null,
+    }),
+  ).toEqual({
+    operation: 'list',
+    employeeInstanceId: undefined,
+    instructions: undefined,
+  });
+  expect(
+    DEntryDelegationToolInputSchema.safeParse({
+      operation: 'delegate',
+      employeeInstanceId: null,
+      instructions: null,
+    }).success,
+  ).toBe(false);
+  expect(
+    DEntryDelegationToolInputSchema.safeParse({
+      operation: 'delegate',
+      employeeInstanceId: 'ced408fb-4451-4c4f-91d2-99b4d69e26e4',
+      instructions: '   ',
+    }).success,
+  ).toBe(false);
+});
+
 it.each([
   'account-attachment-a2-terminal-v2',
   'account-attachment-a2-terminal-team-v2',
@@ -30,6 +61,7 @@ it.each([
   'account-attachment-a2-terminal-team-follow-v6',
   'account-attachment-a2-terminal-team-follow-goal-profile-v6',
   'account-attachment-a2-terminal-team-follow-goal-profile-v7',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v8',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -43,7 +75,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v8',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v9',
         },
         stop,
         active.signal,

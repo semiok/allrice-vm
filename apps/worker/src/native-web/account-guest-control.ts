@@ -1005,7 +1005,10 @@ export async function apply(ctx: Context, config: Configuration) {
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
-  const delegationTool = (grantEpoch: string): ToolDefinition => ({
+  const delegationTool = (
+    grantEpoch: string,
+    preferenceRevision: number,
+  ): ToolDefinition => ({
     name: DEntryDelegationToolName,
     description:
       'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
@@ -1059,7 +1062,14 @@ export async function apply(ctx: Context, config: Configuration) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const response = await reverse(
           'delegate',
-          { id: agent.id, callId, messageId, grantEpoch, request },
+          {
+            id: agent.id,
+            callId,
+            messageId,
+            grantEpoch,
+            preferenceRevision,
+            request,
+          },
           active,
         ).catch(() => undefined);
         active.throwIfAborted();
