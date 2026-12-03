@@ -111,7 +111,10 @@ import {
 } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
 import { waitForPromptFact } from './prompt-observation.js';
-import { withAccountTeamDelegationAuthority } from './production-account-control.js';
+import {
+  readAccountGuestTeamGrant,
+  withAccountTeamDelegationAuthority,
+} from './production-account-control.js';
 import { PersonVmError } from '@allrice/person-vm';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
@@ -3976,7 +3979,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(deliver(3)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
-    await changeTeamTaskPlugin(
+    const uninstalled = await changeTeamTaskPlugin(
       f.context,
       employeeA,
       {
@@ -4133,6 +4136,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     await dispatcher.observeRunning(signal);
     expect(await f.state(target.id)).toBe('running');
+    const employeeB = await requireEmployeePanelsAccess(
+      f.context,
+      { workspaceId: b.workspaceId, employeeInstanceId: b.employeeInstanceId },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employeeB,
+      {
+        operation: 'install',
+        revision: uninstalled.revision,
+        employeeIds: [b.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const receiverGrant = await readAccountGuestTeamGrant(b);
+    expect(receiverGrant.epoch).toEqual(expect.any(String));
+    expect(await readAccountGuestTeamGrant(b, true)).toEqual({
+      ...receiverGrant,
+      delegationActive: true,
+    });
+    expect(await readAccountGuestTeamGrant(f.b, true)).toEqual(receiverGrant);
     const child = {
       armed: (await queue.readActiveAttempts(f.initial)).find(
         ({ id }) => id === target.id,
@@ -4209,6 +4235,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         child.observed,
       ),
     ).toBe(true);
+    expect(await readAccountGuestTeamGrant(b, true)).toEqual(receiverGrant);
     if (
       recovery === 'rejected-write-retry' ||
       recovery === 'rejected-commit-retry'

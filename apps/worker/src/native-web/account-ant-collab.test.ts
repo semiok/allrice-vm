@@ -1000,6 +1000,7 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     await ctx.plugin(AgentLoop, {});
     const epoch = randomUUID();
     let grant: string | null = null;
+    let receivingDelegation = false;
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const called = vi.fn();
     const nativeCall = ToolCallId('delegate-native-list');
@@ -1054,7 +1055,8 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       },
       {
         signal: lifetime.signal,
-        readGrant: async () => grant,
+        readGrant: async (_id, _signal, forExecution) =>
+          forExecution && receivingDelegation ? undefined : grant,
       },
     );
     const id = SessionId(randomUUID());
@@ -1254,6 +1256,14 @@ it('publishes native delegation and Skill authoring together and withdraws each 
         sessionId: id,
         callId: authorCall,
       });
+      receivingDelegation = true;
+      await send(owner.agent, [employeeSkillAuthorTool]);
+      expect(ant.read(id)).toEqual({ enabled: true, revision: 1 });
+      receivingDelegation = false;
+      await send(owner.agent, [
+        DEntryDelegationToolName,
+        employeeSkillAuthorTool,
+      ]);
       authorAllowed = false;
       if (!lastNativeRequest) throw Error('Missing native tool snapshot');
       expect(lastNativeRequest.tools?.map(({ name }) => name)).toContain(

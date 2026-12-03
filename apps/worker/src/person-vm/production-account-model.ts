@@ -605,14 +605,20 @@ export function createProductionAccountModel(
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx);
     }
-    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
-      // The live proof already authenticated this carrier. The installed
-      // Guest loses its signal before replacement. Keep the first-write pin
-      // on the bounded transaction without a second shared-pool lookup.
+    async function lockVocationalAdmission(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+    ) {
+      // Keep the exact admitted task and Guest pinned on this transaction.
+      // The original model recipient may already be released by tool time.
       const active = AbortSignal.any([signal, guest.revoked]);
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
+    }
+    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+      const active = AbortSignal.any([signal, guest.revoked]);
+      await lockVocationalAdmission(active, tx);
       await assertPluginGrants(active, tx);
     }
     const business = createProductionDEntryBusiness({
@@ -685,6 +691,7 @@ export function createProductionAccountModel(
       assertHostCurrent,
       assertAdmission,
       lockAdmission,
+      lockVocationalAdmission,
       lockPluginModelDispatch:
         wanted.teamGrantEpoch || wanted.brandMediaGrant
           ? assertPluginGrants

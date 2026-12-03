@@ -695,6 +695,40 @@ function postAccountGuestControl(
   });
 }
 
+export async function readAccountGuestTeamGrant(
+  config: AccountGuestReverse,
+  lifetime: AbortSignal,
+  id: string,
+  caller: AbortSignal,
+  z: typeof Zod,
+  forExecution?: true,
+) {
+  const signal = AbortSignal.any([
+    caller,
+    lifetime,
+    AbortSignal.timeout(1_000),
+  ]);
+  const response = await postAccountGuestControl(
+    config,
+    'read-ant-collab-grant',
+    { id, forExecution },
+    signal,
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 403 || response.status === 404) return null;
+    throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+  }
+  const { epoch, delegationActive } = z
+    .strictObject({
+      epoch: z.uuid().nullable(),
+      delegationActive: z.literal(true).optional(),
+    })
+    .parse(await response.json());
+  signal.throwIfAborted();
+  return delegationActive ? undefined : epoch;
+}
+
 /** Use the same authenticated account-control request as the rest of the
  * Guest. Native proof identifies the accepted input independently of tool args. */
 export function createAccountGuestBrandMedia(
@@ -884,7 +918,6 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'authorize-goal'
       | 'authorize-goal-round'
       | 'record-goal-mutation'
-      | 'read-ant-collab-grant'
       | 'delegate'
       | WriteCommand,
     args: object,
@@ -1073,20 +1106,6 @@ export async function apply(ctx: Context, config: Configuration) {
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
   const { z } = nativeRequire('zod') as { z: typeof Zod };
-  async function readAntGrant(id: string, caller: AbortSignal) {
-    const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
-    const response = await reverse('read-ant-collab-grant', { id }, signal);
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 403 || response.status === 404) return null;
-      throw Error('ANT_COLLAB_ADMISSION_REFUSED');
-    }
-    const { epoch } = z
-      .strictObject({ epoch: z.uuid().nullable() })
-      .parse(await response.json());
-    signal.throwIfAborted();
-    return epoch;
-  }
   const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
   let preferences = await openPreferences().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
@@ -1242,7 +1261,15 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     {
       signal: closing.signal,
-      readGrant: readAntGrant,
+      readGrant: (id, signal, forExecution) =>
+        readAccountGuestTeamGrant(
+          config,
+          closing.signal,
+          id,
+          signal,
+          z,
+          forExecution,
+        ),
     },
   );
   ctx.on('agent/created', async ({ agent }) => {

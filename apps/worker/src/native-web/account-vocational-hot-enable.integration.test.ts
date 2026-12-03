@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import {
+  DEntryDelegationToolName,
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorTool,
   EmployeeSkillAuthorResultSchema,
@@ -28,6 +29,7 @@ import {
   publishDEntryNativeRunTerminal,
   readActiveOfficialSkills,
   requireEmployeePanelsAccess,
+  updateEmployeeInstance,
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
@@ -62,6 +64,7 @@ import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   AccountGuestReadSessionRequestSchema,
   readAccountGuestSession,
+  readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
@@ -69,7 +72,7 @@ import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'executes a hot-enabled market Skill and confirms employee-authored versions alongside sealed memory on the same running rc.2 conversation',
+  'executes hot-enabled market and authored Skills alongside memory and Team Tasks on the same running rc.2 conversation',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -233,6 +236,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
       const grantReads: { refs?: string[]; failure?: string }[] = [];
       const resultSeen = vi.fn();
+      let teamEnabled = false;
       let turn: {
         expected: boolean;
         upstreamUnavailable: boolean;
@@ -286,14 +290,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .writeHead(status, { 'content-type': 'application/json' })
               .end(JSON.stringify(value));
           if (request.url === '/v1/account-control') {
-            const input = AccountGuestReadSessionRequestSchema.parse(body);
             expect(request.headers.authorization).toBe(
               'Bearer ' + adapter.capability,
             );
             expect(request.headers['x-allrice-account-control']).toBe(
               '3'.repeat(64),
             );
-            expect(input.generation).toBe(host.generation);
+            expect(body.generation).toBe(host.generation);
+            if (body.command === 'read-ant-collab-grant') {
+              expect(body.args.id).toBe(sessionId);
+              const origin = await readCurrentAccountGuestSessionOrigin(
+                host,
+                sessionId,
+              );
+              if (!origin) return json(null, 403);
+              return json(
+                await readAccountGuestTeamGrant(
+                  origin.binding,
+                  body.args.forExecution,
+                ),
+              );
+            }
+            const input = AccountGuestReadSessionRequestSchema.parse(body);
             expect(input.args).toEqual({ id: sessionId, vocational: true });
             const origin = await readCurrentAccountGuestSessionOrigin(
               host,
@@ -346,6 +364,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 and payload->>'kind'='memory-root'`;
             expect(memoryRoot?.sealed).toBe(1);
             turn.frames++;
+            const teamDispatch =
+              modelExecution.authority.teamModelDispatchGuard?.(
+                modelCall,
+                active,
+              );
+            expect(Boolean(teamDispatch)).toBe(teamEnabled);
+            if (teamDispatch) await db.begin((tx) => teamDispatch(tx));
+            expect(
+              body.tools?.some(
+                ({ name }: { name: string }) =>
+                  name === DEntryDelegationToolName,
+              ) ?? false,
+            ).toBe(teamEnabled);
             const seen = (body.tools ?? [])
               .map(({ name }: { name: string }) => name)
               .filter((name: string) => marketNames.has(name))
@@ -856,7 +887,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
       );
       let teamReadCount = 0;
-      async function readTeamStatus() {
+      async function teamControl(
+        state?: Awaited<ReturnType<typeof runAccountTeamTaskControl>>,
+      ) {
         const checking = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
         function exactRoot() {
           return readCurrentAccountGuestSessionOrigin(host, sessionId).then(
@@ -866,16 +899,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           );
         }
-        const result = await runAccountTeamTaskControl({
+        return runAccountTeamTaskControl({
           host,
           store: createDEntryAccountHostStore(db),
           context,
           rootSessionId: sessionId,
-          state: undefined,
+          state,
           signal: checking,
           assertCurrent: exactRoot,
           async invoke(command, args) {
-            expect(command).toBe('read-ant-collab');
+            expect(command).toBe(state ? 'set-ant-collab' : 'read-ant-collab');
             const reply = await fixture.owner.readAccountControl(
               '3'.repeat(64),
               JSON.stringify({ generation: host.generation, command, args }),
@@ -887,9 +920,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return reply.value;
           },
         });
-        expect(result).toEqual({
-          enabled: false,
-          revision: 0,
+      }
+      async function readTeamStatus() {
+        expect(await teamControl()).toEqual({
+          enabled: teamEnabled,
+          revision: teamEnabled ? 1 : 0,
           grantEpoch: expect.any(String),
         });
         teamReadCount++;
@@ -979,6 +1014,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ]);
       expect(lookup).toHaveBeenCalledTimes(2);
       expect(resultSeen).toHaveBeenCalledTimes(2);
+      await expect(
+        teamControl({ ...(await teamControl()), enabled: true }),
+      ).resolves.toMatchObject({ enabled: true, revision: 1 });
+      teamEnabled = true;
+      await readTeamStatus();
       const {
         confirmEmployeePanelAuthoredSkill,
         readEmployeePanelAuthoredSkill,
@@ -1082,6 +1122,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         });
         return {
+          draftId,
           confirm: (enabledEmployeeIds: string[]) =>
             confirmEmployeePanelAuthoredSkill(
               new Request(href, {
@@ -1093,7 +1134,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
         };
       };
+      const earlier = await openDraft('create', '1.0.0', marker);
+      const edited = await updateEmployeeInstance(context, employee.id, {
+        workspaceId: workspace,
+        expectedRevision: employee.revision,
+        requestId: randomUUID(),
+        profile: { name: 'Employee profile updated after native enrollment' },
+      });
+      expect(edited.revision).toBeGreaterThan(session.preset.employeeRevision);
+      expect((await earlier.confirm([employee.id])).status).toBe(404);
       const create = await openDraft('create', '1.0.0', marker);
+      expect(
+        await db`select employee_version_id,employee_revision
+        from allrice_employee_authored_skill_drafts where id=${create.draftId}`,
+      ).toEqual([
+        {
+          employee_version_id: edited.source.employeeVersionId,
+          employee_revision: edited.revision,
+        },
+      ]);
       expect(
         await db`select id from allrice_personal_skill_installations where name=${name}`,
       ).toEqual([]);

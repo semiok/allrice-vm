@@ -311,6 +311,33 @@ export async function readCurrentAccountGuestSessionOrigin(
   return employee?.workspaceId === row.workspaceId ? origin : null;
 }
 
+async function hasActiveDelegation(
+  tx: Parameters<typeof assertDEntryA2WriteOpen>[0],
+  session: DEntryEmployeeSessionBinding,
+) {
+  const [delegated] = await tx`select id from allrice_d_entry_task_queue
+      where person_id=${session.personId} and organization_id=${session.organizationId}
+        and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
+        and source='delegation' and state in ('dispatching','running','recovering','uncertain')
+      limit 1`;
+  return delegated !== undefined;
+}
+
+export function readAccountGuestTeamGrant(
+  session: DEntryEmployeeSessionBinding,
+  forExecution?: true,
+) {
+  if (session.parentNativeSessionId !== null) throw denied();
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    const epoch = await readTeamTaskPluginGrant(tx, session);
+    // Keep the user's opt-in while the receiver is running a delegated turn.
+    const blocked =
+      epoch && forExecution && (await hasActiveDelegation(tx, session));
+    return { epoch, ...(blocked && { delegationActive: true as const }) };
+  });
+}
+
 export async function readAccountGuestSession(input: {
   session: DEntryEmployeeSessionBinding;
   request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
@@ -339,12 +366,8 @@ export async function readAccountGuestSession(input: {
       return { binding, peerEmployeeIds, vocational: [] };
     // These managed tools require a directly adopted human prompt. A queued
     // colleague turn uses its own narrower authority and must not advertise them.
-    const [delegated] = await tx`select id from allrice_d_entry_task_queue
-      where person_id=${session.personId} and organization_id=${session.organizationId}
-        and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
-        and source='delegation' and state in ('dispatching','running','recovering','uncertain')
-      limit 1`;
-    if (delegated) return { binding, peerEmployeeIds, vocational: [] };
+    if (await hasActiveDelegation(tx, session))
+      return { binding, peerEmployeeIds, vocational: [] };
     const { skills } = await readActiveOfficialSkills(
       // The authenticated Host already proved the native session. Project
       // the owner's enabled tools without fabricating a browser login.
@@ -494,7 +517,10 @@ const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('read-ant-collab-grant'),
     generation: z.uuid(),
-    args: z.strictObject({ id: nativeId }),
+    args: z.strictObject({
+      id: nativeId,
+      forExecution: z.literal(true).optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('read-brand-media-grant'),
@@ -2736,18 +2762,17 @@ export function createProductionStageAAccountControl(input: {
             return;
           }
           if (body.command === 'read-ant-collab-grant') {
-            if (!origin || origin.binding.parentNativeSessionId !== null)
-              throw denied();
-            const epoch = await getDatabase().begin(async (tx) => {
-              await assertDEntryA2WriteOpen(tx, origin.binding);
-              return readTeamTaskPluginGrant(tx, origin.binding);
-            });
+            if (!origin) throw denied();
+            const grant = await readAccountGuestTeamGrant(
+              origin.binding,
+              body.args.forExecution,
+            );
             await verify(active);
             response.writeHead(200, {
               'content-type': 'application/json',
               'cache-control': 'no-store',
             });
-            response.end(JSON.stringify({ epoch }));
+            response.end(JSON.stringify(grant));
             return;
           }
           if (

@@ -84,8 +84,7 @@ export async function stageEmployeeAuthoredSkill(
     session.parentNativeSessionId !== null
   )
     throw new DataAccessError('authorization_denied');
-  const { organizationId, workspaceId, employeeInstanceId, threadId, preset } =
-    session;
+  const { organizationId, workspaceId, employeeInstanceId, threadId } = session;
   const account = owner(context);
   const employee = await getEmployeeInstance(context, employeeInstanceId, tx);
   const [employeeVersion] = await tx<{ name: string }[]>`
@@ -175,8 +174,8 @@ export async function stageEmployeeAuthoredSkill(
   >`insert into allrice_employee_authored_skill_drafts
     (id,organization_id,workspace_id,owner_id,employee_instance_id,employee_version_id,employee_revision,
       thread_id,login_session_id,run_id,witness_id,native_call_id,archive,digest,preview)
-    select ${id},${organizationId},${workspaceId},${account},${employeeInstanceId},${preset.employeeVersionId},
-      ${preset.employeeRevision},${threadId},${context.sessionId},${evidence.runId},${evidence.witnessId},
+    select ${id},${organizationId},${workspaceId},${account},${employeeInstanceId},${employee.source.employeeVersionId},
+      ${employee.revision},${threadId},${context.sessionId},${evidence.runId},${evidence.witnessId},
       ${evidence.callId},${Buffer.from(input.archive)},${skillBytesChecksum(input.archive)},${tx.json(preview)}
     from allrice_run_events witness
     join allrice_runs run on run.id=witness.run_id and run.organization_id=witness.organization_id

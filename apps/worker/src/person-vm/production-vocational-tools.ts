@@ -59,7 +59,7 @@ type VocationalAccount = Pick<
   | 'goal'
   | 'messages'
   | 'execution'
-  | 'lockAdmission'
+  | 'lockVocationalAdmission'
   | 'assertAdmission'
 > & { attempt: Pick<Account['attempt'], 'delegated'> };
 
@@ -391,7 +391,7 @@ export async function executeVocationalCall(input: {
   const prepared = db.begin(async (transaction) => {
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
-    await account.lockAdmission(signal, transaction);
+    await account.lockVocationalAdmission(signal, transaction);
     const [locked] =
       await transaction`select id from allrice_runs where id=${run.runId}
       and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}

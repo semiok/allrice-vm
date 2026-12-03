@@ -733,7 +733,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   messages: undefined,
                   attempt: { delegated: false },
                   execution,
-                  async lockAdmission(active, tx) {
+                  async lockVocationalAdmission(active, tx) {
                     await assertDEntryAccountHostWriter(tx, f.initial, true);
                     active.throwIfAborted();
                   },

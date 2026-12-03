@@ -40,7 +40,11 @@ export function openAccountAntCollabPreferences(
 }
 
 type ToolAuthority = Readonly<{
-  readGrant(rootId: string, signal: AbortSignal): Promise<string | null>;
+  readGrant(
+    rootId: string,
+    signal: AbortSignal,
+    forExecution?: true,
+  ): Promise<string | null | undefined>;
   waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
   assertExecution?(
     member: Agent,
@@ -519,9 +523,13 @@ export function createAccountAntCollab(
     }
   }
 
-  async function presentGrant(rootId: string, signal: AbortSignal) {
+  async function presentGrant(
+    rootId: string,
+    signal: AbortSignal,
+    forExecution?: true,
+  ) {
     try {
-      return await active.readGrant(rootId, signal);
+      return await active.readGrant(rootId, signal, forExecution);
     } catch {
       // An unavailable read grants nothing. Keep its distinction from a
       // confirmed deletion so the next request can recheck the same opt-in.
@@ -634,7 +642,7 @@ export function createAccountAntCollab(
     const owner = mounted.get(root.id);
     if (owner) {
       const signal = AbortSignal.any([caller, active.signal]);
-      const grant = await presentGrant(root.id, signal);
+      const grant = await presentGrant(root.id, signal, true);
       signal.throwIfAborted();
       if (grant === undefined) return;
       if (grant !== owner.epoch) retire(root.id, owner);
