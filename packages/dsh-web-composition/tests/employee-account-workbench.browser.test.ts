@@ -2081,7 +2081,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const employeeInstanceId = employee.id;
             const version = {
               id: employee.source.employeeVersionId,
-              manifest: { name },
+              manifest: { name, appearance: employee.profile.appearance },
             };
             directory.workspace.employees.push({
               id: employeeInstanceId,
