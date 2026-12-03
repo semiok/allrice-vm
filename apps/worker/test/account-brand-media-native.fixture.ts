@@ -98,7 +98,16 @@ export async function openBrandMediaNativeFixture(input: {
           };
         } else if (current.enabled && current.rounds === 2) {
           expect(projected).toContain('品牌自媒体使用说明');
-          tool = { name: readTool, argumentsDelta: '{"view":"topics"}' };
+          tool = {
+            name: readTool,
+            argumentsDelta: JSON.stringify({
+              view: 'topics',
+              articleId: null,
+              month: null,
+              timezone: null,
+              cursor: null,
+            }),
+          };
         } else if (current.enabled) {
           expect(JSON.stringify(body.messages)).toContain(title);
           current.result.resolve();

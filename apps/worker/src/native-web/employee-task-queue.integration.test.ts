@@ -3454,11 +3454,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               requestId: randomUUID(),
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
+          const rejected = [
+            [
+              { view: 'synthetic-private-view' },
+              'args.read.input.view',
+              'invalid_value',
+            ],
+            [{}, 'args.read.input.view', 'invalid_value'],
+            [null, 'args.read.input', 'invalid_type'],
+            [undefined, 'args.read.input', 'invalid_type'],
+            [
+              { view: 'topics', cursor: { createdAt: null, id: randomUUID() } },
+              'args.read.input.cursor.createdAt',
+              'invalid_type',
+            ],
+            [
+              { view: 'topics', 'synthetic-private-key': null },
+              'args.read.input',
+              'unrecognized_keys',
+            ],
+          ] as const;
+          for (const [input] of rejected)
+            await expect(
+              reverse.request('brand-media', {
+                ...request,
+                read: { grant, input },
+              }),
+            ).rejects.toThrow();
           await expect(
-            reverse.request('brand-media', {
-              ...request,
-              read: { grant, input: { view: 'invalid' } },
-            }),
+            reverse.request('brand-media', { ...request, cursor: null }),
           ).rejects.toThrow();
           expect(
             warnings.mock.calls.filter(
@@ -3470,9 +3494,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               '[person-vm] account BrandMedia read rejected',
               { stage: 'accepted-prompt', code: 'authorization_denied' },
             ],
+            ...rejected.map(([, zodPath, issueCode]) => [
+              '[person-vm] account BrandMedia read rejected',
+              { stage: 'request-schema', zodPath, issueCode },
+            ]),
             [
               '[person-vm] account BrandMedia read rejected',
-              { stage: 'request-schema' },
+              {
+                stage: 'request-schema',
+                zodPath: 'args.cursor',
+                issueCode: 'invalid_type',
+              },
             ],
           ]);
         } finally {
@@ -3491,6 +3523,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               ],
             },
           },
+        });
+        await expect(
+          reverse.request('brand-media', {
+            ...request,
+            read: {
+              grant,
+              input: {
+                view: 'topics',
+                cursor: {
+                  id: result.topic.id,
+                  createdAt: '2001-01-01T00:00:00Z',
+                },
+              },
+            },
+          }),
+        ).resolves.toMatchObject({
+          status: 200,
+          body: { result: { view: 'topics', items: [] } },
         });
         const orphan = randomUUID();
         await db.begin(async (tx) => {
