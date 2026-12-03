@@ -31,7 +31,7 @@ export function employeePluginGrantChanged({
   workspaceId,
   personId,
   employeeInstanceId,
-}: EmployeePluginScope) {
+}: Omit<EmployeePluginScope, 'threadId'> & { threadId?: string }) {
   return `allrice:employee-plugins:${organizationId}:${workspaceId}:${personId}:${employeeInstanceId}`;
 }
 

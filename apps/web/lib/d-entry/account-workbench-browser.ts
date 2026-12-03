@@ -5,13 +5,20 @@ import {
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
+  type DEntryAccountWorkbenchRoot,
   type EmployeeInstance,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import type { AccountDocumentTransport } from './account-workbench-transport';
-import { createAccountDirectory } from './account-workbench-directory';
-import { findAccountWorkbenchRoot } from './account-workbench';
+import {
+  createAccountDirectory,
+  sameAccountWorkbenchRoot,
+} from './account-workbench-directory';
+import {
+  findAccountWorkbenchRoot,
+  type AccountWorkbenchRoot,
+} from './account-workbench';
 import {
   accountFramePrefix,
   accountFrameSchema,
@@ -77,18 +84,39 @@ export function createAccountWorkbenchBrowser(
   let initialRestoration = true;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
-  let serverThread: string | undefined = bootstrap.initial.threadId;
+  let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
   let catalogFocus:
     | {
         selection: DEntrySelectionInput;
+        expected: AccountWorkbenchRoot | undefined;
         stop: AbortController;
         acknowledged: Promise<void>;
+        failed: boolean;
         waiters: number;
       }
     | undefined;
+
+  function isHostSelectionCurrent(root: DEntryAccountWorkbenchRoot) {
+    return (
+      !!hostRoot &&
+      !hostRoot.signal.aborted &&
+      sameAccountWorkbenchRoot(hostRoot.target, root)
+    );
+  }
+
+  function knownRoot(selection: DEntrySelectionInput) {
+    return directory
+      .getDirectory()
+      ?.roots.find(({ target }) => sameSelection(target, selection));
+  }
+
+  function hostOwns(selection: DEntrySelectionInput) {
+    const root = knownRoot(selection);
+    return !!root && isHostSelectionCurrent(root.target);
+  }
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
@@ -204,6 +232,7 @@ export function createAccountWorkbenchBrowser(
     options,
   ) => {
     if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    const expected = knownRoot(selection);
     const reply = await request(
       'select',
       {
@@ -216,13 +245,49 @@ export function createAccountWorkbenchBrowser(
     const receipt = accountSelectReceiptSchema.parse(await reply.json());
     signal.throwIfAborted();
     options.signal.throwIfAborted();
-    serverThread = receipt.threadId;
-    directory.publish(receipt.directory);
+    const roots = receipt.directory.roots.filter(
+      (root) => root.threadId === receipt.threadId,
+    );
+    const [confirmed] = roots;
+    const { workspace } = receipt.directory;
+    if (
+      (selection.threadId && receipt.threadId !== selection.threadId) ||
+      roots.length !== 1 ||
+      !confirmed ||
+      workspace.organizationId !== organizationId ||
+      workspace.viewerId !== viewerId ||
+      workspace.workspaceId !== workspaceId ||
+      confirmed.organizationId !== organizationId ||
+      confirmed.personId !== viewerId ||
+      confirmed.vmId !== bootstrap.vmId ||
+      !sameSelection(confirmed, { ...selection, threadId: receipt.threadId })
+    )
+      throw Error('Session unavailable');
+    const prior = knownRoot(confirmed);
+    if (
+      (expected && (expected.signal.aborted || prior !== expected)) ||
+      (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
+    )
+      throw Error('Session unavailable');
+    if (!directory.publish(receipt.directory))
+      throw Error('Session unavailable');
+    const current = knownRoot(confirmed);
+    signal.throwIfAborted();
+    options.signal.throwIfAborted();
+    if (
+      !current ||
+      current.signal.aborted ||
+      (expected && current !== expected) ||
+      !sameAccountWorkbenchRoot(current.target, confirmed)
+    )
+      throw Error('Session unavailable');
+    hostRoot = current;
     return receipt.threadId;
   };
   function onSelectionStarted(caller: AbortSignal) {
     const navigation = AbortSignal.any([signal, caller]);
     if (navigation.aborted) return;
+    if (catalogFocus?.failed) catalogFocus = undefined;
     let finish!: () => void;
     const completion = new Promise<void>((resolve) => {
       finish = () => resolve();
@@ -237,44 +302,76 @@ export function createAccountWorkbenchBrowser(
     teamReads.abort();
     teamReads = new AbortController();
   }
-  const openThread: EmployeeAccountWorkbenchPort['openThread'] = (
+  const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
     selection,
     options,
   ) => {
     options.signal.throwIfAborted();
     if (!openingThread) onSelectionStarted(options.signal);
+    const { threadId } = selection;
+    if (!options.create && threadId) {
+      await waitForCatalogFocus(
+        syncCatalogSelection(selection),
+        options.signal,
+      );
+      signal.throwIfAborted();
+      options.signal.throwIfAborted();
+      if (!hostOwns(selection)) throw Error('Session unavailable');
+      return threadId;
+    }
     catalogFocus?.stop.abort();
     catalogFocus = undefined;
-    serverThread = undefined;
+    hostRoot = undefined;
     return selectThread(selection, options);
   };
-  function syncCatalogSelection() {
-    const selection = catalogSelection;
+  function syncCatalogSelection(selection = catalogSelection) {
+    const expected = knownRoot(selection);
     if (
       catalogFocus &&
       !catalogFocus.stop.signal.aborted &&
-      sameSelection(catalogFocus.selection, selection)
+      sameSelection(catalogFocus.selection, selection) &&
+      (catalogFocus.failed || catalogFocus.expected === expected)
     )
       return catalogFocus;
     catalogFocus?.stop.abort();
+    hostRoot = undefined;
     const stop = new AbortController();
     const acknowledged = selectThread(selection, {
       create: false,
       signal: stop.signal,
-    })
-      .then(
-        () => {},
-        (error: unknown) => {
-          if (catalogFocus?.stop === stop) serverThread = undefined;
-          throw error;
-        },
-      )
-      .finally(() => {
+    }).then(
+      () => {
         if (catalogFocus?.stop === stop) catalogFocus = undefined;
-      });
-    catalogFocus = { selection, stop, acknowledged, waiters: 0 };
+      },
+      (error: unknown) => {
+        if (catalogFocus?.stop === stop) {
+          hostRoot = undefined;
+          // The current navigation and its scoped reads share this rejection
+          // until the user chooses a session again.
+          catalogFocus.failed = true;
+        }
+        throw error;
+      },
+    );
+    catalogFocus = {
+      selection,
+      expected,
+      stop,
+      acknowledged,
+      failed: false,
+      waiters: 0,
+    };
     void acknowledged.catch(() => {});
     return catalogFocus;
+  }
+
+  function focusSelection(selection: DEntrySelectionInput) {
+    catalogSelection = selection;
+    if (!hostOwns(selection) || catalogFocus) {
+      const confirmation = waitForCatalogFocus(syncCatalogSelection());
+      void confirmation.catch(() => {});
+      return confirmation;
+    }
   }
 
   async function waitForAcknowledgement(
@@ -299,11 +396,27 @@ export function createAccountWorkbenchBrowser(
     focus: NonNullable<typeof catalogFocus>,
     caller?: AbortSignal | null,
   ) {
+    caller?.throwIfAborted();
     focus.waiters++;
+    let waiting = true;
+    const leave = () => {
+      if (!waiting) return;
+      waiting = false;
+      caller?.removeEventListener('abort', leave);
+      focus.waiters--;
+      if (
+        !focus.waiters &&
+        !focus.failed &&
+        catalogFocus === focus &&
+        caller?.aborted
+      )
+        focus.stop.abort();
+    };
+    caller?.addEventListener('abort', leave, { once: true });
     try {
       await waitForAcknowledgement(focus.acknowledged, caller);
     } finally {
-      focus.waiters--;
+      leave();
     }
   }
 
@@ -316,7 +429,10 @@ export function createAccountWorkbenchBrowser(
       do {
         while (openingThread)
           await waitForAcknowledgement(openingThread, active);
-        if (catalogFocus || catalogSelection.threadId !== serverThread)
+        active.throwIfAborted();
+        if (!knownRoot(catalogSelection))
+          return new Response(null, { status: 503 });
+        if (catalogFocus || !hostOwns(catalogSelection))
           await waitForCatalogFocus(syncCatalogSelection(), active);
       } while (openingThread);
     } catch {
@@ -374,6 +490,8 @@ export function createAccountWorkbenchBrowser(
       return DEntryDelegationTeamSchema.parse(await reply.json());
     },
     onSelectionStarted,
+    onSelectionFocused: focusSelection,
+    isHostSelectionCurrent,
     async antCollab(root, state, caller, beforeDispatch) {
       const admission = beforeDispatch
         ? AbortSignal.any([caller, beforeDispatch])
@@ -384,30 +502,15 @@ export function createAccountWorkbenchBrowser(
       while (openingThread)
         await waitForAcknowledgement(openingThread, admission);
       admission.throwIfAborted();
-      if (!sameSelection(root, catalogSelection))
+      const current = knownRoot(catalogSelection);
+      if (!current || !sameAccountWorkbenchRoot(root, current.target))
         throw Error('Session unavailable');
-      if (catalogFocus || root.threadId !== serverThread) {
-        const focus = syncCatalogSelection();
-        try {
-          await waitForCatalogFocus(focus, admission);
-        } catch (error) {
-          // A caller timeout can retire a stalled confirmation only once
-          // there is nobody else still waiting for it.
-          if (
-            focus.waiters === 0 &&
-            catalogFocus === focus &&
-            caller.aborted &&
-            error instanceof DOMException &&
-            error.name === 'TimeoutError'
-          )
-            focus.stop.abort();
-          throw error;
-        }
-      }
+      if (catalogFocus || !isHostSelectionCurrent(root))
+        await waitForCatalogFocus(syncCatalogSelection(), admission);
       admission.throwIfAborted();
       if (
         openingThread ||
-        root.threadId !== serverThread ||
+        !isHostSelectionCurrent(root) ||
         !sameSelection(root, catalogSelection)
       )
         throw Error('Session unavailable');
@@ -447,20 +550,18 @@ export function createAccountWorkbenchBrowser(
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
       saveAccountSelection(organizationId, viewerId, selection);
-      // Hot navigation can commit an already-open root without selectThread.
-      // Keep the native Host-wide model catalog aligned to this document.
-      catalogSelection = selection;
-      if (selection.threadId !== serverThread || catalogFocus)
-        void syncCatalogSelection();
+      const confirmed = focusSelection(selection);
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
           (entry): entry is [string, string] => entry[1] !== undefined,
         ),
       ).toString();
-      if (location.href === url.href) return;
-      if (replace) history.replaceState(history.state, '', url);
-      else history.pushState(history.state, '', url);
+      if (location.href !== url.href) {
+        if (replace) history.replaceState(history.state, '', url);
+        else history.pushState(history.state, '', url);
+      }
+      return confirmed;
     },
   };
 

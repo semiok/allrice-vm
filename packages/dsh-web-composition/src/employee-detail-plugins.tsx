@@ -1,0 +1,829 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import type { Context } from '@deepseek-ai/cordis';
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import {
+  Button,
+  IconChevronRightOutlineRegular,
+  IconListPenOutlineRegular,
+  IconUsersOutlineRegular,
+  Modal,
+  Switch,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  brandMediaRelease,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
+import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
+import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/account-workbench';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
+  EmployeeAccountWorkbenchPort,
+} from './employee-account-workbench';
+import type { EmployeeTeamTaskDock } from './employee-ant-collab';
+import type { EmployeePluginPanel } from './employee-plugin-carrier';
+import {
+  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
+} from './employee-plugin-carrier-http';
+import {
+  sameEmployeePluginGrant,
+  sameEmployeePluginScope,
+  type EmployeePluginScope,
+} from './employee-plugin-carrier-authority';
+import {
+  requestTeamTaskPlugin,
+  watchTeamTaskPluginChanges,
+} from './employee-team-task-plugin-http';
+import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
+import { vocationalSkillHeaders } from './employee-vocational-skills-http';
+import { exampleInsertion } from './employee-plugin-example-insertion';
+import css from './employee-detail-plugins.module.css';
+
+const dockSlot = 'conversation.input.dock';
+// Keep the original sidebar glyphs. The native button supplies their color.
+const brand = {
+  id: brandMediaRelease.moduleId,
+  name: '品牌自媒体',
+  Icon: IconListPenOutlineRegular,
+} as const;
+const team = {
+  id: teamTaskPlugin.id,
+  name: '团队任务',
+  Icon: IconUsersOutlineRegular,
+} as const;
+const teamExample =
+  '先看看有哪些同事，再请负责数据分析的同事核对这份发布计划里的关键数字。';
+
+type Plugin = typeof brand | typeof team;
+type InputDock = PropsRuntime<typeof dockSlot>;
+type Editor = InputDock['inputActions'];
+type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
+const getNoTeam = (): TeamSnapshot | null => null;
+const subscribeNoTeam = () => () => {};
+const directoryTimeoutMs = 8_000;
+
+type EmployeeScope = Omit<EmployeePluginScope, 'threadId'>;
+type TeamDock = EmployeeTeamTaskDock &
+  Pick<NonNullable<NewSessionGuideSources['teamTasks']>, 'verify'>;
+type PluginStatus = 'enabled' | 'absent' | 'failed';
+
+export interface EmployeePluginSelectionAdmission {
+  current(): boolean;
+  refresh(signal: AbortSignal): Promise<boolean>;
+}
+
+const modifierKeys = new Set([
+  'Alt',
+  'AltGraph',
+  'CapsLock',
+  'Control',
+  'Meta',
+  'NumLock',
+  'ScrollLock',
+  'Shift',
+]);
+
+function isSessionComposer(
+  target: EventTarget | null,
+  id: InputDock['sessionId'],
+) {
+  return (
+    target instanceof HTMLElement &&
+    target.isContentEditable &&
+    target.hasAttribute('data-composer-input') &&
+    target
+      .closest('[data-conversation-session]')
+      ?.getAttribute('data-conversation-session') === id
+  );
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    allriceEmployeePluginDraft: (
+      panel: EmployeePluginPanel,
+      text: string,
+      reauthorize: (signal: AbortSignal, revoke: () => void) => Promise<void>,
+    ) => Promise<void>;
+  }
+}
+
+async function readPlugin(
+  scope: EmployeeScope,
+  plugin: Plugin,
+  signal: AbortSignal,
+) {
+  if (plugin.id === team.id) {
+    const entry = await requestTeamTaskPlugin(scope, signal);
+    return (
+      entry.installed &&
+      entry.enabledEmployeeIds.includes(scope.employeeInstanceId)
+    );
+  }
+  // The employee inventory is readable before opening a native conversation.
+  // The carrier still requires a thread-bound grant when opening BrandMedia.
+  const { modules } = await createBrandMediaModuleClient({
+    workspaceId: scope.workspaceId,
+    instanceId: scope.employeeInstanceId,
+    organizationId: scope.organizationId,
+    ownerId: scope.personId,
+    headers: vocationalSkillHeaders(scope),
+  }).catalog(signal);
+  return modules.some(
+    ({ enabled, binding }) =>
+      enabled &&
+      binding &&
+      binding.instanceId === scope.employeeInstanceId &&
+      binding.workspaceId === scope.workspaceId &&
+      binding.ownerId === scope.personId &&
+      binding.organizationId === scope.organizationId &&
+      sameEmployeePluginGrant(binding, {
+        ...binding,
+        release: brandMediaRelease,
+      }),
+  );
+}
+
+export function bindEmployeeDetailPlugins(
+  ctx: Context,
+  principal: AccountWorkbenchPrincipal,
+  selection: EmployeeAccountSelection,
+  selectEmployee: (
+    target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    signal: AbortSignal,
+    admission?: EmployeePluginSelectionAdmission,
+  ) => Promise<{
+    root: EmployeeAccountActiveRoot;
+    restore?: () => void;
+    confirm?: () => void;
+  } | null>,
+  lifetime: AbortSignal,
+  teamDock?: TeamDock,
+  readTeamMode?: EmployeeAccountWorkbenchPort['antCollab'],
+) {
+  const plugins = teamDock ? [brand, team] : [brand];
+  const editors = new Map<InputDock['sessionId'], Editor>();
+  const lastInsertion = new WeakMap<
+    EmployeeAccountActiveRoot,
+    { actions: Editor; span: ReturnType<Editor['captureInsertion']> }
+  >();
+  const onEditorMount = new Set<
+    (id: InputDock['sessionId'], actions: Editor) => void
+  >();
+  function waitForEditor(id: InputDock['sessionId'], signal: AbortSignal) {
+    signal.throwIfAborted();
+    const mounted = editors.get(id);
+    if (mounted) return Promise.resolve(mounted);
+    return new Promise<Editor>((resolve, reject) => {
+      const cleanup = () => {
+        signal.removeEventListener('abort', failed);
+        onEditorMount.delete(ready);
+      };
+      function failed() {
+        cleanup();
+        reject(signal.reason);
+      }
+      function ready(sessionId: InputDock['sessionId'], actions: Editor) {
+        if (sessionId !== id) return;
+        cleanup();
+        resolve(actions);
+      }
+      signal.addEventListener('abort', failed, { once: true });
+      onEditorMount.add(ready);
+    });
+  }
+  let inputFor:
+    | ((
+        id: InputDock['sessionId'],
+      ) => ReturnType<Context['conversation']['input']['for']> | undefined)
+    | undefined;
+  ctx.inject(['conversation'], (native) => {
+    inputFor = (id) => {
+      const binding = native.sessions.binding(id);
+      return binding ? native.conversation.input.for(binding.ctx) : undefined;
+    };
+    native.effect(() => () => {
+      inputFor = undefined;
+    });
+  });
+
+  async function prepareInsertion(
+    owns: EmployeeAccountActiveRoot,
+    example: string,
+    signal: AbortSignal,
+    remembered: ReturnType<typeof lastInsertion.get>,
+  ) {
+    const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+    const actions = await waitForEditor(
+      id,
+      AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    );
+    const live = actions.captureInsertion();
+    const range =
+      remembered?.actions === actions &&
+      remembered.span.draftRev === live.draftRev
+        ? remembered.span
+        : live;
+    const { span, text } = exampleInsertion(range, example);
+    return () => {
+      if (signal.aborted || selection.getSnapshot() !== owns) return false;
+      if (editors.get(id) !== actions)
+        throw Error('Editor changed before insertion');
+      // Moving the caret or selecting text leaves the draft revision intact.
+      const currentRange = actions.captureInsertion();
+      if (currentRange.start !== live.start || currentRange.end !== live.end)
+        return false;
+      if (!actions.insertText(text, span))
+        throw Error('Draft changed before insertion');
+      return true;
+    };
+  }
+
+  ctx.provide(
+    'allriceEmployeePluginDraft',
+    async (panel, text, reauthorize) => {
+      const owns = selection.getSnapshot();
+      const sameLocation = () => {
+        const query = new URLSearchParams(location.search);
+        return (
+          query.get('workspaceId') === panel.scope.workspaceId &&
+          query.get('employeeInstanceId') === panel.scope.employeeInstanceId &&
+          query.get('threadId') === panel.scope.threadId
+        );
+      };
+      if (
+        !owns ||
+        owns.signal.aborted ||
+        panel.signal.aborted ||
+        !sameEmployeePluginScope(panel.scope, owns.root.target) ||
+        !sameLocation()
+      )
+        throw Error('当前对话已切换，请重新打开品牌自媒体。');
+      const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+      const remembered = lastInsertion.get(owns);
+      panel.returnToChat({ restoreFocus: false });
+      if (
+        selection.getSnapshot() !== owns ||
+        ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+      )
+        return;
+      const navigation = ctx.layout.beginNavigation();
+      const handoff = new AbortController();
+      const interaction = new AbortController();
+      const signal = AbortSignal.any([
+        owns.signal,
+        navigation,
+        handoff.signal,
+        interaction.signal,
+        AbortSignal.timeout(5000),
+      ]);
+      const current = () =>
+        !owns.signal.aborted &&
+        !navigation.aborted &&
+        !interaction.signal.aborted &&
+        sameLocation() &&
+        selection.getSnapshot() === owns &&
+        ctx.layout.panelInfo.getSnapshot().activePanelId === null;
+      const options = { capture: true, signal };
+      const supersede = () => interaction.abort();
+      document.addEventListener('pointerdown', supersede, options);
+      document.addEventListener(
+        'keydown',
+        (event) => {
+          // Selection updates can lag behind the key's browser default action.
+          if (
+            event.key === 'Escape' ||
+            event.key === 'Tab' ||
+            (isSessionComposer(event.target, id) &&
+              !modifierKeys.has(event.key))
+          )
+            supersede();
+        },
+        options,
+      );
+      document.addEventListener(
+        'focusin',
+        (event) => {
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[role="dialog"]')
+          )
+            supersede();
+        },
+        options,
+      );
+      try {
+        const insert = await prepareInsertion(owns, text, signal, remembered);
+        if (!current()) return;
+        await reauthorize(signal, () => handoff.abort());
+        if (current() && insert()) inputFor?.(id)?.focus();
+      } catch {
+        if (current())
+          inputFor?.(id)?.notify('error', '暂时无法填入选题草稿，请重试。');
+      } finally {
+        handoff.abort();
+      }
+    },
+  );
+
+  ctx.slots.inject(dockSlot, () =>
+    ctx.slots.register(
+      { name: dockSlot, id: 'allrice-plugin-example-input' },
+      function CaptureComposer({ sessionId, inputActions }: InputDock) {
+        useLayoutEffect(() => {
+          editors.set(sessionId, inputActions);
+          onEditorMount.forEach((ready) => ready(sessionId, inputActions));
+          function rememberInsertion(focused: EventTarget | null) {
+            const owns = selection.getSnapshot();
+            if (
+              !owns ||
+              owns.signal.aborted ||
+              owns.root.target.nativeSessionId !== sessionId ||
+              editors.get(sessionId) !== inputActions ||
+              !isSessionComposer(focused, sessionId)
+            )
+              return;
+            lastInsertion.set(owns, {
+              actions: inputActions,
+              span: inputActions.captureInsertion(),
+            });
+          }
+          const rememberFocusedInput = () =>
+            rememberInsertion(document.activeElement);
+          const rememberBlurredInput = (event: FocusEvent) =>
+            rememberInsertion(event.target);
+          // Read after the native editor has committed its selection event.
+          // Capture separately when navigation takes focus before the frame.
+          let selectionFrame = 0;
+          const onSelectionChange = () => {
+            cancelAnimationFrame(selectionFrame);
+            selectionFrame = requestAnimationFrame(rememberFocusedInput);
+          };
+          document.addEventListener('selectionchange', onSelectionChange);
+          document.addEventListener('pointerdown', rememberFocusedInput, true);
+          document.addEventListener('keydown', rememberFocusedInput, true);
+          document.addEventListener('blur', rememberBlurredInput, true);
+          return () => {
+            cancelAnimationFrame(selectionFrame);
+            document.removeEventListener('selectionchange', onSelectionChange);
+            document.removeEventListener(
+              'pointerdown',
+              rememberFocusedInput,
+              true,
+            );
+            document.removeEventListener('keydown', rememberFocusedInput, true);
+            document.removeEventListener('blur', rememberBlurredInput, true);
+            if (editors.get(sessionId) === inputActions)
+              editors.delete(sessionId);
+          };
+        }, [sessionId, inputActions]);
+        return null;
+      },
+    ),
+  );
+
+  return function EmployeeDetailPlugins({
+    workspaceId,
+    employeeInstanceId,
+    onOpened,
+    openManagement,
+  }: {
+    workspaceId: string;
+    employeeInstanceId: string;
+    onOpened: () => void;
+    openManagement: () => void;
+  }) {
+    const scope = useMemo(
+      () => ({
+        organizationId: principal.organizationId,
+        personId: principal.personId,
+        workspaceId,
+        employeeInstanceId,
+      }),
+      [workspaceId, employeeInstanceId],
+    );
+    const selected = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+    );
+    const teamState = useSyncExternalStore(
+      teamDock?.subscribe ?? subscribeNoTeam,
+      teamDock?.getSnapshot ?? getNoTeam,
+    );
+    const [directory, setDirectory] = useState<
+      Partial<Record<Plugin['id'], PluginStatus>>
+    >({});
+    const [refresh, setRefresh] = useState(0);
+    const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
+    const [working, setWorking] = useState(false);
+    const [error, setError] = useState('');
+    const brandDirectoryRevision = useRef(0);
+    const opening = useRef<{ plugin: Plugin; controller: AbortController }>(
+      undefined,
+    );
+    const guide = useRef<AbortController>(undefined);
+
+    useLayoutEffect(
+      () => () => {
+        opening.current?.controller.abort();
+        opening.current = undefined;
+        guide.current?.abort();
+        guide.current = undefined;
+      },
+      [scope],
+    );
+    useEffect(() => {
+      const owner = new AbortController();
+      const signal = AbortSignal.any([lifetime, owner.signal]);
+      const reads = new Map<Plugin, AbortController>();
+      const reload = (
+        plugin: Plugin,
+        mode: 'foreground' | 'hint' | 'changed' = 'foreground',
+      ) => {
+        const previous = reads.get(plugin);
+        if (
+          signal.aborted ||
+          (mode === 'foreground' && (document.hidden || previous))
+        )
+          return;
+        const cancelOpening = () => {
+          const attempt = opening.current;
+          if (attempt?.plugin === plugin) attempt.controller.abort();
+        };
+        previous?.abort();
+        if (mode === 'changed') {
+          cancelOpening();
+          setDirectory((current) => ({ ...current, [plugin.id]: undefined }));
+        }
+        const request = new AbortController();
+        reads.set(plugin, request);
+        const pending = AbortSignal.any([signal, request.signal]);
+        const lease = AbortSignal.any([
+          pending,
+          AbortSignal.timeout(directoryTimeoutMs),
+        ]);
+        void readPlugin(scope, plugin, lease)
+          .then<PluginStatus, PluginStatus>(
+            (enabled) => (enabled ? 'enabled' : 'absent'),
+            () => 'failed',
+          )
+          .then((status) => {
+            if (pending.aborted) return;
+            if (status !== 'enabled') cancelOpening();
+            setDirectory((current) => ({ ...current, [plugin.id]: status }));
+          })
+          .finally(() => {
+            if (reads.get(plugin) === request) reads.delete(plugin);
+          });
+      };
+      plugins.forEach((plugin) => reload(plugin, 'changed'));
+      const foreground = () => plugins.forEach((plugin) => reload(plugin));
+      const invalidateBrand = () => reload(brand, 'changed');
+      const stopTeam =
+        teamDock &&
+        watchTeamTaskPluginChanges(scope, () => reload(team, 'changed'));
+      const timer = window.setInterval(foreground, 10_000);
+      window.addEventListener('focus', foreground, { signal });
+      document.addEventListener('visibilitychange', foreground, { signal });
+      // A global notice may concern a sibling employee. Refresh the inventory
+      // and let the scoped result decide whether this opening must stop.
+      window.addEventListener(
+        employeePluginDirectoryChanged,
+        () => {
+          brandDirectoryRevision.current++;
+          reload(brand, 'hint');
+        },
+        { signal },
+      );
+      window.addEventListener(
+        employeePluginGrantChanged(scope),
+        invalidateBrand,
+        {
+          signal,
+        },
+      );
+      return () => {
+        owner.abort();
+        window.clearInterval(timer);
+        stopTeam?.();
+      };
+    }, [scope, refresh]);
+
+    const allowed = plugins.filter(({ id }) => directory[id] === 'enabled');
+    const loading = plugins.some(({ id }) => directory[id] === undefined);
+    const failed = plugins.some(({ id }) => directory[id] === 'failed');
+    const ownsTeam =
+      !!teamRoot && selected === teamRoot && !teamRoot.signal.aborted;
+    const canShowTeam =
+      ownsTeam &&
+      teamState?.root === teamRoot &&
+      (teamState.granted || teamState.busy);
+    useEffect(() => {
+      if (!teamRoot) return;
+      if (!ownsTeam) closeTeam();
+      else if (!canShowTeam || directory[team.id] === 'absent')
+        closeTeam('当前员工暂时无法使用团队任务。');
+    }, [teamRoot, ownsTeam, canShowTeam, directory]);
+
+    function closeTeam(message = '') {
+      guide.current?.abort();
+      guide.current = undefined;
+      setTeamRoot(undefined);
+      setWorking(false);
+      setError(message);
+    }
+
+    async function open(plugin: Plugin) {
+      if (working || opening.current || directory[plugin.id] !== 'enabled')
+        return;
+      const attempt = { plugin, controller: new AbortController() };
+      opening.current = attempt;
+      const signal = AbortSignal.any([lifetime, attempt.controller.signal]);
+      setWorking(true);
+      setError('');
+      let restoreSelection: (() => void) | undefined;
+      try {
+        const navigation = ctx.layout.beginNavigation();
+        let observedRevision = brandDirectoryRevision.current;
+        const currentRevision = () =>
+          plugin.id !== brand.id ||
+          brandDirectoryRevision.current === observedRevision;
+        async function readCurrent(pending: AbortSignal) {
+          const lease = AbortSignal.any([
+            pending,
+            AbortSignal.timeout(directoryTimeoutMs),
+          ]);
+          let enabled: boolean;
+          do {
+            observedRevision = brandDirectoryRevision.current;
+            enabled = await readPlugin(scope, plugin, lease);
+            lease.throwIfAborted();
+          } while (!currentRevision());
+          return enabled;
+        }
+        const enabled = await readCurrent(
+          AbortSignal.any([signal, navigation]),
+        ).catch((error: unknown) => {
+          if (navigation.aborted) return false;
+          throw error;
+        });
+        if (signal.aborted || navigation.aborted) return;
+        if (!enabled) {
+          setDirectory((current) => ({ ...current, [plugin.id]: 'absent' }));
+          throw Error('Employee plugin grant withdrawn');
+        }
+        const selectedEmployee = await selectEmployee(
+          { workspaceId, employeeInstanceId },
+          signal,
+          plugin.id === brand.id
+            ? {
+                current: currentRevision,
+                refresh: readCurrent,
+              }
+            : undefined,
+        );
+        if (plugin.id === brand.id)
+          restoreSelection = selectedEmployee?.restore;
+        if (signal.aborted) return;
+        const owns = selectedEmployee?.root;
+        if (!owns || owns.signal.aborted || selection.getSnapshot() !== owns)
+          throw Error('The requested employee was not selected');
+        if (plugin.id === team.id) {
+          const state = teamDock?.getSnapshot();
+          if (!teamDock || state?.root !== owns)
+            throw Error('Team task controller unavailable');
+          if (!state.granted && !state.busy) teamDock.retry(owns);
+          guide.current = new AbortController();
+          setTeamRoot(owns);
+        } else {
+          const carrier = ctx.get('allriceEmployeePluginCarrier');
+          if (!carrier) throw Error('Employee plugin carrier unavailable');
+          await carrier.open(
+            brand.id,
+            () =>
+              inputFor?.(
+                owns.root.target.nativeSessionId as InputDock['sessionId'],
+              )?.focus(),
+            signal,
+          );
+          if (!signal.aborted && selection.getSnapshot() === owns) {
+            selectedEmployee?.confirm?.();
+            restoreSelection = undefined;
+            onOpened();
+          }
+        }
+      } catch {
+        if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
+      } finally {
+        restoreSelection?.();
+        if (opening.current === attempt) {
+          opening.current = undefined;
+          setWorking(false);
+        }
+      }
+    }
+
+    async function setTeamEnabled(enabled: boolean) {
+      if (!teamRoot || !teamDock || working || !guide.current) return;
+      const signal = AbortSignal.any([
+        lifetime,
+        teamRoot.signal,
+        guide.current.signal,
+        ctx.layout.beginNavigation(),
+      ]);
+      setError('');
+      if (
+        !(await teamDock.setEnabled(teamRoot, enabled, signal)) &&
+        !signal.aborted
+      )
+        setError('暂时无法切换团队任务，请重试。');
+    }
+
+    async function insertTeamExample() {
+      if (!teamRoot || !teamDock || !readTeamMode || working || !guide.current)
+        return;
+      const owns = teamRoot;
+      const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+      const exampleLifetime = AbortSignal.any([
+        lifetime,
+        owns.signal,
+        guide.current.signal,
+      ]);
+      let navigation = ctx.layout.beginNavigation();
+      const current = () =>
+        !exampleLifetime.aborted &&
+        !navigation.aborted &&
+        selection.getSnapshot() === owns;
+      if (!current()) return;
+      setWorking(true);
+      setError('');
+      try {
+        const grantSignal = AbortSignal.any([exampleLifetime, navigation]);
+        if (
+          !(await teamDock.setEnabled(owns, true, grantSignal)) ||
+          !(await teamDock.verify(owns, grantSignal))
+        )
+          throw Error('Team task state unavailable');
+        if (!current()) return;
+        const remembered = lastInsertion.get(owns);
+        const revealChat =
+          ctx.layout.panelInfo.getSnapshot().activePanelId !== null;
+        const needsMountGrant = revealChat || !editors.has(id);
+        if (revealChat) {
+          ctx.layout.selectPanel(null);
+          navigation = ctx.layout.beginNavigation();
+        }
+        const delivery = AbortSignal.any([exampleLifetime, navigation]);
+        const actions = await waitForEditor(
+          id,
+          AbortSignal.any([delivery, AbortSignal.timeout(5000)]),
+        );
+        if (!current()) return;
+        if (needsMountGrant && !(await teamDock.verify(owns, delivery)))
+          throw Error('Team task state unavailable after mounting the editor');
+        const liveMode = await readTeamMode(
+          owns.root.target,
+          undefined,
+          AbortSignal.any([delivery, AbortSignal.timeout(directoryTimeoutMs)]),
+        );
+        if (!current()) return;
+        const state = teamDock.getSnapshot();
+        if (
+          !liveMode.enabled ||
+          state.root !== owns ||
+          !state.granted ||
+          !state.enabled
+        )
+          throw Error('Team task is no longer enabled for this conversation');
+        const live = actions.captureInsertion();
+        const range =
+          remembered?.actions === actions &&
+          remembered.span.draftRev === live.draftRev
+            ? remembered.span
+            : live;
+        const { span, text } = exampleInsertion(range, teamExample);
+        if (editors.get(id) !== actions || !actions.insertText(text, span))
+          throw Error('Draft changed before insertion');
+        onOpened();
+        requestAnimationFrame(() => {
+          if (selection.getSnapshot() === owns && !owns.signal.aborted)
+            inputFor?.(id)?.focus();
+        });
+      } catch {
+        if (current()) setError('暂时无法填入示例，请回到对话后重试。');
+      } finally {
+        if (!exampleLifetime.aborted && selection.getSnapshot() === owns)
+          setWorking(false);
+      }
+    }
+
+    const teamEnabled = teamState?.enabled === true;
+    return (
+      <section className={css.section} aria-label="应用插件">
+        <h3>应用插件</h3>
+        <div className={css.entries}>
+          {allowed.map((plugin) => (
+            <Button
+              key={plugin.id}
+              variant="outline"
+              size="md"
+              className={css.entry}
+              aria-disabled={working}
+              onClick={() => void open(plugin)}
+            >
+              <plugin.Icon size={16} />
+              <span>{plugin.name}</span>
+              <IconChevronRightOutlineRegular size={16} />
+            </Button>
+          ))}
+          {loading && <p role="status">正在读取应用插件…</p>}
+          {failed && (
+            <>
+              <p role="alert">
+                暂时无法读取{allowed.length ? '部分' : ''}应用插件。
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                className={css.listAction}
+                onClick={() => setRefresh((count) => count + 1)}
+              >
+                重试
+              </Button>
+            </>
+          )}
+          {!loading && !failed && !allowed.length && (
+            <>
+              <p>该员工尚未启用应用插件。</p>
+              <Button
+                size="sm"
+                variant="outline"
+                className={css.listAction}
+                onClick={openManagement}
+              >
+                前往职业技能
+              </Button>
+            </>
+          )}
+          {error && !canShowTeam && <p role="alert">{error}</p>}
+        </div>
+        {canShowTeam && teamState && (
+          <Modal
+            open
+            title="团队任务"
+            closeLabel="关闭"
+            description="让当前员工请同事帮忙，并在对话里汇总结果。"
+            className={css.teamDialog}
+            onClose={() => closeTeam()}
+            footer={
+              teamState.enabled === undefined && !teamState.busy ? (
+                <Button
+                  size="md"
+                  variant="outline"
+                  onClick={() => teamDock?.retry(teamRoot)}
+                >
+                  重新读取团队任务
+                </Button>
+              ) : (
+                <Button
+                  size="md"
+                  variant="primary"
+                  disabled={teamState.busy || working}
+                  onClick={() => void insertTeamExample()}
+                >
+                  {teamEnabled ? '填入示例到对话' : '开启并填入示例'}
+                </Button>
+              )
+            }
+          >
+            <div className={css.teamContent}>
+              {teamState.busy && !teamState.granted && (
+                <p role="status">正在核对团队任务权限…</p>
+              )}
+              <Switch
+                className={css.teamSwitch}
+                checked={teamEnabled}
+                disabled={
+                  teamState.enabled === undefined || teamState.busy || working
+                }
+                label="团队任务"
+                onChange={(enabled) => void setTeamEnabled(enabled)}
+              />
+              <p>只影响当前对话，随时可以在这里或输入框下方关闭。</p>
+              <p>{teamExample}</p>
+              {error && <p role="alert">{error}</p>}
+            </div>
+          </Modal>
+        )}
+      </section>
+    );
+  };
+}

@@ -1,0 +1,66 @@
+.section {
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-body);
+}
+
+.section h3 {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-body);
+  font-weight: var(--ar-font-weight-medium);
+}
+
+.entries,
+.teamContent {
+  display: grid;
+  justify-items: start;
+  gap: var(--ar-space-2);
+}
+
+.entries {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ar-space-3);
+}
+
+.entries p,
+.listAction {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 700px) {
+  .entries {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.entries p,
+.teamContent p {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-body);
+}
+
+.entry.entry {
+  width: 100%;
+  min-width: 0;
+  min-block-size: var(--ar-space-10);
+  justify-content: flex-start;
+  gap: var(--ar-space-2);
+  text-align: start;
+}
+
+.entry span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.teamDialog.teamDialog {
+  width: min(492px, 100%);
+  max-block-size: 100%;
+  overflow-y: auto;
+}
+
+.teamSwitch.teamSwitch[aria-checked='true'] {
+  background: var(--dsw-alias-label-primary);
+}

@@ -7,7 +7,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture() {
+function fixture(hasInitialRoot = true) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -61,13 +61,13 @@ function fixture() {
         employees: [],
         sessions: [],
       },
-      roots: [first, next],
+      roots: hasInitialRoot ? [first, next] : [next],
     },
   };
   const pending: {
     threadId: string;
     signal: AbortSignal;
-    acknowledge(threadId?: string): void;
+    acknowledge(threadId?: string, revision?: number): void;
   }[] = [];
   const reads: string[] = [];
   const readSignals: AbortSignal[] = [];
@@ -96,11 +96,14 @@ function fixture() {
         pending.push({
           threadId,
           signal: init.signal!,
-          acknowledge(confirmed = threadId) {
+          acknowledge(
+            confirmed = threadId,
+            revision = bootstrap.directory.revision,
+          ) {
             resolve(
               Response.json({
                 threadId: confirmed,
-                directory: bootstrap.directory,
+                directory: { ...bootstrap.directory, revision },
               }),
             );
           },
@@ -159,13 +162,16 @@ function fixture() {
         cancelBeforeDispatch,
       ),
     start: (signal: AbortSignal) => workbench.onSelectionStarted!(signal),
-    open: (target: typeof first, signal: AbortSignal) =>
-      workbench.openThread(selection(target), { create: true, signal }),
-    modelCatalog: () =>
+    open: (target: typeof first, signal: AbortSignal, create = true) =>
+      workbench.openThread(selection(target), { create, signal }),
+    modelCatalog: (signal?: AbortSignal) =>
       profileTransport.transport.fetch('api/session/modelCatalog', {
         method: 'POST',
         body: '{}',
+        signal,
       }),
+    focus: (target: typeof first) =>
+      workbench.onSelectionFocused!(selection(target)),
     commit: (target: typeof first) =>
       workbench.onSelectionCommitted!(selection(target), false),
     read: (target: typeof first, signal = new AbortController().signal) =>
@@ -174,6 +180,26 @@ function fixture() {
 }
 
 describe('account workbench browser focus', () => {
+  it('focuses a plugin root on the Host before recording browser history', async () => {
+    const { first, next, pending, reads, state, open, focus, commit, read } =
+      fixture();
+    const navigation = new AbortController();
+    const opened = open(next, navigation.signal, false);
+    expect(pending.map(({ threadId }) => threadId)).toEqual([next.threadId]);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).not.toHaveBeenCalled();
+    pending[0]!.acknowledge();
+    await expect(opened).resolves.toBe(next.threadId);
+    focus(next);
+    navigation.abort();
+    await expect(read(next)).resolves.toEqual(state);
+    expect(reads).toEqual([next.nativeSessionId]);
+    await expect(read(first)).rejects.toThrow('Session unavailable');
+    commit(next);
+    expect(pending).toHaveLength(1);
+    expect(history.pushState).toHaveBeenCalledOnce();
+  });
+
   it('holds selected-root reads through the select receipt and native commit', async () => {
     const {
       first,
@@ -209,6 +235,33 @@ describe('account workbench browser focus', () => {
     expect(reads).toEqual([next.nativeSessionId]);
     expect(pending).toHaveLength(1);
   });
+
+  it.each(['complete', 'cancel'] as const)(
+    'shares a hot Host receipt with the model catalog when the plugin can %s',
+    async (outcome) => {
+      const { next, pending, modelReads, commit, open, modelCatalog } =
+        fixture();
+      commit(next);
+      const catalog = modelCatalog();
+      const navigation = new AbortController();
+      const plugin = open(next, navigation.signal, false);
+      expect(pending.map(({ threadId }) => threadId)).toEqual([next.threadId]);
+      expect(modelReads).toEqual([]);
+      if (outcome === 'cancel') {
+        navigation.abort();
+        await expect(plugin).rejects.toMatchObject({ name: 'AbortError' });
+        expect(pending[0]!.signal.aborted).toBe(false);
+        pending[0]!.acknowledge();
+      } else {
+        pending[0]!.acknowledge();
+        await expect(plugin).resolves.toBe(next.threadId);
+        navigation.abort();
+      }
+      await expect(catalog).resolves.toMatchObject({ status: 200 });
+      expect(modelReads).toHaveLength(1);
+      expect(pending).toHaveLength(1);
+    },
+  );
   it('fences the old root while waiting for a locally known target to mount', async () => {
     const {
       first,
@@ -299,6 +352,61 @@ describe('account workbench browser focus', () => {
     expect(reads).toEqual([]);
   });
 
+  it('shares an invalid selection receipt with scoped reads until explicit retry', async () => {
+    const { first, next, pending, commit, modelCatalog, open } = fixture();
+    const selected = commit(next);
+    pending[0]!.acknowledge(first.threadId);
+    await expect(selected).rejects.toThrow('Session unavailable');
+    const departed = new AbortController();
+    const cancelled = modelCatalog(departed.signal);
+    departed.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(modelCatalog()).resolves.toMatchObject({ status: 503 });
+    expect(pending).toHaveLength(1);
+    const navigation = new AbortController();
+    const retry = open(next, navigation.signal, false);
+    expect(pending).toHaveLength(2);
+    pending[1]!.acknowledge();
+    await expect(retry).resolves.toBe(next.threadId);
+    navigation.abort();
+  });
+
+  it('keeps scoped reads closed when the selected root is absent', async () => {
+    const { first, pending, modelCatalog, read } = fixture(false);
+    await expect(modelCatalog()).resolves.toMatchObject({ status: 503 });
+    await expect(modelCatalog(AbortSignal.abort())).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(read(first)).rejects.toThrow('Session unavailable');
+    expect(pending).toEqual([]);
+  });
+
+  it('does not use a superseded directory receipt to confirm a plugin root', async () => {
+    const { next, pending, open } = fixture();
+    const navigation = new AbortController();
+    const plugin = open(next, navigation.signal, false);
+    expect(pending).toHaveLength(1);
+    pending[0]!.acknowledge(undefined, 0);
+    await expect(plugin).rejects.toThrow('Session unavailable');
+    navigation.abort();
+  });
+
+  it('restarts the request after the last navigation waiter cancels', async () => {
+    const { next, pending, open } = fixture();
+    const cancelled = new AbortController();
+    const first = open(next, cancelled.signal, false);
+    cancelled.abort();
+    expect(pending[0]!.signal.aborted).toBe(true);
+    const navigation = new AbortController();
+    const second = open(next, navigation.signal, false);
+    expect(pending).toHaveLength(2);
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    pending[0]!.acknowledge();
+    pending[1]!.acknowledge();
+    await expect(second).resolves.toBe(next.threadId);
+    navigation.abort();
+  });
+
   it('lets a second caller finish when a sibling waiting for the same focus times out', async () => {
     const { next, pending, reads, state, commit, read } = fixture();
     commit(next);
@@ -317,20 +425,20 @@ describe('account workbench browser focus', () => {
     expect(reads).toEqual([next.nativeSessionId]);
   });
 
-  it('retires stalled focus after its last waiter times out and allows a fresh confirmation', async () => {
+  it('keeps the committed selection confirmation after the team reader times out', async () => {
     const { next, pending, reads, state, commit, read } = fixture();
-    commit(next);
+    const selection = commit(next);
     const caller = new AbortController();
     const stalled = expect(read(next, caller.signal)).rejects.toMatchObject({
       name: 'TimeoutError',
     });
     caller.abort(new DOMException('Caller deadline', 'TimeoutError'));
     await stalled;
-    expect(pending[0]!.signal.aborted).toBe(true);
+    expect(pending[0]!.signal.aborted).toBe(false);
     const later = read(next);
-    expect(pending).toHaveLength(2);
+    expect(pending).toHaveLength(1);
     pending[0]!.acknowledge();
-    pending[1]!.acknowledge();
+    await expect(selection).resolves.toBeUndefined();
     await expect(later).resolves.toEqual(state);
     expect(reads).toEqual([next.nativeSessionId]);
   });

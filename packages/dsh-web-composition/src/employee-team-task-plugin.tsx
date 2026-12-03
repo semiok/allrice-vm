@@ -387,7 +387,7 @@ export function EmployeeTeamTaskPlugin({
           {dialog === 'details' ? (
             <>
               <p>
-                为员工启用后，在左侧打开「团队任务」并开启当前会话的开关。员工可以把工作交给账号内的同事。
+                为员工启用后，在对话输入框下方开启「团队任务」。员工可以把工作交给账号内的同事。
               </p>
               {currentEnabled && !scope.threadId && (
                 <p>请先从左侧打开该员工的主会话。</p>
