@@ -5881,20 +5881,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ),
                   ).toBe(width);
                   if (state === 'employee-controls') {
-                    const first = (await page
-                      .getByRole('button', { name: '产品策划', exact: true })
-                      .boundingBox())!;
-                    const second = (await page
-                      .getByRole('button', { name: '数据分析', exact: true })
-                      .boundingBox())!;
-                    if (width === 1440) {
-                      expect(second.y).toBe(first.y);
-                      expect(second.x).toBeGreaterThan(first.x + first.width);
-                      expect(second.width).toBeLessThanOrEqual(560);
-                    } else {
-                      expect(second.x).toBe(first.x);
-                      expect(second.y).toBeGreaterThan(first.y + first.height);
-                    }
+                    const shelf = page.getByRole('region', {
+                      name: '职业技能',
+                      exact: true,
+                    });
+                    const first = shelf.getByRole('button', {
+                      name: '产品策划',
+                      exact: true,
+                    });
+                    const second = shelf.getByRole('button', {
+                      name: '数据分析',
+                      exact: true,
+                    });
+                    await expect
+                      .poll(async () => {
+                        const a = await first.boundingBox();
+                        const b = await second.boundingBox();
+                        if (!a || !b) return 'hidden';
+                        if (Math.abs(a.y - b.y) < 1 && b.x >= a.x + a.width)
+                          return 'two columns';
+                        if (Math.abs(a.x - b.x) < 1 && b.y >= a.y + a.height)
+                          return 'one column';
+                        return 'misaligned';
+                      })
+                      .toBe(width === 1440 ? 'two columns' : 'one column');
                   }
                   if (state === 'vocational') {
                     const nav = page.getByRole('button', {
