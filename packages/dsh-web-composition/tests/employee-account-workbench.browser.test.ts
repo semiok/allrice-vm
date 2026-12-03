@@ -1300,7 +1300,20 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await send('请把周报核对写成通用技能。');
         const preview = page.getByRole('region', { name: '技能预览' });
         const install = preview.getByRole('button', { name: '确认安装' });
-        await install.waitFor();
+        await install.waitFor().catch(async (error: unknown) => {
+          await page.screenshot({ path: join(artifacts, 'missing-card.png') });
+          await writeFile(
+            join(artifacts, 'missing-card.txt'),
+            await page.locator('body').innerText(),
+          );
+          await readFile(
+            join(host.root, 'fixture-plugin/authored-model.json'),
+          ).then(
+            (bytes) => writeFile(join(artifacts, 'authored-model.json'), bytes),
+            () => {},
+          );
+          throw error;
+        });
         expect(posts).toEqual([]);
         await preview.getByRole('checkbox', { name: '产品策划' }).check();
         await capture('preview-install', preview);

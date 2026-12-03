@@ -45,6 +45,7 @@ import {
 } from '../skills/preview-request';
 import { addSkillSourceErrorReason } from '../skills/source-error-reason';
 import { workbenchFileHeaders } from '../workbench-files';
+import { bindRequestContext } from '../identity/session';
 import {
   employeePanelsDependencies,
   requireEmployeePanelsContext,
@@ -66,16 +67,19 @@ const vocationalSkillDependencies = {
 async function requireSkillWrite(
   request: Request,
   instanceId: string,
-  { vocational = false, write = true } = {},
+  { vocational = false, write = true, originalCookie = false } = {},
 ) {
   const dependencies = vocational
     ? vocationalSkillDependencies
     : employeePanelsDependencies;
+  const authenticate = originalCookie ? bindRequestContext(request) : null;
   const scope = await requireEmployeePanelsContext(
     request,
     instanceId,
     write,
-    dependencies,
+    authenticate
+      ? { ...dependencies, context: () => authenticate() }
+      : dependencies,
   );
   if (
     !scope.selection.threadId ||
@@ -342,6 +346,7 @@ async function authoredSkillScope(request: Request, { params }: DraftRoute) {
   const scope = await requireSkillWrite(request, panelEmployeeInstanceId, {
     vocational: true,
     write: request.method === 'POST',
+    originalCookie: true,
   });
   return {
     ...scope,

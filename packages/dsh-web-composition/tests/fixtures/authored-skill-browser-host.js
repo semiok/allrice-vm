@@ -57,6 +57,16 @@ export function apply(ctx) {
       const lastTool = request.messages.findLastIndex(
         ({ role }) => role === 'tool',
       );
+      await writeFile(
+        join(fixture, 'authored-model.json'),
+        JSON.stringify({
+          agentLoop: isAgentLoopRequest(request),
+          lastUser,
+          lastTool,
+          next,
+          tools: request.tools?.map(({ name }) => name),
+        }),
+      );
       if (isAgentLoopRequest(request) && next && lastUser > lastTool) {
         const block = {
           type: 'tool-call',

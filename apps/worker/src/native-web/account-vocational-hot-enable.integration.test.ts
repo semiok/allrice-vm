@@ -22,6 +22,7 @@ import {
   dEntryReleasePolicyKey,
   isDEntryNativeRunJournalCurrent,
   listDEntryNativeRunCandidates,
+  listPersonalSkills,
   manageOfficialVocationalSkill,
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
@@ -65,14 +66,6 @@ import {
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
-
-const cookie = vi.hoisted(() => ({ value: '' }));
-vi.mock('next/headers', () => ({
-  cookies: async () => ({
-    get: (name: string) =>
-      name === 'allrice_session' ? { value: cookie.value } : undefined,
-  }),
-}));
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes a hot-enabled market Skill and confirms employee-authored versions alongside sealed memory on the same running rc.2 conversation',
@@ -139,7 +132,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           selections: [{ organizationId: org, personId: user }],
         })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
       const login = await createSession(user);
-      cookie.value = login.token;
       vi.stubEnv('ALLRICE_STORAGE_ROOT', isolated.storageRoot);
       const authenticated = await authenticateSession(login.token, {
         organizationId: org,
@@ -939,12 +931,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const {
         confirmEmployeePanelAuthoredSkill,
         readEmployeePanelAuthoredSkill,
-        readVocationalSkills,
       } = await vi.importActual<
         Record<
           | 'confirmEmployeePanelAuthoredSkill'
-          | 'readEmployeePanelAuthoredSkill'
-          | 'readVocationalSkills',
+          | 'readEmployeePanelAuthoredSkill',
           (
             request: Request,
             route: {
@@ -964,6 +954,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         origin: originWeb,
         host: new URL(originWeb).host,
         'content-type': 'application/json',
+        cookie: 'allrice_session=' + login.token,
         'x-allrice-expected-viewer-id': user,
         'x-allrice-organization-id': org,
         'x-allrice-workspace-id': workspace,
@@ -1052,22 +1043,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const duplicate = await create.confirm([employee.id]);
       expect(duplicate.status).toBe(200);
       expect(await duplicate.json()).toEqual(first);
-      const catalog = await readVocationalSkills(
-        new Request(originWeb + panel + '/vocational-skills' + query, {
-          headers,
+      expect(await listPersonalSkills(context)).toEqual([
+        expect.objectContaining({
+          name,
+          state: 'installed',
+          id: first.skill.id,
         }),
-        { params: Promise.resolve(panelParams) },
-      );
-      expect(catalog.status).toBe(200);
-      expect(await catalog.json()).toMatchObject({
-        library: [
-          expect.objectContaining({
-            name,
-            state: 'installed',
-            id: first.skill.id,
-          }),
-        ],
-      });
+      ]);
       const load = await prompt(false, false, {
         name: 'skill',
         args: { name },
@@ -1119,7 +1101,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       seal.mockRestore();
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
-      cookie.value = '';
       await closeDEntryAuthorityFeeds().catch((error: unknown) =>
         failures.push(error),
       );
