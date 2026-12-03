@@ -1,6 +1,5 @@
 import {
   readTeamTaskPluginGrant,
-  dEntryTeamReturnContext,
   TeamTaskPluginConflict,
   lockTeamTaskSession,
 } from '@allrice/database/team-task-plugin';
@@ -48,6 +47,7 @@ import {
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
   dEntryDelegationDeliveryIds,
+  dEntryTeamReturnContext,
   finishDEntryA2Write,
   getDatabase,
   getEmployeeInstance,
@@ -63,6 +63,7 @@ import {
   readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   readCurrentWorkspaceWriteContext,
+  readDEntryDelegationEmployee,
   readDEntryEmployeeSessionOrigin,
   readPersonVmWakeRoster,
   readPersonAutomationRoster,
@@ -2539,13 +2540,13 @@ export function createProductionStageAAccountControl(input: {
                 member.id,
                 signal,
               );
-              const employee = await getEmployeeInstance(
+              const { employeeName } = await readDEntryDelegationEmployee(
                 { ...context, workspaceId: status.workspaceId },
                 status.employeeInstanceId,
               );
               return {
                 memberId: member.id,
-                employee: employee.currentVersion.manifest.name,
+                employee: employeeName,
                 status: status.state,
                 result: status.result ?? null,
               };

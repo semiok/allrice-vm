@@ -76,12 +76,15 @@ export function readDEntryTeamReturns(
       and lead.vm_id=${host.vmId} and lead.source='prompt' and lead.state='succeeded'
       and lead.native_message_id is not null
       and login.revoked_at is null and login.expires_at>clock_timestamp()
-      ${runId ? sql`and lead.id=${runId}` : sql``}
-      and not exists (
-        select 1 from allrice_d_entry_task_queue returned
-        where returned.person_id=lead.person_id and returned.organization_id=lead.organization_id
-          and returned.source='delegation' and returned.request_id='team-return:' || lead.id::text
-      )
+      ${
+        runId
+          ? sql`and lead.id=${runId}`
+          : sql`and not exists (
+              select 1 from allrice_d_entry_task_queue returned
+              where returned.person_id=lead.person_id and returned.organization_id=lead.organization_id
+                and returned.source='delegation' and returned.request_id='team-return:' || lead.id::text
+            )`
+      }
     group by lead.id
     having bool_and(member.state in ('succeeded','failed','cancelled'))
       and bool_or(member.input->>'teamReturnVersion'='1')

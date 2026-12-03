@@ -134,6 +134,27 @@ export function accountDelegationPublished(sql: Sql | TransactionSql) {
   )`;
 }
 
+export async function readDEntryDelegationEmployee(
+  context: RequestContext,
+  employeeInstanceId: string,
+  sql: Sql | TransactionSql = getDatabase(),
+) {
+  const employee = await getEmployeeInstance(context, employeeInstanceId, sql);
+  const version = employee.profile.name
+    ? undefined
+    : (
+        await sql<{ name: string }[]>`select name from allrice_employee_versions
+        where id=${employee.source.employeeVersionId}
+          and organization_id=${employee.organizationId} and workspace_id=${employee.workspaceId}`
+      )[0];
+  const employeeName = employee.profile.name ?? version?.name;
+  if (!employeeName) throw new DataAccessError('not_found');
+  return {
+    employeeName,
+    accentColor: employee.profile.appearance?.accentColor,
+  };
+}
+
 /** Account document read. It never opens a native scope or takes a Host
  * write lock, including while a colleague is running a model turn. */
 export async function readDEntryDelegationTeam(
@@ -142,6 +163,14 @@ export async function readDEntryDelegationTeam(
   threadId: string,
   signal: AbortSignal,
 ) {
+  const deny = () => new DataAccessError('authorization_denied');
+  if (
+    context.actor.type !== 'user' ||
+    context.actor.id !== host.personId ||
+    context.organizationId !== host.organizationId ||
+    !context.sessionId
+  )
+    throw deny();
   return getDatabase().begin(async (tx) => {
     signal.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
@@ -164,12 +193,11 @@ export async function readDEntryDelegationTeam(
         and n.vm_id=${host.vmId} and n.parent_native_session_id is null`;
     const [selected] = await tx<Root[]>`${roots}
       and n.thread_id=${threadId} and n.workspace_id=${context.workspaceId}`;
-    const deny = () => new DataAccessError('authorization_denied');
     if (!selected) throw deny();
     const scopes = new Map<string, boolean>();
     const employees = new Map<
       string,
-      Awaited<ReturnType<typeof getEmployeeInstance>>
+      Awaited<ReturnType<typeof readDEntryDelegationEmployee>>
     >();
     async function participant(root: Root) {
       const scope = { ...context, workspaceId: root.workspaceId };
@@ -181,20 +209,18 @@ export async function readDEntryDelegationTeam(
       if (!scopes.get(root.workspaceId)) return null;
       let employee = employees.get(root.employeeInstanceId);
       if (!employee) {
-        employee = await getEmployeeInstance(
+        employee = await readDEntryDelegationEmployee(
           scope,
           root.employeeInstanceId,
           tx,
         );
         employees.set(root.employeeInstanceId, employee);
       }
-      const { name, appearance } = employee.currentVersion.manifest;
       return {
         workspaceId: root.workspaceId,
         employeeInstanceId: root.employeeInstanceId,
         threadId: root.threadId,
-        employeeName: name,
-        accentColor: appearance?.accentColor,
+        ...employee,
       };
     }
     if (!(await participant(selected))) throw deny();

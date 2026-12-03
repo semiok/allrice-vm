@@ -33,6 +33,8 @@ import {
   readPersonAutomationRoster,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
+  readDEntryDelegationTeam,
+  readDEntryTeamReturns,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
   readPlatformModelSettings,
@@ -425,6 +427,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       b,
       historicalRunId: f.rootRunId,
       employeeA,
+      createColleague: async (name: string) => (await makeEmployee(name))(),
       prompt,
       submitScheduled,
       send,
@@ -3735,6 +3738,234 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'abort-before-offer-write-retry',
     'arm-commit-retry',
   ] as const;
+
+  it('joins two concurrent team deliveries and admits one return in the lead conversation', async () => {
+    const f = await setup();
+    await openModelGate();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const colleagueC = await f.createColleague('Queue C');
+    const admit = async (id: string) => {
+      const reserved = (await queue.reserve(host))!;
+      expect(reserved.id).toBe(id);
+      const armed = (await queue.arm(host, reserved, 'dispatch'))!;
+      const receipt = acceptance(armed);
+      expect(await queue.accepted(host, armed, receipt)).toBe(true);
+      return {
+        async settle(outcome: 'succeeded' | 'failed') {
+          await db`update allrice_runs set state=${outcome} where id=${id}`;
+          expect(
+            await queue.terminal(
+              host,
+              armed,
+              outcome,
+              receipt.receiptId,
+              receipt,
+            ),
+          ).toBe(true);
+        },
+      };
+    };
+    const lead = await f.prompt(f.a);
+    const leadTurn = await admit(lead.id);
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${lead.id},${db.json({
+        employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+        source: { kind: 'human', loginSessionId: f.context.sessionId },
+      })})`;
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    const plugin = await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const grant = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!grant) throw Error('Fixture missing Team Task grant');
+    async function delegate(
+      receiver: DEntryEmployeeSessionBinding,
+      instructions: string,
+    ) {
+      const issuer = {
+        runId: lead.id,
+        nativeSessionId: f.a.nativeSessionId,
+        callId: randomUUID(),
+      };
+      const { requestId, operationId } = dEntryDelegationDeliveryIds(
+        lead.id,
+        receiver.employeeInstanceId,
+        instructions,
+      );
+      const target = await openDEntryAccountThread(
+        f.context,
+        {
+          workspaceId: receiver.workspaceId,
+          employeeInstanceId: receiver.employeeInstanceId,
+        },
+        operationId,
+        signal,
+        async () => {},
+      );
+      const root = await f.sessionAuthority.open(
+        f.context,
+        host,
+        { ...receiver, threadId: target.threadId },
+        signal,
+      );
+      const delivery = await queue.enqueueDelegation(
+        host,
+        root,
+        {
+          requestId,
+          input: {
+            delegation: issuer,
+            teamReturnVersion: 1,
+            request: { content: [{ type: 'text', text: instructions }] },
+          },
+        },
+        signal,
+      );
+      const turn = await admit(delivery.id);
+      const source = {
+        kind: 'delegation',
+        loginSessionId: f.context.sessionId,
+        executionId: delivery.id,
+        issuer,
+      } as const;
+      await withDEntryBusinessAuthority(
+        { address: root, host, source },
+        signal,
+        async (scope, tx) => {
+          expect(scope.memoryScope.instanceId).toBe(
+            receiver.employeeInstanceId,
+          );
+          await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${delivery.id},${host.organizationId},${root.workspaceId},${host.personId},'running','{}')`;
+          await recordDEntryBusinessRunOrigin(tx, scope, delivery.id, source);
+        },
+      );
+      return { id: delivery.id, root, turn };
+    }
+    const b = await delegate(f.b, '请提供第一项数字');
+    const c = await delegate(colleagueC, '请提供第二项数字');
+    expect((await queue.readActiveAttempts(host)).map(({ id }) => id)).toEqual([
+      lead.id,
+      b.id,
+      c.id,
+    ]);
+    const board = await readDEntryDelegationTeam(
+      f.context,
+      host,
+      b.root.threadId,
+      signal,
+    );
+    expect(board).toMatchObject({
+      lead: { employeeName: 'Queue A', threadId: f.a.threadId },
+      leadRunning: true,
+      tasks: [
+        {
+          employeeName: 'Queue C',
+          state: 'running',
+          threadId: c.root.threadId,
+        },
+        {
+          employeeName: 'Queue B',
+          state: 'running',
+          threadId: b.root.threadId,
+        },
+      ],
+    });
+    const directory = await readDEntryAccountDirectory(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        threadId: f.a.threadId,
+      },
+      host.vmId,
+      signal,
+    );
+    expect(directory.workspace.sessions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: b.root.threadId, teamSession: true }),
+        expect.objectContaining({ id: c.root.threadId, teamSession: true }),
+      ]),
+    );
+    expect(
+      await findExistingDEntryAccountThread(f.context, {
+        workspaceId: f.b.workspaceId,
+        employeeInstanceId: f.b.employeeInstanceId,
+      }),
+    ).toBe(f.b.threadId);
+
+    await c.turn.settle('failed');
+    expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+    await leadTurn.settle('succeeded');
+    expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+    await b.turn.settle('succeeded');
+    const pending = await readDEntryTeamReturns(db, host);
+    expect(pending).toEqual([
+      expect.objectContaining({
+        runId: lead.id,
+        threadId: f.a.threadId,
+        loginSessionId: f.context.sessionId,
+        members: [
+          expect.objectContaining({ id: b.id, state: 'succeeded' }),
+          expect.objectContaining({ id: c.id, state: 'failed' }),
+        ],
+      }),
+    ]);
+    const delivery = pending[0]!;
+    const returnToLead = (epoch: string) =>
+      queue.enqueueTeamReturn(
+        host,
+        delivery,
+        '第一项 14，第二项失败',
+        epoch,
+        [b.id, c.id],
+        signal,
+      );
+    await expect(returnToLead(randomUUID())).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    const [first, replay] = await Promise.all([
+      returnToLead(grant),
+      returnToLead(grant),
+    ]);
+    expect(replay.id).toBe(first.id);
+    expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+    expect(await queue.reserve(host)).toMatchObject({
+      id: first.id,
+      source: 'delegation',
+      nativeSessionId: f.a.nativeSessionId,
+      loginSessionId: f.context.sessionId,
+    });
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      { operation: 'uninstall', revision: plugin.revision },
+      signal,
+      db,
+    );
+    await expect(returnToLead(grant)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
 
   async function verifyDelegationRecovery(
     recovery: (typeof delegationRecoveryCases)[number],
