@@ -568,7 +568,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (!delivery?.deliver || !delivery.deliverTerminal)
                 throw Error('Missing account model delivery owner');
               await authority.assertDeliveryObserved?.(modelCall, active);
-              const disclose = vi.fn(async (current: () => void) => current());
+              const disclose = vi.fn();
+              async function offer(current: () => void) {
+                current();
+                disclose();
+              }
               const grant = (enabled: boolean) => db`
                 update allrice_employee_assignments set active=${enabled} where id=(
                   select assignment_id from allrice_employee_instances where id=${receiver.root.employeeInstanceId}
@@ -576,12 +580,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await grant(false);
               try {
                 await expect(
-                  delivery.deliver(active, disclose),
+                  delivery.deliver(active, offer),
                 ).rejects.toMatchObject({
                   code: 'AUTHORIZATION_DENIED',
                 });
                 await expect(
-                  delivery.deliverTerminal(active, disclose),
+                  delivery.deliverTerminal(active, offer),
                 ).rejects.toMatchObject({
                   code: 'AUTHORIZATION_DENIED',
                 });
@@ -589,7 +593,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 await grant(true);
               }
-              await delivery.deliver(active, disclose);
+              await delivery.deliver(active, offer);
               expect(disclose).toHaveBeenCalledOnce();
             }
             expect(
