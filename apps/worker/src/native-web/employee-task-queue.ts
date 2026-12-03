@@ -90,6 +90,7 @@ export interface DEntryTaskNativeInbox {
     task: DEntryTaskClaim,
     checkpointId: string,
     signal: AbortSignal,
+    markOffered: () => void,
   ): Promise<DEntryTaskInboxReceipt>;
 }
 
@@ -332,12 +333,13 @@ export function createEmployeeTaskDispatcher(input: {
       .catch((error: unknown) => {
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
-        if (!checkpoint)
+        if (!checkpoint || task.source === 'delegation')
           unofferedArms.set(task.id, {
             ...task,
+            checkpoint: checkpoint ?? null,
             attempt: {
               attemptId: task.claimId,
-              operation: 'dispatch',
+              operation: checkpoint ? 'resume' : 'dispatch',
               instanceId: host.instanceId,
               leaseEpoch: host.leaseEpoch,
               generation: host.generation,
@@ -350,15 +352,23 @@ export function createEmployeeTaskDispatcher(input: {
       });
     if (!armed) return false;
     let invoked = false;
+    const markOffered = () => {
+      invoked = true;
+    };
     try {
       const receipt = await guardedSend(
         armed,
         signal,
         async (active, authority) => {
           active.throwIfAborted();
-          invoked = true;
+          if (!checkpoint || armed.source !== 'delegation') markOffered();
           const result = await (checkpoint
-            ? nativeInbox.resume(armed, checkpoint.checkpointId, active)
+            ? nativeInbox.resume(
+                armed,
+                checkpoint.checkpointId,
+                active,
+                markOffered,
+              )
             : nativeInbox.send(armed, active, authority));
           assertWitness(armed, result);
           // Retain positive no-intake evidence before an outer authority
@@ -570,7 +580,7 @@ export function createEmployeeTaskDispatcher(input: {
       for (const [id, ticket] of unofferedArms) {
         const recorded = await queue.noteNoAcceptance(host, ticket, {
           retryable: true,
-          receiptId: null,
+          receiptId: ticket.checkpoint?.checkpointId ?? null,
         });
         if (!recorded) {
           // A missing CAS can mean rollback, another generation, or a

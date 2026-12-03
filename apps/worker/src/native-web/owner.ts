@@ -1253,15 +1253,18 @@ export async function openNativeWebOwner(input: {
         body: string,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        beforeSend?: () => void,
       ) {
         if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
         const active = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
-        return readCurrent(active, assertCurrent, (current) =>
-          transport.readAccountControl(secret, body, current),
-        );
+        return readCurrent(active, assertCurrent, (current) => {
+          current.throwIfAborted();
+          beforeSend?.();
+          return transport.readAccountControl(secret, body, current);
+        });
       },
       observeAccountPrompt(
         wanted: Parameters<typeof observeNativePrompt>[1],

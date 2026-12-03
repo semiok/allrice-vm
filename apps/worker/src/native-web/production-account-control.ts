@@ -1026,12 +1026,14 @@ export function createProductionStageAAccountControl(input: {
     signal: AbortSignal,
     owner: NativeWebOwner,
     assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
+    beforeSend?: () => void,
   ): Promise<unknown> {
     const raw = await owner.readAccountControl(
       entry.secret,
       JSON.stringify({ generation: entry.host.generation, command, args }),
       assertCurrent,
       AbortSignal.any([signal, owner.revoked]),
+      beforeSend,
     );
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
@@ -2247,7 +2249,7 @@ export function createProductionStageAAccountControl(input: {
         }
       },
       observe: observeTask,
-      async resume(task, checkpointId, signal) {
+      async resume(task, checkpointId, signal, markOffered) {
         const source = task.checkpoint?.source;
         if (
           !task.attempt ||
@@ -2277,6 +2279,8 @@ export function createProductionStageAAccountControl(input: {
               },
               signal,
               owner,
+              undefined,
+              markOffered,
             ),
           );
         if (

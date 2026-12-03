@@ -3523,6 +3523,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'rejected-write-retry',
     'rejected-commit-retry',
     'preflight-retry',
+    'before-offer-retry',
+    'arm-commit-retry',
   ] as const;
 
   async function verifyDelegationRecovery(
@@ -3532,7 +3534,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       recovery === 'pending' ||
       recovery === 'lost-resume' ||
       recovery === 'read-retry' ||
-      recovery === 'preflight-retry';
+      recovery === 'preflight-retry' ||
+      recovery === 'before-offer-retry' ||
+      recovery === 'arm-commit-retry';
     const f = await setup();
     await openModelGate();
     const { db } = isolated;
@@ -4080,23 +4084,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ...(pending && { checkpointId }),
       });
     }
-    f.resume.mockImplementationOnce(async (resuming, checkpoint) => {
-      expect(pending).toBe(true);
-      expect(checkpoint).toBe(checkpointId);
-      expect(resuming.checkpoint?.source).toMatchObject({
-        generation: f.initial.generation,
-        messageId: originalReceipt.messageId,
-        attemptId: originalReceipt.attemptId,
-      });
-      if (recovery === 'lost-resume')
-        throw Error('Native continuation acknowledgement lost');
-      return {
-        ...acceptance(resuming),
-        receiptId: originalReceipt.receiptId,
-        messageId: originalReceipt.messageId,
-        cursor: originalReceipt.cursor,
-      };
-    });
+    const offered = vi.fn();
+    let abortBeforeOffer = recovery === 'before-offer-retry';
+    f.resume.mockImplementation(
+      async (resuming, checkpoint, _active, markOffered) => {
+        expect(pending).toBe(true);
+        expect(checkpoint).toBe(checkpointId);
+        expect(resuming.checkpoint?.source).toMatchObject({
+          generation: f.initial.generation,
+          messageId: originalReceipt.messageId,
+          attemptId: originalReceipt.attemptId,
+        });
+        if (abortBeforeOffer) {
+          abortBeforeOffer = false;
+          throw Object.assign(
+            Error('Fixture origin query disconnected before offer'),
+            {
+              code: 'CONNECTION_CLOSED',
+            },
+          );
+        }
+        markOffered();
+        offered();
+        if (recovery === 'lost-resume')
+          throw Error('Native continuation acknowledgement lost');
+        return {
+          ...acceptance(resuming),
+          receiptId: originalReceipt.receiptId,
+          messageId: originalReceipt.messageId,
+          cursor: originalReceipt.cursor,
+        };
+      },
+    );
     const productionRecovery = createAccountRecoveryAuthority(f.hostStore);
     if (recovery === 'preflight-retry') {
       productionRecovery.withCurrent = vi
@@ -4107,18 +4126,45 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }),
         ) as typeof productionRecovery.withCurrent;
     }
+    const retryQueue =
+      recovery === 'arm-commit-retry'
+        ? {
+            ...queue,
+            arm: vi
+              .fn(queue.arm)
+              .mockImplementationOnce(async (...parameters) => {
+                expect(await queue.arm(...parameters)).not.toBeNull();
+                throw Object.assign(
+                  Error('Fixture resume arm commit reply lost'),
+                  {
+                    code: 'CONNECTION_CLOSED',
+                  },
+                );
+              }),
+          }
+        : queue;
     const successor = f.worker(
       replacement,
       f.sessionAuthority.dispatch,
       recovery === 'lost-resume' ? vi.fn() : undefined,
       undefined,
-      queue,
+      retryQueue,
       productionRecovery,
     );
-    expect(await successor.recoverOne(signal)).toBe(true);
-    if (recovery === 'preflight-retry') {
+    if (recovery === 'arm-commit-retry') {
+      await expect(successor.recoverOne(signal)).rejects.toThrow(
+        'commit reply lost',
+      );
+      expect(await f.state(later.id)).toBe('dispatching');
+      expect(offered).not.toHaveBeenCalled();
+      expect(await successor.dispatchOne(signal)).toBe(false);
+      await successor.observeRunning(signal);
+    } else {
+      expect(await successor.recoverOne(signal)).toBe(true);
+    }
+    if (recovery === 'preflight-retry' || recovery === 'before-offer-retry') {
       expect(await f.state(later.id)).toBe('uncertain');
-      expect(f.resume).not.toHaveBeenCalled();
+      expect(offered).not.toHaveBeenCalled();
       await successor.observeRunning(signal);
     }
     if (recovery === 'read-retry') {
@@ -4152,7 +4198,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     });
     expect(f.send).not.toHaveBeenCalled();
-    expect(f.resume).toHaveBeenCalledTimes(pending ? 1 : 0);
+    expect(offered).toHaveBeenCalledTimes(pending ? 1 : 0);
     if (pending) {
       expect(
         await queue.readModelAdmission(
