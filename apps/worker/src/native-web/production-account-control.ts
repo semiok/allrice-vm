@@ -2506,7 +2506,7 @@ export function createProductionStageAAccountControl(input: {
                       ...prompt,
                       request: {
                         ...prompt.request,
-                        content: [{ type: 'text', text: report.text }],
+                        content: [{ type: 'text' as const, text: report.text }],
                       },
                     }
                   : prompt,

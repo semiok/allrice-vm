@@ -82,6 +82,7 @@ import {
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { prepareAccountTeamReturn } from './account-team-return-authority.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
@@ -1071,6 +1072,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'runtimeDispatch'
         >,
         active: AbortSignal,
+        report?: Awaited<ReturnType<typeof prepareAccountTeamReturn>>,
       ) {
         const selected = await requireEmployeePanelsAccess(context, {
           workspaceId: root.workspaceId,
@@ -1105,17 +1107,34 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { memory: true, vocational: true },
           AbortSignal.any([active, dispatch.signal]),
           async (scope, observer) => {
-            await scope.invoke(
-              {
-                endpoint: 'session/prompt',
-                scopeId: issue.scopeId,
-                args: TYPERT_REMOTE.methods['session/prompt']
-                  .input({ strict: true })
-                  .create()
-                  .parse({ request: armed.input.request }),
-              },
-              active,
-            );
+            const prompt = TYPERT_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({ request: armed.input.request });
+            const invoke = () =>
+              scope.invoke(
+                {
+                  endpoint: 'session/prompt',
+                  scopeId: issue.scopeId,
+                  args: report
+                    ? {
+                        request: {
+                          ...prompt.request,
+                          content: [{ type: 'text', text: report.text }],
+                        },
+                      }
+                    : prompt,
+                },
+                active,
+              );
+            if (report) {
+              await db.begin(async (tx) => {
+                await report.assertBeforeOffer(tx, active);
+                await invoke();
+              });
+            } else {
+              await invoke();
+            }
             const messageId = await observer.readInsertedMessageId(active);
             if (!messageId) throw Error('Missing native input message');
             return { kind: 'accepted', messageId, settled: observer.settled };
@@ -1591,11 +1610,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           nativeInbox: {
             prepareOutsideDispatchFence: true,
             resume: unexpected,
-            async send(task, active) {
+            async send(task, active, authority) {
               try {
                 const root = rootsBySession.get(task.nativeSessionId);
                 if (!root || !task.attempt)
                   throw Error('Missing admitted team root');
+                const withInboxAuthority = authority?.withInboxAuthority;
+                if (!withInboxAuthority)
+                  throw Error('Missing team inbox authority');
+                const report =
+                  task.input.teamReturnToLead === true
+                    ? await prepareAccountTeamReturn(
+                        withInboxAuthority,
+                        host,
+                        root,
+                        task,
+                        (id, grantEpoch, checking) =>
+                          nativeTeamControl(
+                            'read-ant-collab-preference',
+                            { id, grantEpoch, storedOnly: true },
+                            checking,
+                          ),
+                      )
+                    : undefined;
                 const score = scores.get(task.id);
                 const started = await beginTurn(
                   task,
@@ -1676,6 +1713,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     },
                   },
                   active,
+                  report,
                 );
                 const fact = z
                   .object({
