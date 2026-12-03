@@ -18,7 +18,7 @@ import {
 import { readNativeWebEmployeeIds } from './employees/native-web-roster.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
-import { accountDelegationPublished } from './d-entry-delegation.ts';
+import { accountDelegationPrepared } from './d-entry-delegation.ts';
 import {
   readDEntryEmployeeDirectory,
   requireDEntryNativeIdentity,
@@ -167,7 +167,7 @@ function readExistingAccountThread(
       ${
         operationId
           ? tx`and id=${operationId}`
-          : tx`and ${accountDelegationPublished(tx)}`
+          : tx`and not ${accountDelegationPrepared(tx)}`
       }
     order by pinned_at desc nulls last,updated_at desc,id desc limit 1`;
 }
@@ -295,15 +295,21 @@ export async function readDEntryAccountDirectory(
           employee_instance_id: string;
           native_workspace_id: string;
           native_session_id: string;
+          team_session: boolean;
         }[]
       >`
-    select thread_id,employee_instance_id,native_workspace_id,native_session_id
-    from allrice_d_entry_employee_sessions
-    where vm_id=${vmId} and organization_id=${workspace.organizationId}
-      and workspace_id=${workspace.workspaceId} and person_id=${workspace.viewerId}
-      and thread_id in ${sql([...threads.keys()])} and parent_native_session_id is null`
+    select n.thread_id,n.employee_instance_id,n.native_workspace_id,n.native_session_id,
+      ${accountDelegationPrepared(sql)} as team_session
+    from allrice_d_entry_employee_sessions n
+    join allrice_chat_sessions s on s.id=n.thread_id
+    where n.vm_id=${vmId} and n.organization_id=${workspace.organizationId}
+      and n.workspace_id=${workspace.workspaceId} and n.person_id=${workspace.viewerId}
+      and n.thread_id in ${sql([...threads.keys()])} and n.parent_native_session_id is null`
     : [];
   signal.throwIfAborted();
+  const teamSessions = new Set(
+    rows.filter((row) => row.team_session).map((row) => row.thread_id),
+  );
   const roots = rows.flatMap((row) => {
     const thread = threads.get(row.thread_id);
     if (
@@ -331,7 +337,12 @@ export async function readDEntryAccountDirectory(
       sessions: workspace.sessions.map((session) => {
         if (session.visibility !== 'private' || session.archivedAt !== null)
           throw denied();
-        return { ...session, visibility: 'private' as const, archivedAt: null };
+        return {
+          ...session,
+          visibility: 'private' as const,
+          archivedAt: null,
+          ...(teamSessions.has(session.id) && { teamSession: true }),
+        };
       }),
     },
     roots,

@@ -1,0 +1,104 @@
+.panel {
+  position: fixed;
+  z-index: var(--ar-z-popover, 1050);
+  inset-inline-end: var(--ar-space-4);
+  margin-block-start: var(--ar-space-2);
+  inline-size: min(416px, calc(100vw - 2 * var(--ar-space-4)));
+  max-block-size: min(520px, 74dvh);
+  overflow: auto;
+  padding: var(--ar-space-3);
+  border: 1px solid var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-body);
+}
+
+.panel:focus {
+  outline: none;
+}
+
+.heading,
+.taskTitle,
+.taskFooter,
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+}
+
+.section + .section {
+  margin-block-start: var(--ar-space-3);
+  padding-block-start: var(--ar-space-3);
+  border-block-start: 1px solid var(--dsw-alias-border-l3);
+}
+
+.section h3 {
+  font: var(--dsw-font-s-14);
+  font-weight: 600;
+  margin: var(--ar-space-2) 0;
+}
+
+.section h3 span,
+.identity small,
+.notice,
+.status,
+.task p,
+.task small {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.panel .member {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--ar-space-2);
+  inline-size: 100%;
+  block-size: auto;
+  min-block-size: 44px;
+  padding-inline: var(--ar-space-2);
+  text-align: start;
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: var(--dsw-radius-sm);
+  font-weight: 600;
+}
+
+.identity {
+  display: grid;
+  min-inline-size: 0;
+}
+
+.identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ar-space-1);
+  font: var(--dsw-font-xxs-12);
+  white-space: nowrap;
+}
+
+.task {
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  padding: var(--ar-space-2);
+  margin-block-start: var(--ar-space-2);
+  overflow-wrap: anywhere;
+}
+
+.task p {
+  margin: var(--ar-space-1) 0;
+}
+
+.notice {
+  justify-content: flex-start;
+}

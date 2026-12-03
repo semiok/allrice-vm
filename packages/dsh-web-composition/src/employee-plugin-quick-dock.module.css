@@ -1,5 +1,4 @@
 .section,
-.guide,
 .icon {
   --ar-plugin-tone: var(--dsw-alias-brand-primary);
   --ar-plugin-on-tone: var(--dsw-alias-label-primary-foreground);
@@ -133,10 +132,15 @@
   border-block-end: 1px solid var(--dsw-alias-border-l3);
 }
 
-.guideHeader > .icon {
+.guideIcon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
   inline-size: 36px;
   block-size: 36px;
   border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .heading {
@@ -179,29 +183,6 @@
   white-space: nowrap;
 }
 
-.switchGroup[data-on='true'] {
-  border-color: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 45%,
-    var(--dsw-alias-border-l3)
-  );
-  background: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 12%,
-    var(--dsw-alias-bg-layer-2)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 60%,
-    var(--dsw-alias-label-primary)
-  );
-}
-
-.switch {
-  --dsw-alias-brand-primary: var(--ar-plugin-tone);
-  --dsw-alias-label-primary-foreground: var(--dsw-static-neutral-00);
-}
-
 .close {
   padding-inline: var(--ar-space-1);
 }
@@ -228,14 +209,9 @@
   align-items: center;
   gap: var(--ar-space-1) var(--ar-space-2);
   padding: var(--ar-space-3);
-  border: 1px solid
-    color-mix(in srgb, var(--ar-plugin-tone) 25%, var(--dsw-alias-border-l3));
+  border: 1px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
-  background: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 12%,
-    var(--dsw-alias-bg-layer-2)
-  );
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .employee p {
@@ -297,26 +273,12 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.primary {
-  --dsw-alias-button-primary-fill: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 34%,
-    var(--dsw-alias-bg-layer-2)
-  );
-  --dsw-alias-button-primary-hover: color-mix(
-    in srgb,
-    var(--ar-plugin-tone) 43%,
-    var(--dsw-alias-bg-layer-2)
-  );
-  --dsw-alias-label-primary-foreground: var(--dsw-alias-label-primary);
-}
-
 @media (max-width: 460px) {
   .guideHeader {
     padding: var(--ar-space-3);
   }
 
-  .guideHeader > .icon {
+  .guideIcon {
     inline-size: 30px;
     block-size: 30px;
   }

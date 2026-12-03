@@ -6,6 +6,8 @@ import type { Duplex } from 'node:stream';
 import {
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
+  DEntryDelegationTeamRequestSchema,
+  DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   DEntrySessionChangeResultSchema,
   accountAttachmentBinary,
@@ -70,7 +72,10 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
-  delegation: DEntryDelegationStatusRequestSchema.extend({ organizationId }),
+  delegation: z.union([
+    DEntryDelegationStatusRequestSchema.extend({ organizationId }),
+    DEntryDelegationTeamRequestSchema.extend({ organizationId }),
+  ]),
   prepare: accountPreparationRequest.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
@@ -135,6 +140,11 @@ export interface DEntryAccountDocument {
     id: string,
     signal: AbortSignal,
   ): Promise<z.infer<typeof DEntryDelegationStatusSchema>>;
+  delegationTeam?(
+    context: RequestContext,
+    threadId: string,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
   select(
     context: RequestContext,
     input: z.infer<typeof accountSelectSchema>,
@@ -692,14 +702,23 @@ export function createDEntryAccountWorkbenchHandlers(
         active.throwIfAborted();
         json(response, result);
       } else if (operation === 'delegation') {
-        const { id, workspaceId } = inputs.delegation.parse(body);
-        if (workspaceId !== document.scope.workspaceId) throw denied();
-        if (!document.delegationStatus) throw unavailable();
-        const status = DEntryDelegationStatusSchema.parse(
-          await document.delegationStatus(login, id, active),
-        );
+        const input = inputs.delegation.parse(body);
+        if (input.workspaceId !== document.scope.workspaceId) throw denied();
+        const read = async () => {
+          if ('id' in input) {
+            if (!document.delegationStatus) throw unavailable();
+            return DEntryDelegationStatusSchema.parse(
+              await document.delegationStatus(login, input.id, active),
+            );
+          }
+          if (!document.delegationTeam) throw unavailable();
+          return DEntryDelegationTeamSchema.parse(
+            await document.delegationTeam(login, input.threadId, active),
+          );
+        };
+        const view = await read();
         await current(active);
-        json(response, status);
+        json(response, view);
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
         const input = { accountId, selection, operationId };

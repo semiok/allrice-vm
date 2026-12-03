@@ -231,7 +231,10 @@ export function bindEmployeeAntCollab(
       { name: composer, id: 'allrice-ant-collab' },
       function TeamStatus({ sessionId }) {
         const active = useSyncExternalStore(subscribe, () => snapshot);
-        const [failed, setFailed] = useState<EmployeeAccountActiveRoot>();
+        const [failed, setFailed] = useState<{
+          root: EmployeeAccountActiveRoot;
+          enabled: boolean;
+        }>();
         const owns = active.root;
         if (
           !owns ||
@@ -239,28 +242,32 @@ export function bindEmployeeAntCollab(
           owns.root.target.nativeSessionId !== sessionId
         )
           return null;
-        async function dismiss() {
+        async function toggle(enabled: boolean) {
           if (!owns) return;
           setFailed(undefined);
-          if (!(await setEnabled(owns, false)) && ownsCurrent(owns))
-            setFailed(owns);
+          if (!(await setEnabled(owns, enabled)) && ownsCurrent(owns))
+            setFailed({ root: owns, enabled });
         }
         return (
           <>
-            {active.granted && active.enabled && (
+            {active.granted && (
               <label className={styles.toggle} aria-busy={active.busy}>
                 <span>团队任务</span>
                 <Switch
                   label="当前对话的团队任务"
-                  checked
-                  disabled={active.busy}
-                  onChange={() => void dismiss()}
+                  checked={active.enabled === true}
+                  disabled={active.busy || active.enabled === undefined}
+                  onChange={(enabled) => void toggle(enabled)}
                 />
               </label>
             )}
-            {failed === owns && (
+            {failed?.root === owns && (
               <Toast
-                text="暂时无法确认团队任务已关闭，请重试。"
+                text={
+                  failed.enabled
+                    ? '暂时无法确认团队任务已开启，请重试。'
+                    : '暂时无法确认团队任务已关闭，请重试。'
+                }
                 onDone={() => setFailed(undefined)}
               />
             )}

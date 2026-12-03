@@ -1,5 +1,6 @@
 import {
   DEntryDelegationStatusSchema,
+  DEntryDelegationTeamSchema,
   accountAntCollabStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
@@ -359,6 +360,18 @@ export function createAccountWorkbenchBrowser(
       const reply = await request('delegation', { id, workspaceId }, caller);
       if (!reply.ok) throw Error('Delegation unavailable');
       return DEntryDelegationStatusSchema.parse(await reply.json());
+    },
+    async readDelegationTeam(root, caller) {
+      const reply = await request(
+        'delegation',
+        {
+          workspaceId: root.workspaceId,
+          threadId: root.threadId,
+        },
+        caller,
+      );
+      if (!reply.ok) throw Error('Team unavailable');
+      return DEntryDelegationTeamSchema.parse(await reply.json());
     },
     onSelectionStarted,
     async antCollab(root, state, caller, beforeDispatch) {

@@ -12,7 +12,10 @@ import {
   DataAccessError,
   databaseErrorCode,
   DEntryAccountHostFenceError,
+  getDatabase,
+  readDEntryTeamReturns,
   type createDEntryAccountHostStore,
+  type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
 import { PersonVmError } from '@allrice/person-vm';
@@ -77,6 +80,14 @@ export function createAccountTaskRuntime(input: {
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
   observeGoalWork?(signal: AbortSignal): Promise<void>;
+  resolveTeamReturn?(
+    delivery: DEntryTeamReturn,
+    signal: AbortSignal,
+  ): Promise<{
+    text: string;
+    grantEpoch: string;
+    disclosedMemberIds: string[];
+  } | null>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -128,6 +139,7 @@ export function createAccountTaskRuntime(input: {
   const done = (async () => {
     let connectionBackoff = 200;
     let databaseUnavailable = false;
+    let nextTeamRead = 0;
     try {
       while (!lifetime.aborted) {
         try {
@@ -136,6 +148,54 @@ export function createAccountTaskRuntime(input: {
             !(await dispatcher.dispatchOne(lifetime))
           ) {
             await dispatcher.observeRunning(lifetime);
+            if (input.resolveTeamReturn && Date.now() >= nextTeamRead) {
+              nextTeamRead = Date.now() + 1_000;
+              const pending = await getDatabase().begin(
+                'read only',
+                async (tx) => {
+                  await tx`set local statement_timeout = '1500ms'`;
+                  return readDEntryTeamReturns(tx, input.host);
+                },
+              );
+              for (const delivery of pending) {
+                lifetime.throwIfAborted();
+                const reading = AbortSignal.any([
+                  lifetime,
+                  AbortSignal.timeout(10_000),
+                ]);
+                try {
+                  const result = await input.resolveTeamReturn(
+                    delivery,
+                    reading,
+                  );
+                  if (result) {
+                    await queue.enqueueTeamReturn(
+                      input.host,
+                      delivery,
+                      result.text,
+                      result.grantEpoch,
+                      result.disclosedMemberIds,
+                      reading,
+                    );
+                  }
+                } catch (error) {
+                  lifetime.throwIfAborted();
+                  if (
+                    retryableAccountQueueConnection(error) ||
+                    accountTaskDatabaseUnavailable(error) ||
+                    error instanceof DEntryAccountHostFenceError
+                  )
+                    throw error;
+                  console.warn('[person-vm] team return pending', {
+                    stage: 'resolve-or-enqueue',
+                    leadRunId: delivery.runId,
+                    code:
+                      databaseErrorCode(error) ??
+                      (reading.aborted ? 'TIMEOUT' : 'TEAM_RETURN_UNCONFIRMED'),
+                  });
+                }
+              }
+            }
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
           connectionBackoff = 200;

@@ -2,6 +2,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
+  DEntryDelegationTeamRequestSchema,
+  DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   UuidSchema,
   accountAttachmentBinary,
@@ -15,7 +17,7 @@ import {
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
@@ -226,19 +228,25 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: applied.status }));
       }
       case 'delegation': {
-        const fields = DEntryDelegationStatusRequestSchema.parse(
-          await request.json(),
-        );
+        const fields = z
+          .union([
+            DEntryDelegationStatusRequestSchema,
+            DEntryDelegationTeamRequestSchema,
+          ])
+          .parse(await request.json());
         if (
           input.context.workspaceId &&
           input.context.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const status = await readDEntryWorkerJson(
+        const view = await readDEntryWorkerJson(
           await requestAccountWorkbench(input, operation, fields),
-          DEntryDelegationStatusSchema.parse,
+          (value) =>
+            'id' in fields
+              ? DEntryDelegationStatusSchema.parse(value)
+              : DEntryDelegationTeamSchema.parse(value),
         );
-        return reply(Response.json(status));
+        return reply(Response.json(view));
       }
       case 'status': {
         const fields = accountStatusSchema.parse(await request.json());

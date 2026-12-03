@@ -64,7 +64,14 @@ import {
 } from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
 import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
+import {
+  dEntryTeamReturnContext,
+  dEntryTeamReturnRequestId,
+  readDEntryTeamReturns,
+  type DEntryTeamReturn,
+} from './d-entry-team-returns.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 
 export {
   dEntryGoalRoundFromModelReceipt,
@@ -901,8 +908,8 @@ export function createDEntryTaskQueue(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId') #- '{delegation,callId}') =
-                (${tx.json(input.input)}::jsonb #- '{delegation,callId}')`
+              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnVersion') #- '{delegation,callId}') =
+                ((${tx.json(input.input)}::jsonb - 'teamReturnVersion') #- '{delegation,callId}')`
               : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -1727,6 +1734,73 @@ export function createDEntryTaskQueue(
             return deny();
           await getEmployeeInstance(context, binding.employeeInstanceId, tx);
           return context.sessionId;
+        },
+        signal,
+      );
+    },
+
+    enqueueTeamReturn(
+      host: DEntryTaskHost,
+      delivery: DEntryTeamReturn,
+      text: string,
+      grantEpoch: string,
+      disclosedMemberIds: readonly string[],
+      signal: AbortSignal,
+    ) {
+      const requestId = dEntryTeamReturnRequestId(delivery.runId);
+      return enqueue(
+        { ...host, nativeSessionId: delivery.nativeSessionId },
+        {
+          requestId,
+          input: {
+            delegation: {
+              runId: delivery.runId,
+              nativeSessionId: delivery.nativeSessionId,
+              callId: requestId,
+            },
+            request: {
+              requestId,
+              sessionId: delivery.nativeSessionId,
+              mode: 'queue',
+              content: [{ type: 'text', text }],
+            },
+          },
+        },
+        'delegation',
+        async (tx, binding) => {
+          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+          const [current] = await readDEntryTeamReturns(
+            tx,
+            host,
+            delivery.runId,
+          );
+          if (
+            !current ||
+            !isDeepStrictEqual(current, delivery) ||
+            binding.threadId !== current.threadId ||
+            binding.workspaceId !== current.workspaceId ||
+            binding.employeeInstanceId !== current.employeeInstanceId
+          )
+            return deny();
+          const context = dEntryTeamReturnContext(host, current);
+          if (
+            !(await readContentPrincipal(context, tx, true))?.writable ||
+            (await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch
+          )
+            return deny();
+          await assertDEntryA2WriteOpen(tx, binding);
+          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
+          for (const id of disclosedMemberIds) {
+            const member = current.members.find(
+              (candidate) => candidate.id === id,
+            );
+            if (!member) return deny();
+            const scope = { ...context, workspaceId: member.workspaceId };
+            if (!(await readContentPrincipal(scope, tx, true))?.writable)
+              return deny();
+            await getEmployeeInstance(scope, member.employeeInstanceId, tx);
+          }
+          return current.loginSessionId;
         },
         signal,
       );

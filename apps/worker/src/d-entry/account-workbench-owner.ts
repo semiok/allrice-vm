@@ -18,6 +18,7 @@ import {
   isDEntryFirstEmployee,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
+  readDEntryDelegationTeam,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
@@ -739,6 +740,14 @@ export function createStageAAccountWorkbenchOwner(input: {
           ...(carrier.delegationStatus && {
             delegationStatus: carrier.delegationStatus,
           }),
+          delegationTeam(next, threadId, signal) {
+            return readDEntryDelegationTeam(
+              next,
+              control.host,
+              threadId,
+              signal,
+            );
+          },
           ...(carrier.uploadAttachment && {
             uploadAttachment: carrier.uploadAttachment,
           }),

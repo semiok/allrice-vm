@@ -900,7 +900,7 @@ export function createAccountGuestDelegationTool(
   return (grantEpoch: string, preferenceRevision: number): ToolDefinition => ({
     name: DEntryDelegationToolName,
     description:
-      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
+      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. Each colleague works in their own conversation, workspace, memory, and permissions. Accepted tasks are queued and can run in parallel. After you finish this turn, the results will be returned to this conversation together. Summarize the returned results before giving the final answer.',
     parameters: {
       type: 'object',
       required: ['operation'],
