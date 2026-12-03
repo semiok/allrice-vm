@@ -632,8 +632,13 @@ suite(
           panelEmployeeInstanceId: selection.employeeInstanceId,
         }),
       };
-      function nativeRequest(path = '', input?: object, signal?: AbortSignal) {
-        browser.token = a.token;
+      function nativeRequest(
+        path = '',
+        input?: object,
+        signal?: AbortSignal,
+        login = { token: a.token, expected: a.context.sessionId },
+      ) {
+        browser.token = login.token;
         const query = new URLSearchParams({
           workspaceId: selection.workspaceId,
           threadId: thread.id,
@@ -647,6 +652,9 @@ suite(
               'x-allrice-organization-id': a.context.organizationId,
               'x-allrice-workspace-id': selection.workspaceId,
               'x-allrice-expected-viewer-id': a.context.actor.id,
+              ...(login.expected && {
+                'x-allrice-expected-session-id': login.expected,
+              }),
               'x-allrice-module-binding-revision': String(binding.revision),
               'x-allrice-employee-revision': String(identity.employeeRevision),
               'x-allrice-employee-version-id': identity.employeeVersionId,
@@ -751,6 +759,21 @@ suite(
       await expect(
         commandBrandMediaUser(a.context, { ...a.scope, ...manual }),
       ).rejects.toMatchObject({ name: 'ZodError' });
+      const otherLogin = await createSession(a.context.actor.id);
+      for (const expected of [a.context.sessionId, undefined]) {
+        const staleSave = await nativeBusiness.POST(
+          nativeRequest('', manual, undefined, {
+            token: otherLogin.token,
+            expected,
+          }),
+          route,
+        );
+        expect(staleSave.status).toBe(403);
+      }
+      expect(
+        await f.db`select id from allrice_brand_media_topics
+        where instance_id=${a.scope.instanceId} and source_run_id is null`,
+      ).toHaveLength(0);
       const beforeManualRuns =
         await f.db`select count(*)::int as count from allrice_runs`;
       const manualResponse = await saveManual();

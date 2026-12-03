@@ -83,6 +83,7 @@ declare module '@deepseek-ai/cordis' {
     allriceEmployeePluginDraft: (
       panel: EmployeePluginPanel,
       text: string,
+      observeGrant: (signal: AbortSignal, revoke: () => void) => Promise<void>,
     ) => Promise<void>;
   }
 }
@@ -196,30 +197,45 @@ export function bindEmployeePluginQuickDock(
     };
   }
 
-  ctx.provide('allriceEmployeePluginDraft', async (panel, text) => {
-    const owns = selection.getSnapshot();
-    if (
-      !owns ||
-      owns.signal.aborted ||
-      panel.signal.aborted ||
-      !sameEmployeePluginScope(panel.scope, owns.root.target)
-    )
-      throw Error('当前对话已切换，请重新打开品牌自媒体。');
-    const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
-    const current = () =>
-      !owns.signal.aborted &&
-      selection.getSnapshot() === owns &&
-      ctx.layout.panelInfo.getSnapshot().activePanelId === null;
-    try {
-      const insert = await prepareInsertion(owns, text, owns.signal, () =>
-        panel.returnToChat(),
-      );
-      if (current() && insert()) inputFor?.(id)?.focus();
-    } catch {
-      if (current())
-        inputFor?.(id)?.notify('error', '暂时无法填入选题草稿，请重试。');
-    }
-  });
+  ctx.provide(
+    'allriceEmployeePluginDraft',
+    async (panel, text, observeGrant) => {
+      const owns = selection.getSnapshot();
+      if (
+        !owns ||
+        owns.signal.aborted ||
+        panel.signal.aborted ||
+        !sameEmployeePluginScope(panel.scope, owns.root.target)
+      )
+        throw Error('当前对话已切换，请重新打开品牌自媒体。');
+      const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
+      const handoff = new AbortController();
+      const signal = AbortSignal.any([
+        owns.signal,
+        handoff.signal,
+        AbortSignal.timeout(5000),
+      ]);
+      const current = () =>
+        !owns.signal.aborted &&
+        selection.getSnapshot() === owns &&
+        ctx.layout.panelInfo.getSnapshot().activePanelId === null;
+      try {
+        const insert = await prepareInsertion(owns, text, signal, () =>
+          panel.returnToChat({ restoreFocus: false }),
+        );
+        if (!current()) return;
+        // The panel's grant feed has ended. Qualify the draft under the same
+        // grant after the editor mounts and observe it through insertion.
+        await observeGrant(signal, () => handoff.abort());
+        if (current() && insert()) inputFor?.(id)?.focus();
+      } catch {
+        if (current())
+          inputFor?.(id)?.notify('error', '暂时无法填入选题草稿，请重试。');
+      } finally {
+        handoff.abort();
+      }
+    },
+  );
 
   ctx.slots.inject(dockSlot, () =>
     ctx.slots.register(

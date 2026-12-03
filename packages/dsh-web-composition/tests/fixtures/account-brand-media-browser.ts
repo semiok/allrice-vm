@@ -237,12 +237,44 @@ export async function exerciseAccountBrandMedia({
 
   const threadUrl = page.url();
   const sent = promptCount();
+  // The composer can mount before the new grant feed returns. A denial then
+  // must leave the existing draft untouched, even though the thread is live.
+  const grantRoute = (url: URL) =>
+    url.pathname ===
+    `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace/events`;
+  const checking = Promise.withResolvers<void>();
+  const deny = Promise.withResolvers<void>();
+  await page.route(grantRoute, async (route) => {
+    if (!route.request().headers()['x-allrice-expected-session-id'])
+      return route.fallback();
+    checking.resolve();
+    await deny.promise;
+    await route.fulfill({ status: 403 });
+  });
+  try {
+    await ai.first().click();
+    await workspace.waitFor({ state: 'hidden' });
+    await editor.waitFor();
+    await checking.promise;
+    expect(await editor.innerHTML()).toBe(before);
+    deny.resolve();
+    await page
+      .getByText('暂时无法填入选题草稿，请重试。', { exact: true })
+      .waitFor();
+    expect(await editor.innerHTML()).toBe(before);
+  } finally {
+    deny.resolve();
+    await page.unroute(grantRoute);
+  }
+  if (!(await dock.isVisible())) await button.click();
+  await launch.click();
+  await topicsTab.click();
   await ai.first().click();
   await workspace.waitFor({ state: 'hidden' });
   await expect
     .poll(() => editor.innerText())
     .toMatch(
-      /保留这份尚未发送的账号草稿。[\s\S]*「品牌选题」工作流[\s\S]*行业热点/,
+      /保留这份尚未发送的账号草稿。[\s\S]*行业热点[\s\S]*已启用「品牌选题」工作流时/,
     );
   await expect
     .poll(() => editor.evaluate((el) => el === document.activeElement))

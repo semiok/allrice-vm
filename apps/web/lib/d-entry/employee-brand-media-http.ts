@@ -57,9 +57,11 @@ async function brandMediaRequest(
     panelEmployeeInstanceId,
     write,
   );
+  const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (
     !scope.selection.threadId ||
-    !request.headers.get('x-allrice-expected-viewer-id')
+    !request.headers.get('x-allrice-expected-viewer-id') ||
+    (expectedLogin !== null && expectedLogin !== scope.context.sessionId)
   )
     throw new DataAccessError('authorization_denied');
   const bindingRevision = bindingRevisionSchema.parse(
@@ -104,7 +106,7 @@ async function brandMediaRequest(
     if (entry.binding.revision !== bindingRevision)
       throw new EmployeeModuleError('module_version_conflict');
   }
-  return { scope, target, current, assertBinding };
+  return { scope, target, current, assertBinding, expectedLogin };
 }
 
 function errorResponse(error: unknown) {
@@ -241,17 +243,20 @@ export async function commandEmployeeBrandMedia(
   route: PanelRoute,
 ) {
   try {
-    const { target, current, assertBinding } = await brandMediaRequest(
-      request,
-      route,
-      true,
-    );
+    const { target, current, assertBinding, expectedLogin } =
+      await brandMediaRequest(request, route, true);
     const fields = z
       .record(z.string(), z.unknown())
       .parse(await request.json());
     const input = BrandMediaWorkspaceCommandSchema.parse(
       withTarget(fields, target),
     );
+    if (
+      input.operation === 'topic.add' &&
+      input.sourceRunId === null &&
+      !expectedLogin
+    )
+      throw new DataAccessError('authorization_denied');
     const { context, access } = await current();
     const result = await commandBrandMediaUser(
       context,

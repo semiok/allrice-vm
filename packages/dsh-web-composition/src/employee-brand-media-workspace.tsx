@@ -349,13 +349,18 @@ function ArticleDetail({
 export function EmployeeBrandMediaWorkspace({
   panel,
   uploadRetry,
+  loginSessionId,
   generateTopics,
 }: {
   panel: EmployeePluginPanel;
   uploadRetry: BrandMediaUploadRetry;
+  loginSessionId?: string;
   generateTopics?: () => Promise<void>;
 }) {
-  const client = useMemo(() => createEmployeeBrandMediaClient(panel), [panel]);
+  const client = useMemo(
+    () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
+    [panel, loginSessionId],
+  );
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = localDate(new Date(), timezone).slice(0, 7);
   const [tab, setTab] = useState<Tab>('calendar');
@@ -468,7 +473,10 @@ export function EmployeeBrandMediaWorkspace({
     let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
-        const active = createEmployeeBrandMediaClient(target);
+        const active = createEmployeeBrandMediaClient({
+          ...target,
+          loginSessionId,
+        });
         const { requestId } = operation;
         if (operation.kind === 'add-topic')
           return active.command({
@@ -689,21 +697,23 @@ export function EmployeeBrandMediaWorkspace({
           AI 生成选题
         </Button>
       )}
-      <Button
-        variant="outline"
-        disabled={busy}
-        onClick={() =>
-          openOperation({
-            kind: 'add-topic',
-            title: '',
-            summary: '',
-            platform: 'wechat',
-            requestId: crypto.randomUUID(),
-          })
-        }
-      >
-        新建选题
-      </Button>
+      {loginSessionId && (
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            openOperation({
+              kind: 'add-topic',
+              title: '',
+              summary: '',
+              platform: 'wechat',
+              requestId: crypto.randomUUID(),
+            })
+          }
+        >
+          新建选题
+        </Button>
+      )}
     </div>
   );
 
@@ -718,7 +728,7 @@ export function EmployeeBrandMediaWorkspace({
           <Button
             ref={back}
             icon={<IconChevronLeftOutlineRegular size={16} />}
-            onClick={panel.returnToChat}
+            onClick={() => panel.returnToChat()}
           >
             返回聊天
           </Button>
@@ -826,11 +836,9 @@ export function EmployeeBrandMediaWorkspace({
             ) : (
               <div className={`${css.empty} ${css['topic-empty']}`}>
                 <strong>还没有选题</strong>
-                <p>
-                  {generateTopics
-                    ? '让 AI 起草一组选题，或保存你自己的想法。'
-                    : '保存你的选题，随时从选题创建稿件。'}
-                </p>
+                {loginSessionId && (
+                  <p>让 AI 起草一组选题，或保存你自己的想法。</p>
+                )}
                 {topicActions}
               </div>
             )}

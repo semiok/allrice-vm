@@ -30,7 +30,7 @@ export interface EmployeePluginCarrierOwner {
 }
 
 export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
-  returnToChat(): void;
+  returnToChat(options?: { restoreFocus?: boolean }): void;
   /** The endpoint must check the supplied grant in its write transaction.
    * Surface an explicit access denial as EmployeePluginUnavailableError. */
   write<T>(
@@ -286,10 +286,10 @@ export function bindEmployeePluginCarrier(
               grant,
               panel: {
                 ...target,
-                returnToChat() {
+                returnToChat(options) {
                   if (active !== use) return;
                   pending?.abort.abort();
-                  if (!restoreFocus) {
+                  if (options?.restoreFocus === false || !restoreFocus) {
                     exit(use, true);
                     return;
                   }
