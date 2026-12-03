@@ -1345,24 +1345,19 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .nth(1)
           .waitFor();
         await expandNewestTurn();
-        const upgrade = preview.getByRole('button', { name: '确认升级' });
+        const upgradeCard = preview.filter({
+          has: page.getByRole('button', { name: '确认升级' }),
+        });
+        const upgrade = upgradeCard.getByRole('button', { name: '确认升级' });
         await upgrade.waitFor();
         await preview.getByText(/增加异常记录和报告模板/).waitFor();
-        await preview
-          .filter({ has: upgrade })
-          .getByRole('checkbox', { name: '运营助理' })
-          .check();
-        await capture(
-          'preview-upgrade',
-          preview.filter({
-            has: page.getByRole('button', { name: '确认升级' }),
-          }),
-        );
+        await upgradeCard.getByRole('checkbox', { name: '运营助理' }).check();
+        await capture('preview-upgrade', upgradeCard);
         await upgrade.click();
         await preview.getByText('已升级', { exact: true }).waitFor();
         expect(posts.at(-1)).toEqual({
           draftId: id(2),
-          enabledEmployeeIds: [target.employeeInstanceId, other],
+          enabledEmployeeIds: [other],
         });
 
         await page

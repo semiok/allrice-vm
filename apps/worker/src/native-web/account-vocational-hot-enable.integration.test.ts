@@ -687,6 +687,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return (
             real && {
               ...real,
+              async watch(signal, changed, lost) {
+                try {
+                  const observation = await real.watch(signal, changed, lost);
+                  reads.push('watch-ready');
+                  return observation;
+                } catch (error) {
+                  reads.push({ watchError: String(error) });
+                  throw error;
+                }
+              },
               async read(request, signal) {
                 try {
                   const response = await real.read(request, signal);
