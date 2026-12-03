@@ -137,24 +137,29 @@ type Facts = Readonly<{
   terminal: 'succeeded' | 'failed' | null;
 }>;
 
+export type NativeInboxLookup =
+  | Readonly<{ source: 'prompt'; requestId: string; messageId?: string }>
+  | Readonly<{
+      source: 'prompt' | 'schedule' | 'recovery';
+      requestId?: string;
+      messageId: string;
+    }>;
+
 export function nativeInboxFacts(
   inspection: Pick<
     Awaited<ReturnType<Context['sessionController']['inspect']>>,
     'events' | 'inheritedEventCount'
   >,
-  wanted: Readonly<{
-    messageId: string;
-    source: 'prompt' | 'schedule' | 'recovery';
-    requestId?: string;
-  }>,
+  wanted: NativeInboxLookup,
 ): Facts | null {
   // Seeded history belongs to another Session, even when it reuses the
   // original message id. The accepted cursor is the first actual splice.
   const events = inspection.events.slice(inspection.inheritedEventCount);
   type Event = (typeof events)[number];
   type Input = Extract<Event, { type: 'user/message' }>['data'];
+  let messageId = wanted.messageId;
   function matchesInput({ id, source }: Input) {
-    if (id !== wanted.messageId) return false;
+    if (messageId !== undefined && id !== messageId) return false;
     // The runtime schedule plugin extends the native discriminator when loaded.
     const kind: string = String(source?.kind);
     if (wanted.source === 'schedule') return kind === 'schedule';
@@ -165,6 +170,20 @@ export function nativeInboxFacts(
       typeof source.rpcId === 'string' &&
       (wanted.requestId === undefined || source.rpcId === wanted.requestId)
     );
+  }
+  if (messageId === undefined) {
+    if (wanted.source !== 'prompt' || !wanted.requestId) return null;
+    const matches = new Set<string>();
+    for (const event of events) {
+      if (event.type === 'agent/inbox/spliced') {
+        for (const inserted of event.data.inserted)
+          if (matchesInput(inserted)) matches.add(inserted.id);
+      } else if (event.type === 'user/message' && matchesInput(event.data))
+        matches.add(event.data.id);
+      if (matches.size > 1) return null;
+    }
+    [messageId] = matches;
+    if (!messageId) return null;
   }
   const insertion = events.find(
     (event) =>
@@ -197,7 +216,7 @@ export function nativeInboxFacts(
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
   }
   return {
-    messageId: wanted.messageId,
+    messageId,
     cursor: accepted.seq,
     observedCursor: events.at(-1)!.seq,
     terminal,

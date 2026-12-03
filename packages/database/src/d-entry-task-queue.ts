@@ -919,6 +919,18 @@ export function createDEntryTaskQueue(
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
       if (!previous) return null;
+      if (
+        previous.state === 'uncertain' &&
+        to === 'running' &&
+        (previous.source !== 'prompt' ||
+          previous.native_operation !== 'dispatch' ||
+          previous.native_generation !== host.generation ||
+          previous.native_instance_id !== host.instanceId ||
+          Number(previous.native_epoch) !== host.leaseEpoch ||
+          previous.native_message_id !== null ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
       if (options.confirmExternalEffects) {
         const current = claim(previous);
         // A witnessed rejection before the inbox could accept this input
@@ -1828,11 +1840,17 @@ export function createDEntryTaskQueue(
     ) {
       assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
-        await change(host, ticket, ['dispatching', 'recovering'], 'running', {
-          acceptance,
-          receiptId: acceptance.receiptId,
-          clearCheckpoint: true,
-        }),
+        await change(
+          host,
+          ticket,
+          ['dispatching', 'recovering', 'uncertain'],
+          'running',
+          {
+            acceptance,
+            receiptId: acceptance.receiptId,
+            clearCheckpoint: true,
+          },
+        ),
       );
     },
 

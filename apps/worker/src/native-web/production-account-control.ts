@@ -32,10 +32,8 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  databaseErrorCode,
   createDEntryTaskQueue,
   DEntryAccountHostFenceError,
-  DEntryEmployeeVmUnavailableError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
@@ -91,10 +89,8 @@ import type {
   StageAAccountGuestControl,
 } from './account-runtime.js';
 import type { DEntryAccountHostProcessPort } from './account-host-supervisor.js';
-import {
-  accountTaskDatabaseUnavailable,
-  createAccountTaskRuntime,
-} from './account-task-runtime.js';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
+import type { NativeInboxLookup } from './account-guest-control.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
@@ -105,7 +101,10 @@ import {
   readAccountRecoveryPrompt,
 } from './production-account-recovery.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
-import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
+import {
+  retryAccountPromptPreparation,
+  type DEntryTaskNativeInbox,
+} from './employee-task-queue.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
@@ -699,11 +698,7 @@ export function createProductionStageAAccountControl(input: {
   function readInbox(
     entry: Entry,
     id: string,
-    wanted: Readonly<{
-      messageId: string;
-      source: 'prompt' | 'schedule' | 'recovery';
-      requestId?: string;
-    }>,
+    wanted: NativeInboxLookup,
     signal: AbortSignal,
     owner: NativeWebOwner,
   ) {
@@ -1648,8 +1643,6 @@ export function createProductionStageAAccountControl(input: {
             }
             if (!staged) return noAcceptance(retryable);
           }
-          stage = 'model-route';
-          const selected = await modelForRoot(entry, binding);
           stage = 'prompt-scope';
           const scopeId = randomUUID();
           return await withAccountPromptScope(
@@ -1687,6 +1680,9 @@ export function createProductionStageAAccountControl(input: {
               } as const;
               stage = 'inbox-authority';
               await withInboxAuthority(async (active) => {
+                stage = 'model-route';
+                const selected = await modelForRoot(entry, binding);
+                active.throwIfAborted();
                 if (selected) {
                   stage = 'sync-model';
                   await call(
@@ -1701,19 +1697,33 @@ export function createProductionStageAAccountControl(input: {
                 offered = true;
                 await scope
                   .invoke(invocation, active)
-                  .catch((error: unknown) => {
+                  .catch(async (error: unknown) => {
                     rejected =
                       !!error &&
                       typeof error === 'object' &&
                       'code' in error &&
                       typeof error.code === 'string' &&
                       isCertainNativePromptRejection(invocation, error.code);
+                    // A transport failure can precede Guest completion.
+                    // Keep the exact write fence until the scope joins.
+                    if (!rejected) await scope.close();
                     throw error;
                   });
               });
               stage = 'inbox-receipt';
-              const messageId = await observer.readInsertedMessageId(signal);
-              if (!messageId) throw unavailable();
+              const messageId = await observer
+                .readInsertedMessageId(signal)
+                .catch((error: unknown) => {
+                  signal.throwIfAborted();
+                  console.warn(
+                    '[person-vm] native prompt insertion receipt unavailable',
+                    {
+                      executionId: task.id,
+                      ...accountControlDiagnostic(error, signal),
+                    },
+                  );
+                  return undefined;
+                });
               const fact = await readInbox(
                 entry,
                 task.nativeSessionId,
@@ -1725,13 +1735,17 @@ export function createProductionStageAAccountControl(input: {
                 signal,
                 owner,
               );
-              if (!fact || fact.messageId !== messageId) throw unavailable();
+              if (
+                !fact ||
+                (messageId !== undefined && fact.messageId !== messageId)
+              )
+                throw unavailable();
               return {
                 kind: 'accepted',
                 executionId: task.id,
                 attemptId: attempt.attemptId,
-                receiptId: messageId,
-                messageId,
+                receiptId: fact.messageId,
+                messageId: fact.messageId,
                 cursor: fact.cursor,
               };
             },
@@ -1743,24 +1757,8 @@ export function createProductionStageAAccountControl(input: {
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
           const diagnostic = accountControlDiagnostic(error, signal);
-          const authorityContended =
-            stage === 'inbox-authority' &&
-            (error instanceof DEntryEmployeeVmUnavailableError ||
-              error instanceof DEntryAccountHostFenceError ||
-              ['55P03', '57014', '40001', '40P01'].includes(
-                databaseErrorCode(error) ?? '',
-              ));
           const retryable =
-            !offered &&
-            (timedOut ||
-              authorityContended ||
-              accountTaskDatabaseUnavailable(error) ||
-              (error instanceof PersonVmError &&
-                [
-                  'PROVIDER_FAILED',
-                  'RUNTIME_NOT_READY',
-                  'LEASE_CONFLICT',
-                ].includes(error.code)));
+            !offered && (timedOut || retryAccountPromptPreparation(error));
           // The scope is still tracked independently if its join failed.
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {

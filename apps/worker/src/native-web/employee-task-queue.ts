@@ -6,6 +6,8 @@ import type {
 import {
   assertDEntryTaskNativeAcceptance,
   DataAccessError,
+  databaseErrorCode,
+  DEntryAccountHostFenceError,
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
   IdentityError,
@@ -23,6 +25,43 @@ import {
 } from '@allrice/d-entry-principal/policy';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import type { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import { PersonVmError } from '@allrice/person-vm';
+import { accountControlDiagnostic } from './startup-diagnostic.js';
+
+export function accountTaskDatabaseUnavailable(error: unknown) {
+  const code = databaseErrorCode(error);
+  return (
+    code?.startsWith('08') ||
+    code?.startsWith('CONNECTION_') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      '53300',
+      'CONNECT_TIMEOUT',
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+    ].includes(code ?? '')
+  );
+}
+
+/** A transient failure can retry only before the native inbox is offered. */
+export function retryAccountPromptPreparation(error: unknown) {
+  return (
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    error instanceof DEntryEmployeeVmUnavailableError ||
+    error instanceof DEntryAccountHostFenceError ||
+    accountTaskDatabaseUnavailable(error) ||
+    ['55P03', '57014', '40001', '40P01'].includes(
+      databaseErrorCode(error) ?? '',
+    ) ||
+    (error instanceof PersonVmError &&
+      ['PROVIDER_FAILED', 'RUNTIME_NOT_READY', 'LEASE_CONFLICT'].includes(
+        error.code,
+      ))
+  );
+}
 
 type Witness = Readonly<{
   executionId: string;
@@ -204,13 +243,28 @@ export function createEmployeeTaskDispatcher(input: {
       if (nativeInbox.prepareOutsideDispatchFence) {
         if (!sessionAuthority.prepareDispatch)
           throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-        const authority = await sessionAuthority.prepareDispatch(
-          context,
-          host,
-          binding,
-          task.nativeSessionId,
-          signal,
-        );
+        const started = performance.now();
+        const authority = await sessionAuthority
+          .prepareDispatch(context, host, binding, task.nativeSessionId, signal)
+          .catch((error: unknown) => {
+            console.warn('[person-vm] native prompt preparation failed', {
+              executionId: task.id,
+              stage: 'prepare-dispatch-authority',
+              elapsedMs: Math.round(performance.now() - started),
+              ...accountControlDiagnostic(error, signal),
+            });
+            if (!signal.aborted && retryAccountPromptPreparation(error))
+              return null;
+            throw error;
+          });
+        if (!authority)
+          return {
+            kind: 'not-accepted',
+            executionId: task.id,
+            attemptId: task.attempt!.attemptId,
+            receiptId: task.attempt!.attemptId,
+            retryable: true,
+          };
         return send(signal, authority);
       }
       return sessionAuthority.dispatch(
@@ -516,6 +570,11 @@ export function createEmployeeTaskDispatcher(input: {
       );
       const observations = observedAttempts.map(async (task) => {
         const observed = await observeInbox(task, active);
+        if (task.state === 'uncertain' && observed.kind === 'accepted') {
+          assertWitness(task, observed);
+          await queue.accepted(host, task, observed);
+          return;
+        }
         if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
         assertWitness(task, observed);
         assertDEntryTaskNativeAcceptance(observed.acceptance);

@@ -6,16 +6,14 @@ import {
 } from '@allrice/database';
 import type { NativeProfileActivity } from './activity.js';
 import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
+import type { NativeInboxLookup } from './account-guest-control.js';
+import { sameDEntryAccountHost } from '@allrice/contracts';
 
 export function createAccountTaskObserver(input: {
   host: DEntryTaskHost;
   readInbox(
     root: string,
-    wanted: {
-      messageId: string;
-      source: 'prompt' | 'schedule';
-      requestId?: string;
-    },
+    wanted: NativeInboxLookup,
     signal: AbortSignal,
   ): Promise<{
     messageId: string;
@@ -39,6 +37,31 @@ export function createAccountTaskObserver(input: {
 }): DEntryTaskNativeInbox['observe'] {
   return async (task, signal) => {
     const attempt = task.attempt;
+    if (
+      task.source === 'prompt' &&
+      task.state === 'uncertain' &&
+      !task.noAcceptance &&
+      attempt?.operation === 'dispatch' &&
+      !attempt.messageId &&
+      sameDEntryAccountHost(input.host, { ...task, ...attempt })
+    ) {
+      // The immutable A4 request is unique for this account. Accept only a
+      // positive durable splice in the exact current native Session.
+      const fact = await input.readInbox(
+        task.nativeSessionId,
+        { source: 'prompt', requestId: task.requestId },
+        signal,
+      );
+      if (!fact) return { kind: 'unknown' };
+      return {
+        kind: 'accepted',
+        executionId: task.id,
+        attemptId: attempt.attemptId,
+        receiptId: fact.messageId,
+        messageId: fact.messageId,
+        cursor: fact.cursor,
+      };
+    }
     if (
       task.source === 'goal' ||
       !attempt?.messageId ||
