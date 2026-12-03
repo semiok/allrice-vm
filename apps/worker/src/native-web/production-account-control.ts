@@ -738,7 +738,7 @@ export function createProductionStageAAccountControl(input: {
     signal: AbortSignal,
   ) {
     const { host, guest, owner } = entry;
-    if (!guest?.enrollEmployee || !owner) throw unavailable();
+    if (!guest || !owner) throw unavailable();
     return withAccountTeamDelegationAuthority(
       {
         host,
@@ -766,6 +766,7 @@ export function createProductionStageAAccountControl(input: {
               .map(({ id, name }) => ({ id, name })),
           };
         }
+        if (!guest.enrollEmployee) throw unavailable();
         const target = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
         );
