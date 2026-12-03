@@ -3881,6 +3881,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 guideEmployee,
                 db,
               );
+              const switchPhase = phase;
+              phase = 'team-plugin-revoked';
               await changeTeamTaskPlugin(
                 context,
                 guideEmployee,
@@ -5182,6 +5184,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               await reloadTeamDock();
               await teamShortcut.waitFor({ state: 'hidden' });
+              phase = switchPhase;
               const draft = editor(roots[1]!);
               const original = await draft.innerText();
               await draft.fill('甲乙');
@@ -5472,7 +5475,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '返回聊天', exact: true })
                 .click();
               expect(await draft.innerText()).toBe(original);
-              await draft.fill('');
+              await page.evaluate(() => window.__a6Observed!.clearDraft());
               const promptCount = calls.filter(
                 ({ method }) => method === 'session/prompt',
               ).length;
@@ -5490,7 +5493,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 calls.filter(({ method }) => method === 'session/prompt'),
               ).toHaveLength(promptCount);
-              await draft.fill('');
+              await page.evaluate(() => window.__a6Observed!.clearDraft());
               await navigation.click();
               await alpha
                 .getByRole('button', {
@@ -5773,6 +5776,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .poll(() => employeeStatus.innerText())
                 .toMatch(/流程 1 · 插件 2/u);
               await captureVocationalCatalog('employee-controls');
+              phase = 'team-plugin-revoked';
               await teamEnabled.click();
               await expect
                 .poll(() => employeeStatus.innerText())
@@ -5803,6 +5807,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 active,
                 db,
               );
+              await reloadTeamDock();
+              await teamShortcut.waitFor({ state: 'hidden' });
+              phase = switchPhase;
               await workflowTab.click();
               await brandTitle.click();
               await configureBrand.click();
