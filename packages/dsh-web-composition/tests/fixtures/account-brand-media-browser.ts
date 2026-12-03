@@ -280,6 +280,7 @@ export async function exerciseAccountBrandMedia({
     url.pathname === workspacePath + '/context';
   async function duringDraftVerification(
     complete: (release: () => void) => Promise<void>,
+    beforeClick?: () => Promise<void>,
   ) {
     await reopenTopics();
     await workspace.getByText('栏目', { exact: true }).waitFor();
@@ -291,6 +292,7 @@ export async function exerciseAccountBrandMedia({
       await route.fallback().catch(() => {});
     });
     try {
+      await beforeClick?.();
       await ai.first().click();
       await editor.waitFor();
       await pending.promise;
@@ -326,24 +328,62 @@ export async function exerciseAccountBrandMedia({
   ).toBe(true);
   await guide.getByRole('button', { name: '关闭', exact: true }).click();
 
-  await duringDraftVerification(async (release) => {
-    await editor.focus();
-    await editor.evaluate((el) => {
-      const selection = window.getSelection();
-      if (selection) {
-        selection.selectAllChildren(el);
-        selection.collapseToEnd();
-      }
-    });
-    const aborted = page.waitForEvent('requestfailed', (request) =>
-      contextRoute(new URL(request.url())),
-    );
-    await editor.press('Shift+ArrowLeft');
-    await aborted;
-    release();
-    expect(await editor.innerHTML()).toBe(before);
-    expect(await page.evaluate(() => getSelection()?.toString())).toBe('。');
-  });
+  await duringDraftVerification(
+    async (release) => {
+      await editor.focus();
+      await editor.evaluate((el) => {
+        const selection = window.getSelection();
+        if (selection) {
+          selection.selectAllChildren(el);
+          selection.collapseToEnd();
+        }
+      });
+      const aborted = page.waitForEvent('requestfailed', (request) =>
+        contextRoute(new URL(request.url())),
+      );
+      await editor.press('Shift+ArrowLeft');
+      expect(
+        await page.locator('html').getAttribute('data-brand-draft-key-abort'),
+      ).toBe('false:true');
+      await aborted;
+      release();
+      expect(await editor.innerHTML()).toBe(before);
+      expect(await page.evaluate(() => getSelection()?.toString())).toBe('。');
+    },
+    () =>
+      page.evaluate((path) => {
+        const original = window.fetch;
+        let signal: AbortSignal | null | undefined;
+        window.fetch = (resource, init) => {
+          const request = resource instanceof Request ? resource : undefined;
+          if (
+            new URL(request?.url ?? String(resource), location.href)
+              .pathname === path
+          ) {
+            signal = init?.signal ?? request?.signal;
+            window.fetch = original;
+          }
+          return original(resource, init);
+        };
+        document.addEventListener(
+          'keydown',
+          function observeArrow(event) {
+            if (event.key !== 'ArrowLeft' || !event.shiftKey) return;
+            document.removeEventListener('keydown', observeArrow, true);
+            // Read the same signal before the product listener and at the target.
+            const beforeKey = signal?.aborted;
+            event.target?.addEventListener(
+              'keydown',
+              () => {
+                document.documentElement.dataset.brandDraftKeyAbort = `${beforeKey}:${signal?.aborted}`;
+              },
+              { capture: true, once: true },
+            );
+          },
+          true,
+        );
+      }, workspacePath + '/context'),
+  );
 
   await duringDraftVerification(async () => page.keyboard.press('Shift'));
   await workspace.waitFor({ state: 'hidden' });
