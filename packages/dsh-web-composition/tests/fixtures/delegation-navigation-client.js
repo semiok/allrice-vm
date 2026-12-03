@@ -47,15 +47,17 @@ window.__ModuleLoader__.load({
 
       // Hold the two catalog projections back independently of HTTP select.
       // The Host, native UI and tool card still run in the installed profile.
-      function holdCatalog(store, name, hideTarget) {
+      function holdCatalog(store, name, hasTarget, hideTarget) {
         const read = store.getSnapshot.bind(store);
         const subscribe = store.subscribe.bind(store);
         const listeners = new Set();
         let original;
         let projected;
+        let retained;
         store.getSnapshot = () => {
           const snapshot = read();
-          if (!cold[name]) return snapshot;
+          if (!cold[name])
+            return retained && !hasTarget(snapshot) ? retained : snapshot;
           if (original !== snapshot) {
             original = snapshot;
             projected = hideTarget(snapshot);
@@ -70,11 +72,20 @@ window.__ModuleLoader__.load({
             off();
           };
         };
-        return listeners;
+        return {
+          listeners,
+          hold() {
+            const snapshot = read();
+            if (!hasTarget(snapshot))
+              throw Error('The native catalog is already cold');
+            retained = snapshot;
+          },
+        };
       }
       const sessions = holdCatalog(
         ctx.sessions.list,
         'sessions',
+        (snapshot) => snapshot.ids.includes(target.nativeSessionId),
         (snapshot) => {
           const byId = { ...snapshot.byId };
           delete byId[target.nativeSessionId];
@@ -88,6 +99,12 @@ window.__ModuleLoader__.load({
       const workspaces = holdCatalog(
         ctx.workspaces.list,
         'workspaces',
+        (snapshot) =>
+          snapshot.items.some(
+            (workspace) =>
+              workspace.workspaceId === target.nativeWorkspaceId &&
+              workspace.sessionIds.includes(target.nativeSessionId),
+          ),
         (snapshot) => ({
           ...snapshot,
           items: snapshot.items.filter(
@@ -112,15 +129,25 @@ window.__ModuleLoader__.load({
           ctx.theme.setTheme(mode);
         },
         setCold(value) {
+          // The test server controls publication. Releasing it republishes
+          // the last observed target, even if native focus pruned its cache.
+          if (value.sessions && !cold.sessions) sessions.hold();
+          if (value.workspaces && !cold.workspaces) workspaces.hold();
           cold = value;
-          for (const listener of new Set([...sessions, ...workspaces]))
+          for (const listener of new Set([
+            ...sessions.listeners,
+            ...workspaces.listeners,
+          ]))
             listener();
         },
         inspect() {
           // Remember the shared navigation callback while pending so we can
           // detect a leak even if only one of its subscriptions remains.
           for (const listener of directoryListeners)
-            if (sessions.has(listener) && workspaces.has(listener))
+            if (
+              sessions.listeners.has(listener) &&
+              workspaces.listeners.has(listener)
+            )
               observedWaiters.add(listener);
           const count = (listeners) =>
             [...observedWaiters].filter((listener) => listeners.has(listener))
@@ -143,8 +170,8 @@ window.__ModuleLoader__.load({
               ),
             selected: selection.getSnapshot()?.root.target.threadId ?? null,
             waiters: {
-              sessions: count(sessions),
-              workspaces: count(workspaces),
+              sessions: count(sessions.listeners),
+              workspaces: count(workspaces.listeners),
               directory: count(directoryListeners),
             },
           };

@@ -482,6 +482,7 @@ export async function resolveAccountTeamReturn(
           status: status.state,
           result: status.result ?? null,
           task: member.description,
+          threadId: status.threadId,
         };
       } catch (error) {
         if (error instanceof DEntryA2WriteFrozenError) throw error;

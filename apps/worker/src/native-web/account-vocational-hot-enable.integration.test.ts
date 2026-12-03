@@ -538,8 +538,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   try {
                     await check();
                   } catch (error) {
-                    if (error instanceof AccountAuthorityLeaseBusy)
+                    if (error instanceof AccountAuthorityLeaseBusy) {
+                      await db`delete from allrice_d_entry_a2_revocation_freezes
+                        where organization_id=${host.organizationId}
+                          and scope_kind='instance' and subject_id=${receiver.root.employeeInstanceId}
+                          and workspace_id=${receiver.root.workspaceId}`;
                       leadFreezeObserved = true;
+                    }
                     throw error;
                   }
                 });
@@ -1590,7 +1595,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const bothStarted = deferred<void>();
       const releaseScores = deferred<void>();
       const summaryText = deferred<string>();
-      let leadThawAt = 0;
       let leadFreezeObserved = false;
       const nativePort: DEntryEmployeeSessionNativePort = {
         ...receiverSessions,
@@ -1699,10 +1703,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       );
                       expect(root.nativeSessionId).toBe(sessionId);
                       expect(leadFreezeObserved).toBe(true);
-                      expect(Date.now()).toBeGreaterThanOrEqual(leadThawAt);
                       const received = z
                         .array(
                           z.object({
+                            role: z.string(),
                             content: z.array(
                               z.object({
                                 type: z.string(),
@@ -1713,6 +1717,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         )
                         .parse(messages);
                       const report = received
+                        .filter(({ role }) => role === 'user')
                         .flatMap(({ content }) => content)
                         .find(({ text }) =>
                           text?.startsWith('团队任务的结果已返回。'),
@@ -1758,13 +1763,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   // The native Inbox has accepted this report, but model
                   // egress cannot precede its A4 acceptance. Freeze one
                   // disclosed member in that window and keep the same call.
-                  const [freeze] = await db<{ until_ms: number }[]>`
+                  await db`
                     insert into allrice_d_entry_a2_revocation_freezes
                       (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
                     values (${host.organizationId},'instance',${receiver.root.workspaceId},
-                      ${receiver.root.employeeInstanceId},1,clock_timestamp()+interval '2 seconds')
-                    returning (extract(epoch from retry_until)*1000)::float8 as until_ms`;
-                  leadThawAt = freeze!.until_ms;
+                      ${receiver.root.employeeInstanceId},1,clock_timestamp()+interval '30 seconds')`;
                 }
                 const fact = z
                   .object({
@@ -1931,6 +1934,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             if (await confirm.isVisible()) await confirm.click();
             await page
+              .locator(`[data-conversation-session="${sessionId}"]`)
               .getByText(persisted as string)
               .first()
               .waitFor({ timeout: 10_000 })
