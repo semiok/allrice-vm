@@ -730,6 +730,37 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           employeeVersionId,
         ),
       };
+      const accountHost = fixture.accountHost;
+      if (!accountHost) throw Error('Missing rc.2 account Host generation');
+      const host = accountHost;
+      async function fixtureControl(
+        command: string,
+        args: object,
+        active: AbortSignal,
+        verify = (checking: AbortSignal) =>
+          fixture.current(context, binding, checking),
+      ) {
+        const reply = await fixture.owner.readAccountControl(
+          '3'.repeat(64),
+          JSON.stringify({ generation: host.generation, command, args }),
+          verify,
+          active,
+        );
+        if (!reply || typeof reply !== 'object' || !('value' in reply))
+          throw Error(
+            'Missing authenticated native control result for ' + command,
+          );
+        return reply.value;
+      }
+      const nativeWorkspaceId = z
+        .uuid()
+        .parse(
+          await fixtureControl(
+            'fixture-session-workspace',
+            { id: sessionId },
+            signal,
+          ),
+        );
       const exact = {
         vmId: binding.vmId,
         personId: user,
@@ -737,12 +768,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         workspaceId: workspace,
         employeeInstanceId: employee.id,
         threadId: thread.id,
-        nativeWorkspaceId: randomUUID(),
+        nativeWorkspaceId,
         cwd: '/work/employees/' + employee.id,
       };
-      const accountHost = fixture.accountHost;
-      if (!accountHost) throw Error('Missing rc.2 account Host generation');
-      const host = accountHost;
       const queue = createDEntryTaskQueue(db, createDEntryAccountHostStore(db));
       const session = await db.begin(async (tx) => {
         await tx`insert into person_virtual_machines
@@ -851,25 +879,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (Reflect.get(item, 'type') === 'output')
             output += String(Reflect.get(item, 'data'));
         }
-      }
-      async function fixtureControl(
-        command: string,
-        args: object,
-        active: AbortSignal,
-        verify = (checking: AbortSignal) =>
-          fixture.current(context, binding, checking),
-      ) {
-        const reply = await fixture.owner.readAccountControl(
-          '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
-          verify,
-          active,
-        );
-        if (!reply || typeof reply !== 'object' || !('value' in reply))
-          throw Error(
-            'Missing authenticated native control result for ' + command,
-          );
-        return reply.value;
       }
       const receiverWorkspaces = new Map<
         string,

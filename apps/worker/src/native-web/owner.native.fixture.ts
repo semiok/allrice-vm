@@ -611,6 +611,10 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
                    });
+                 if (body.command === 'fixture-session-workspace')
+                   return Response.json({
+                     value: ctx.workspaceRegistry.list().find(workspace => workspace.sessionIds.includes(id))?.id,
+                   });
                  if (body.command === 'fixture-enroll') {
                    if (!config.employees.some(employee => employee.employeeInstanceId === id))
                      return new Response(null, {status: 403});
