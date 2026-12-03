@@ -27,6 +27,7 @@ export type PersonalSkillPackageRead = {
   bodyChecksum: string;
   /** Descriptors only: this read does not open the archive or its resources. */
   manifest: PersonalSkillPackage | null;
+  employeeAuthored?: true;
 };
 type Host = {
   context: RequestContext;
@@ -192,8 +193,10 @@ export function createPostgresPersonalSkillPackageSource(db: Sql, host: Host) {
             definition_checksum: string;
             resource_manifest: unknown;
             package_checksum: string | null;
+            source_kind: string;
           }[]
-        >`select v.version,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum
+        >`select v.version,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,
+            v.source->>'kind' source_kind
           from allrice_personal_skill_bindings b
           join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
           join allrice_personal_skill_versions v on v.installation_id=i.id and v.id=${pin.versionId}
@@ -227,6 +230,9 @@ export function createPostgresPersonalSkillPackageSource(db: Sql, host: Host) {
           bodyBytes,
           bodyChecksum,
           manifest,
+          ...(version.source_kind === 'employee_authored' && {
+            employeeAuthored: true as const,
+          }),
         };
         signal.throwIfAborted();
         await requireCurrent(signal);

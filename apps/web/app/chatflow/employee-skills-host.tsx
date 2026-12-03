@@ -39,7 +39,9 @@ import {
   EmployeeSkillFeedback,
   EmployeeSkillPage,
   EmployeeSkillSourceForm,
+  VocationalSkillSourceDialog,
   type EmployeeSkillSourceDraft,
+  type VocationalSkillSourceProps,
 } from './employee-skill-source-form';
 import {
   EmployeeSkillConfirmation,
@@ -161,6 +163,7 @@ export interface EmployeeSkillLayer {
   detail?: boolean;
   blocked: boolean;
   onBack: () => void;
+  vocationalSource?: VocationalSkillSourceProps;
 }
 
 /** One native modal at a time. The final details host must replace its reader
@@ -171,6 +174,14 @@ export function EmployeeSkillLayerDialog({
   layer: EmployeeSkillLayer | null;
 }) {
   if (!layer) return null;
+  if (layer.vocationalSource)
+    return (
+      <VocationalSkillSourceDialog
+        key={layer.navigationKey}
+        {...layer.vocationalSource}
+        onBack={layer.onBack}
+      />
+    );
   return (
     <Modal
       key={layer.navigationKey}
@@ -204,6 +215,7 @@ export interface EmployeeSkillsHostProps {
   navigationRef?: Ref<{ navigateHome: () => void }>;
   onNotice?: (message: string) => void;
   onSkillChanged?: () => void;
+  onCreateSkillDraft?: () => void;
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
 }
 
@@ -212,7 +224,7 @@ export interface EmployeeSkillsHostView {
   layer: EmployeeSkillLayer | null;
   renderSection: (onNavigate?: () => void) => ReactNode;
   navigateHome: () => void;
-  addSkill?: () => void;
+  addSkill?: (tab?: EmployeeSkillSourceDraft['tab']) => void;
   retryAddSkill?: () => void;
 }
 const EmployeeSkillsContext = createContext<EmployeeSkillsHostView | null>(
@@ -409,6 +421,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   onStart,
   onNotice,
   onSkillChanged,
+  onCreateSkillDraft,
   onView,
 }: Omit<
   EmployeeSkillsHostProps,
@@ -417,6 +430,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   onView: (view: EmployeeSkillsHostView) => void;
 }) {
   const readOnly = readOnlyCatalog !== undefined;
+  const vocational = onCreateSkillDraft !== undefined;
   const [view, setView] = useState<EmployeeSkillsView>({
     status: 'loading',
     label: copy.loading,
@@ -486,7 +500,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           sequence === readSequence.current
         ) {
           resumeAfterRead.current = false;
-          if (!readOnly) show(initialPage(scope, writes, copy));
+          if (!readOnly && (!vocational || result.canInstall))
+            show(initialPage(scope, writes, copy));
         }
       })
       .catch((error: unknown) => {
@@ -501,13 +516,18 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           revoke();
           return;
         }
-        setView({
-          status: 'error',
-          message: copy.catalogError,
-          onRetry: retryCatalog,
-        });
+        catalogReadFailed();
       });
   };
+
+  function catalogReadFailed() {
+    catalog.current = null;
+    setView({
+      status: 'error',
+      message: copy.catalogError,
+      onRetry: retryCatalog,
+    });
+  }
 
   useEffect(() => {
     if (active !== false && !read.current) retryCatalog();
@@ -536,6 +556,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
 
   const resume = (write: EmployeeSkillUnsettledWrite) => {
+    if (vocational && (!catalog.current?.canInstall || lifetimeSignal?.aborted))
+      return;
     if (!sameScope(write, scope) || !write.payload) {
       show({ kind: 'unresolved', operation: write.operation });
       return;
@@ -562,11 +584,23 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     );
   };
 
-  const openSource = (skill?: EmployeePersonalSkill) => {
+  // A scoped composer draft does not require a successful import catalog read.
+  // Both import actions still re-read the catalog before dispatching a preview.
+  const canChooseSourceDuringReadError =
+    vocational && view.status === 'error' && view.onRetry !== undefined;
+  const openSource = (
+    skill?: EmployeePersonalSkill,
+    tab?: EmployeeSkillSourceDraft['tab'],
+  ) => {
     const current = catalog.current;
-    if (readOnly || !current?.canInstall) return;
+    if (
+      readOnly ||
+      lifetimeSignal?.aborted ||
+      (!current?.canInstall && (skill || !canChooseSourceDuringReadError))
+    )
+      return;
     const unresolved = blockingWrite(skill?.installationId);
-    if (unresolved) {
+    if (!vocational && unresolved) {
       resume(unresolved);
       return;
     }
@@ -575,7 +609,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       current: skill,
       reading: false,
       draft: {
-        tab: skill?.source.kind === 'attachment' ? 'zip' : 'github',
+        tab: tab ?? (skill?.source.kind === 'attachment' ? 'zip' : 'github'),
         github:
           skill?.source.kind === 'github' ? skill.source.requestedUrl : '',
         file: null,
@@ -583,13 +617,27 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     });
   };
 
-  const readSource = async () => {
-    const source = currentPage.current;
-    if (source?.kind !== 'source' || source.reading || pending.current) return;
-    const unresolved = blockingWrite(source.current?.installationId);
-    if (unresolved) {
-      resume(unresolved);
+  const readSource = async (selectedZip?: File) => {
+    const currentSource = currentPage.current;
+    if (
+      currentSource?.kind !== 'source' ||
+      currentSource.reading ||
+      pending.current ||
+      (selectedZip && currentSource.draft.tab !== 'zip')
+    )
       return;
+    const source = selectedZip
+      ? {
+          ...currentSource,
+          draft: { ...currentSource.draft, file: selectedZip },
+        }
+      : currentSource;
+    if (!vocational) {
+      const unresolved = blockingWrite(source.current?.installationId);
+      if (unresolved) {
+        resume(unresolved);
+        return;
+      }
     }
     if (source.draft.tab === 'github' && !source.draft.github.trim()) {
       show({ ...source, error: '请先填写仓库链接。' });
@@ -612,12 +660,22 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       !controller.signal.aborted &&
       sequence === readSequence.current;
     show({ ...source, reading: true, error: undefined });
+    let readingCatalog = true;
     try {
       const fresh = await loadCatalog(controller.signal);
       if (!live() || !fresh) return;
       if (!fresh.canInstall) {
-        revoke();
+        if (vocational) show(null);
+        else revoke();
         return;
+      }
+      readingCatalog = false;
+      if (vocational) {
+        const unresolved = blockingWrite(source.current?.installationId);
+        if (unresolved) {
+          resume(unresolved);
+          return;
+        }
       }
       const current = source.current
         ? fresh.personalSkills.find(
@@ -694,10 +752,14 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         revoke();
         return;
       }
+      if (vocational && readingCatalog) catalogReadFailed();
       show({
         ...source,
         reading: false,
-        error: sourceError(error, source.draft, copy),
+        error:
+          vocational && readingCatalog
+            ? copy.catalogError
+            : sourceError(error, source.draft, copy),
       });
     }
   };
@@ -720,11 +782,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         revoke();
         return;
       }
-      setView({
-        status: 'error',
-        message: copy.catalogError,
-        onRetry: retryCatalog,
-      });
+      catalogReadFailed();
     });
   };
 
@@ -987,6 +1045,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   if (page) {
     let title: string;
     let content: ReactNode;
+    let vocationalSource: VocationalSkillSourceProps | undefined;
     if (page.kind === 'detail') {
       title = page.skill.displayName;
       content = (
@@ -1048,22 +1107,33 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       );
     } else if (page.kind === 'source') {
       title = page.current ? `更新“${page.current.displayName}”` : '添加技能';
-      content = (
-        <EmployeeSkillSourceForm
-          standalone={!!scope.dEntryThreadId}
-          operation={page.current ? 'update' : 'install'}
-          name={page.current?.displayName}
-          draft={page.draft}
-          reading={page.reading}
-          error={page.error}
-          onChange={(draft) => {
-            if (!page.reading) show({ ...page, draft, error: undefined });
-          }}
-          onRead={() => void readSource()}
-          onBack={back}
-          parentBackLabel={backLabel}
-        />
-      );
+      const sourceForm = {
+        draft: page.draft,
+        reading: page.reading,
+        error: page.error,
+        onChange: (draft: EmployeeSkillSourceDraft) => {
+          if (!page.reading) show({ ...page, draft, error: undefined });
+        },
+      };
+      if (!page.current && onCreateSkillDraft) {
+        vocationalSource = {
+          ...sourceForm,
+          onRead: (file) => void readSource(file),
+          onCreateSkillDraft,
+        };
+      } else {
+        content = (
+          <EmployeeSkillSourceForm
+            {...sourceForm}
+            standalone={!!scope.dEntryThreadId}
+            operation={page.current ? 'update' : 'install'}
+            name={page.current?.displayName}
+            onRead={() => void readSource()}
+            onBack={back}
+            parentBackLabel={backLabel}
+          />
+        );
+      }
     } else if (page.kind === 'confirm') {
       title =
         page.payload.preview.operation === 'update' ? '确认更新' : '确认添加';
@@ -1151,6 +1221,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       detail: page.kind === 'detail' || page.kind === 'detail-read',
       blocked: pending.current || starting,
       onBack: back,
+      vocationalSource,
     };
   }
   const renderSection = (onNavigate?: () => void) => (
@@ -1183,10 +1254,10 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       navigateHome,
       addSkill:
         !readOnly &&
-        view.status === 'ready' &&
-        view.catalog.canInstall &&
+        ((view.status === 'ready' && view.catalog.canInstall) ||
+          canChooseSourceDuringReadError) &&
         !layer
-          ? () => openSource()
+          ? (tab) => openSource(undefined, tab)
           : undefined,
       retryAddSkill:
         !readOnly && view.status === 'error' ? view.onRetry : undefined,

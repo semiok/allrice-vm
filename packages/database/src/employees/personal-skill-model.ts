@@ -78,7 +78,7 @@ export async function personalSkillItems(
   id?: string,
 ) {
   const rows = await sql`
-    select i.*,v.version,v.source,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum from allrice_personal_skill_installations i
+    select i.*,v.version,v.source,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.card from allrice_personal_skill_installations i
     join allrice_personal_skill_versions v on v.id=i.current_version_id
     where i.organization_id=${context.organizationId} and i.owner_id=${owner(context)}
       and (${id ?? null}::uuid is null or i.id=${id ?? null}) order by i.created_at desc limit 128`;
@@ -120,6 +120,9 @@ export async function personalSkillItems(
         id: row.id,
         name: row.name,
         description: row.definition.description,
+        ...((row.card ?? row.definition.card)
+          ? { card: row.card ?? row.definition.card }
+          : {}),
         revision: row.revision,
         state: row.state,
         versionId: row.current_version_id,

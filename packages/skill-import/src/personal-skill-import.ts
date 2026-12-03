@@ -5,9 +5,11 @@ import { Context } from '@deepseek-ai/cordis';
 import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem';
 import {
   PersonalSkillDefinitionSchema,
+  PersonalSkillCardSchema,
   personalSkillLimits,
 } from '@allrice/contracts';
 import { PersonalSkillError, skillBytesChecksum } from '@allrice/database';
+import { readSkillFrontmatter } from './skill-card-frontmatter.ts';
 
 /** The upstream parser sees only this owned file. No default/project roots,
  * watchers, archive paths, scripts, symlinks or dependency installation. */
@@ -23,6 +25,30 @@ export async function parsePersonalSkill(bytes: Uint8Array) {
     ...(skill.metadata ? { metadata: skill.metadata } : {}),
   });
   return { originalText, definition };
+}
+
+/** Display-only facts for browser imports. Keep the native and legacy writer
+ * payload unchanged, including its strict candidate shape. */
+export function personalSkillDisplayCard({
+  originalText,
+  definition,
+}: Awaited<ReturnType<typeof parsePersonalSkill>>) {
+  const metadata = definition.metadata;
+  const header = readSkillFrontmatter(originalText);
+  const card = Object.fromEntries(
+    Object.entries(PersonalSkillCardSchema.shape).flatMap(([key, schema]) => {
+      const alias = key === 'title' ? metadata?.displayName : undefined;
+      const parsed = schema.safeParse(
+        header?.[key] ?? metadata?.[key] ?? alias,
+      );
+      return parsed.success && parsed.data !== undefined
+        ? [[key, parsed.data]]
+        : [];
+    }),
+  );
+  return Object.keys(card).length
+    ? PersonalSkillCardSchema.parse(card)
+    : undefined;
 }
 
 /** Shared public native parser; caller-specific ordinary/Workflow contracts

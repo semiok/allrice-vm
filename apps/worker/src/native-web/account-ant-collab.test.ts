@@ -9,6 +9,8 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 import {
   DEntryDelegationToolInputSchema,
   DEntryDelegationToolName,
+  employeeSkillAuthorRef,
+  employeeSkillAuthorTool,
 } from '@allrice/contracts';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -44,7 +46,11 @@ import {
   type AntCollabStore,
 } from './account-ant-collab.js';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
-import { nativeDelegationIssuer } from './account-guest-control.js';
+import {
+  createAccountVocationalTools,
+  nativeDelegationIssuer,
+} from './account-guest-control.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 it('opens and persists team preferences in the released DSH JSON storage domain', async () => {
@@ -977,7 +983,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
   }
 });
 
-it('publishes only the current employee’s delegation tool and withdraws it from the native model on disable or uninstall', async () => {
+it('publishes native delegation and Skill authoring together and withdraws each grant independently', async () => {
   const ctx = new Context();
   const path = await mkdtemp(
     join(tmpdir(), 'allrice-account-delegation-loop-'),
@@ -994,10 +1000,12 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
     await ctx.plugin(AgentLoop, {});
     const epoch = randomUUID();
     let grant: string | null = null;
+    let receivingDelegation = false;
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const called = vi.fn();
     const nativeCall = ToolCallId('delegate-native-list');
-    let sendDelegationTool = false;
+    let nextTool:
+      { id: ToolCallId; name: string; arguments: string } | undefined;
     let nativeIssuer: string | null = null;
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
@@ -1047,10 +1055,39 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       },
       {
         signal: lifetime.signal,
-        readGrant: async () => grant,
+        readGrant: async (_id, _signal, forExecution) =>
+          forExecution && receivingDelegation ? undefined : grant,
       },
     );
     const id = SessionId(randomUUID());
+    const composition = createRequire(
+      new URL(
+        '../../../../packages/dsh-web-composition/package.json',
+        import.meta.url,
+      ),
+    );
+    let authorAllowed = true;
+    const authored = vi.fn();
+    const vocational = createAccountVocationalTools(
+      toolContext,
+      composition.resolve('@deepseek-ai/dsh/package.json'),
+      lifetime.signal,
+      async (agent) =>
+        authorAllowed && agent.id === id ? [employeeSkillAuthorRef] : [],
+    );
+    const releaseVocational = await vocational.tools.setVocationalTools(
+      vocationalTools.filter(({ ref }) => ref === employeeSkillAuthorRef),
+      (definition) => ({
+        ...definition,
+        async execute(args, { agent, callId }) {
+          authored({ args, sessionId: agent?.id, callId });
+          return '{"kind":"fixture-skill-preview"}';
+        },
+      }),
+    );
+    let lastNativeRequest:
+      | Parameters<typeof vocational.tools.prepareVocationalModelRequest>[0]
+      | undefined;
     const employeeInstanceId = randomUUID();
     const draftBinding = {
       organizationId: randomUUID(),
@@ -1074,6 +1111,7 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       delegationDepthOf: () => 0,
       antCollab: ant,
       joinContextSections,
+      vocational: vocational.registration,
       readCurrent: async () => ({
         binding: draftBinding,
         revoked: lifetime.signal,
@@ -1086,17 +1124,9 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       'fetch',
       vi.fn(async (_url, init) => {
         calls.push(JSON.parse(init.body));
-        if (sendDelegationTool) {
-          sendDelegationTool = false;
-          const call = {
-            type: 'tool-call',
-            id: nativeCall,
-            name: DEntryDelegationToolName,
-            arguments: JSON.stringify({
-              operation: 'list',
-              employeeInstanceId: null,
-            }),
-          };
+        if (nextTool) {
+          const call = { type: 'tool-call', ...nextTool };
+          nextTool = undefined;
           return new Response(
             [
               { type: 'block-start', index: 0, blockType: 'tool-call' },
@@ -1141,7 +1171,16 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
           name: 'Fixture',
           toolUpdate: 'in-history',
         },
-        prepareTeamModelRequest,
+        async prepareTeamModelRequest(request) {
+          lastNativeRequest = request;
+          const projected =
+            await vocational.tools.prepareVocationalModelRequest(request, true);
+          return (
+            (await prepareTeamModelRequest?.(projected)) ?? {
+              request: projected,
+            }
+          );
+        },
         resolveCallReference: async () => 'a'.repeat(43),
       }),
     );
@@ -1154,6 +1193,7 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     async function send(ownerAgent: Agent, expected: string[]) {
+      const prior = calls.length;
       ownerAgent.send(
         createUserMessage({
           content: [{ type: 'text', text: '继续处理资料。' }],
@@ -1163,9 +1203,10 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
         true,
       );
       await ownerAgent.whenIdle();
-      expect((calls.at(-1)?.tools ?? []).map(({ name }) => name)).toEqual(
-        expected,
-      );
+      expect(calls.length).toBeGreaterThan(prior);
+      expect(
+        (calls.at(-1)?.tools ?? []).map(({ name }) => name).sort(),
+      ).toEqual([...expected].sort());
       expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
         'spawn_teammate',
       );
@@ -1174,21 +1215,69 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       await expect(
         ant.set(id, { enabled: true, revision: 0 }, epoch),
       ).rejects.toThrow();
-      await send(owner.agent, []);
+      await send(owner.agent, [employeeSkillAuthorTool]);
       grant = epoch;
-      await send(owner.agent, []);
+      await send(owner.agent, [employeeSkillAuthorTool]);
       await ant.set(id, { enabled: true, revision: 0 }, epoch);
-      await send(owner.agent, [DEntryDelegationToolName]);
+      await send(owner.agent, [
+        DEntryDelegationToolName,
+        employeeSkillAuthorTool,
+      ]);
       const human = createUserMessage({
         content: [{ type: 'text', text: '先查看我有哪些同事。' }],
         source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
       });
-      sendDelegationTool = true;
+      nextTool = {
+        id: nativeCall,
+        name: DEntryDelegationToolName,
+        arguments: JSON.stringify({
+          operation: 'list',
+          employeeInstanceId: null,
+        }),
+      };
       owner.agent.send(human, 'next-turn', true);
       await owner.agent.whenIdle();
       expect(nativeIssuer).toBe(human.id);
       expect(called).toHaveBeenCalledOnce();
       called.mockClear();
+      const authorCall = ToolCallId(randomUUID());
+      const args = { operation: 'create', skillMd: 'fixture skill' };
+      nextTool = {
+        id: authorCall,
+        name: employeeSkillAuthorTool,
+        arguments: JSON.stringify(args),
+      };
+      await send(owner.agent, [
+        DEntryDelegationToolName,
+        employeeSkillAuthorTool,
+      ]);
+      expect(authored).toHaveBeenCalledExactlyOnceWith({
+        args,
+        sessionId: id,
+        callId: authorCall,
+      });
+      receivingDelegation = true;
+      await send(owner.agent, [employeeSkillAuthorTool]);
+      expect(ant.read(id)).toEqual({ enabled: true, revision: 1 });
+      receivingDelegation = false;
+      await send(owner.agent, [
+        DEntryDelegationToolName,
+        employeeSkillAuthorTool,
+      ]);
+      authorAllowed = false;
+      if (!lastNativeRequest) throw Error('Missing native tool snapshot');
+      expect(lastNativeRequest.tools?.map(({ name }) => name)).toContain(
+        employeeSkillAuthorTool,
+      );
+      await expect(
+        vocational.tools.prepareVocationalModelRequest(
+          { ...lastNativeRequest, signal: lifetime.signal },
+          true,
+        ),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      expect(
+        ctx.tools.get(employeeSkillAuthorTool, owner.agent),
+      ).toBeUndefined();
       await send(colleague.agent, []);
       expect(
         ctx.tools.get(DEntryDelegationToolName, colleague.agent),
@@ -1224,20 +1313,23 @@ it('publishes only the current employee’s delegation tool and withdraws it fro
       });
       await ant.set(id, { enabled: false, revision: 1 }, epoch);
       await expect(execute(step)).resolves.toMatchObject({ isError: true });
-      await send(owner.agent, []);
+      authorAllowed = true;
+      await vocational.registration.refresh(owner.agent, lifetime.signal);
+      await send(owner.agent, [employeeSkillAuthorTool]);
       expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
         DEntryDelegationToolName,
       );
       await ant.set(id, { enabled: true, revision: 2 }, epoch);
       await expect(execute(step)).resolves.toMatchObject({ isError: true });
       grant = null;
-      await send(owner.agent, []);
+      await send(owner.agent, [employeeSkillAuthorTool]);
       expect(
         ctx.tools.get(DEntryDelegationToolName, owner.agent),
       ).toBeUndefined();
       expect(called).toHaveBeenCalledOnce();
     } finally {
       await ant.close();
+      await releaseVocational();
       await colleague.dispose();
       await owner.dispose();
       await releaseToolContext.dispose();

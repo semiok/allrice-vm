@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
   ChecksumSchema,
+  EmployeeAuthoredSkillConfirmSchema,
+  PersonalSkillCardSchema,
   PersonalSkillDefinitionSchema,
   PersonalSkillItemSchema,
   PersonalSkillPackageSchema,
@@ -10,9 +12,11 @@ import {
   type RequestContext,
   type PersonalSkillDefinition,
   type PersonalSkillPackage,
+  type EmployeeAuthoredSkillCard,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
+import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
@@ -49,7 +53,7 @@ type Target =
       expectedVersionId: string;
       bindingsDigest: string;
     };
-type BrowserInput = {
+export type PersonalSkillBrowserInput = {
   instanceId: string;
   requestId: string;
   attestationDigest: string;
@@ -59,6 +63,8 @@ type BrowserInput = {
   definition: PersonalSkillDefinition;
   resourceManifest: PersonalSkillPackage;
   accountOnly?: true;
+  card?: EmployeeAuthoredSkillCard;
+  authored?: { threadId: string; enabledEmployeeIds: readonly string[] };
 };
 
 /** Server-owned panel authority, evaluated inside the Skill writer. */
@@ -99,12 +105,82 @@ export async function previewPersonalSkillInstallTarget(
     : null;
 }
 
+type AuthoredReceiptScope = {
+  instanceId: string;
+  threadId: string;
+  requestId: string;
+  enabledEmployeeIds: readonly string[];
+};
+
+async function requireCurrentAuthoredSkillReceipt(
+  tx: ContentTx,
+  context: RequestContext,
+  employee: Awaited<ReturnType<typeof getEmployeeInstance>>,
+  origin: AuthoredReceiptScope,
+  previousSkill: unknown,
+) {
+  const [draft] = await tx`select id from allrice_employee_authored_skill_drafts
+    where id=${origin.requestId} and organization_id=${context.organizationId}
+      and workspace_id=${context.workspaceId} and owner_id=${owner(context)}
+      and employee_instance_id=${employee.id} and thread_id=${origin.threadId}
+      and login_session_id=${context.sessionId ?? null} and employee_version_id=${employee.source.employeeVersionId}
+      and employee_revision=${employee.revision} and archive is null`;
+  if (!draft) throw new DataAccessError('authorization_denied');
+  const previous = PersonalSkillItemSchema.parse(previousSkill);
+  const [current] = await personalSkillItems(context, tx, previous.id);
+  if (
+    current?.state !== 'installed' ||
+    current.versionId !== previous.versionId ||
+    current.revision !== previous.revision ||
+    runtimePolicyDigest(current.bindings) !==
+      runtimePolicyDigest(previous.bindings)
+  )
+    throw new PersonalSkillError('conflict');
+  for (const employeeInstanceId of origin.enabledEmployeeIds)
+    await requireEmployeePanelsAccess(
+      context,
+      { workspaceId: context.workspaceId, employeeInstanceId },
+      tx,
+    );
+  return current;
+}
+
+export async function replayEmployeeAuthoredSkillConfirmation(
+  context: RequestContext,
+  origin: AuthoredReceiptScope,
+  requireCurrentAccess: PersonalSkillWriteAuthority,
+) {
+  return employeeAccessTransaction(getDatabase(), async (tx) => {
+    if (!(await readContentPrincipal(context, tx, true))?.writable)
+      throw new DataAccessError('authorization_denied');
+    await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + context.organizationId},0))`;
+    let employee = await getEmployeeInstance(context, origin.instanceId, tx);
+    await tx`select id from allrice_employee_assignments where id=${employee.assignmentId} for share`;
+    await tx`select id from allrice_employee_instances where id=${employee.id} for share`;
+    employee = await getEmployeeInstance(context, origin.instanceId, tx);
+    await requireCurrentAccess(context, employee.id, tx);
+    const [receipt] =
+      await tx`select response,request_input->'enabledEmployeeIds'=${tx.json([...origin.enabledEmployeeIds])}::jsonb matches
+      from allrice_personal_skill_receipts where organization_id=${context.organizationId}
+      and owner_id=${owner(context)} and request_id=${origin.requestId}
+      and request_input->>'purpose'='d-entry-authored-skill-confirm-v1'`;
+    if (!receipt?.matches) throw new PersonalSkillError('conflict');
+    return requireCurrentAuthoredSkillReceipt(
+      tx,
+      context,
+      employee,
+      origin,
+      receipt.response.skill,
+    );
+  });
+}
+
 /** Server-only writer: the browser route verifies the signed preview and
  * re-parses its frozen source bytes. No model-provided identity or chat intent
  * is converted into authority. Existing storage/receipt tables are reused. */
 export async function confirmPersonalSkillBrowser(
   context: RequestContext,
-  input: BrowserInput,
+  input: PersonalSkillBrowserInput,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
 ) {
   return browserOperation(context, input, false, requireCurrentAccess);
@@ -115,7 +191,7 @@ export async function confirmPersonalSkillBrowser(
  * every guard under its lock before publishing that new version. */
 export async function preparePersonalSkillBrowserConfirmation(
   context: RequestContext,
-  input: BrowserInput,
+  input: PersonalSkillBrowserInput,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
 ) {
   return browserOperation(context, input, true, requireCurrentAccess);
@@ -123,7 +199,7 @@ export async function preparePersonalSkillBrowserConfirmation(
 
 async function browserOperation(
   context: RequestContext,
-  input: BrowserInput,
+  input: PersonalSkillBrowserInput,
   withoutArchive: boolean,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
 ) {
@@ -133,6 +209,9 @@ async function browserOperation(
   if (!context.sessionId || context.actor.type !== 'user')
     throw new DataAccessError('authorization_denied');
   const definition = PersonalSkillDefinitionSchema.parse(input.definition);
+  const card = PersonalSkillCardSchema.optional().parse(
+    input.card ?? definition.card,
+  );
   const accountOnly = input.accountOnly === true;
   if (
     accountOnly &&
@@ -140,6 +219,17 @@ async function browserOperation(
   )
     throw new DataAccessError('authorization_denied');
   const source = PersonalSkillSourceSchema.parse(input.source);
+  const authored = input.authored;
+  if (
+    (source.kind === 'employee_authored') !== !!authored ||
+    (authored && (!requireCurrentAccess || accountOnly))
+  )
+    throw new DataAccessError('authorization_denied');
+  const selected = authored
+    ? EmployeeAuthoredSkillConfirmSchema.parse({
+        enabledEmployeeIds: authored.enabledEmployeeIds,
+      }).enabledEmployeeIds.sort()
+    : [];
   const manifest = PersonalSkillPackageSchema.parse(input.resourceManifest);
   const definitionChecksum = runtimePolicyDigest(definition);
   const packageChecksum = packageVersionChecksum(definitionChecksum, manifest);
@@ -148,19 +238,24 @@ async function browserOperation(
     definition.checksum !== skillBytesChecksum(definition.content) ||
     Buffer.byteLength(definition.content) > personalSkillLimits.bodyBytes ||
     Buffer.byteLength(input.originalText) > personalSkillLimits.sourceBytes ||
-    (source.kind === 'attachment' &&
-      source.objectId !== manifest.archiveObjectId)
+    (source.kind !== 'github' && source.objectId !== manifest.archiveObjectId)
   )
     throw new PersonalSkillError('source_invalid');
   const requestInput = {
-    purpose: requireCurrentAccess
-      ? 'd-entry-browser-skill-confirm-v1'
-      : 'browser-skill-confirm-v1',
+    purpose: authored
+      ? 'd-entry-authored-skill-confirm-v1'
+      : requireCurrentAccess
+        ? 'd-entry-browser-skill-confirm-v1'
+        : 'browser-skill-confirm-v1',
     workspaceId: context.workspaceId,
     instanceId,
     attestationDigest,
     target: input.target,
     ...(accountOnly && { accountOnly: true }),
+    ...(authored && {
+      enabledEmployeeIds: selected,
+      threadId: authored.threadId,
+    }),
   };
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
@@ -174,9 +269,16 @@ async function browserOperation(
     // organization content gate, assignment and instance locks.
     await requireCurrentAccess?.(context, instanceId, tx);
     const updateImpact = async (id: string) => {
-      const impact = await personalSkillUpdateImpact(tx, context, id);
+      const impact = await personalSkillUpdateImpact(
+        tx,
+        context,
+        id,
+        true,
+        !!authored,
+      );
       if (
         requireCurrentAccess &&
+        !authored &&
         impact.some(
           (binding) =>
             binding.instanceId !== instanceId ||
@@ -193,6 +295,21 @@ async function browserOperation(
     if (prior) {
       if (!prior.matches) throw new PersonalSkillError('conflict');
       const result = prior.response;
+      if (authored) {
+        const skill = await requireCurrentAuthoredSkillReceipt(
+          tx,
+          context,
+          instance,
+          {
+            ...authored,
+            instanceId,
+            requestId,
+            enabledEmployeeIds: selected,
+          },
+          result.skill,
+        );
+        return { ...result, skill };
+      }
       const old = PersonalSkillItemSchema.parse(result.skill);
       const [current] = await personalSkillItems(context, tx, old.id);
       const binding = current?.bindings.find(
@@ -216,6 +333,25 @@ async function browserOperation(
       return result;
     }
     const target = input.target;
+    if (authored) {
+      if (source.kind !== 'employee_authored' || source.draftId !== requestId)
+        throw new DataAccessError('authorization_denied');
+      const [draft] =
+        await tx`select id from allrice_employee_authored_skill_drafts
+        where id=${requestId} and organization_id=${context.organizationId}
+          and workspace_id=${context.workspaceId} and owner_id=${owner(context)}
+          and employee_instance_id=${instanceId} and thread_id=${authored.threadId}
+          and employee_version_id=${instance.source.employeeVersionId}
+          and employee_revision=${instance.revision} and login_session_id=${context.sessionId}
+          and expires_at>clock_timestamp() and archive is not null
+          and digest=${source.originalChecksum}
+          and preview->>'definitionDigest'=${definitionChecksum}
+          and preview->'target'=${tx.json(target)}
+          and preview->>'employeeName'=${source.employeeName}
+        for update`;
+      if (!draft || source.employeeInstanceId !== instanceId)
+        throw new DataAccessError('authorization_denied');
+    }
     const [row] =
       target.operation === 'update'
         ? await tx`select i.*,v.definition_checksum,v.package_checksum,v.source from allrice_personal_skill_installations i
@@ -237,10 +373,19 @@ async function browserOperation(
         throw new PersonalSkillError('conflict');
       if (row.name !== definition.name)
         throw new PersonalSkillError('name_conflict');
+      if (
+        authored &&
+        (row.source.kind !== 'employee_authored' ||
+          row.source.employeeInstanceId !== instanceId)
+      )
+        throw new DataAccessError('authorization_denied');
       affectedBindings = await updateImpact(row.id);
       if (
         runtimePolicyDigest(affectedBindings) !== target.bindingsDigest ||
-        !affectedBindings.some((b) => b.instanceId === instanceId && b.enabled)
+        (!authored &&
+          !affectedBindings.some(
+            (b) => b.instanceId === instanceId && b.enabled,
+          ))
       )
         throw new PersonalSkillError('conflict');
     } else {
@@ -262,9 +407,23 @@ async function browserOperation(
       )
         throw new PersonalSkillError('name_conflict');
     }
-    for (const binding of affectedBindings ??
-      (accountOnly ? [] : [{ instanceId, workspaceId: context.workspaceId }])) {
-      const bound =
+    const targets = authored
+      ? [
+          ...(affectedBindings ?? []).filter(
+            ({ instanceId }) => !selected.includes(instanceId),
+          ),
+          ...selected.map((id) => ({
+            instanceId: id,
+            workspaceId: context.workspaceId,
+            enabled: true,
+          })),
+        ]
+      : (affectedBindings ??
+        (accountOnly
+          ? []
+          : [{ instanceId, workspaceId: context.workspaceId }]));
+    for (const binding of targets) {
+      let bound =
         binding.instanceId === instanceId
           ? instance
           : await getEmployeeInstance(
@@ -272,6 +431,24 @@ async function browserOperation(
               binding.instanceId,
               tx,
             );
+      if (authored && binding.instanceId !== instanceId) {
+        await tx`select id from allrice_employee_assignments where id=${bound.assignmentId} for share`;
+        await tx`select id from allrice_employee_instances where id=${bound.id} for share`;
+        bound = await getEmployeeInstance(
+          { ...context, workspaceId: binding.workspaceId },
+          binding.instanceId,
+          tx,
+        );
+      }
+      if (selected.includes(binding.instanceId))
+        await requireEmployeePanelsAccess(
+          context,
+          {
+            workspaceId: context.workspaceId,
+            employeeInstanceId: binding.instanceId,
+          },
+          tx,
+        );
       const base = await readCurrentEmployeeBaseSkills(tx, bound);
       if (!('enabled' in binding) || binding.enabled)
         await assertOrdinarySkillSceneName(
@@ -297,12 +474,23 @@ async function browserOperation(
           counts!.active >= personalSkillLimits.installations)
       )
         throw new PersonalSkillError('limit');
-      if (!accountOnly && !binding?.enabled) {
+      if (!accountOnly && !authored && !binding?.enabled) {
         const [bindings] =
           await tx`select count(*)::int n from allrice_personal_skill_bindings where instance_id=${instanceId} and enabled`;
         if (bindings!.n >= personalSkillLimits.enabledPerInstance)
           throw new PersonalSkillError('limit');
       }
+    }
+    for (const employeeId of selected) {
+      const [capacity] = await tx<{ total: number; bound: boolean }[]>`
+        select count(*)::int total,coalesce(bool_or(installation_id=${id}),false) bound
+        from allrice_personal_skill_bindings where instance_id=${employeeId} and enabled`;
+      if (
+        !capacity ||
+        (!capacity.bound &&
+          capacity.total >= personalSkillLimits.enabledPerInstance)
+      )
+        throw new PersonalSkillError('limit');
     }
     const unchanged =
       row &&
@@ -338,9 +526,7 @@ async function browserOperation(
       const archive = retained ?? pending;
       if (!archive) throw new PersonalSkillError('source_invalid');
       const versionSource =
-        source.kind === 'attachment'
-          ? { ...source, objectId: archive.id }
-          : source;
+        source.kind !== 'github' ? { ...source, objectId: archive.id } : source;
       const payload = {
         schemaVersion: manifest.schemaVersion,
         archiveObjectId: archive.id as string,
@@ -357,9 +543,9 @@ async function browserOperation(
         (id,organization_id,owner_id,name,state,current_version_id)
         values(${id},${context.organizationId},${owner(context)},${definition.name},'installed',${versionId})`;
       await tx`insert into allrice_personal_skill_versions
-        (id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum,resource_manifest,package_checksum)
+        (id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum,resource_manifest,package_checksum,card)
         values(${versionId},${context.organizationId},${owner(context)},${id},${count!.latest + 1},${tx.json(versionSource)},
-          ${input.originalText},${tx.json(definition)},${definitionChecksum},${tx.json(versionManifest)},${packageChecksum})`;
+          ${input.originalText},${tx.json(definition)},${definitionChecksum},${tx.json(versionManifest)},${packageChecksum},${card ? tx.json(card) : null})`;
       if (!retained)
         await tx`update allrice_storage_objects set state='ready',immutable=true,updated_at=clock_timestamp() where id=${archive.id}`;
       if (row)
@@ -371,12 +557,18 @@ async function browserOperation(
         ((!accountOnly && !binding?.enabled) || row.state !== 'installed')
       )
         await tx`update allrice_personal_skill_installations set state='installed',revision=revision+1,updated_at=clock_timestamp() where id=${id}`;
-      if (!accountOnly)
+      if (!accountOnly && !authored)
         await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
         values(${context.organizationId},${context.workspaceId},${owner(context)},${instanceId},${id},true)
         on conflict(instance_id,installation_id) do update set enabled=true,
           epoch=allrice_personal_skill_bindings.epoch+case when allrice_personal_skill_bindings.enabled then 0 else 1 end,updated_at=clock_timestamp()`;
     }
+    for (const employeeId of selected)
+      await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+        values(${context.organizationId},${context.workspaceId},${owner(context)},${employeeId},${id},true)
+        on conflict(instance_id,installation_id) do update set enabled=true,revoked_at=null,
+          epoch=allrice_personal_skill_bindings.epoch+1,updated_at=clock_timestamp()
+        where not allrice_personal_skill_bindings.enabled`;
     const [skill] = await personalSkillItems(context, tx, id);
     if (!skill) throw new PersonalSkillError('unavailable');
     const result = {
@@ -401,6 +593,8 @@ async function browserOperation(
     };
     await tx`insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)
       values(${context.organizationId},${owner(context)},${requestId},${tx.json(requestInput)},${tx.json(result)})`;
+    if (authored)
+      await tx`update allrice_employee_authored_skill_drafts set archive=null where id=${requestId}`;
     return result;
   });
 }

@@ -19,6 +19,13 @@ export const personalSkillLimits = {
   retainedVersions: 32,
 } as const;
 
+export const PersonalSkillCardSchema = z.strictObject({
+  title: z.string().trim().min(1).max(120).optional(),
+  version: z.string().trim().min(1).max(64).optional(),
+  examples: z.array(z.string().trim().min(1).max(500)).max(2).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+});
+
 export const PersonalSkillDefinitionSchema = z
   .object({
     name: z
@@ -42,6 +49,7 @@ export const PersonalSkillDefinitionSchema = z
       .strict(),
     whenToUse: z.string().max(2_000).optional(),
     metadata: z.record(z.string(), z.json()).optional(),
+    card: PersonalSkillCardSchema.optional(),
   })
   .strict();
 export type PersonalSkillDefinition = z.infer<
@@ -133,9 +141,21 @@ export const PersonalSkillGitHubSourceSchema = z
 export type PersonalSkillGitHubSource = z.infer<
   typeof PersonalSkillGitHubSourceSchema
 >;
+export const EmployeeAuthoredSkillSourceSchema = z.strictObject({
+  kind: z.literal('employee_authored'),
+  draftId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  employeeName: z.string().trim().min(1).max(240),
+  objectId: UuidSchema,
+  fileName: z.literal('SKILL.md'),
+  candidatePath: z.literal('SKILL.md').optional(),
+  originalChecksum: ChecksumSchema,
+  byteLength: z.int().positive().max(personalSkillLimits.archiveBytes),
+});
 export const PersonalSkillSourceSchema = z.union([
   PersonalSkillAttachmentSourceSchema,
   PersonalSkillGitHubSourceSchema,
+  EmployeeAuthoredSkillSourceSchema,
 ]);
 
 export const PersonalSkillPinSchema = z
@@ -176,9 +196,18 @@ export const PersonalSkillInstallInputSchema = z.union([
   z.object({ importId: UuidSchema, operation: z.literal('cancel') }).strict(),
 ]);
 
+export const PersonalSkillResourcePathSchema = z
+  .string()
+  .max(240)
+  .refine(
+    (path) =>
+      SkillResourcePathSchema.safeParse(
+        path.replace(/^templates\//u, 'assets/'),
+      ).success,
+  );
 export const PersonalSkillResourceSchema = z
   .object({
-    path: SkillResourcePathSchema,
+    path: PersonalSkillResourcePathSchema,
     mediaType: z
       .string()
       .regex(/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/)
@@ -294,6 +323,7 @@ export const PersonalSkillItemSchema = z
     versionId: UuidSchema,
     version: z.number().int().positive(),
     source: PersonalSkillSourceSchema,
+    card: PersonalSkillCardSchema.optional(),
     definitionChecksum: ChecksumSchema,
     packageChecksum: ChecksumSchema.optional(),
     resourceCount: z

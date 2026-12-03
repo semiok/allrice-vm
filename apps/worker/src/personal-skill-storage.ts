@@ -3,6 +3,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { personalSkillLimits, type StorageObject } from '@allrice/contracts';
 import {
   PersonalSkillError,
+  type resolveAccountAuthoredSkillResource,
   resolvePersonalSkillResource,
   skillBytesChecksum,
 } from '@allrice/database';
@@ -49,15 +50,30 @@ export async function readPrivateSkillResource(
     signal?: AbortSignal;
   },
 ) {
-  const selected = await resolvePersonalSkillResource(input);
-  const archive = await readPersonalSkillBytes(
+  return readResolvedSkillResource(
+    await resolvePersonalSkillResource(input),
+    () => resolvePersonalSkillResource(input),
     input.storageRoot,
-    selected.object,
-    personalSkillLimits.archiveBytes,
     input.signal,
   );
+}
+
+export async function readResolvedSkillResource(
+  selected: Awaited<ReturnType<typeof resolveAccountAuthoredSkillResource>>,
+  resolve: () => Promise<
+    Awaited<ReturnType<typeof resolveAccountAuthoredSkillResource>>
+  >,
+  storageRoot: string,
+  signal?: AbortSignal,
+) {
+  const archive = await readPersonalSkillBytes(
+    storageRoot,
+    selected.object,
+    personalSkillLimits.archiveBytes,
+    signal,
+  );
   const files = await readFileArchive(archive, {
-    signal: input.signal,
+    signal,
     maximumFiles: personalSkillLimits.packageResources + 1,
   });
   const path = posix.join(
@@ -71,9 +87,9 @@ export async function readPrivateSkillResource(
     skillBytesChecksum(file.bytes) !== selected.resource.checksum
   )
     throw new PersonalSkillError('source_invalid');
-  input.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   // Revocation during IO must take effect before this response exposes bytes.
-  const current = await resolvePersonalSkillResource(input);
+  const current = await resolve();
   if (JSON.stringify(current) !== JSON.stringify(selected))
     throw new PersonalSkillError('conflict');
   return {

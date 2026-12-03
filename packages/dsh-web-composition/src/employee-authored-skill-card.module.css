@@ -1,0 +1,68 @@
+.card {
+  display: grid;
+  gap: var(--ar-space-3);
+  inline-size: min(100%, 520px);
+  box-sizing: border-box;
+  padding: var(--ar-space-3);
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  font: var(--dsw-font-s-14);
+  overflow-wrap: anywhere;
+}
+
+.header,
+.title,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ar-space-2);
+}
+
+.header {
+  justify-content: space-between;
+}
+
+.title {
+  font: var(--dsw-font-xs-13);
+}
+
+.card h3 {
+  margin: 0;
+  font: var(--dsw-font-base-16);
+}
+
+.card p {
+  margin: 0;
+}
+
+.muted {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.examples {
+  margin: var(--ar-space-1) 0 0;
+  padding-inline-start: var(--ar-space-4);
+}
+
+.employees {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+
+.employees legend {
+  padding: 0;
+  margin-block-end: var(--ar-space-1);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.actions {
+  justify-content: flex-end;
+}

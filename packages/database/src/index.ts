@@ -546,3 +546,4 @@ export * from './d-entry-account-workbench.ts';
 
 export * from './employees/vocational-skill-state.ts';
 export * from './platform-content/vocational-skill-sources.ts';
+export * from './employees/employee-authored-skill-drafts.ts';

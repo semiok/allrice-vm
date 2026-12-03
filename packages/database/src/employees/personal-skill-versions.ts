@@ -138,6 +138,7 @@ export async function personalSkillUpdateImpact(
   scope: ContentIdentity,
   id: string,
   lock = true,
+  allowUnbound = false,
 ) {
   const rows =
     await tx`select b.*,w.name workspace_label,coalesce(e.profile->>'name',emp.name) label
@@ -146,7 +147,8 @@ export async function personalSkillUpdateImpact(
     join allrice_employee_assignments a on a.id=e.assignment_id join allrice_employees emp on emp.id=a.employee_id
     where b.installation_id=${id} and b.organization_id=${scope.organizationId} and b.owner_id=${owner(scope)} order by b.id
     ${lock ? tx`for share of b,e,a,w nowait` : tx``}`;
-  if (!rows.length || rows.length > 128) throw new PersonalSkillError('limit');
+  if ((!allowUnbound && !rows.length) || rows.length > 128)
+    throw new PersonalSkillError('limit');
   for (const row of rows) {
     const context = { ...scope, workspaceId: row.workspace_id as string };
     // The outer admission already holds organization/user/session/person locks.
@@ -227,6 +229,12 @@ export async function previewPersonalSkillUpdateTarget(
 }
 export function personalSkillSourceIdentity(raw: unknown) {
   const source = PersonalSkillSourceSchema.parse(raw);
+  if (source.kind === 'employee_authored')
+    return {
+      kind: source.kind,
+      employeeInstanceId: source.employeeInstanceId,
+      checksum: source.originalChecksum,
+    };
   return source.kind === 'attachment'
     ? {
         kind: source.kind,
