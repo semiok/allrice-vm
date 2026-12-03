@@ -20,6 +20,7 @@ import {
 import { readFileArchive } from '@allrice/file-archives';
 import {
   inspectPersonalSkillPackage,
+  personalSkillDisplayCard,
   SkillPreviewError,
 } from '@allrice/skill-import';
 import { getStorageAdapter } from '../storage/runtime';
@@ -90,7 +91,7 @@ export async function confirmPersonalSkillSource(
           },
     originalText: candidate.parsed.originalText,
     definition: candidate.parsed.definition,
-    card: candidate.parsed.card,
+    card: personalSkillDisplayCard(candidate.parsed),
     resourceManifest: { ...payload, checksum: runtimePolicyDigest(payload) },
     ...(vocational && { accountOnly: true as const }),
   };

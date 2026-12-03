@@ -1364,7 +1364,19 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
         const shelf = page.getByRole('region', { name: '职业技能' });
-        await shelf.getByRole('tab', { name: '我的添加', exact: true }).click();
+        await shelf
+          .getByRole('tab', { name: '我的添加', exact: true })
+          .click()
+          .catch(async (error: unknown) => {
+            await page.screenshot({
+              path: join(artifacts, 'missing-shelf.png'),
+            });
+            await writeFile(
+              join(artifacts, 'missing-shelf.txt'),
+              await page.locator('body').innerText(),
+            );
+            throw error;
+          });
         await shelf
           .getByText('AI 员工创作 · 产品策划', { exact: false })
           .waitFor();

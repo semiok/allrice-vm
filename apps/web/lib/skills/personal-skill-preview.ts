@@ -14,6 +14,7 @@ import {
 } from '@allrice/database';
 import {
   inspectPersonalSkillPackage,
+  personalSkillDisplayCard,
   SkillPreviewError,
   SkillPreviewTokens,
 } from '@allrice/skill-import';
@@ -81,6 +82,7 @@ export async function previewPersonalSkillSource(
   if (!candidate.parsed || candidate.issues.length)
     throw new SkillPreviewError('source_invalid');
   const definition = candidate.parsed.definition;
+  const card = personalSkillDisplayCard(candidate.parsed);
   const current = await authorize();
   if (current && current.name !== definition.name)
     throw new SkillPreviewError('name_mismatch');
@@ -128,12 +130,8 @@ export async function previewPersonalSkillSource(
     item: {
       name: definition.name,
       description: definition.description,
-      ...(candidate.parsed.card?.title
-        ? { displayName: candidate.parsed.card.title }
-        : {}),
-      ...(candidate.parsed.card?.version
-        ? { version: candidate.parsed.card.version }
-        : {}),
+      ...(card?.title ? { displayName: card.title } : {}),
+      ...(card?.version ? { version: card.version } : {}),
       ...(definition.whenToUse ? { whenToUse: definition.whenToUse } : {}),
       invocation: definition.invocation,
     },

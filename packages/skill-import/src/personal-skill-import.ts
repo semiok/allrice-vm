@@ -15,18 +15,6 @@ import { readSkillFrontmatter } from './skill-card-frontmatter.ts';
  * watchers, archive paths, scripts, symlinks or dependency installation. */
 export async function parsePersonalSkill(bytes: Uint8Array) {
   const { originalText, skill } = await parseNativeSkill(bytes);
-  const header = readSkillFrontmatter(originalText);
-  const card = Object.fromEntries(
-    Object.entries(PersonalSkillCardSchema.shape).flatMap(([key, schema]) => {
-      const alias = key === 'title' ? skill.metadata?.displayName : undefined;
-      const parsed = schema.safeParse(
-        header?.[key] ?? skill.metadata?.[key] ?? alias,
-      );
-      return parsed.success && parsed.data !== undefined
-        ? [[key, parsed.data]]
-        : [];
-    }),
-  );
   const definition = PersonalSkillDefinitionSchema.parse({
     name: skill.name,
     description: skill.description,
@@ -36,13 +24,31 @@ export async function parsePersonalSkill(bytes: Uint8Array) {
     ...(skill.whenToUse ? { whenToUse: skill.whenToUse } : {}),
     ...(skill.metadata ? { metadata: skill.metadata } : {}),
   });
-  return {
-    originalText,
-    definition,
-    card: Object.keys(card).length
-      ? PersonalSkillCardSchema.parse(card)
-      : undefined,
-  };
+  return { originalText, definition };
+}
+
+/** Display-only facts for browser imports. Keep the native and legacy writer
+ * payload unchanged, including its strict candidate shape. */
+export function personalSkillDisplayCard({
+  originalText,
+  definition,
+}: Awaited<ReturnType<typeof parsePersonalSkill>>) {
+  const metadata = definition.metadata;
+  const header = readSkillFrontmatter(originalText);
+  const card = Object.fromEntries(
+    Object.entries(PersonalSkillCardSchema.shape).flatMap(([key, schema]) => {
+      const alias = key === 'title' ? metadata?.displayName : undefined;
+      const parsed = schema.safeParse(
+        header?.[key] ?? metadata?.[key] ?? alias,
+      );
+      return parsed.success && parsed.data !== undefined
+        ? [[key, parsed.data]]
+        : [];
+    }),
+  );
+  return Object.keys(card).length
+    ? PersonalSkillCardSchema.parse(card)
+    : undefined;
 }
 
 /** Shared public native parser; caller-specific ordinary/Workflow contracts

@@ -24,6 +24,7 @@ import {
   manageVocationalSkill,
   requireEmployeePanelsAccess,
   readEmployeeAuthoredSkillDraft,
+  replayEmployeeAuthoredSkillConfirmation,
   runtimePolicyDigest,
   skillBytesChecksum,
 } from '@allrice/database';
@@ -404,17 +405,19 @@ export async function confirmEmployeePanelAuthoredSkill(
     const status =
       draft.target.operation === 'install' ? 'installed' : 'upgraded';
     if (draft.receipt) {
+      const skill = await replayEmployeeAuthoredSkillConfirmation(
+        context,
+        {
+          instanceId: draftScope.instanceId,
+          threadId: draftScope.threadId,
+          requestId: draftId,
+          enabledEmployeeIds,
+        },
+        requireCurrentAccess,
+      );
       await assertCurrent();
-      if (
-        runtimePolicyDigest(enabledEmployeeIds) !==
-        runtimePolicyDigest(draft.enabledEmployeeIds)
-      )
-        throw new PersonalSkillError('conflict');
       return Response.json(
-        EmployeeAuthoredSkillConfirmResultSchema.parse({
-          status,
-          skill: draft.receipt.skill,
-        }),
+        EmployeeAuthoredSkillConfirmResultSchema.parse({ status, skill }),
         { headers: workbenchFileHeaders },
       );
     }

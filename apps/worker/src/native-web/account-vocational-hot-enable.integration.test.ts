@@ -77,6 +77,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ownSchemaOnly: true,
     });
     const { db } = isolated;
+    const [namespace] = await db<
+      { schema: string }[]
+    >`select current_schema() schema`;
+    if (!namespace) throw Error('Missing fixture schema');
+    const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+    url.searchParams.set('options', `-csearch_path=${namespace.schema}`);
+    vi.stubEnv('DATABASE_URL', url.toString());
+
     const getDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const warnings = vi.spyOn(console, 'warn');
     const build = {

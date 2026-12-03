@@ -105,6 +105,53 @@ export async function previewPersonalSkillInstallTarget(
     : null;
 }
 
+export async function replayEmployeeAuthoredSkillConfirmation(
+  context: RequestContext,
+  origin: {
+    instanceId: string;
+    threadId: string;
+    requestId: string;
+    enabledEmployeeIds: readonly string[];
+  },
+  requireCurrentAccess: PersonalSkillWriteAuthority,
+) {
+  return employeeAccessTransaction(getDatabase(), async (tx) => {
+    if (!(await readContentPrincipal(context, tx, true))?.writable)
+      throw new DataAccessError('authorization_denied');
+    await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + context.organizationId},0))`;
+    const employee = await getEmployeeInstance(context, origin.instanceId, tx);
+    await tx`select id from allrice_employee_assignments where id=${employee.assignmentId} for share`;
+    await tx`select id from allrice_employee_instances where id=${employee.id} for share`;
+    await requireCurrentAccess(context, employee.id, tx);
+    const [receipt] =
+      await tx`select r.response,r.request_input->'enabledEmployeeIds'=${tx.json([...origin.enabledEmployeeIds])}::jsonb matches
+      from allrice_personal_skill_receipts r join allrice_employee_authored_skill_drafts d on d.id=r.request_id
+        and d.organization_id=r.organization_id and d.owner_id=r.owner_id
+      where r.organization_id=${context.organizationId} and r.owner_id=${owner(context)}
+        and r.request_id=${origin.requestId} and r.request_input->>'purpose'='d-entry-authored-skill-confirm-v1'
+        and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${employee.id}
+        and d.login_session_id=${context.sessionId ?? null} and d.thread_id=${origin.threadId}`;
+    if (!receipt?.matches) throw new PersonalSkillError('conflict');
+    const previous = PersonalSkillItemSchema.parse(receipt.response.skill);
+    const [current] = await personalSkillItems(context, tx, previous.id);
+    if (
+      current?.state !== 'installed' ||
+      current.versionId !== previous.versionId ||
+      current.revision !== previous.revision ||
+      runtimePolicyDigest(current.bindings) !==
+        runtimePolicyDigest(previous.bindings)
+    )
+      throw new PersonalSkillError('conflict');
+    for (const employeeInstanceId of origin.enabledEmployeeIds)
+      await requireEmployeePanelsAccess(
+        context,
+        { workspaceId: context.workspaceId, employeeInstanceId },
+        tx,
+      );
+    return current;
+  });
+}
+
 /** Server-only writer: the browser route verifies the signed preview and
  * re-parses its frozen source bytes. No model-provided identity or chat intent
  * is converted into authority. Existing storage/receipt tables are reused. */
