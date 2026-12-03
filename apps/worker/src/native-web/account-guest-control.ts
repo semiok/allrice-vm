@@ -1076,6 +1076,11 @@ export async function apply(ctx: Context, config: Configuration) {
       const result =
         request.operation === 'list' ? delegationRoster : delegationReceipt;
       for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
+        // Leave budget for the same idempotency key if a fetch or its body stalls.
+        const attemptSignal = AbortSignal.any([
+          active,
+          AbortSignal.timeout(5_000),
+        ]);
         const response = await reverse(
           'delegate',
           {
@@ -1086,7 +1091,7 @@ export async function apply(ctx: Context, config: Configuration) {
             preferenceRevision,
             request,
           },
-          active,
+          attemptSignal,
         ).catch(() => undefined);
         if (response?.ok) {
           try {

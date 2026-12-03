@@ -134,6 +134,7 @@ export type DEntryTaskCheckpoint = Readonly<{
 export type DEntryTaskHost = PersonVmBinding & Readonly<{ generation: string }>;
 
 export type DEntryTaskExecutionTransition = Readonly<{
+  source: Source;
   executionId: string;
   nativeSessionId: string;
   previousGeneration: string;
@@ -255,6 +256,7 @@ function advance(
   acceptance: DEntryTaskNativeAcceptance | null = null,
 ) {
   return writer.advance({
+    source: row.source,
     executionId: row.id,
     nativeSessionId: row.native_session_id,
     previousGeneration: previous.claim_generation!,
@@ -1873,11 +1875,20 @@ export function createDEntryTaskQueue(
     ) {
       if ((operation === 'resume') !== Boolean(checkpoint))
         throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
-      const from = operation === 'dispatch' ? 'reserved' : 'recovering';
-      const row = await change(host, ticket, [from], 'dispatching', {
+      const recoveredDelegation =
+        operation === 'resume' &&
+        ticket.source === 'delegation' &&
+        ticket.attempt?.operation === 'dispatch' &&
+        ticket.attempt.generation !== host.generation &&
+        ticket.attempt.messageId === null;
+      const from: readonly Active[] = recoveredDelegation
+        ? ['recovering', 'uncertain']
+        : [operation === 'dispatch' ? 'reserved' : 'recovering'];
+      const row = await change(host, ticket, from, 'dispatching', {
         arm: operation,
         checkpoint,
         notAcceptedReceiptId,
+        ...(recoveredDelegation && { missingAcceptance: true }),
       });
       return row ? claim(row) : null;
     },
@@ -1901,7 +1912,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       acceptance: DEntryTaskNativeAcceptance,
-      proof: { terminal: boolean; checkpointId?: string },
+      terminal: boolean,
     ) {
       assertDEntryTaskNativeAcceptance(acceptance);
       const attempt = ticket.attempt;
@@ -1914,17 +1925,8 @@ export function createDEntryTaskQueue(
         attempt.messageId
       )
         return null;
-      const prior = attempt.generation !== host.generation;
-      if (proof.checkpointId && (!prior || proof.terminal))
-        throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
-      const checkpoint = proof.checkpointId && {
-        checkpointId: proof.checkpointId,
-        source: { ...attempt, ...acceptance },
-        evidenceId: acceptance.receiptId,
-      };
-      const state = checkpoint
-        ? 'recovering'
-        : prior && !proof.terminal
+      const state =
+        attempt.generation !== host.generation && !terminal
           ? 'uncertain'
           : 'running';
       const row = await change(
@@ -1936,7 +1938,7 @@ export function createDEntryTaskQueue(
           acceptance,
           receiptId: acceptance.receiptId,
           missingAcceptance: true,
-          ...(checkpoint ? { checkpoint } : { clearCheckpoint: true }),
+          clearCheckpoint: true,
         },
       );
       return row ? claim(row) : null;

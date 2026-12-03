@@ -378,39 +378,46 @@ export function createEmployeeTaskDispatcher(input: {
     }
   }
 
-  async function resumeRecoveredDelegation(
-    task: DEntryTaskClaim,
-    signal: AbortSignal,
-  ) {
-    if (
-      task.source !== 'delegation' ||
-      task.state !== 'recovering' ||
-      task.attempt?.operation !== 'dispatch' ||
-      !task.checkpoint
-    )
-      return false;
-    await dispatch(task, signal, task.checkpoint);
-    return true;
-  }
-
   async function recoverDelegation(
     task: DEntryTaskClaim,
     receipt: DelegationRecoveryReceipt,
     signal: AbortSignal,
   ) {
     assertWitness(task, receipt);
-    const recovered = await queue.recoverDelegationAcceptance(
-      host,
-      task,
-      receipt,
-      receipt,
-    );
-    if (recovered) await resumeRecoveredDelegation(recovered, signal);
+    assertDEntryTaskNativeAcceptance(receipt);
+    if (!receipt.checkpointId) {
+      await queue.recoverDelegationAcceptance(
+        host,
+        task,
+        receipt,
+        receipt.terminal,
+      );
+      return;
+    }
+    const attempt = task.attempt;
+    if (
+      task.source !== 'delegation' ||
+      attempt?.operation !== 'dispatch' ||
+      attempt.generation === host.generation ||
+      attempt.messageId ||
+      receipt.terminal ||
+      !/^[a-f0-9]{64}$/.test(receipt.checkpointId)
+    )
+      throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+    await dispatch(task, signal, {
+      checkpointId: receipt.checkpointId,
+      source: {
+        ...attempt,
+        receiptId: receipt.receiptId,
+        messageId: receipt.messageId,
+        cursor: receipt.cursor,
+      },
+      evidenceId: receipt.receiptId,
+    });
   }
 
   async function reconcile(task: DEntryTaskClaim, signal: AbortSignal) {
     try {
-      if (await resumeRecoveredDelegation(task, signal)) return;
       const proof = task.noAcceptance;
       if (proof && task.attempt?.operation === 'dispatch') {
         await settleUnacceptedDispatch(task, proof);
@@ -550,7 +557,6 @@ export function createEmployeeTaskDispatcher(input: {
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
       const observations = observedAttempts.map(async (task) => {
-        if (await resumeRecoveredDelegation(task, active)) return;
         const observed = await observeInbox(task, active);
         if (observed.kind === 'delegation-receipt') {
           await recoverDelegation(task, observed, active);

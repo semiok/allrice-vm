@@ -374,20 +374,34 @@ function executionWriter(
           else await insert(ref, 'dispatching', null, null);
         } else {
           const source = change.checkpoint?.source;
-          if (
-            !source ||
-            !prior ||
-            !prior.message_id ||
-            prior.cursor === null ||
-            source.messageId !== prior.message_id ||
-            source.cursor === null ||
-            source.cursor < Number(prior.cursor)
-          )
+          if (!source || !prior || !source.messageId || source.cursor === null)
             return denied();
+          const previousAttempt = change.previousAttempt;
+          // A joined predecessor may have lost the A4 receipt after accepting
+          // the original delegation. A pending inbox checkpoint is stored only
+          // when arming the continuation, in the same transaction as this fence.
+          const recoveredDelegation =
+            change.source === 'delegation' &&
+            prior.stage === 'effect-unknown' &&
+            prior.message_id === null &&
+            previousAttempt?.operation === 'dispatch' &&
+            previousAttempt.generation !== key.generation &&
+            previousAttempt.messageId === null &&
+            source.operation === 'dispatch' &&
+            source.attemptId === previousAttempt.attemptId &&
+            source.generation === previousAttempt.generation &&
+            source.instanceId === previousAttempt.instanceId &&
+            source.leaseEpoch === previousAttempt.leaseEpoch &&
+            source.receiptId === source.messageId &&
+            change.checkpoint?.evidenceId === source.receiptId;
           if (
-            prior.stage !== 'accepted' &&
-            !change.priorNoAcceptance &&
-            !change.notAcceptedReceiptId
+            !recoveredDelegation &&
+            (source.messageId !== prior.message_id ||
+              prior.cursor === null ||
+              source.cursor < Number(prior.cursor) ||
+              (prior.stage !== 'accepted' &&
+                !change.priorNoAcceptance &&
+                !change.notAcceptedReceiptId))
           )
             return denied();
           // A continuation keeps the original accepted message. This receipt
@@ -396,25 +410,6 @@ function executionWriter(
         }
       } else if (change.state === 'recovering') {
         if (!prior || prior.stage === 'finished') return denied();
-        if (change.acceptance) {
-          // The queue only supplies this for an exact delegation receipt and
-          // its original pending inbox checkpoint after Host takeover.
-          if (
-            prior.stage !== 'effect-unknown' ||
-            prior.message_id !== null ||
-            change.previousAttempt?.generation === key.generation ||
-            change.previousAttempt?.operation !== 'dispatch' ||
-            change.previousAttempt.messageId !== null ||
-            !change.checkpoint
-          )
-            return denied();
-          await writeFence(
-            ref,
-            'accepted',
-            change.acceptance.messageId,
-            change.acceptance.cursor,
-          );
-        }
         // Same-generation observer takeover keeps the existing execution fact.
       } else if (
         change.state === 'running' ||
