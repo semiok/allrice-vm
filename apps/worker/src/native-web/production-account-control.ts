@@ -1751,7 +1751,9 @@ export function createProductionStageAAccountControl(input: {
                     if (!rejected) {
                       await joinFailedAccountPrompt({
                         closeScope: () => scope.close(),
-                        joinJob: (signal) => job.cancelAndWait(signal),
+                        async joinJob(signal) {
+                          await job.cancelAndWait(signal);
+                        },
                         quarantine(cause) {
                           stage = 'inbox-join';
                           const failure = new PersonVmError(
