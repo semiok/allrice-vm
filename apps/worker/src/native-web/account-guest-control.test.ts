@@ -93,6 +93,7 @@ it.each([
   'account-attachment-a2-terminal-team-follow-goal-profile-v9',
   'account-attachment-a2-terminal-team-follow-goal-profile-v10',
   'account-attachment-a2-terminal-team-follow-goal-profile-v11',
+  'account-attachment-a2-terminal-team-follow-goal-profile-v12',
 ])(
   'joins a retained Guest with provider proof %s before replacement',
   async (providers) => {
@@ -106,7 +107,7 @@ it.each([
       requireAccountGuestProviders(
         {
           providers:
-            'account-attachment-a2-terminal-team-follow-goal-profile-v12',
+            'account-attachment-a2-terminal-team-follow-goal-profile-v13',
         },
         stop,
         active.signal,
@@ -179,6 +180,28 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     }
+    const draining = () =>
+      new Response(null, {
+        status: 503,
+        headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+      });
+    const attempts = send.mock.calls.length;
+    send.mockResolvedValueOnce(draining());
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 2);
+    expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
+    const duringDrain = new AbortController();
+    const cancelled = new Error('fixture cancelled while draining');
+    send.mockResolvedValueOnce(draining());
+    const frozenRead = read(guest.signal, duringDrain.signal);
+    await delay(5);
+    duringDrain.abort(cancelled);
+    await expect(frozenRead).rejects.toBe(cancelled);
+    expect(getEventListeners(duringDrain.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     for (const source of ['guest', 'caller'] as const) {
       const activeGuest = new AbortController();
       const activeCaller = new AbortController();
@@ -308,6 +331,44 @@ it('acknowledges the original inbox splice before the model consumes it', () => 
     observedCursor: 3,
     terminal: 'succeeded',
   });
+});
+
+it('settles an exact claimed team return whose native turn failed before appending the notice', () => {
+  const claim: SessionEvent = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(2),
+    time: 2,
+    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+  };
+  const blocked: SessionEvent = {
+    ...completed,
+    data: { turn: 1, reason: { kind: 'blocked' } },
+  };
+  const wanted = {
+    ...original,
+    source: 'delegation',
+    teamReturn: true,
+  } as const;
+  expect(
+    nativeInboxFacts(log([insertion, start, claim]), wanted)?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(log([insertion, start, claim, blocked]), wanted)?.terminal,
+  ).toBe('failed');
+  const cancelled: SessionEvent = {
+    ...claim,
+    data: { ...claim.data, outcome: 'canceled' },
+  };
+  expect(
+    nativeInboxFacts(log([insertion, start, cancelled, blocked]), wanted)
+      ?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(log([insertion, start, claim, blocked]), {
+      ...wanted,
+      teamReturn: undefined,
+    })?.terminal,
+  ).toBeNull();
 });
 
 it('rejects another request, a mislabeled schedule and inherited events', () => {
@@ -618,6 +679,28 @@ it('projects only completed text from the accepted delegation turn', () => {
   expect(
     nativeDelegationResult(log(events, 5), prompt.id, original.requestId),
   ).toBeNull();
+  const long = [
+    ...events.slice(0, 3),
+    {
+      ...assistant,
+      data: {
+        ...assistant.data,
+        message: createAssistantMessage({
+          content: [
+            { type: 'text', text: 'Data '.repeat(3_000) + 'Result: 14' },
+          ],
+          source: { provider: 'fixture', model: 'fixture' },
+        }),
+      },
+    },
+    ...events.slice(4),
+  ];
+  expect(
+    nativeDelegationResult(log(long), prompt.id, original.requestId),
+  ).toHaveLength(2048);
+  expect(
+    nativeDelegationResult(log(long), prompt.id, original.requestId, true),
+  ).toMatch(/中间内容已省略[\s\S]*Result: 14$/);
 });
 
 it('delivers the original namespace receipt after transient response loss', async () => {

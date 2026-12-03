@@ -3663,6 +3663,18 @@ export function createProductionNativeModelExecution(
           const cancel = () => stop.abort(lifetime.reason);
           lifetime.addEventListener('abort', cancel, { once: true });
           if (lifetime.aborted) cancel();
+          const deliver = (
+            active: AbortSignal,
+            guard: (paired?: true) => void,
+            write: (guard: () => void) => Promise<void>,
+          ) =>
+            account.withTeamReturnDelivery
+              ? account.withTeamReturnDelivery(active, () =>
+                  // The freshly locked disclosures pair with the current
+                  // Host proof. Fixed-time renewal alone may advance it.
+                  write(() => guard(true)),
+                )
+              : write(guard);
           return {
             signal: entry.delivery,
             canDispatch() {
@@ -3676,7 +3688,10 @@ export function createProductionNativeModelExecution(
                 active,
               );
               if (!proof) return reject();
-              await proof.deliver(write, active);
+              await proof.deliver(
+                (guard) => deliver(active, guard, write),
+                active,
+              );
             },
             async deliverTerminal(active, write) {
               const proof = await openAccountStreamAuthority(
@@ -3688,7 +3703,11 @@ export function createProductionNativeModelExecution(
                 { modelDelivery: true },
               );
               try {
-                await proof.deliver((guard) => write(guard, proof.signal));
+                await proof.deliver((guard) =>
+                  deliver(proof.signal, guard, (guard) =>
+                    write(guard, proof.signal),
+                  ),
+                );
               } finally {
                 await proof.close();
               }
@@ -3816,6 +3835,42 @@ export function createProductionNativeModelExecution(
             entry.business,
             entry.business ? entry.scheduled : undefined,
           );
+          const teamReport = entry.account?.teamReturnReport;
+          if (teamReport) {
+            if (JSON.stringify(call) !== JSON.stringify(entry.call))
+              return reject();
+            const modelMessages = prepared?.messages ?? messages;
+            const anchor = modelMessages.filter(
+              ({ id, role }) => id === teamReport.messageId && role === 'user',
+            );
+            if (anchor.length !== 1) return reject();
+            return {
+              messages: modelMessages.map((message) =>
+                message === anchor[0]
+                  ? {
+                      ...message,
+                      content: [
+                        { type: 'text' as const, text: teamReport.text },
+                      ],
+                    }
+                  : message,
+              ),
+              async withCurrent(signal, authority, dispatch, transaction) {
+                if (!authority) return reject();
+                if (prepared)
+                  return prepared.withCurrent(
+                    signal,
+                    authority,
+                    dispatch,
+                    transaction,
+                  );
+                signal.throwIfAborted();
+                // The account first-write transaction rechecks the exact
+                // sealed disclosures before forwarding these bytes.
+                return dispatch(transaction);
+              },
+            };
+          }
           const filesAdmission = entry.vocationalFileRequest;
           if (!filesAdmission) return prepared;
           const { request, fileScope, pins } = filesAdmission;

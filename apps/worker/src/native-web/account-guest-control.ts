@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
   createDEntryDelegationToolInput,
+  DEntryDelegationReturnTextLimit,
   DEntryDelegationToolName,
 } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
@@ -48,6 +49,7 @@ import {
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
+  readAccountRecoveryCut,
   readPendingAccountRecovery,
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
@@ -140,7 +142,7 @@ type Facts = Readonly<{
   terminal: 'succeeded' | 'failed' | null;
 }>;
 
-export type NativeInboxLookup =
+export type NativeInboxLookup = (
   | Readonly<{
       source: 'prompt' | 'delegation';
       requestId: string;
@@ -152,7 +154,9 @@ export type NativeInboxLookup =
       requestId?: string;
       messageId: string;
       scopeId?: string;
-    }>;
+    }>
+) &
+  Readonly<{ teamReturn?: true }>;
 
 export type NativeDelegationInboxLookup = Readonly<
   | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
@@ -164,7 +168,8 @@ export type NativeDelegationInboxLookup = Readonly<
       cursor: number;
       legacy?: never;
     }
->;
+> &
+  Readonly<{ teamReturn?: true }>;
 
 function nativeRequestScope(source: UserMessage['source']) {
   return source?.kind === 'user' &&
@@ -190,11 +195,57 @@ function matchesNativeRequest(
   );
 }
 
+type NativeInboxInspection = Pick<
+  Awaited<ReturnType<Context['sessionController']['inspect']>>,
+  'events' | 'inheritedEventCount'
+>;
+
+function failedClaimedReturn(
+  events: NativeInboxInspection['events'],
+  messageId: string,
+) {
+  const pending: string[] = [];
+  let turn: number | undefined;
+  let claimed: number | undefined;
+  for (const event of events) {
+    if (event.type === 'turn/start') turn = event.data.turn;
+    if (event.type === 'turn/end' && event.data.turn === turn) {
+      if (claimed === turn)
+        return (
+          event.data.reason.kind !== 'completed' &&
+          event.data.reason.kind !== 'interrupted'
+        );
+      turn = undefined;
+    }
+    if (
+      event.type !== 'agent/inbox/spliced' ||
+      event.data.target !== 'next-turn'
+    )
+      continue;
+    const { start, removedCount = 0, inserted, outcome } = event.data;
+    if (start < 0 || start + removedCount > pending.length) return false;
+    const removed = pending.splice(
+      start,
+      removedCount,
+      ...inserted.map(({ id }) => id),
+    );
+    // rc.2 claims next-turn at its head while an open turn owns the splice.
+    // Queue cancellations instead carry a durable canceled outcome.
+    if (
+      turn !== undefined &&
+      start === 0 &&
+      removed.length === 1 &&
+      removed[0] === messageId &&
+      inserted.length === 0 &&
+      outcome === undefined
+    )
+      claimed = turn;
+  }
+  return false;
+}
+
 export function nativeInboxFacts(
-  inspection: Pick<
-    Awaited<ReturnType<Context['sessionController']['inspect']>>,
-    'events' | 'inheritedEventCount'
-  >,
+  inspection: NativeInboxInspection,
   wanted: NativeInboxLookup,
 ): Facts | null {
   // Seeded history belongs to another Session, even when it reuses the
@@ -260,6 +311,13 @@ export function nativeInboxFacts(
     )
       terminal =
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
+  } else if (
+    wanted.source === 'delegation' &&
+    wanted.teamReturn === true &&
+    messageId &&
+    failedClaimedReturn(events, messageId)
+  ) {
+    terminal = 'failed';
   }
   return {
     messageId,
@@ -269,9 +327,30 @@ export function nativeInboxFacts(
   };
 }
 
+export async function readNativeDelegationJournal(
+  ctx: Pick<Context, 'sessions' | 'sessionPersistence'>,
+  id: SessionId,
+  signal: AbortSignal,
+) {
+  const live = ctx.sessions.get(id);
+  if (live && !(await ctx.sessions.flush(live)))
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+  const stored = await ctx.sessionPersistence.open(id, 'read', { signal });
+  try {
+    const { events } = await stored.read(0, undefined, { signal });
+    if (stored.header.id !== id || live !== ctx.sessions.get(id))
+      throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+    signal.throwIfAborted();
+    return { events, inheritedEventCount: stored.inheritedEventCount };
+  } finally {
+    await stored.close();
+  }
+}
+
 export function nativeDelegationReceipt(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   wanted: NativeDelegationInboxLookup,
+  nativeSessionId?: string,
 ) {
   if (
     !/^[a-f0-9]{64}$/.test(wanted.requestId) ||
@@ -306,10 +385,34 @@ export function nativeDelegationReceipt(
     source: 'delegation',
     requestId: wanted.requestId,
     scopeId: wanted.scopeId,
+    teamReturn: wanted.teamReturn,
   });
   if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
     return null;
-  return facts && { ...facts, claimed };
+  claimed ||= wanted.teamReturn === true && facts?.terminal === 'failed';
+  const recoveryCut =
+    !claimed &&
+    nativeSessionId !== undefined &&
+    wanted.messageId !== undefined &&
+    wanted.cursor !== undefined &&
+    readAccountRecoveryCut(inspection, {
+      nativeSessionId,
+      messageId: wanted.messageId,
+      requestId: wanted.requestId,
+      cursor: wanted.cursor,
+    });
+  return (
+    facts && {
+      ...facts,
+      claimed,
+      ...(recoveryCut && {
+        recoveryCut: {
+          kind: recoveryCut.kind,
+          checkpointId: recoveryCut.checkpointId,
+        },
+      }),
+    }
+  );
 }
 
 export function nativeDelegationIssuer(
@@ -365,6 +468,7 @@ export function nativeDelegationResult(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   messageId: string,
   requestId: string,
+  forTeamReturn = false,
 ) {
   if (
     nativeInboxFacts(inspection, { messageId, requestId, source: 'prompt' })
@@ -390,7 +494,21 @@ export function nativeDelegationResult(
         .map((part) => part.text)
         .join('\n')
         .trim();
-      if (text) result = text.slice(0, 2048);
+      if (!text) continue;
+      if (!forTeamReturn) result = text.slice(0, 2048);
+      else if (text.length <= DEntryDelegationReturnTextLimit) result = text;
+      else {
+        const omitted = '\n… 中间内容已省略，完整结果见同事会话 …\n';
+        const head = Math.floor(
+          (DEntryDelegationReturnTextLimit - omitted.length) / 2,
+        );
+        result =
+          text.slice(0, head) +
+          omitted +
+          text.slice(
+            -(DEntryDelegationReturnTextLimit - head - omitted.length),
+          );
+      }
     }
   }
   return null;
@@ -822,12 +940,29 @@ export async function readAccountGuestSessionBinding(
   signal.addEventListener('abort', cancel, { once: true });
   revoked.addEventListener('abort', revoke, { once: true });
   try {
-    const response = await postAccountGuestControl(
-      config,
-      'read-session',
-      { id, peers, vocational },
-      active.signal,
-    );
+    const read = () =>
+      postAccountGuestControl(
+        config,
+        'read-session',
+        { id, peers, vocational },
+        active.signal,
+      );
+    let response = await read();
+    while (
+      response.status === 503 &&
+      response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
+    ) {
+      await response.body?.cancel();
+      // A drain keeps this original read pending. Only the exact Host
+      // response can open it once the matching write authority returns.
+      await delay(100, undefined, { signal: active.signal, ref: false }).catch(
+        (error: unknown) => {
+          active.signal.throwIfAborted();
+          throw error;
+        },
+      );
+      response = await read();
+    }
     active.signal.throwIfAborted();
     if (response.status === 404) return null;
     if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -900,7 +1035,7 @@ export function createAccountGuestDelegationTool(
   return (grantEpoch: string, preferenceRevision: number): ToolDefinition => ({
     name: DEntryDelegationToolName,
     description:
-      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. The colleague works in their own conversation, workspace, memory, and permissions. An accepted result means the task is queued. Continue your work without waiting.',
+      'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. Each colleague works in their own conversation, workspace, memory, and permissions. Accepted tasks are queued and can run in parallel. After you finish this turn, the results will be returned to this conversation together. Summarize the returned results before giving the final answer.',
     parameters: {
       type: 'object',
       required: ['operation'],
@@ -1374,16 +1509,20 @@ export async function apply(ctx: Context, config: Configuration) {
   type Resume = PendingAccountRecovery & {
     binding: DEntryEmployeeSessionBinding;
   };
+  function matchesRecoveryRoot(wanted: Resume) {
+    const { binding, nativeSessionId } = wanted;
+    return (
+      binding.nativeSessionId === nativeSessionId &&
+      binding.parentNativeSessionId === null &&
+      binding.organizationId === host.organizationId &&
+      binding.personId === host.personId &&
+      binding.vmId === host.vmId
+    );
+  }
+
   async function pendingResume(wanted: Resume, signal: AbortSignal) {
     const { binding, nativeSessionId } = wanted;
-    if (
-      binding.nativeSessionId !== nativeSessionId ||
-      binding.parentNativeSessionId !== null ||
-      binding.organizationId !== host.organizationId ||
-      binding.personId !== host.personId ||
-      binding.vmId !== host.vmId
-    )
-      return null;
+    if (!matchesRecoveryRoot(wanted)) return null;
     const fact = await guest.sessions.inspect(
       nativeSessionId,
       binding.nativeWorkspaceId,
@@ -1412,22 +1551,6 @@ export async function apply(ctx: Context, config: Configuration) {
       return null;
     signal.throwIfAborted();
     return proof;
-  }
-
-  async function readDelegationJournal(id: SessionId, signal: AbortSignal) {
-    const live = ctx.sessions.get(id);
-    if (live && !(await ctx.sessions.flush(live)))
-      throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
-    const stored = await ctx.sessionPersistence.open(id, 'read', { signal });
-    try {
-      const { events } = await stored.read(0, undefined, { signal });
-      if (stored.header.id !== id || live !== ctx.sessions.get(id))
-        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
-      signal.throwIfAborted();
-      return { events, inheritedEventCount: stored.inheritedEventCount };
-    } finally {
-      await stored.close();
-    }
   }
 
   const commands = {
@@ -1478,17 +1601,22 @@ export async function apply(ctx: Context, config: Configuration) {
         z,
       ),
     'read-ant-collab-preference': (
-      args: { id: string; grantEpoch: string },
+      args: { id: string; grantEpoch: string; storedOnly?: boolean },
       signal: AbortSignal,
     ) => {
-      const { id, grantEpoch } = z
-        .strictObject({ id: z.string().min(1).max(256), grantEpoch: z.uuid() })
+      const { id, grantEpoch, storedOnly } = z
+        .strictObject({
+          id: z.string().min(1).max(256),
+          grantEpoch: z.uuid(),
+          storedOnly: z.literal(true).optional(),
+        })
         .parse(args);
       signal.throwIfAborted();
       if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
       // The Worker already holds the authorization transaction. This local
       // read must not call back into its PostgreSQL pool or restore a tool.
-      return ant.read(id, grantEpoch);
+      // A team return can resume on a cold Host before any tool is mounted.
+      return ant.read(id, grantEpoch, storedOnly);
     },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
@@ -1566,7 +1694,24 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     'read-archived': (args: { id: string }, signal: AbortSignal) =>
       guest.history.readArchived(args.id, signal),
-    'read-resume': async (args: Resume, signal: AbortSignal) => {
+    'read-resume': async (
+      args: Resume & { teamReturn?: true },
+      signal: AbortSignal,
+    ) => {
+      if (args.teamReturn === true) {
+        if (
+          !matchesRecoveryRoot(args) ||
+          !/^[a-f0-9]{64}$/.test(args.requestId)
+        )
+          return null;
+        const retained = await readNativeDelegationJournal(
+          ctx,
+          args.nativeSessionId as SessionId,
+          signal,
+        );
+        const proof = readPendingAccountRecovery(retained, args);
+        return proof ? { checkpointId: proof.checkpointId } : null;
+      }
       const proof = await pendingResume(args, signal);
       return proof ? { checkpointId: proof.checkpointId } : null;
     },
@@ -1595,6 +1740,65 @@ export async function apply(ctx: Context, config: Configuration) {
         signal,
       );
       return { messageId, cursor: args.cursor };
+    },
+    'discard-team-return': async (
+      args: Resume & {
+        checkpointId: string;
+        preset: DEntryEmployeePresetSnapshot;
+      },
+      signal: AbortSignal,
+    ) => {
+      const id = args.nativeSessionId as SessionId;
+      const { instructions, ...revision } = args.preset;
+      if (
+        !matchesRecoveryRoot(args) ||
+        !isDeepStrictEqual(revision, args.binding.preset) ||
+        typeof instructions !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(args.requestId)
+      )
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_DENIED');
+      const inspect = async () =>
+        readAccountRecoveryCut(
+          await readNativeDelegationJournal(ctx, id, signal),
+          args,
+        );
+      const cut = await inspect();
+      if (cut?.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      if (cut.kind === 'discarded')
+        return { messageId: cut.message.id, cursor: args.cursor };
+
+      // The original pinned preset may be absent from the current roster.
+      // Restore it only to dispose of this exact, unclaimed Inbox item.
+      await guest.sessions.ensurePreset(args.preset);
+      signal.throwIfAborted();
+      const resolved = await ctx.sessionController.resolveAgent(id);
+      if ('error' in resolved) throw resolved.error;
+      const { agent } = resolved;
+      const pending = await inspect();
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      if (
+        pending?.kind !== 'pending' ||
+        pending?.checkpointId !== args.checkpointId ||
+        agent.status !== 'idle' ||
+        agent.inbox.nextTurn.length !== 1 ||
+        agent.inbox.nextStep.length !== 0 ||
+        !isDeepStrictEqual(agent.inbox.nextTurn[0], pending.message)
+      )
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      signal.throwIfAborted();
+      await ctx.sessionController.updateQueue({
+        sessionId: id,
+        itemId: pending.message.id,
+        action: { kind: 'remove' },
+      });
+      const discarded = await inspect();
+      if (
+        discarded?.kind !== 'discarded' ||
+        discarded.checkpointId !== args.checkpointId
+      )
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      return { messageId: discarded.message.id, cursor: args.cursor };
     },
 
     'list-workspace-files': async (
@@ -1645,7 +1849,13 @@ export async function apply(ctx: Context, config: Configuration) {
         id,
         messageId,
         requestId,
-      }: { id: string; messageId: string; requestId: string },
+        forTeamReturn,
+      }: {
+        id: string;
+        messageId: string;
+        requestId: string;
+        forTeamReturn?: true;
+      },
       signal: AbortSignal,
     ) => {
       const origin = await readSession(id, signal);
@@ -1655,6 +1865,7 @@ export async function apply(ctx: Context, config: Configuration) {
         await ctx.sessionController.inspect(id as SessionId, signal),
         messageId,
         requestId,
+        forTeamReturn === true,
       );
     },
     'has-attachment-receipts': async (
@@ -1699,8 +1910,9 @@ export async function apply(ctx: Context, config: Configuration) {
       signal: AbortSignal,
     ) =>
       nativeDelegationReceipt(
-        await readDelegationJournal(id as SessionId, signal),
+        await readNativeDelegationJournal(ctx, id as SessionId, signal),
         wanted,
+        id,
       ),
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
@@ -1710,7 +1922,10 @@ export async function apply(ctx: Context, config: Configuration) {
       // A cold inspect fills interrupted turns for display. Only the original
       // persisted events can establish a delegation terminal.
       if (args.source === 'delegation')
-        return nativeInboxFacts(await readDelegationJournal(id, signal), args);
+        return nativeInboxFacts(
+          await readNativeDelegationJournal(ctx, id, signal),
+          args,
+        );
       const live = ctx.sessions.get(id);
       const snapshot = await ctx.sessionController.inspect(id, signal);
       const facts = nativeInboxFacts(snapshot, args);

@@ -165,6 +165,9 @@ export function readDEntrySessionArchivePage(
           employeeInstanceId: options.employeeInstanceId,
           includeArchived: options.includeArchived,
           archivedOnly: options.archivedOnly,
+          includeArchivedTeamSessions: Boolean(
+            options.archivedOnly || options.includeArchived,
+          ),
           includeEmployeeGroups: !options.employeeInstanceId,
           accountVmId,
         },
@@ -297,9 +300,13 @@ export async function readDEntryEmployeeDirectory(
           sql,
           {
             ...(options.documentOnly &&
-              identity.threadId && { threadId: identity.threadId }),
+              identity.threadId && {
+                threadId: identity.threadId,
+                includeTeamSessions: true,
+              }),
             ...(options.accountVmId && {
               accountVmId: UuidSchema.parse(options.accountVmId),
+              includeTeamSessions: true,
             }),
           },
         );

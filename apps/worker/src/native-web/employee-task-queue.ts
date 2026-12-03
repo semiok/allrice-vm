@@ -36,6 +36,7 @@ import {
 import { PersonVmError } from '@allrice/person-vm';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
+import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
 
 export function accountTaskDatabaseUnavailable(error: unknown) {
   const code = databaseErrorCode(error);
@@ -100,6 +101,7 @@ export type DEntryTaskRecoveryObservation =
   | DEntryTaskInboxReceipt
   | DEntryTaskTerminalReceipt
   | DelegationRecoveryReceipt
+  | (Witness & Readonly<{ kind: 'team-return-pending'; checkpointId: string }>)
   | (Witness &
       Readonly<{
         kind: 'checkpoint';
@@ -143,6 +145,11 @@ export interface DEntryTaskNativeInbox {
     signal: AbortSignal,
     markOffered: () => void,
   ): Promise<DEntryTaskInboxReceipt>;
+  discardTeamReturn?(
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskTerminalReceipt>;
 }
 
 /** A5 supplies its noninteractive occurrence and current business authority
@@ -537,12 +544,51 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
+        const teamReturn = armed.input.teamReturnToLead === true;
+        if (
+          !invoked &&
+          checkpoint &&
+          armed.source === 'delegation' &&
+          teamReturn &&
+          error instanceof AccountTeamReturnRevoked &&
+          !signal.aborted &&
+          nativeInbox.discardTeamReturn
+        ) {
+          // This resume has made no native offer. Save that witness before
+          // attempting the separate removal so a failed read/remove can retry
+          // after a Worker restart from the same checkpoint.
+          await disposeRejection(armed, {
+            kind: 'not-accepted',
+            executionId: armed.id,
+            attemptId: armed.attempt!.attemptId,
+            receiptId: checkpoint.checkpointId,
+            retryable: true,
+          });
+          const retired = await nativeInbox
+            .discardTeamReturn(armed, checkpoint, signal)
+            .catch((cause: unknown) => {
+              input.onUncertainDispatch?.(armed, cause);
+              return null;
+            });
+          if (retired) {
+            assertWitness(armed, retired);
+            assertDEntryTaskNativeAcceptance(retired.acceptance);
+            await queue.terminal(
+              host,
+              armed,
+              retired.kind,
+              retired.receiptId,
+              retired.acceptance,
+            );
+          }
+          return true;
+        }
         if (
           !invoked &&
           checkpoint &&
           armed.source === 'delegation' &&
           armed.attempt &&
-          !isDenied(error) &&
+          (!isDenied(error) || teamReturn) &&
           !unoffered.has(armed.id)
         ) {
           const receipt = {
@@ -643,7 +689,12 @@ export function createEmployeeTaskDispatcher(input: {
         await settleUnacceptedDispatch(task, proof);
         return;
       }
-      if (proof?.retryable && proof.receiptId && task.checkpoint) {
+      if (
+        proof?.retryable &&
+        proof.receiptId &&
+        task.checkpoint &&
+        task.input.teamReturnToLead !== true
+      ) {
         await dispatch(task, signal, task.checkpoint, proof.receiptId);
         return;
       }
@@ -655,6 +706,38 @@ export function createEmployeeTaskDispatcher(input: {
       }
       assertWitness(task, observed);
       switch (observed.kind) {
+        case 'team-return-pending': {
+          const { attempt, checkpoint } = task;
+          if (
+            task.source !== 'delegation' ||
+            task.input.teamReturnToLead !== true ||
+            attempt?.operation !== 'resume' ||
+            attempt.messageId !== null ||
+            checkpoint?.checkpointId !== observed.checkpointId ||
+            checkpoint.source.messageId !== observed.receiptId
+          )
+            throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+          const unsent =
+            proof?.retryable && proof.receiptId === checkpoint.checkpointId;
+          // The published replacement has joined the predecessor. Only
+          // an unchanged original inbox item proves its resume did not land.
+          if (
+            !unsent &&
+            (attempt.generation === host.generation ||
+              !(await queue.noteNoAcceptance(host, task, {
+                retryable: true,
+                receiptId: checkpoint.checkpointId,
+              })))
+          )
+            return;
+          const retry =
+            task.state === 'recovering'
+              ? task
+              : await queue.reconcileUncertain(host, task.id);
+          if (retry)
+            await dispatch(retry, signal, checkpoint, checkpoint.checkpointId);
+          return;
+        }
         case 'not-accepted':
           if (
             observed.retryable === true &&
@@ -776,6 +859,7 @@ export function createEmployeeTaskDispatcher(input: {
       const observations = observedAttempts.map(async (task) => {
         if (
           task.source === 'delegation' &&
+          task.input.teamReturnToLead !== true &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&
           task.checkpoint
@@ -789,6 +873,10 @@ export function createEmployeeTaskDispatcher(input: {
         }
         const observed = await observeInbox(task, active);
         if (!observed) return;
+        if (observed.kind === 'team-return-pending') {
+          await reconcile(task, active, observed);
+          return;
+        }
         if (
           task.source === 'delegation' &&
           task.state === 'recovering' &&

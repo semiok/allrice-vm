@@ -40,6 +40,7 @@ export interface Session {
   pinnedAt?: string | null;
   employeeName?: string;
   running?: boolean;
+  teamSession?: boolean;
   activeRunIds?: string[];
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
 }

@@ -12,7 +12,10 @@ import {
   DataAccessError,
   databaseErrorCode,
   DEntryAccountHostFenceError,
+  getDatabase,
+  readDEntryTeamReturns,
   type createDEntryAccountHostStore,
+  type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
 import { PersonVmError } from '@allrice/person-vm';
@@ -77,6 +80,15 @@ export function createAccountTaskRuntime(input: {
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
   observeGoalWork?(signal: AbortSignal): Promise<void>;
+  resolveTeamReturn?(
+    delivery: DEntryTeamReturn,
+    signal: AbortSignal,
+  ): Promise<{
+    text: string;
+    grantEpoch: string;
+    disclosedMemberIds: string[];
+    confirmPreference: (signal: AbortSignal) => Promise<boolean>;
+  } | null>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -206,6 +218,62 @@ export function createAccountTaskRuntime(input: {
   })();
   void goalObservation.catch((error: unknown) => closing.abort(error));
 
+  // Native journal reads for completed team turns do not hold up the account
+  // dispatcher. Both the observer and its native reads belong to this Host.
+  const resolveTeamReturn = input.resolveTeamReturn;
+  const teamObservation = (async () => {
+    if (!resolveTeamReturn) return;
+    function pending(error: unknown, leadRunId?: string) {
+      if (!lifetime.aborted && !(error instanceof DEntryAccountHostFenceError))
+        console.warn('[person-vm] team return pending', {
+          stage: leadRunId ? 'resolve-or-enqueue' : 'read-ready',
+          leadRunId,
+          code: databaseErrorCode(error) ?? 'TEAM_RETURN_UNCONFIRMED',
+        });
+    }
+    try {
+      while (!lifetime.aborted) {
+        const ready = await getDatabase()
+          .begin('read only', async (tx) => {
+            await tx`set local statement_timeout = '1500ms'`;
+            return readDEntryTeamReturns(tx, input.host);
+          })
+          .catch((error: unknown) => {
+            pending(error);
+            return [];
+          });
+        for (const delivery of ready) {
+          lifetime.throwIfAborted();
+          try {
+            const signal = AbortSignal.any([
+              lifetime,
+              AbortSignal.timeout(10_000),
+            ]);
+            const result = await resolveTeamReturn(delivery, signal);
+            if (result)
+              await queue.enqueueTeamReturn(
+                input.host,
+                delivery,
+                result.text,
+                result.grantEpoch,
+                result.disclosedMemberIds,
+                result.confirmPreference,
+                signal,
+              );
+            else
+              await queue.dismissTeamReturn(input.host, delivery.runId, signal);
+          } catch (error) {
+            pending(error, delivery.runId);
+          }
+        }
+        await delay(1_000, undefined, { signal: lifetime, ref: false });
+      }
+    } catch (error) {
+      if (!lifetime.aborted) throw error;
+    }
+  })();
+  void teamObservation.catch((error: unknown) => closing.abort(error));
+
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
@@ -236,11 +304,11 @@ export function createAccountTaskRuntime(input: {
     },
     async close(signal = AbortSignal.timeout(10_000)) {
       closing.abort();
-      // Join the revoked dispatcher and the Goal observer before disposal.
+      // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal] = await waitForPromptFact(
-          Promise.allSettled([joined, goalObservation]),
+        const [, goal, team] = await waitForPromptFact(
+          Promise.allSettled([joined, goalObservation, teamObservation]),
           signal,
         );
         signal.throwIfAborted();
@@ -249,6 +317,7 @@ export function createAccountTaskRuntime(input: {
           signal,
         );
         if (goal.status === 'rejected') throw goal.reason;
+        if (team.status === 'rejected') throw team.reason;
       } catch (cause) {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
       }

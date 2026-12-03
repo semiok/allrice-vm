@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
+import { EmployeeAccentColorSchema } from './employee-colors.ts';
 
 export const DEntryTaskActiveLimitSchema = z
   .number()
@@ -40,6 +41,13 @@ export const DEntryDelegationOriginSchema = z.strictObject({
   nativeSessionId: z.string().min(1).max(256),
   callId: z.string().min(1).max(256),
 });
+export const DEntryTeamReturnAuthorizationSchema = z.strictObject({
+  grantEpoch: UuidSchema,
+  preferenceRevision: z.number().int().nonnegative(),
+});
+export type DEntryTeamReturnAuthorization = z.infer<
+  typeof DEntryTeamReturnAuthorizationSchema
+>;
 export type DEntryDelegationOrigin = z.infer<
   typeof DEntryDelegationOriginSchema
 >;
@@ -49,6 +57,33 @@ export const DEntryDelegationStatusRequestSchema = z.strictObject({
   workspaceId: UuidSchema,
   id: UuidSchema,
 });
+
+export const DEntryDelegationTeamRequestSchema = z.strictObject({
+  accountId: UuidSchema,
+  workspaceId: UuidSchema,
+  threadId: UuidSchema,
+});
+
+const teamSession = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  threadId: UuidSchema,
+  employeeName: z.string().min(1),
+  accentColor: EmployeeAccentColorSchema.optional(),
+});
+
+export const DEntryDelegationTeamSchema = z.strictObject({
+  lead: teamSession,
+  leadRunning: z.boolean(),
+  tasks: z.array(
+    teamSession.extend({
+      id: UuidSchema,
+      state: DEntryTaskQueueStateSchema,
+      description: z.string().max(1000),
+    }),
+  ),
+});
+export type DEntryDelegationTeam = z.infer<typeof DEntryDelegationTeamSchema>;
 
 export { DEntryDelegationToolName } from './d-entry-delegation-tool.ts';
 export const DEntryDelegationToolInputSchema =

@@ -122,6 +122,7 @@ async function lockCurrentVm(
   vm: DEntryAccountVm,
   freezeOwner: string | null = null,
   evidenceOnly = false,
+  noWait = false,
 ) {
   const [row] = await tx<
     {
@@ -134,7 +135,7 @@ async function lockCurrentVm(
     where person_id=${vm.personId} and organization_id=${vm.organizationId}
       and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
       and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
-    for share`;
+    for share ${noWait ? tx`nowait` : tx``}`;
   if (!row) denied();
   if (evidenceOnly) return;
   if (row.lease_owner !== freezeOwner) {
@@ -183,11 +184,12 @@ export async function assertDEntryAccountHostWriter(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
   requireCutover = false,
+  noWait = false,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
   let busy: DEntryAccountHostLeaseBusy | undefined;
   try {
-    await lockCurrentVm(tx, key);
+    await lockCurrentVm(tx, key, null, false, noWait);
   } catch (error) {
     if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
     busy = error;
@@ -197,7 +199,7 @@ export async function assertDEntryAccountHostWriter(
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
       and (phase='running' or (${Boolean(busy)} and phase='stopping'))
-      and job_id is not null for share`;
+      and job_id is not null for share ${noWait ? tx`nowait` : tx``}`;
   if (!row) denied();
   if (busy) throw busy;
 }

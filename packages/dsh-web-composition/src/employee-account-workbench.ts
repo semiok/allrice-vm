@@ -9,6 +9,7 @@ import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
   type DEntryDelegationStatus,
+  type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import {
@@ -35,6 +36,7 @@ import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
+import { bindEmployeeDelegationTeam } from './employee-delegation-team';
 import {
   bindEmployeeVocationalSkills,
   vocationalSkillsPanel,
@@ -72,6 +74,10 @@ export interface EmployeeAccountWorkbenchPort {
     id: string,
     signal: AbortSignal,
   ): Promise<DEntryDelegationStatus>;
+  readDelegationTeam?(
+    root: DEntryAccountWorkbenchRoot,
+    signal: AbortSignal,
+  ): Promise<DEntryDelegationTeam>;
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
     wanted:
@@ -171,6 +177,13 @@ export function bindEmployeeAccountWorkbench(
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
+        const sessions = (workspace?.sessions ?? []).filter(
+          (thread) =>
+            thread.ownerId === port.principal.personId &&
+            thread.visibility === 'private' &&
+            thread.archivedAt === null &&
+            !thread.teamSession,
+        );
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -182,35 +195,28 @@ export function bindEmployeeAccountWorkbench(
                 error,
                 tree: {
                   workspace,
-                  sessions: workspace.sessions.filter(
-                    (thread) =>
-                      thread.ownerId === port.principal.personId &&
-                      thread.visibility === 'private' &&
-                      thread.archivedAt === null,
-                  ),
+                  sessions,
                   activeId:
                     selected && !selected.signal.aborted
                       ? selected.root.target.threadId
                       : '',
                   onSelectSession(threadId) {
-                    const thread = workspace.sessions.find(
+                    const thread = sessions.find(
                       (thread) => thread.id === threadId,
                     );
                     if (thread)
                       choose(sessionEmployeeKey(thread), threadId, false);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
-                    const threadId =
-                      selected?.root.target.employeeInstanceId ===
-                      employeeInstanceId
-                        ? selected.root.target.threadId
-                        : workspace.sessions.find(
-                            (thread) =>
-                              thread.ownerId === port.principal.personId &&
-                              thread.archivedAt === null &&
-                              sessionEmployeeKey(thread) === employeeInstanceId,
-                          )?.id;
-                    if (threadId) choose(employeeInstanceId, threadId, false);
+                    const candidates = sessions.filter(
+                      (thread) =>
+                        sessionEmployeeKey(thread) === employeeInstanceId,
+                    );
+                    const thread =
+                      candidates.find(
+                        ({ id }) => id === selected?.root.target.threadId,
+                      ) ?? candidates[0];
+                    if (thread) choose(employeeInstanceId, thread.id, false);
                   },
                   onNewSession(employeeInstanceId) {
                     choose(employeeInstanceId, undefined, true);
@@ -484,18 +490,22 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      function openDelegation({
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+      }: DEntrySelectionInput & { threadId: string }) {
+        const target = { workspaceId, employeeInstanceId, threadId };
+        if (port.getDirectory()?.workspace.workspaceId === workspaceId)
+          select(target, false);
+        else location.assign('/chatflow/4.0?' + new URLSearchParams(target));
+      }
       if (port.readDelegation) {
         const seenDelegationThreads = new Set<string>();
         bindEmployeeDelegationCard(
           native,
           port.readDelegation,
-          ({ workspaceId, employeeInstanceId, threadId }) => {
-            const target = { workspaceId, employeeInstanceId, threadId };
-            if (port.getDirectory()?.workspace.workspaceId === workspaceId)
-              select(target, false);
-            else
-              location.assign('/chatflow/4.0?' + new URLSearchParams(target));
-          },
+          openDelegation,
           active,
           {
             subscribe: port.subscribeDirectory,
@@ -537,6 +547,22 @@ export function bindEmployeeAccountWorkbench(
             },
           })
         : undefined;
+      if (teamDock && port.readDelegationTeam)
+        bindEmployeeDelegationTeam(
+          native,
+          teamDock,
+          port.readDelegationTeam,
+          (target) => {
+            if (getSelected()?.root.target.threadId !== target.threadId)
+              openDelegation(target);
+          },
+          (threadId) =>
+            port
+              .getDirectory()
+              ?.workspace.sessions.some(
+                (thread) => thread.id === threadId && thread.teamSession,
+              ) ?? false,
+        );
       bindEmployeeSidebar(native, {
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,

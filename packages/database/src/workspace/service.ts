@@ -1,4 +1,7 @@
-import { accountDelegationPublished } from '../d-entry-delegation.ts';
+import {
+  accountDelegationPrepared,
+  accountDelegationPublished,
+} from '../d-entry-delegation.ts';
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
@@ -814,15 +817,32 @@ export function readDEntrySidebarSessionPage(
     | 'archivedOnly'
     | 'includeEmployeeGroups'
     | 'employeeInstanceId'
-  > & { threadId?: string; accountVmId?: string | null } = {},
+  > & {
+    threadId?: string;
+    accountVmId?: string | null;
+    includeTeamSessions?: boolean;
+    includeArchivedTeamSessions?: boolean;
+  } = {},
 ) {
-  const { threadId, accountVmId, ...page } = options;
+  const {
+    threadId,
+    accountVmId,
+    includeTeamSessions,
+    includeArchivedTeamSessions,
+    ...page
+  } = options;
   return readChatSessionPage(
     context,
     workspaceId,
     { ...page, cursor, limit: 50 },
     sql,
-    { employeeIds: currentEmployeeIds, threadId, accountVmId },
+    {
+      employeeIds: currentEmployeeIds,
+      threadId,
+      accountVmId,
+      includeTeamSessions,
+      includeArchivedTeamSessions,
+    },
   );
 }
 
@@ -835,6 +855,8 @@ async function readChatSessionPage(
     employeeIds: readonly string[] | undefined;
     threadId?: string;
     accountVmId?: string | null;
+    includeTeamSessions?: boolean;
+    includeArchivedTeamSessions?: boolean;
   },
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput, sql);
@@ -846,7 +868,16 @@ async function readChatSessionPage(
     ? UuidSchema.parse(options.employeeInstanceId)
     : null;
   const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
-  const publishedSession = sql`and (s.execution_generation <> '4.0' or ${accountDelegationPublished(sql)})`;
+  const publishedSession = sql`and (s.execution_generation <> '4.0' or ${
+    dEntry?.includeTeamSessions
+      ? accountDelegationPublished(sql)
+      : sql`not ${accountDelegationPrepared(sql)}
+        ${
+          dEntry?.includeArchivedTeamSessions
+            ? sql`or (s.archived_at is not null and ${accountDelegationPublished(sql)})`
+            : sql``
+        }`
+  })`;
   const dEntryFilter = dEntry
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'

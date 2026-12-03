@@ -80,6 +80,9 @@ export function createAccountTaskObserver(input: {
         messageId: attempt.messageId,
         source: task.source,
         ...(task.source !== 'schedule' && { requestId: task.requestId }),
+        ...(task.input.teamReturnToLead === true && {
+          teamReturn: true as const,
+        }),
       },
       signal,
     );

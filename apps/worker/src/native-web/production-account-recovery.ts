@@ -6,16 +6,24 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountHostWriter,
   DataAccessError,
+  dEntryTeamReturnRequestId,
   getDatabase,
   hasUnsettledDEntryRootEffects,
   readContentPrincipal,
+  readCurrentPersonVmWakeEmployee,
   withDEntryBusinessAuthority,
   type DEntryAccountHostStore,
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
 } from '@allrice/database';
 import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
+import {
+  assertAccountTeamReturn,
+  AccountTeamReturnRevoked,
+  type ReadTeamReturnPreference,
+} from './account-team-return-authority.js';
 
 const denied = () => new DataAccessError('authorization_denied');
 
@@ -35,6 +43,31 @@ function login(
   };
 }
 
+async function teamReturnLeadCurrent(
+  binding: DEntryEmployeeSessionBinding,
+  context: RequestContext,
+) {
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      await tx`set local statement_timeout = '1500ms'`;
+      if (!(await readContentPrincipal(context, tx))?.writable) return false;
+      const employee = await readCurrentPersonVmWakeEmployee(
+        tx,
+        binding,
+        binding.employeeInstanceId,
+      );
+      if (employee?.workspaceId !== binding.workspaceId) return false;
+      const [thread] = await tx`select id from allrice_chat_sessions
+        where id=${binding.threadId} and organization_id=${binding.organizationId}
+          and workspace_id=${binding.workspaceId} and owner_id=${binding.personId}
+          and employee_instance_id=${binding.employeeInstanceId} and archived_at is null
+          and visibility='private' and execution_generation='4.0'`;
+      return Boolean(thread);
+    },
+  );
+}
+
 export async function readAccountRecoveryPrompt(
   binding: DEntryEmployeeSessionBinding,
   prior: DEntryAccountExecutionFence,
@@ -47,9 +80,13 @@ export async function readAccountRecoveryPrompt(
     {
       request_id: string;
       login_session_id: string;
+      team_return: boolean;
+      issuer: unknown;
     }[]
   >`
-    select q.request_id,q.login_session_id
+    select q.request_id,q.login_session_id,
+      (q.source='delegation' and q.input->>'teamReturnToLead'='true') is true as team_return,
+      q.input->'delegation' as issuer
     from allrice_d_entry_task_queue q
     where q.id=${prior.executionId} and q.person_id=${binding.personId}
       and q.organization_id=${binding.organizationId} and q.vm_id=${binding.vmId}
@@ -69,16 +106,33 @@ export async function readAccountRecoveryPrompt(
     !original ||
     (await getDatabase().begin((tx) =>
       hasUnsettledDEntryRootEffects(tx, binding),
-    )) ||
+    ))
+  )
+    return null;
+  // Finding a pending native cut grants no right to resume. A team
+  // return still needs this cut to retire its input after logout.
+  if (original.team_return) {
+    const issuer = DEntryDelegationOriginSchema.safeParse(original.issuer);
+    if (
+      !issuer.success ||
+      issuer.data.nativeSessionId !== binding.nativeSessionId ||
+      original.request_id !== dEntryTeamReturnRequestId(issuer.data.runId)
+    )
+      return null;
+  } else if (
     !(
       await readContentPrincipal(
         login(binding, prior.executionId, original.login_session_id),
       )
     )?.writable
-  )
+  ) {
     return null;
+  }
   signal.throwIfAborted();
-  return original.request_id;
+  return {
+    requestId: original.request_id,
+    ...(original.team_return && { teamReturn: true as const }),
+  };
 }
 
 export async function readAccountRecoveryDecision(
@@ -110,6 +164,7 @@ export async function readAccountRecoveryDecision(
 
 export function createAccountRecoveryAuthority(
   store: DEntryAccountHostStore,
+  readTeamReturnPreference?: ReadTeamReturnPreference,
 ): DEntryTaskRecoveryAuthority {
   return {
     async withCurrent(host, binding, task, checkpoint, signal, operation) {
@@ -129,6 +184,15 @@ export function createAccountRecoveryAuthority(
         !sameCheckpoint(task.checkpoint, checkpoint)
       )
         throw denied();
+      const teamReturn = task.input.teamReturnToLead === true;
+      if (
+        teamReturn &&
+        !(await teamReturnLeadCurrent(
+          binding,
+          login(binding, task.id, task.loginSessionId),
+        ))
+      )
+        throw new AccountTeamReturnRevoked();
       return withDEntryBusinessAuthority(
         {
           address: binding,
@@ -174,10 +238,24 @@ export function createAccountRecoveryAuthority(
             for share of q,f`;
           if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
             throw denied();
+          await assertAccountTeamReturn(
+            tx,
+            host,
+            binding,
+            task,
+            active,
+            readTeamReturnPreference,
+          );
+          // Team return has no A3 write in this callback. Only the final
+          // exact Guest resume needs the shared Host fence.
+          if (teamReturn)
+            await assertDEntryAccountHostWriter(tx, host, true, true);
           active.throwIfAborted();
           return operation(active);
         },
-        (use) => store.withWriter(host, ({ tx }) => use(tx)),
+        teamReturn
+          ? undefined
+          : (use) => store.withWriter(host, ({ tx }) => use(tx)),
       );
     },
   };

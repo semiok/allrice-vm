@@ -14,6 +14,8 @@ import {
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
+  DataAccessError,
+  DEntryA2WriteFrozenError,
   getDatabase,
   getEmployeeInstance,
   readAccountBrandMediaGrant,
@@ -54,6 +56,16 @@ import {
   scheduledRunId,
 } from './production-scheduled-model.js';
 import type { NativeRunJournalOwners } from './production-native-run-reconciliation.js';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../d-entry/account-stream-authority.js';
+import {
+  assertAccountTeamReturn,
+  readAccountTeamReturnModelText,
+  type ReadTeamReturnPreference,
+} from '../native-web/account-team-return-authority.js';
+import { NativePromptReprepare } from '../native-web/employee-session-authority.js';
 
 export type AccountNativeModelGuest = Pick<
   NativeWebOwner,
@@ -81,6 +93,7 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
     key: DEntryAccountHostKey;
     guest: AccountNativeModelGuest;
     sessions: DEntryEmployeeSessionNativePort;
+    readTeamReturnPreference?: ReadTeamReturnPreference;
     openAiSolHigh?(): boolean;
     readAcceptedMessage(
       nativeSessionId: string,
@@ -158,6 +171,7 @@ export function createProductionAccountModel(
       key,
       guest,
       sessions,
+      readTeamReturnPreference,
       openAiSolHigh,
       readAcceptedMessage,
       readGoalAttempt,
@@ -564,6 +578,7 @@ export function createProductionAccountModel(
       signal.throwIfAborted();
     }
     const teamEmployee = root.binding;
+    const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -578,6 +593,48 @@ export function createProductionAccountModel(
         signal.throwIfAborted();
       }
       await assertTeamGrant(signal, tx);
+      if (teamReturnTask && tx) {
+        try {
+          await assertAccountTeamReturn(
+            tx,
+            key,
+            teamEmployee,
+            teamReturnTask,
+            signal,
+            readTeamReturnPreference,
+          );
+        } catch (error) {
+          if (
+            error instanceof DEntryA2WriteFrozenError ||
+            error instanceof NativePromptReprepare
+          )
+            throw new AccountAuthorityLeaseBusy();
+          if (
+            error instanceof DataAccessError &&
+            error.code === 'authorization_denied'
+          )
+            return denied();
+          throw error;
+        }
+      }
+    }
+    async function withTeamReturnDelivery(
+      signal: AbortSignal,
+      write: () => Promise<void>,
+    ) {
+      let written: Promise<void> | undefined;
+      await awaitAccountAuthorityRead(signal, async () => {
+        if (written) return denied();
+        await getDatabase().begin(async (tx) => {
+          await assertPluginGrants(signal, tx);
+          signal.throwIfAborted();
+          // The gateway calls response.write synchronously. Join any
+          // downstream drain after releasing the disclosure row locks.
+          written = write();
+          void written.catch(() => {});
+        });
+      });
+      await written;
     }
     async function assertTeamGrant(
       signal: AbortSignal,
@@ -703,6 +760,13 @@ export function createProductionAccountModel(
       goal,
       scheduledOnly: Boolean(scheduledOnly),
       toolDelegation: task.source === 'delegation',
+      ...(teamReturnTask &&
+        kind === 'assistant' && {
+          teamReturnReport: {
+            messageId,
+            text: readAccountTeamReturnModelText(teamReturnTask),
+          },
+        }),
       ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,
@@ -710,9 +774,12 @@ export function createProductionAccountModel(
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
-        wanted.teamGrantEpoch || wanted.brandMediaGrant
+        teamReturnTask || wanted.teamGrantEpoch || wanted.brandMediaGrant
           ? assertPluginGrants
           : undefined,
+      withTeamReturnDelivery: teamReturnTask
+        ? withTeamReturnDelivery
+        : undefined,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

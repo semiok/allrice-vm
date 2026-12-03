@@ -3737,6 +3737,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
+          const composerTeamState = (enabled: boolean) =>
+            composerTeam.and(
+              page.locator(`[aria-checked="${enabled}"]:enabled`),
+            );
+          async function captureTeamComposer(enabled: boolean) {
+            if (!dockEvidence) return;
+            const viewport = page.viewportSize()!;
+            const dark = await page
+              .locator('body')
+              .evaluate((body) => body.hasAttribute('data-ds-dark-theme'));
+            const state = enabled ? 'on' : 'off';
+            try {
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.emulateMedia({ colorScheme: theme });
+                  await page.waitForFunction(
+                    (isDark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') ===
+                      isDark,
+                    theme === 'dark',
+                  );
+                  await composerTeamState(enabled).waitFor();
+                  await page.screenshot({
+                    path: join(
+                      dockEvidence,
+                      `team-composer-${state}-${width}-${theme}.png`,
+                    ),
+                    animations: 'disabled',
+                  });
+                }
+              }
+            } finally {
+              await page.setViewportSize(viewport);
+              await page.emulateMedia({ colorScheme: dark ? 'dark' : 'light' });
+            }
+          }
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.locator('article').filter({
             has: page.getByRole('button', { name: '团队任务', exact: true }),
@@ -3841,7 +3878,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   status === 503,
               ),
             ).toBe(true);
-            expect(await composerTeam.count()).toBe(0);
+            await composerTeam.and(page.locator(':disabled')).waitFor();
             failTeamRead = false;
             await retry.click();
             await antToggle.and(page.locator(':enabled')).waitFor();
@@ -3865,7 +3902,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               calls.filter(({ method }) => method === 'session/prompt'),
             ).toEqual([]);
-            expect(await composerTeam.count()).toBe(0);
+            await composerTeamState(false).waitFor();
             await clearGuideDraft(editor(roots[0]!));
             await guide
               .getByRole('button', { name: '返回新会话', exact: true })
@@ -3956,7 +3993,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await openTeamGuide();
             await antToggle.and(page.locator(':enabled')).waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            expect(await nativeTeam.count()).toBe(0);
+            await composerTeamState(false).waitFor();
             await vi.waitFor(() => expect(antPreferences.size).toBe(0));
             await teamGuide
               .getByRole('button', { name: '开启并填入示例' })
@@ -3988,6 +4025,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toBe(true);
             await composerTeam.waitFor();
             expect(await teamShortcut.getAttribute('data-active')).toBe('true');
+            expect(
+              await composerTeam.evaluate(
+                (element) =>
+                  getComputedStyle(element).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ) ===
+                  getComputedStyle(document.body).getPropertyValue(
+                    '--dsw-alias-brand-primary',
+                  ),
+              ),
+            ).toBe(true);
             if (dockEvidence)
               await page.screenshot({
                 path: join(dockEvidence, 'team-on.png'),
@@ -4002,12 +4050,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               )
               .toBe(true);
-            expect(await nativeTeam.count()).toBe(0);
-            if (dockEvidence)
-              await page.screenshot({
-                path: join(dockEvidence, 'team-composer-on.png'),
-                animations: 'disabled',
-              });
+            await captureTeamComposer(true);
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
@@ -4101,7 +4144,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
             }
             await composerTeam.waitFor();
-            expect(await nativeTeam.count()).toBe(0);
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
             phase = 'team-composer-write-failed';
             failTeamWrite = true;
@@ -4115,12 +4157,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             failTeamWrite = false;
             phase = 'first';
             await composerTeam.click();
-            await composerTeam.waitFor({ state: 'hidden' });
-            if (dockEvidence)
-              await page.screenshot({
-                path: join(dockEvidence, 'team-composer-off.png'),
-                animations: 'disabled',
-              });
+            await composerTeamState(false).waitFor();
+            await captureTeamComposer(false);
             await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await teamShortcut.getAttribute('data-active')).toBeNull();
@@ -4161,7 +4199,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await antToggle.getAttribute('aria-checked')).toBe(
                 'false',
               );
-              expect(await composerTeam.count()).toBe(0);
+              await composerTeamState(false).waitFor();
               expect(
                 antPreferences.get(roots[0]!.nativeSessionId)?.revision,
               ).toBe(2);
@@ -4209,8 +4247,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
               .toBe(true);
             await draft.fill('');
-            await composerTeam.waitFor();
-            expect(await nativeTeam.count()).toBe(0);
+            await composerTeamState(true).waitFor();
             await openTeamCatalog();
             await teamCard.getByRole('button', { name: '启用到员工…' }).click();
             await teamDialog
@@ -4257,7 +4294,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await composerTeam.waitFor();
-            expect(await nativeTeam.count()).toBe(0);
             await openTeamCatalog();
             await teamCard
               .getByRole('button', { name: '团队任务', exact: true })
@@ -6080,20 +6116,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '打开', exact: true })
             .click();
           await toggleTeamFromGuide();
-          await composerTeam.waitFor();
-          expect(await nativeTeam.count()).toBe(0);
+          await composerTeamState(true).waitFor();
           const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
           antPreferences.set(pendingB.nativeSessionId, {
             enabled: false,
             revision: beforeClose.revision + 1,
           });
-          await composerTeam.waitFor({ state: 'hidden' });
+          await composerTeamState(false).waitFor();
           antPreferences.set(pendingB.nativeSessionId, {
             enabled: true,
             revision: beforeClose.revision + 2,
           });
-          await composerTeam.waitFor();
-          expect(await nativeTeam.count()).toBe(0);
+          await composerTeamState(true).waitFor();
           phase = 'team-plugin-revoked';
           // Another client changes the grant without a local DOM event or
           // BroadcastChannel notification.

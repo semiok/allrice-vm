@@ -22,6 +22,14 @@ function denied(): never {
   throw new DataAccessError('authorization_denied');
 }
 
+// The public denial stays the same. Team return recovery must distinguish
+// a revoker that is still draining writes from a committed access change.
+export class DEntryA2WriteFrozenError extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
 function scopeAddress(scope: DEntryA2RevocationScope) {
   return JSON.stringify([
     scope.organizationId.toLowerCase(),
@@ -105,7 +113,7 @@ async function currentWriteTarget(
         )
     ))
     limit 1`;
-  if (frozen) return denied();
+  if (frozen) throw new DEntryA2WriteFrozenError();
 
   const origin = await readDEntryEmployeeSessionOrigin(binding, tx);
   if (

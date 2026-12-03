@@ -56,6 +56,7 @@ export const accountDirectorySchema = z.strictObject({
         archivedAt: z.null(),
         pinnedAt: z.string().nullable().optional(),
         running: z.boolean().optional(),
+        teamSession: z.boolean().optional(),
       }),
     ),
   }),

@@ -1,6 +1,7 @@
 import type { z as Zod } from 'zod';
 
 export const DEntryDelegationToolName = 'delegate_to_colleague';
+export const DEntryDelegationReturnTextLimit = 12_000;
 
 /** The account Guest supplies the Zod instance from its sealed DSH profile. */
 export function createDEntryDelegationToolInput(z: typeof Zod) {
