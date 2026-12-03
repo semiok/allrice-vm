@@ -1300,6 +1300,15 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await send('请把周报核对写成通用技能。');
         const preview = page.getByRole('region', { name: '技能预览' });
         const install = preview.getByRole('button', { name: '确认安装' });
+        const expandNewestTurn = async () => {
+          const group = page
+            .getByRole('button', { name: /^已完成，用时/ })
+            .last();
+          await group.waitFor();
+          if ((await group.getAttribute('aria-expanded')) === 'false')
+            await group.click();
+        };
+        await expandNewestTurn();
         await install.waitFor().catch(async (error: unknown) => {
           await page.screenshot({ path: join(artifacts, 'missing-card.png') });
           await writeFile(
@@ -1323,10 +1332,18 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           { draftId: id(1), enabledEmployeeIds: [target.employeeInstanceId] },
         ]);
         await send('请升级技能，增加异常检查。');
+        await page
+          .getByRole('button', { name: /^已完成，用时/ })
+          .nth(1)
+          .waitFor();
+        await expandNewestTurn();
         const upgrade = preview.getByRole('button', { name: '确认升级' });
         await upgrade.waitFor();
         await preview.getByText(/增加异常记录和报告模板/).waitFor();
-        await preview.getByRole('checkbox', { name: '运营助理' }).check();
+        await preview
+          .filter({ has: upgrade })
+          .getByRole('checkbox', { name: '运营助理' })
+          .check();
         await capture(
           'preview-upgrade',
           preview.filter({
@@ -1337,7 +1354,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await preview.getByText('已升级', { exact: true }).waitFor();
         expect(posts.at(-1)).toEqual({
           draftId: id(2),
-          enabledEmployeeIds: [other],
+          enabledEmployeeIds: [target.employeeInstanceId, other],
         });
 
         await page

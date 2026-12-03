@@ -66,6 +66,7 @@ import {
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
+import { nativeWebSkillSource } from './skill-source.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes a hot-enabled market Skill and confirms employee-authored versions alongside sealed memory on the same running rc.2 conversation',
@@ -1050,6 +1051,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           id: first.skill.id,
         }),
       ]);
+      const skillSource = nativeWebSkillSource(
+        context,
+        {
+          scopeId: randomUUID(),
+          access: 'execute',
+          identity,
+          root: {
+            nativeSessionId: SessionId(sessionId),
+            rootOriginDigest: 'fixture-native-create-proof',
+            rootBindingRef: 'fixture-owner-root',
+          },
+        },
+        binding,
+        { async assertCurrentBinding() {} },
+        true,
+      );
+      expect(await skillSource?.read({ kind: 'list' }, signal)).toMatchObject({
+        kind: 'catalog',
+        entries: expect.arrayContaining([expect.objectContaining({ name })]),
+      });
       const load = await prompt(false, false, {
         name: 'skill',
         args: { name },
