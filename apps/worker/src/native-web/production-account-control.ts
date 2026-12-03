@@ -358,7 +358,10 @@ export function runAccountTeamDelegation(
         target.employeeInstanceId === issuer.binding.employeeInstanceId
       )
         throw denied();
-      const context = { ...issuer.context, workspaceId: target.workspaceId };
+      const context = await readCurrentWorkspaceWriteContext(
+        { ...issuer.context, workspaceId: target.workspaceId },
+        target.workspaceId,
+      );
       const { requestId, operationId } = dEntryDelegationDeliveryIds(
         issuer.proof.runId,
         target.employeeInstanceId,

@@ -1082,7 +1082,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       async function teamControl(
         state?: Awaited<ReturnType<typeof runAccountTeamTaskControl>>,
-        id = sessionId,
+        id: string = sessionId,
       ) {
         const checking = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
         function exactRoot() {
