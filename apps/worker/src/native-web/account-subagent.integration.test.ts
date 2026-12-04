@@ -284,6 +284,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         childId: '',
       };
       const restoredReply = '热重装最终答案：4';
+      let parallelListId: string | undefined;
+      let droppedTeamReads = 0;
+      let dropTeamRecheck = false;
       function toolCall(
         name: string,
         args: object,
@@ -325,6 +328,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await accepting;
             const resolved = await resolveReference(request, binding, active);
             await resolved.dispatch(response, active);
+            if (parallelListId && droppedTeamReads === 0)
+              dropTeamRecheck = true;
             return;
           }
           const json = (value: unknown, status = 200) =>
@@ -408,13 +413,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   signal: active,
                 }),
               );
-            if (body.command === 'read-ant-collab-grant')
+            if (body.command === 'read-ant-collab-grant') {
+              if (dropTeamRecheck && body.args.forExecution) {
+                if (++droppedTeamReads === 2) dropTeamRecheck = false;
+                return json(null, 502);
+              }
               return json(
                 await readAccountGuestTeamGrant(
                   origin.binding,
                   body.args.forExecution,
                 ),
               );
+            }
             throw Error('Unexpected native control command ' + body.command);
           }
           throw Error('Unexpected fixture request');
@@ -832,13 +842,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const numbers = ['报数结果：17', '报数结果：25']
                   .filter((entry) => messages.includes(entry))
                   .map((entry) => Number(entry.slice(-2)));
-                summary =
-                  numbers.length === 2
-                    ? '合计：' + numbers.reduce((sum, number) => sum + number)
-                    : '等待报数。';
-                chunks = [{ type: 'text-delta', index: 0, text: summary }];
-                if (numbers.length === 2)
-                  result.resolve(Number(summary.slice(-2)));
+                if (startChildren && numbers.length === 2 && !parallelListId) {
+                  parallelListId = randomUUID();
+                  chunks = [toolCall('list_agents', {}, parallelListId)];
+                } else {
+                  if (startChildren && numbers.length === 2)
+                    expect(input.messages).toEqual(
+                      expect.arrayContaining([
+                        expect.objectContaining({
+                          role: 'tool',
+                          toolCallId: parallelListId,
+                          isError: false,
+                        }),
+                      ]),
+                    );
+                  summary =
+                    numbers.length === 2
+                      ? '合计：' + numbers.reduce((sum, number) => sum + number)
+                      : '等待报数。';
+                  chunks = [{ type: 'text-delta', index: 0, text: summary }];
+                  if (numbers.length === 2)
+                    result.resolve(Number(summary.slice(-2)));
+                }
               }
             }
             await wire.text();
@@ -971,7 +996,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             waitForPromptFact(
               Promise.race([expected.completion, error.promise]),
               AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-            ),
+            ).catch(async (cause: unknown) => {
+              const terminal = await readControl(
+                'fixture-subagent-terminal',
+                { id },
+                signal,
+              );
+              throw Error(
+                JSON.stringify({
+                  terminal,
+                  droppedTeamReads,
+                  children: children.size,
+                }),
+                { cause },
+              );
+            }),
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
         expect(
@@ -1094,6 +1133,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       startChildren = false;
       expect(summary).toBe('合计：42');
+      expect(droppedTeamReads).toBe(2);
       expect(
         new Set(childCalls.map(({ native }) => native.sessionId)).size,
       ).toBe(2);
@@ -1163,6 +1203,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(
         db.begin((tx) => readSubagentPluginGrant(tx, root, true)),
       ).resolves.toBeNull();
+      await prompt('卸载后的普通对话');
+      for (const tool of [
+        'subagent',
+        'send_message',
+        'interrupt_agent',
+        'list_agents',
+      ])
+        expect(rootTools.at(-1)).not.toContain(tool);
       await changeSubagentPlugin(
         context,
         pluginScope,

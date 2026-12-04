@@ -677,6 +677,13 @@ export async function setupNativeWebFixture(
                    return Response.json({ value: reply?.data.message.content
                      .filter(block => block.type === 'text').map(block => block.text).join('') ?? null });
                  }
+                 if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-terminal') {
+                   const journal = await readNativeDelegationJournal(ctx, id, signal);
+                   const terminal = journal.events.slice(journal.inheritedEventCount).findLast(
+                     event => event.type === 'turn/end',
+                   );
+                   return Response.json({ value: terminal?.data.reason ?? null });
+                 }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
                      value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
