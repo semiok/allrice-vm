@@ -4504,7 +4504,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             matches: (request: PlaywrightRequest) => boolean,
             mode: 'before' | 'after' | 'lose-reply' | 'unavailable' = 'before',
           ) {
-            const entered = Promise.withResolvers<void>();
+            const entered = Promise.withResolvers<PlaywrightRequest>();
             const release = Promise.withResolvers<void>();
             let held = false;
             const hold = async (route: Route) => {
@@ -4515,7 +4515,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   mode === 'before' || mode === 'unavailable'
                     ? undefined
                     : await route.fetch();
-                entered.resolve();
+                entered.resolve(route.request());
                 await release.promise;
                 if (mode === 'lose-reply') await route.abort();
                 else if (mode === 'unavailable')
@@ -5345,13 +5345,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               requestedWrites.length = 0;
               const alternating = await holdTeamRpc(isTeamSave, 'lose-reply');
-              const recovery = await holdTeamRpc(
-                (request) =>
-                  request.method() === 'POST' &&
-                  request.postDataJSON()?.endpoint ===
-                    'allrice-ant-collab/read',
-                'unavailable',
-              );
+              let recovery: Awaited<ReturnType<typeof holdTeamRpc>> | undefined;
               try {
                 const closed = page.waitForResponse((response) => {
                   const request = response.request();
@@ -5371,11 +5365,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   enabled: true,
                   revision: 3,
                 });
+                // Install the fault after the write is already in flight.
+                // While its reply is held, the composer suppresses renewals.
+                recovery = await holdTeamRpc(
+                  (request) =>
+                    request.method() === 'POST' &&
+                    request.postDataJSON()?.endpoint ===
+                      'allrice-ant-collab/read',
+                  'unavailable',
+                );
                 alternating.release();
-                await recovery.entered;
+                const recoveryRequest = await recovery.entered;
                 await clickComposerFirstFrame(true);
                 await clickComposerFirstFrame(false);
+                const rejectedRead = page.waitForResponse(
+                  (response) => response.request() === recoveryRequest,
+                );
                 recovery.release();
+                expect((await rejectedRead).status()).toBe(503);
                 expect(await (await closed).json()).toMatchObject({
                   result: { ok: true, value: { enabled: false, revision: 4 } },
                 });
@@ -5385,7 +5392,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ]);
               } finally {
                 await alternating.dispose();
-                await recovery.dispose();
+                await recovery?.dispose();
               }
             } finally {
               page.off('request', recordWrite);
