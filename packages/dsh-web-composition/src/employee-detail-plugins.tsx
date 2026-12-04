@@ -786,8 +786,14 @@ export function bindEmployeeDetailPlugins(
           teamState &&
           createPortal(
             <div ref={teamLayer} className={css.teamLayer}>
+              <div
+                className={css.teamMask}
+                aria-hidden="true"
+                onClick={() => closeTeam()}
+              />
               <Dialog
                 open
+                disablePointerDismissal
                 onOpenChange={(open) => {
                   if (!open) closeTeam();
                 }}

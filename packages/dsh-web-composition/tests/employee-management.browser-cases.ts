@@ -358,6 +358,13 @@ export function registerEmployeeManagementBrowserCases() {
             expect(b.y - (a.y + a.height)).toBeCloseTo(12, 0);
           }
           await shot('details');
+          const closeBox = (await details
+            .getByRole('button', { name: '关闭', exact: true })
+            .boundingBox())!;
+          const closePoint = {
+            x: closeBox.x + closeBox.width / 2,
+            y: closeBox.y + closeBox.height / 2,
+          };
 
           await team.click();
           const guide = dialog('团队任务');
@@ -374,7 +381,10 @@ export function registerEmployeeManagementBrowserCases() {
             await thumb.evaluate((node) => getComputedStyle(node).boxShadow),
           ).not.toBe('none');
           await shot('team-guide');
-          await page.mouse.click(4, 4);
+          const guideBox = (await guide.boundingBox())!;
+          // The lower dialog's close button is outside the guide at this viewport.
+          expect(closePoint.y).toBeLessThan(guideBox.y);
+          await page.mouse.click(closePoint.x, closePoint.y);
           await guide.waitFor({ state: 'detached' });
           expect(await details.isVisible()).toBe(true);
 

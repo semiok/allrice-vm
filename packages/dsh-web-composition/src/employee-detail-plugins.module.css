@@ -58,8 +58,15 @@
   grid-auto-rows: minmax(var(--ar-space-10), auto);
 }
 
-/* The nested dialog's own pointer backdrop must sit above employee details. */
+/* Base UI elides the visible backdrop for nested dialogs. */
 .teamLayer {
   position: relative;
   z-index: 1102;
+}
+
+.teamMask {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: var(--ar-scrim);
 }

@@ -1145,14 +1145,14 @@ suite('U1 employee archive lifecycle', () => {
           animations: 'disabled',
         });
         await titleInput.fill('核对完成');
+        await titleInput.press('Shift+Escape');
+        expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionstart');
         await titleInput.press('Escape');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionend');
-        await titleInput.press('Shift+Escape');
-        expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
