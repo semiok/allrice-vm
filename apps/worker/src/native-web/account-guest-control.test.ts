@@ -330,6 +330,66 @@ it('rechecks the current Team grant once after its own deadline and honors denia
   }
 });
 
+it('preserves an explicit Team revocation after two unconfirmed replies', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockRejectedValueOnce(new DOMException('Socket closed', 'AbortError'))
+    .mockResolvedValueOnce(Response.json({ epoch: null }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(new Set(send.mock.calls.map(([, init]) => init?.body)).size).toBe(1);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('does not open a third Team grant read after the retry deadline', async () => {
+  const retry = new AbortController();
+  const expired = new DOMException('Grant read deadline', 'TimeoutError');
+  const timeout = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(new AbortController().signal)
+    .mockReturnValueOnce(retry.signal);
+  const response = new Response(null, { status: 502 });
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockImplementationOnce(async () => {
+      retry.abort(expired);
+      return response;
+    });
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).rejects.toBe(expired);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(timeout.mock.calls).toEqual([[1_000], [2_000]]);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
 it('never retries a plugin grant read cancelled by the Guest or caller', async () => {
   const send = vi
     .spyOn(globalThis, 'fetch')

@@ -853,7 +853,7 @@ function isAccountGuestWriteFrozen(response: Response) {
   );
 }
 
-function waitForAccountGuestWriteDrain(signal: AbortSignal) {
+function waitForAccountGuestControlRetry(signal: AbortSignal) {
   return delay(100, undefined, { signal, ref: false }).catch(
     (error: unknown) => {
       signal.throwIfAborted();
@@ -905,28 +905,39 @@ async function readAccountGuestToolGrant(
       caller.throwIfAborted();
       if (!isAccountGuestWriteFrozen(response))
         return { ok: false as const, status: response.status };
-      await waitForAccountGuestWriteDrain(signal);
+      await waitForAccountGuestControlRetry(signal);
     }
   };
-  const first = AbortSignal.timeout(firstTimeoutMs);
-  try {
-    const result = await read(first);
-    // Egress can lose its admission read before returning a grant. A fresh
-    // authenticated read is still required after its generic 502 response.
-    if (result.ok || result.status !== 502) return result;
-  } catch (error) {
+  const liveTeam = command === 'read-ant-collab-grant' && args.forExecution;
+  const lastAttempt = liveTeam ? 2 : 1;
+  let deadline = AbortSignal.timeout(firstTimeoutMs);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await read(deadline);
+      // A generic 502 did not confirm the grant. Check it again using the
+      // exact same authenticated scope. A definitive reply ends the read.
+      if (result.ok || result.status !== 502 || attempt === lastAttempt)
+        return result;
+    } catch (error) {
+      caller.throwIfAborted();
+      if (
+        attempt === lastAttempt ||
+        (!(attempt === 0 && deadline.aborted && error === deadline.reason) &&
+          !accountGuestReadTransportFailed(error))
+      )
+        throw error;
+    }
     caller.throwIfAborted();
-    if (
-      !(first.aborted && error === first.reason) &&
-      !accountGuestReadTransportFailed(error)
-    )
-      throw error;
+    if (attempt === 0) {
+      // A live Team recheck can contend with native child startup and
+      // settlement. Let the Worker complete its bounded 1.5 s shared read.
+      deadline = AbortSignal.timeout(liveTeam ? 2_000 : 1_000);
+    } else {
+      // If the retry also lost its reply, wait for that contention to clear
+      // and reuse the same deadline for one fresh read.
+      await waitForAccountGuestControlRetry(AbortSignal.any([caller, deadline]));
+    }
   }
-  caller.throwIfAborted();
-  return read(AbortSignal.timeout(1_000)).catch((error: unknown) => {
-    caller.throwIfAborted();
-    throw error;
-  });
 }
 
 export async function readAccountGuestTeamGrant(
@@ -1092,7 +1103,7 @@ export async function readAccountGuestSessionBinding(
           await response.body?.cancel().catch(() => {});
           active.signal.throwIfAborted();
           if (isAccountGuestWriteFrozen(response)) {
-            await waitForAccountGuestWriteDrain(active.signal);
+            await waitForAccountGuestControlRetry(active.signal);
             continue;
           }
           if (response.status === 502 && !retried) {

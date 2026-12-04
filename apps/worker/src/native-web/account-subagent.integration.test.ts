@@ -328,6 +328,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await accepting;
             const resolved = await resolveReference(request, binding, active);
             await resolved.dispatch(response, active);
+            // Lose both Team recheck replies after the reference is issued.
+            // The child turns and native list result have already succeeded.
             if (parallelListId && droppedTeamReads === 0)
               dropTeamRecheck = true;
             return;
@@ -846,7 +848,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   parallelListId = randomUUID();
                   chunks = [toolCall('list_agents', {}, parallelListId)];
                 } else {
-                  if (startChildren && numbers.length === 2)
+                  if (startChildren && numbers.length === 2) {
+                    expect(schemas).toEqual(
+                      expect.arrayContaining([
+                        'list_agents',
+                        DEntryDelegationToolName,
+                      ]),
+                    );
                     expect(input.messages).toEqual(
                       expect.arrayContaining([
                         expect.objectContaining({
@@ -856,6 +864,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         }),
                       ]),
                     );
+                  }
                   summary =
                     numbers.length === 2
                       ? '合计：' + numbers.reduce((sum, number) => sum + number)
