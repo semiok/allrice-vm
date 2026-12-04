@@ -406,8 +406,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               '3'.repeat(64),
             );
             expect(body.generation).toBe(host.generation);
+            const sample = toggleProfile;
             if (
-              toggleProfile?.id === body.args.id &&
+              sample &&
+              sample.id === body.args.id &&
               (body.command === 'read-session' ||
                 body.command === 'read-ant-collab-grant')
             ) {
