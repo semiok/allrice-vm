@@ -38,6 +38,7 @@ import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
+import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
   createAccountAntCollab,
   createAccountAntCollabPreferenceStore,
@@ -904,8 +905,8 @@ describe('scoped native Ant Collaboration composition', () => {
 
   it('refuses a stored receipt until a disconnected write finishes committing', async () => {
     const f = fixture();
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const started = deferred();
+    const release = deferred();
     const caller = new AbortController();
     f.compareAndSet.mockImplementationOnce(async (_root, epoch, _, value) => {
       started.resolve();
