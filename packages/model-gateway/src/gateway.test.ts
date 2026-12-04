@@ -18,7 +18,10 @@ import { ModelGatewayError } from './contract.ts';
 import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
 import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
-import { withGatewayAuthTransaction } from './transport.ts';
+import {
+  registerModelDispatchRetryBudget,
+  withGatewayAuthTransaction,
+} from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
 import { DEEPSEEK_CHAT_URL, DEEPSEEK_RESPONSES_URL } from './deepseek-api.ts';
 import { OPENAI_RESPONSES_URL } from './openai-responses.ts';
@@ -347,6 +350,197 @@ it.each([
     ]);
   },
 );
+it.each([
+  'backoff',
+  'rollback',
+  'proof',
+  'grant',
+  'before-write',
+  'socket-write',
+  'reconnect',
+  'handshake',
+  'handshake-cancel',
+  'handshake-follow-cancel',
+  'acquired',
+] as const)(
+  'bounds predispatch recovery without canceling an authorized write (%s)',
+  async (expires) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const store = new FixtureStore();
+    const busy = Error('fixture grant busy');
+    const budget = new AbortController();
+    const caller = new AbortController();
+    const expired = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    const socketClosed = deferred();
+    let elapsed = false;
+    const recovery = {
+      signal: budget.signal,
+      assertCurrent() {
+        if (elapsed) throw expired;
+      },
+    };
+    let connections = 0;
+    upstream.server.on('connection', (socket) => {
+      connections++;
+      socket.once('close', () => {
+        if (expires === 'reconnect') elapsed = true;
+        socketClosed.resolve();
+      });
+    });
+    let followCurrent = true;
+    let loginChecks = 0;
+    let grants = 0;
+    let observedRetry = false;
+    let ownsProvider = provider;
+    const followOnly = expires === 'handshake-follow-cancel';
+    const cancelingHandshake = expires === 'handshake-cancel' || followOnly;
+    const handshaking = expires === 'handshake' || cancelingHandshake;
+    const finalized = deferred();
+    if (handshaking) {
+      const connect = buildConnector({ allowH2: false });
+      let connectCount = 0;
+      let retrySocketClosed = false;
+      const dispatcher = new Agent({
+        connect(options, callback) {
+          const number = ++connectCount;
+          connect(options, (error, socket) => {
+            if (error) {
+              callback(error, null);
+              return;
+            }
+            if (number !== 2) {
+              callback(null, socket);
+              return;
+            }
+            socket!.once('close', () => {
+              retrySocketClosed = true;
+            });
+            if (!followOnly) budget.abort(expired);
+            if (cancelingHandshake)
+              caller.abort(Error('fixture caller canceled'));
+            setTimeout(() => callback(null, socket), 25);
+          });
+        },
+      });
+      cleanup.push(() => dispatcher.destroy());
+      ownsProvider = {
+        ...provider,
+        fetchOwned(fetch, input, init) {
+          const owned = { ...init, dispatcher };
+          return fetch(input, owned);
+        },
+      };
+      const finishAttempt = store.finishAttempt.bind(store);
+      vi.spyOn(store, 'finishAttempt').mockImplementation(async (receipt) => {
+        try {
+          expect(retrySocketClosed).toBe(true);
+          if (cancelingHandshake) expect(receipt.outcome).toBe('canceled');
+          await finishAttempt(receipt);
+        } finally {
+          finalized.resolve();
+        }
+      });
+    }
+    const f = await gatewayFixture({
+      provider: ownsProvider,
+      store,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          canDispatch: () => followCurrent,
+          retryBeforeDispatch: (error) => (error === busy ? recovery : false),
+          async deliver(_signal, write) {
+            await write(() => {});
+          },
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          if (grants === 1 && expires === 'proof' && !observedRetry) {
+            observedRetry = true;
+            const stopped = once(signal, 'abort');
+            budget.abort(expired);
+            await stopped;
+          }
+          signal.throwIfAborted();
+        },
+        async withAccountModelDispatch(
+          _binding,
+          signal,
+          _route,
+          _effort,
+          write,
+        ) {
+          if (++grants === 1 && !followOnly) {
+            if (expires === 'backoff')
+              setTimeout(() => budget.abort(expired), 5);
+            if (expires === 'rollback') {
+              registerModelDispatchRetryBudget(recovery);
+              budget.abort(expired);
+              await socketClosed.promise;
+            }
+            throw busy;
+          }
+          if (expires === 'grant') {
+            budget.abort(expired);
+            await socketClosed.promise;
+            signal.throwIfAborted();
+          }
+          if (expires === 'before-write') elapsed = true;
+          await write(undefined, () => {
+            if (++loginChecks !== 2) return;
+            if (expires === 'reconnect' || handshaking) followCurrent = false;
+            if (expires === 'socket-write') elapsed = true;
+          });
+          budget.abort(expired);
+          signal.throwIfAborted();
+        },
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const response = await f
+      .collect(f.input(caller.signal))
+      .catch((error: unknown) => {
+        if (!caller.signal.aborted) throw error;
+        return [];
+      });
+    if (handshaking) await finalized.promise;
+    const completed = expires === 'acquired';
+    if (!caller.signal.aborted)
+      expect(response.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: completed ? 'stop' : 'error' },
+      });
+    expect(grants).toBe(
+      completed ||
+        expires === 'grant' ||
+        (handshaking && !followOnly) ||
+        elapsed
+        ? 2
+        : 1,
+    );
+    expect(upstream.requests).toHaveLength(completed ? 1 : 0);
+    if (expires === 'reconnect') expect(connections).toBe(1);
+    if (handshaking) expect(connections).toBeGreaterThanOrEqual(2);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: completed },
+    ]);
+  },
+);
+
 it('hashes the same trusted context that reaches the provider, and refuses stale context before claiming', async () => {
   const sent = vi.fn();
   const store = new FixtureStore();

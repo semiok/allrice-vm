@@ -26,6 +26,11 @@ const ioCodes = new Set([
 
 type Failure = Omit<NativeWebSetupFailure, 'step' | 'target'>;
 
+export const accountWorkbenchClientDisconnected = new DOMException(
+  'Account workbench client disconnected',
+  'AbortError',
+);
+
 /** Project known values only. Never serialize errors, messages, URLs, or headers. */
 export function nativeSetupError(error: unknown, status?: number): Failure {
   const httpStatus =
@@ -89,6 +94,7 @@ export function nativeSetupError(error: unknown, status?: number): Failure {
 const postgresControlCodes = new Set([
   '55P03', // lock_not_available
   '57014', // query_canceled
+  '25P04', // transaction_timeout
   '40P01', // deadlock_detected
   '40001', // serialization_failure
   '53300', // too_many_connections
@@ -108,9 +114,17 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
       const status = Object.getOwnPropertyDescriptor(reason, 'status')?.value;
       if (typeof status === 'number') return nativeSetupError(reason, status);
     }
-    if (reason instanceof Error && reason.name === 'PostgresError') {
+    if (reason instanceof Error) {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
-      if (typeof code === 'string' && postgresControlCodes.has(code))
+      if (code === 'authorization_denied')
+        return { errorType: 'Error', errorCode: 'AUTHORIZATION_DENIED' };
+      if (code === 'CONNECTION_CLOSED' || code === 'CONNECT_TIMEOUT')
+        return { errorType: 'PostgresConnectionError', errorCode: code };
+      if (
+        reason.name === 'PostgresError' &&
+        typeof code === 'string' &&
+        postgresControlCodes.has(code)
+      )
         return { errorType: 'PostgresError', errorCode: code };
     }
     return nativeSetupError(reason);

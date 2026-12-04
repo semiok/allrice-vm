@@ -17,12 +17,15 @@ import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
   nativeInboxFacts,
   readAccountGuestSessionBinding,
+  readAccountGuestSubagentGrant,
+  readAccountGuestTeamGrant,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
@@ -147,25 +150,26 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
   expect(stop).toHaveBeenCalledOnce();
 });
 
+const accountReverse = {
+  host: {
+    organizationId: 'organization',
+    personId: 'person',
+    vmId: 'vm',
+    instanceId: 'instance',
+    leaseEpoch: 1,
+    generation: 'generation',
+  },
+  secret: 'fixture',
+  reverseOrigin: 'http://127.0.0.1',
+  egressCapability: 'fixture',
+};
+
 it('releases account read listeners and preserves the exact Guest or caller abort', async () => {
-  const config = {
-    host: {
-      organizationId: 'organization',
-      personId: 'person',
-      vmId: 'vm',
-      instanceId: 'instance',
-      leaseEpoch: 1,
-      generation: 'generation',
-    },
-    secret: 'fixture',
-    reverseOrigin: 'http://127.0.0.1',
-    egressCapability: 'fixture',
-  };
   const guest = new AbortController();
   const caller = new AbortController();
   const id = 'native-session';
   const read = (lifetime = guest.signal, request = caller.signal) =>
-    readAccountGuestSessionBinding(config, lifetime, id, request);
+    readAccountGuestSessionBinding(accountReverse, lifetime, id, request);
   const send = vi
     .spyOn(globalThis, 'fetch')
     .mockImplementation(async () =>
@@ -191,6 +195,46 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 2);
+    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 4);
+    const socketFailure = new TypeError('fetch failed', {
+      cause: Object.assign(Error('Connection closed'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    });
+    send.mockRejectedValueOnce(socketFailure);
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 6);
+    const interruptedBody = Response.json({});
+    vi.spyOn(interruptedBody, 'json').mockRejectedValueOnce(socketFailure);
+    send.mockResolvedValueOnce(interruptedBody);
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 8);
+    send.mockRejectedValueOnce(
+      new TypeError('fetch failed', {
+        cause: Object.assign(Error('Connection refused'), {
+          code: 'ECONNREFUSED',
+        }),
+      }),
+    );
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 10);
+    send
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(read()).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledTimes(attempts + 12);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     const duringDrain = new AbortController();
@@ -244,6 +288,198 @@ it('releases account read listeners and preserves the exact Guest or caller abor
     }
   } finally {
     send.mockRestore();
+  }
+});
+
+it('rechecks the current Team grant once after its own deadline and honors denial', async () => {
+  const deadline = new AbortController();
+  const caller = new AbortController();
+  const lifetime = new AbortController();
+  const timeout = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(deadline.signal);
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(async (...[, init]) => {
+      const signal = init?.signal;
+      if (!signal) throw Error('Missing plugin grant signal');
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    })
+    .mockResolvedValueOnce(new Response('Denied', { status: 403 }));
+  try {
+    const pending = readAccountGuestTeamGrant(
+      accountReverse,
+      lifetime.signal,
+      'native-session',
+      caller.signal,
+      z,
+      true,
+    );
+    deadline.abort(new DOMException('Grant read timed out', 'TimeoutError'));
+    await expect(pending).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[1]?.body).toBe(send.mock.calls[0]?.[1]?.body);
+    expect(send.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
+it('never retries a plugin grant read cancelled by the Guest or caller', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async (...[, init]) => {
+      const signal = init?.signal;
+      if (!signal) throw Error('Missing plugin grant signal');
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    });
+  try {
+    const guest = new AbortController();
+    const team = readAccountGuestTeamGrant(
+      accountReverse,
+      guest.signal,
+      'native-session',
+      new AbortController().signal,
+      z,
+    );
+    const stopped = Error('Guest stopped');
+    guest.abort(stopped);
+    await expect(team).rejects.toBe(stopped);
+    expect(send).toHaveBeenCalledOnce();
+
+    const caller = new AbortController();
+    const subagent = readAccountGuestSubagentGrant(
+      accountReverse,
+      'native-session',
+      caller.signal,
+      z,
+    );
+    const expired = new DOMException('Caller timed out', 'TimeoutError');
+    caller.abort(expired);
+    await expect(subagent).rejects.toBe(expired);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('makes a fresh subagent grant read after an unconfirmed egress reply', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(
+      Response.json({ code: 'UNAVAILABLE' }, { status: 502 }),
+    )
+    .mockResolvedValueOnce(Response.json({ epoch: null }));
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        new AbortController().signal,
+        z,
+      ),
+    ).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('waits through marked A2 drain responses without treating them as a revoked grant', async () => {
+  const frozen = () =>
+    new Response(null, {
+      status: 503,
+      headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+    });
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(frozen())
+    .mockResolvedValueOnce(frozen())
+    .mockResolvedValueOnce(Response.json({ epoch }));
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        new AbortController().signal,
+        z,
+      ),
+    ).resolves.toBe(epoch);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[0]?.[1]?.signal).toBe(
+      send.mock.calls[2]?.[1]?.signal,
+    );
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('preserves caller cancellation while decoding the retried grant response', async () => {
+  const caller = new AbortController();
+  const cancellation = Error('Caller retired the model turn');
+  const response = Response.json({ epoch: null });
+  vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+    caller.abort(cancellation);
+    throw new DOMException('Response body aborted', 'AbortError');
+  });
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(response);
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        caller.signal,
+        z,
+      ),
+    ).rejects.toBe(cancellation);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('keeps the longer subagent read deadline for assembly and a shorter deadline for execution', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () => Response.json({ epoch: null }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        signal,
+        z,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBeNull();
+    expect(timeout.mock.calls).toEqual([[2_000], [1_000]]);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
   }
 });
 
@@ -478,6 +714,58 @@ it('accepts only the direct native tool call in the current human turn', () => {
   ).toBe(prompt.id);
   expect(
     nativeDelegationIssuer(log([start, snapshot, nextCall]), callId),
+  ).toBeNull();
+  const timeContext: SessionEvent = {
+    ...snapshot,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Current time' }],
+      source: {
+        kind: 'time-context',
+        form: 'snapshot',
+        sections: [{ name: 'time-context', text: 'Current time' }],
+      } as unknown as typeof snapshot.data.source,
+    }),
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([insertion, start, used, timeContext, nextCall]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(log([start, timeContext, nextCall]), callId),
+  ).toBeNull();
+  const modelSelection: SessionEvent = {
+    ...snapshot,
+    seq: SessionSeq(4),
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'The model changed' }],
+      source: {
+        kind: 'model-selection',
+        form: 'notice',
+        summary: 'Previous model → New model',
+      },
+    }),
+  };
+  const afterSelection = { ...call, seq: SessionSeq(5) };
+  expect(
+    nativeDelegationIssuer(
+      log([
+        insertion,
+        start,
+        used,
+        timeContext,
+        modelSelection,
+        afterSelection,
+      ]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(
+      log([start, modelSelection, afterSelection]),
+      callId,
+    ),
   ).toBeNull();
   const catalog: SessionEvent = {
     ...snapshot,

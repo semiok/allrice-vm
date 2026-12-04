@@ -577,12 +577,16 @@ export function createEgressGateway(
               );
               const expected = Buffer.from('Bearer ' + state.capability);
               if (
-                !state.active ||
                 auth.length !== expected.length ||
                 !timingSafeEqual(auth, expected) ||
                 req.headers.host !== origin.host
               )
                 throw denied();
+              if (!state.active) {
+                if (recovery && !state.controller.signal.aborted)
+                  throw new EgressError('UNAVAILABLE');
+                throw denied();
+              }
               const service = services.find(
                 (item) => req.url === item.path && req.method === item.method,
               );
@@ -629,14 +633,21 @@ export function createEgressGateway(
                     );
                   else throw new EgressError('POLICY_INVALID');
                 } catch (error) {
+                  let failure = error;
                   if (!dispatching) {
                     try {
-                      resolved?.onAuthorizationFailure?.(error, serviceSignal);
+                      if (
+                        resolved?.onAuthorizationFailure?.(
+                          error,
+                          serviceSignal,
+                        ) === 'DENIED'
+                      )
+                        failure = denied();
                     } catch {
-                      // Diagnostics cannot change the original gateway error.
+                      // A failed diagnostic must not replace the gateway error.
                     }
                   }
-                  throw error;
+                  throw failure;
                 } finally {
                   await resolved?.close?.();
                 }
