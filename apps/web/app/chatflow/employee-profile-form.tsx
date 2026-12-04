@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Button, DialogBody, DialogFooter } from '@allrice/ui/workbench';
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { SelectField } from '../../components/select-field';
@@ -191,6 +191,7 @@ interface EmployeeProfileFormProps {
   busy?: boolean;
   disabled?: boolean;
   namePlaceholder?: string;
+  focusNameOnMount?: boolean;
   error?: string;
   reset?: {
     profile: EmployeeDetailsProfile;
@@ -217,12 +218,17 @@ export function EmployeeProfileForm({
   busy = false,
   disabled = false,
   namePlaceholder,
+  focusNameOnMount = false,
   error,
   reset,
   onSubmit,
   onCancel,
 }: EmployeeProfileFormProps) {
   const id = useId();
+  const nameField = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (focusNameOnMount) nameField.current?.focus({ preventScroll: true });
+  }, [focusNameOnMount]);
   const [values, setValues] = useState(() => ({ ...initialValue }));
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
@@ -303,6 +309,7 @@ export function EmployeeProfileForm({
                     )}
                   </label>
                   <Input
+                    ref={nameField}
                     className={css.nameInput}
                     data-modal-autofocus
                     id={`${id}-name`}

@@ -233,7 +233,8 @@ export function EmployeeArchiveDialog({
           // its trigger. Let that menu consume Escape before closing the list.
           if (
             event.reason === 'escape-key' &&
-            listRoot.current?.ownerDocument.querySelector('[role="menu"]')
+            (event.event.defaultPrevented ||
+              listRoot.current?.ownerDocument.querySelector('[role="menu"]'))
           ) {
             event.cancel();
             event.allowPropagation();
@@ -407,8 +408,8 @@ export function EmployeeArchiveDialog({
             </Tabs>
           </DialogBody>
         </DialogContent>
-        {sessionArchive.overlays}
       </Dialog>
+      {sessionArchive.overlays}
     </>
   );
 }

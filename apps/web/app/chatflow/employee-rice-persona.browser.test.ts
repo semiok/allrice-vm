@@ -1085,13 +1085,17 @@ suite('U1 Rice full persona from the real employee entry', () => {
         expect(await footer.boundingBox()).toEqual(footerBefore);
         await saveButton.focus();
         await f.page.keyboard.press('Tab');
-        expect(
-          await backButton.evaluate((node) => document.activeElement === node),
-        ).toBe(true);
+        await expect
+          .poll(() =>
+            backButton.evaluate((node) => document.activeElement === node),
+          )
+          .toBe(true);
         await f.page.keyboard.press('Shift+Tab');
-        expect(
-          await saveButton.evaluate((node) => document.activeElement === node),
-        ).toBe(true);
+        await expect
+          .poll(() =>
+            saveButton.evaluate((node) => document.activeElement === node),
+          )
+          .toBe(true);
         await f.page.setViewportSize({
           width,
           height: width < 600 ? 844 : 1000,

@@ -301,9 +301,12 @@ export function registerEmployeeManagementBrowserCases() {
           const name = create.getByRole('textbox', { name: '员工名字' });
           await expect
             .poll(() =>
-              name.evaluate((node) => node === document.activeElement),
+              name.evaluate((node) => ({
+                focused: node === document.activeElement,
+                active: document.activeElement?.outerHTML.slice(0, 280),
+              })),
             )
-            .toBe(true);
+            .toMatchObject({ focused: true });
           expect(await create.getByRole('radio').count()).toBe(10);
           expect(
             await create.getByRole('button', { name: '确认创建' }).isDisabled(),
@@ -414,6 +417,11 @@ export function registerEmployeeManagementBrowserCases() {
           await shot('reset');
           await escape(reset);
           expect(errors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({
+            path: join(evidence, `failure-${width}-${theme}.png`),
+          });
+          throw error;
         } finally {
           await page.close();
         }

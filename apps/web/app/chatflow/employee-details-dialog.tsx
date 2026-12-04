@@ -509,6 +509,7 @@ function EmployeeDetailsReader(
           <EmployeeProfileForm
             key={`${editor.instance.id}/${editor.instance.revision}`}
             mode="edit"
+            focusNameOnMount
             initialValue={employeeProfileFormFromRaw(
               editor.instance.profile,
               data.profile,

@@ -2335,11 +2335,13 @@ suite('U1 employee archive lifecycle', () => {
           .evaluate((node) => node === document.activeElement),
       ).toBe(true);
       await f.page.keyboard.press('Shift+Tab');
-      expect(
-        await rename
-          .getByRole('button', { name: '保存', exact: true })
-          .evaluate((node) => node === document.activeElement),
-      ).toBe(true);
+      await expect
+        .poll(() =>
+          rename
+            .getByRole('button', { name: '保存', exact: true })
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
       await f.page.keyboard.press('Escape');
       await dialog.getByRole('tab', { name: '对话', selected: true }).waitFor();
       expect(await rename.count()).toBe(0);
