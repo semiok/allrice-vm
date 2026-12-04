@@ -268,6 +268,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await bRow.click();
       await page.getByText('A6-b-start A6-b-complete').waitFor();
       await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      await bRow.locator(clock).waitFor({ state: 'hidden' });
       await aRow.locator(dot('ongoing')).waitFor();
       await capture('read');
 

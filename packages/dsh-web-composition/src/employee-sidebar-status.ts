@@ -98,8 +98,8 @@ function projectedQuestionKind(
   if (
     pending.some(({ questions }) => {
       // Match the question shape recognized by the rc.2 plan-review card.
-      if (questions.length !== 1) return false;
       const [question] = questions;
+      if (!question || questions.length !== 1) return false;
       const intent = question.intent;
       const options = question.options ?? [];
       return (
