@@ -3046,6 +3046,8 @@ export function createProductionStageAAccountControl(input: {
           (error instanceof DataAccessError &&
             !(error instanceof DEntryA2WriteFrozenError) &&
             error.code === 'authorization_denied') ||
+          (error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived') ||
           (error instanceof DEntryAccountHostFenceError &&
             !accountAuthorityTemporarilyUnavailable(error))
         )

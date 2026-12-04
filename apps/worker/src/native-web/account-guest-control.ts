@@ -1100,6 +1100,8 @@ export async function readAccountGuestSessionBinding(
             continue;
           }
           if (response.status === 404) return null;
+          if (response.status >= 500)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         }
         const {

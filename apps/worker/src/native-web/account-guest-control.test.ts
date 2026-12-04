@@ -228,6 +228,13 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 10);
+    send
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(read()).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledTimes(attempts + 12);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     const duringDrain = new AbortController();

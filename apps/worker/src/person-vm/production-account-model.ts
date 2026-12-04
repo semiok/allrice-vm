@@ -30,7 +30,10 @@ import {
   lockTeamTaskSession,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
-import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
+import {
+  readSubagentPluginGrant,
+  SubagentPluginReadBusy,
+} from '@allrice/database/subagent-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -632,11 +635,17 @@ export function createProductionAccountModel(
         signal.throwIfAborted();
       }
       if (wanted.subagentGrantEpoch) {
-        const grant = tx
-          ? await readSubagentPluginGrant(tx, teamEmployee, true)
-          : await getDatabase().begin((read) =>
-              readSubagentPluginGrant(read, teamEmployee),
-            );
+        const grant = await (
+          tx
+            ? readSubagentPluginGrant(tx, teamEmployee, true)
+            : getDatabase().begin((read) =>
+                readSubagentPluginGrant(read, teamEmployee),
+              )
+        ).catch((error: unknown) => {
+          if (error instanceof SubagentPluginReadBusy)
+            throw new AccountAuthorityLeaseBusy();
+          throw error;
+        });
         if (grant !== wanted.subagentGrantEpoch) return denied();
         signal.throwIfAborted();
       }

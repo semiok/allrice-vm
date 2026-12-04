@@ -510,6 +510,63 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
     expect(f.authority.allow).not.toHaveBeenCalled();
   });
 
+  it('treats a valid retained credential as temporarily unavailable until the listener is claimed', async () => {
+    const restored = { ...binding, vmId: 'vm-retained' };
+    const port = await freePort();
+    const access = {
+      origin: `http://127.0.0.1:${port}`,
+      capability: 'retained-credential-fixture',
+    };
+    const entered = Promise.withResolvers<void>();
+    const claim = Promise.withResolvers<void>();
+    const f = await fixture({
+      vm: { async assertAdmissionBinding() {} },
+      provisioner: {
+        async endpoint(_vm, gatewayPorts) {
+          const chosen = gatewayPorts[0] ?? 0;
+          return {
+            host: '127.0.0.1',
+            port: chosen,
+            guestOrigin: `http://127.0.0.1:${chosen}`,
+          };
+        },
+        async install() {},
+        async readRetained() {
+          return { access, claim: () => claim.promise, abandon() {} };
+        },
+        async remove() {},
+      },
+    });
+    const restoring = f.gateway.restore(
+      {
+        binding: restored,
+        gatewayPorts: [port],
+        bindingId: 'retained-binding',
+      },
+      f.mount,
+      signal(),
+      async () => entered.resolve(),
+    );
+    const read = (capability = access.capability) =>
+      fetch(
+        access.origin + '/market/okx/candles?symbol=ETH-USDT&bar=4H&limit=10',
+        {
+          headers: { authorization: 'Bearer ' + capability },
+        },
+      );
+    try {
+      await entered.promise;
+      expect((await read()).status).toBe(502);
+      expect((await read('wrong-credential')).status).toBe(403);
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      claim.resolve();
+      const receipt = await restoring;
+      cleanup.push(() => f.gateway.revoke(receipt, 'stop', signal()));
+    }
+    expect((await read()).status).toBe(200);
+  });
+
   it.each([false, true])(
     'keeps an explicit managed admission denial and joins the resolution (service classified %s)',
     async (translate) => {

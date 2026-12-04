@@ -7,6 +7,7 @@ import {
   assertDEntryA2WriteOpen,
   assertDEntryCutoverAdmission,
   DataAccessError,
+  DEntryA2WriteFrozenError,
   type DEntryAccountHostStore,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -114,6 +115,9 @@ export async function runAccountTeamTaskControl(input: {
           phase,
           elapsedMs,
           ...accountControlDiagnostic(error, signal),
+          ...(error instanceof DEntryA2WriteFrozenError && {
+            errorCode: 'A2_WRITE_FROZEN',
+          }),
         });
     }
     throw error;

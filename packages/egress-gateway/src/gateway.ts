@@ -577,12 +577,16 @@ export function createEgressGateway(
               );
               const expected = Buffer.from('Bearer ' + state.capability);
               if (
-                !state.active ||
                 auth.length !== expected.length ||
                 !timingSafeEqual(auth, expected) ||
                 req.headers.host !== origin.host
               )
                 throw denied();
+              if (!state.active) {
+                if (recovery && !state.controller.signal.aborted)
+                  throw new EgressError('UNAVAILABLE');
+                throw denied();
+              }
               const service = services.find(
                 (item) => req.url === item.path && req.method === item.method,
               );
