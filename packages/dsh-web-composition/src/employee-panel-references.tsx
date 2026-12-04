@@ -19,7 +19,9 @@ import {
 import {
   conversationCandidate,
   conversationPick,
+  employeeMentionSource,
   filesSection,
+  isMaterialMentionPath,
   materialFolder,
   materialPath,
   materialPin as pin,
@@ -27,6 +29,7 @@ import {
   mentionOccurrence,
   mentionChoices,
   nativeReferenceSource,
+  refreshEmployeeMentionRows,
   type MentionTarget,
 } from './employee-mention-source';
 import { useEffect } from 'react';
@@ -339,14 +342,81 @@ export function apply(ctx: Context) {
       const quotedRootCrumb = 'root-quoted';
       const folderCrumb = 'materials';
       const quotedFolderCrumb = 'materials-quoted';
+      let mentionRefresh:
+        | {
+            sessionId: string;
+            employees: readonly InputTriggerCandidate[];
+            references?: readonly InputTriggerCandidate[];
+          }
+        | undefined;
+      if (account)
+        native.effect(() => {
+          const readWorkspace = (id: string) => {
+            const owner = current(id) && resolveOwner(id);
+            const directory = account.getDirectory();
+            if (
+              !owner ||
+              directory?.workspace.writable !== true ||
+              !findAccountWorkbenchRoot(
+                account.principal,
+                directory,
+                owner.selection,
+              )
+            )
+              return;
+            return directory.workspace;
+          };
+          const employees = employeeMentionSource(readWorkspace, (id) =>
+            mentionRefresh?.sessionId === id
+              ? mentionRefresh.employees
+              : undefined,
+          );
+          const unregister = native.inputTriggers.registerSource(employees);
+          const unsubscribe = account.subscribeDirectory(() => {
+            const sessionId = native.sidebarRight.mounted.getSnapshot();
+            const binding = sessionId && native.sessions.binding(sessionId);
+            if (!sessionId || !binding) return;
+            const controller = native.inputTriggers.sessionOf(binding.ctx);
+            const menu = controller.menu.getSnapshot();
+            if (!menu.open || menu.hit?.trigger !== '@') return;
+            const group = menu.groups.find(
+              ({ source }) => source === employees.name,
+            );
+            if (group?.status !== 'ready') return;
+            const rows = refreshEmployeeMentionRows(
+              readWorkspace(sessionId),
+              group.items,
+              menu.hit.query,
+            );
+            if (!rows) return;
+            const references = menu.groups.find(
+              (group) => group.source === source && group.status === 'ready',
+            );
+            // Refresh invokes the public sources synchronously before they settle.
+            // Reuse ready references for this unchanged query and keep their indexes.
+            mentionRefresh = {
+              sessionId,
+              employees: rows,
+              references: references?.items,
+            };
+            try {
+              controller.refreshOpenMenu();
+            } finally {
+              mentionRefresh = undefined;
+            }
+          });
+          return () => {
+            unsubscribe();
+            unregister();
+          };
+        });
       native.effect(() =>
         native.inputTriggers.registerSource({
           trigger: '@',
           name: source,
           showGroupTitle: false,
           header: (_, { query, quoted }) =>
-            // r1-exempt(format): The literal @ breadcrumb path opens the materials header.
-            query.startsWith(materialPath)
+            isMaterialMentionPath(query)
               ? [
                   {
                     label: filesSection,
@@ -360,14 +430,15 @@ export function apply(ctx: Context) {
             const binding = current(id);
             const owner = resolveOwner(id);
             if (!binding || !owner) return [];
+            if (mentionRefresh?.sessionId === id && mentionRefresh.references)
+              return mentionRefresh.references;
             const {
               viewerId,
               selection: { workspaceId },
             } = owner;
             const target = currentPanelOwner(id);
             const threadId = target?.snapshot.publicationManagement?.threadId;
-            // r1-exempt(format): The explicit @ breadcrumb path selects the catalog to search. Both paths still recheck authority.
-            const inFolder = query.startsWith(materialPath);
+            const inFolder = isMaterialMentionPath(query);
             const candidates: InputTriggerCandidate[] = [];
             const attempt = AbortSignal.any(
               target
