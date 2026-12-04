@@ -2681,13 +2681,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         for (const reverseDelayMs of [0, 150]) {
           for (let iteration = 0; iteration < 10; iteration++) {
             const enabled = !current.enabled;
-            const sample = {
+            const sample: ToggleProfile = {
               id: siblingId,
               reverseDelayMs,
               started: performance.now(),
               reverse: [],
               exactRootMs: [],
-            } satisfies ToggleProfile;
+            };
             toggleProfile = sample;
             try {
               const result = await teamControl(
