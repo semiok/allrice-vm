@@ -19,6 +19,7 @@ const detachAction = 'stop.account-upgrade-detach';
 const stop = new AsyncLocalStorage<{
   binding: PersonVmBinding;
   requestId: string;
+  active: boolean;
   owner?: string;
 }>();
 const recovery = new AsyncLocalStorage<{ previous?: PersonVmLeaseOwner }>();
@@ -26,7 +27,7 @@ type Sql = ReturnType<typeof getDatabase>;
 type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
 
 export function isAccountUpgradeStop() {
-  return stop.getStore() !== undefined;
+  return stop.getStore()?.active === true;
 }
 
 export async function trackAccountUpgradeStop<T>(
@@ -37,10 +38,12 @@ export async function trackAccountUpgradeStop<T>(
   const scope: NonNullable<ReturnType<typeof stop.getStore>> = {
     binding,
     requestId,
+    active: true,
   };
   try {
     return await stop.run(scope, work);
   } finally {
+    scope.active = false;
     delete scope.owner;
   }
 }
@@ -50,7 +53,8 @@ export function rememberAccountUpgradeLease(
   owner: string,
 ) {
   const scope = stop.getStore();
-  if (scope && sameVmBinding(scope.binding, binding)) scope.owner = owner;
+  if (scope?.active && sameVmBinding(scope.binding, binding))
+    scope.owner = owner;
 }
 
 /** The shared stop records native join before retiring egress and detaching.

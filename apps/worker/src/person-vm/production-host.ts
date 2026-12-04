@@ -853,13 +853,15 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () =>
-        createDedicatedDatabase(
-          trustedDatabase,
-          isAccountUpgradeStop()
-            ? { max: 1, lockTimeoutMs: 500, statementTimeoutMs: 1500 }
-            : undefined,
-        );
+      const openSql = () => {
+        if (input.account && isAccountUpgradeStop())
+          return createDedicatedDatabase(trustedDatabase, {
+            max: 1,
+            lockTimeoutMs: 500,
+            statementTimeoutMs: 1500,
+          });
+        return createDedicatedDatabase(trustedDatabase);
+      };
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
