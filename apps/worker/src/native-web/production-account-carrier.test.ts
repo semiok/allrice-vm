@@ -137,13 +137,18 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       ) => {
         expect([root, peer]).toContainEqual(identity);
         expect(loginId).toBe('login');
-        expect(threadId).toBe(identity.threadId);
+        expect(threadId).toBe(
+          [root, peer].find(
+            (person) =>
+              person.employeeInstanceId === identity.employeeInstanceId,
+          )?.threadId,
+        );
         expect(teamAccount).toBe(true);
         authorityChanged.add(changed);
         return {
           close: () => {
             closeAuthority();
-            authorityChanged.delete(changed);
+            return authorityChanged.delete(changed);
           },
           throughCommit: async () => {},
         };
