@@ -9,14 +9,15 @@ type RequestClose = {
   closed: Promise<void>;
   onSettled(): void;
   onSocketClose(): void;
-  onHeaders(socket: Socket, settled: Promise<void>): void;
+  onHeaders(socket: Socket): void;
   onBody(): void;
   onBodySent(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
   owned?: { settled?: Promise<void> };
-  onHeaders(socket: Socket, settled: Promise<void>): void;
+  needsUploadJoin?(): boolean;
+  onHeaders(socket: Socket): void;
   onBody(): void;
   onBodySent(): void;
 };
@@ -30,11 +31,12 @@ const trailers = channel('undici:request:trailers');
 
 /** Opt this attempt into exact wire accounting before local admission. The
  * owned dispatcher joins a refused or aborted fetch before it can reject. */
-export function observeOwnedModelDispatch(settled?: Promise<void>): void {
+export function observeOwnedModelDispatch(settled?: Promise<void>) {
   const observation = dispatches.getStore();
   if (!observation) return;
   const owned = (observation.owned ??= {});
   if (settled) owned.settled = settled;
+  return observation.needsUploadJoin;
 }
 
 /** Public Undici diagnostics, pinned by Node 22.23.2. Read only request object
@@ -76,7 +78,7 @@ export function installNativeCloseObserver(): () => void {
     const entry = requests.get(request);
     if (!entry) return;
     entry.socket = socket;
-    entry.onHeaders(socket, entry.settled);
+    entry.onHeaders(socket);
     if (socket.closed) entry.onSocketClose();
     else socket.once('close', entry.onSocketClose);
   };
@@ -123,6 +125,7 @@ export function observeNativeClose(
   let attachedSocket = false;
   let writeRejected = false;
   let firstWriteMayHaveFlushed = false;
+  let bodyConfirmed = false;
   let releaseWriteGuard: (() => void) | undefined;
   let completeBody!: () => void;
   let failBody!: (error: unknown) => void;
@@ -138,7 +141,8 @@ export function observeNativeClose(
   };
   const observation: Observation = {
     requests: new Map(),
-    onHeaders(socket, settled) {
+    ...(requireCompleteBody && { needsUploadJoin: () => !bodyConfirmed }),
+    onHeaders(socket) {
       attachedSocket = true;
       if (assertFirstWrite || observation.owned) {
         const { write, uncork } = socket;
@@ -193,10 +197,6 @@ export function observeNativeClose(
           if (socket.write === guardedWrite) socket.write = write;
           if (socket.uncork === guardedUncork) socket.uncork = uncork;
         };
-        // EOF can return a live connection before the last write callback.
-        // Remove this request's guard before the next loan. The original
-        // write callback or joined close still decides the grant's outcome.
-        void settled.then(restoreSocket);
       }
       markReady();
     },
@@ -216,6 +216,7 @@ export function observeNativeClose(
         }
         void lastWrite.then(() => {
           restoreSocket();
+          bodyConfirmed = true;
           completeBody();
         }, failBody);
       });
@@ -268,8 +269,12 @@ export function observeNativeClose(
         if (!entry.socket?.destroyed) return false;
         await entry.settled;
       }
-      await observation.owned?.settled;
-      return true;
+      return (
+        observation.owned?.settled?.then(
+          () => true,
+          () => false,
+        ) ?? true
+      );
     },
     /** A null Web body may be available at headers before the actual HTTP
      * response ends. Join its raw completion or confirmed cancellation. */

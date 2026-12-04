@@ -468,60 +468,90 @@ function meteredPost(
   };
 }
 
-it('holds full-upload authority until TCP closes when the upstream returns 413 on the first chunk', async () => {
-  const bytes: string[] = [];
-  const server = createServer((request, response) => {
-    request.once('data', (part: Buffer) => {
-      bytes.push(part.toString());
-      response.writeHead(413, { 'content-length': 0 });
-      response.end();
+it.each(['open source', 'buffered tail'] as const)(
+  'holds full-upload authority until TCP closes after an early 413 (%s)',
+  async (mode) => {
+    const bytes: string[] = [];
+    const server = createServer((request, response) => {
+      request.on('data', (part: Buffer) => {
+        bytes.push(part.toString());
+        if (bytes.length === 1)
+          response.writeHead(413, { 'content-length': 0 }).end();
+      });
     });
-  });
-  const endpoint = new URL(await listen(server));
-  let clientClosed = false;
-  fixture.onConnect = (socket) =>
-    socket.once('close', () => {
-      clientClosed = true;
-    });
-  const entered = vi.fn();
-  try {
-    const result = await runWithOwnedNativeFetch(
-      endpoint,
-      64,
-      AbortSignal.timeout(3_000),
-      () =>
-        fetch(endpoint, {
-          method: 'POST',
-          duplex: 'half',
-          body: new ReadableStream<Uint8Array>({
-            start(controller) {
-              // Keep the upload incomplete after the first chunk.
-              controller.enqueue(Buffer.from('first'));
-            },
-          }),
-        } as RequestInit & { duplex: 'half' }),
-      async (active, write) => {
-        entered();
-        try {
-          await write(active);
-        } finally {
-          expect(clientClosed).toBe(true);
-        }
-      },
-    );
-    expect(result).toMatchObject({
-      ok: false,
-      error: { code: 'UNSUPPORTED_UPSTREAM' },
-    });
-    expect(entered).toHaveBeenCalledTimes(1);
-    expect(bytes).toEqual(['first']);
-  } finally {
-    fixture.onConnect = undefined;
-    await closeServer(server);
-  }
-});
+    const endpoint = new URL(await listen(server));
+    let clientClosed = false;
+    let releaseFirstWrite: (() => void) | undefined;
+    const issuedTail = vi.fn();
+    fixture.onConnect = (socket) => {
+      socket.once('close', () => {
+        clientClosed = true;
+      });
+      if (mode !== 'buffered tail') return;
+      const writev = socket._writev!;
+      socket._writev = function (chunks, done) {
+        const body = Buffer.concat(
+          chunks.map(({ chunk }) => Buffer.from(chunk)),
+        ).toString();
+        if (body.includes('tail queued')) issuedTail();
+        writev.call(this, chunks, (error) => {
+          if (error || !body.includes('first')) return done(error);
+          // Put the first bytes on TCP but keep its write callback outstanding.
+          releaseFirstWrite = () => {
+            releaseFirstWrite = undefined;
+            done();
+          };
+        });
+      };
+    };
+    const entered = vi.fn();
+    try {
+      const result = await runWithOwnedNativeFetch(
+        endpoint,
+        64,
+        AbortSignal.timeout(3_000),
+        () =>
+          fetch(endpoint, {
+            method: 'POST',
+            duplex: 'half',
+            body: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(Buffer.from('first'));
+                if (mode === 'buffered tail') {
+                  controller.enqueue(Buffer.from('tail queued'));
+                  controller.close();
+                }
+              },
+            }),
+          } as RequestInit & { duplex: 'half' }),
+        async (active, write) => {
+          entered();
+          try {
+            await write(active);
+          } finally {
+            expect(clientClosed).toBe(true);
+          }
+        },
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: 'UNSUPPORTED_UPSTREAM' },
+      });
+      expect(entered).toHaveBeenCalledTimes(1);
+      if (mode === 'buffered tail')
+        expect(releaseFirstWrite).toBeTypeOf('function');
+      releaseFirstWrite?.();
+      expect(issuedTail).not.toHaveBeenCalled();
+      expect(bytes).toEqual(['first']);
+    } finally {
+      releaseFirstWrite?.();
+      fixture.onConnect = undefined;
+      await closeServer(server);
+    }
+  },
+);
 
-it('detaches a completed upload guard before the lane serves another request', async () => {
+it('closes a completed response with an unconfirmed upload before the lane serves another request', async () => {
   const requests: Net.Socket[] = [];
   const server = createServer((request, response) => {
     requests.push(request.socket);
@@ -534,10 +564,15 @@ it('detaches a completed upload guard before the lane serves another request', a
   const writeCallbacks = deferred();
   let delayed = 0;
   let allowed = true;
+  let firstSocketClosed = false;
   const wire = observeNativeClose(() => {
     if (!allowed) throw new Error('the previous request grant ended');
   }, true);
   fixture.onConnect = (socket) => {
+    if (allowed)
+      socket.once('close', () => {
+        firstSocketClosed = true;
+      });
     const write = socket.write;
     socket.write = (...args: unknown[]) => {
       const done = args.at(-1);
@@ -558,8 +593,9 @@ it('detaches a completed upload guard before the lane serves another request', a
     expect(await (await streamPost(owner, origin, '/next')).text()).toBe(
       'complete',
     );
+    expect(firstSocketClosed).toBe(true);
     expect(requests).toHaveLength(2);
-    expect(requests[1]).toBe(requests[0]);
+    expect(requests[1]).not.toBe(requests[0]);
     writeCallbacks.resolve();
     await wire.bodyCompleted;
   } finally {

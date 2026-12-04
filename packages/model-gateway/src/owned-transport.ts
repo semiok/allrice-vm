@@ -24,6 +24,7 @@ type Lane = {
 
 function destroyConnection(lane: Lane) {
   const connection = lane.connection;
+  connection?.secure?.destroy();
   connection?.socket.destroy();
   return connection?.closed ?? Promise.resolve();
 }
@@ -196,7 +197,7 @@ export function createOwnedModelTransport(
       rejectSettled = reject;
     });
     void settled.catch(() => {});
-    observeOwnedModelDispatch(settled);
+    const needsUploadJoin = observeOwnedModelDispatch(settled);
     lane.settled = settled;
     let submitted = false;
     let finished = false;
@@ -210,13 +211,14 @@ export function createOwnedModelTransport(
       if (failed) connection?.socket.destroy();
       void Promise.resolve()
         .then(async () => {
-          // Undici calls onComplete before retiring a socket whose upload was
-          // cut short by a response. Join that socket before returning the lane.
+          // Response EOF can arrive while Node still has request bytes buffered.
+          // Retire this socket if a guarded full upload lacks write proof.
           if (
             failed ||
             signal.aborted ||
             connection?.secure?.destroyed ||
-            connection?.socket.destroyed
+            connection?.socket.destroyed ||
+            (submitted && needsUploadJoin?.())
           )
             await destroyConnection(lane);
           // A failed Client may retain parser/queue state (e.g. TLS alt-name
