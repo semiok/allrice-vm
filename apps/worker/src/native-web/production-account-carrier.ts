@@ -1755,18 +1755,21 @@ export function createProductionAccountCarrier(
                 })
                 .parse(args);
               if (
-                sessionId !== root.nativeSessionId ||
+                (!state && sessionId !== root.nativeSessionId) ||
                 (antEndpoint.data === 'allrice-ant-collab/set') !==
                   Boolean(state)
               )
                 throw denied();
+              // Team preference writes use the exact root, account Host and
+              // grant epoch validated by the native control before and after
+              // the Guest mutation. The foreground view owns the read only.
               const result = await native.antCollab(
                 context,
                 sessionId,
                 state,
                 signal,
               );
-              if (selection !== root) throw denied();
+              if (!state && selection !== root) throw denied();
               return encodeResult(rpcId, result, []);
             }
             if (method === 'session/selectModel') {

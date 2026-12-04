@@ -624,32 +624,39 @@ export function createAccountWorkbenchBrowser(
     onSelectionFocused: focusSelection,
     isHostSelectionCurrent,
     async antCollab(root, state, caller, beforeDispatch) {
-      // Retire reads from the beginning of admission, including the focus
-      // wait. Writes keep their caller signal after dispatch as before.
       const active = state
         ? caller
         : AbortSignal.any([caller, teamReads.signal]);
-      const admission = beforeDispatch
-        ? AbortSignal.any([active, beforeDispatch])
-        : active;
-      admission.throwIfAborted();
-      if (!sameSelection(root, catalogSelection))
-        throw Error('Session unavailable');
-      while (openingThread)
-        await waitForAcknowledgement(openingThread, admission);
-      admission.throwIfAborted();
-      const current = knownRoot(catalogSelection);
-      if (!current || !sameAccountWorkbenchRoot(root, current.target))
-        throw Error('Session unavailable');
-      if (catalogFocus || !isHostSelectionCurrent(root))
-        await waitForCatalogFocus(syncCatalogSelection(), admission);
-      admission.throwIfAborted();
-      if (
-        openingThread ||
-        !isHostSelectionCurrent(root) ||
-        !sameSelection(root, catalogSelection)
-      )
-        throw Error('Session unavailable');
+      // The selected root still owns grant reads and guide admission.
+      if (!state || beforeDispatch) {
+        const admission = beforeDispatch
+          ? AbortSignal.any([active, beforeDispatch])
+          : active;
+        admission.throwIfAborted();
+        if (!sameSelection(root, catalogSelection))
+          throw Error('Session unavailable');
+        while (openingThread)
+          await waitForAcknowledgement(openingThread, admission);
+        admission.throwIfAborted();
+        const current = knownRoot(catalogSelection);
+        if (!current || !sameAccountWorkbenchRoot(root, current.target))
+          throw Error('Session unavailable');
+        if (catalogFocus || !isHostSelectionCurrent(root))
+          await waitForCatalogFocus(syncCatalogSelection(), admission);
+        admission.throwIfAborted();
+        if (
+          openingThread ||
+          !isHostSelectionCurrent(root) ||
+          !sameSelection(root, catalogSelection)
+        )
+          throw Error('Session unavailable');
+      }
+      // The composer's confirmed employee/root remains in the authenticated
+      // directory while another view is selected.
+      const rootOwner = knownRoot(root);
+      if (!rootOwner || !sameAccountWorkbenchRoot(root, rootOwner.target))
+        throw new DOMException('Team employee unavailable', 'NotAllowedError');
+      const owned = AbortSignal.any([active, rootOwner.signal]);
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
@@ -670,7 +677,7 @@ export function createAccountWorkbenchBrowser(
             },
           }),
         },
-        active,
+        owned,
       );
       if (reply.status === 403 || reply.status === 404)
         throw new DOMException(
@@ -679,7 +686,7 @@ export function createAccountWorkbenchBrowser(
         );
       if (!reply.ok) throw Error('Ant collaboration unavailable');
       const wire = await reply.json();
-      active.throwIfAborted();
+      owned.throwIfAborted();
       if (wire.rpcId !== rpcId || wire.result?.ok !== true)
         throw Error('Ant collaboration unavailable');
       return accountAntCollabStateSchema.parse(wire.result.value);
