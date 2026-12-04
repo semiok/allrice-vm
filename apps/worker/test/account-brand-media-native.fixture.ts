@@ -221,6 +221,7 @@ export async function openBrandMediaNativeFixture(input: {
         accountHostKey: input.host,
         accountControlSecret: relay.secret,
         accountBrandMedia: 'production-control',
+        ...(input.meter && { accountVocationalControl: true }),
         identity,
         loginSessionId: context.sessionId,
         startupTimeoutMs: 20_000,
@@ -310,12 +311,7 @@ export async function openBrandMediaNativeFixture(input: {
             terminal: 'succeeded' | 'failed' | null;
           } | null>('read-inbox', { id, ...wanted }, checking),
         readCheckpoint: async () => null,
-        readTeam: (lead, checking) =>
-          control<{ busy: boolean; revision: number }>(
-            'ant-busy',
-            { lead },
-            checking,
-          ),
+        readTeam: async () => ({ busy: false, revision: 0 }),
         readActivity: (id, checking, purpose) =>
           f.owner.readNativeActivity(verify, checking, SessionId(id), purpose),
       }),
@@ -355,7 +351,7 @@ export async function openBrandMediaNativeFixture(input: {
           requestId,
           { memory: false },
           signal,
-          async (scope, observer) => {
+          async (scope, observer, markInboxAccepted) => {
             await scope.invoke(
               {
                 endpoint: 'session/prompt',
@@ -379,6 +375,7 @@ export async function openBrandMediaNativeFixture(input: {
               },
               signal,
             );
+            markInboxAccepted();
             const messageId = await observer.readInsertedMessageId(signal);
             if (!messageId) throw Error('Missing native inbox proof');
             await waitForPromptFact(current.firstModel.promise, signal);

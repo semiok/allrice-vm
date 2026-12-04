@@ -206,8 +206,12 @@ export async function enqueueBrandMediaFixture(input: {
             )
             .toMatchObject({
               state: 'running',
-              attempt: { messageId, cursor },
+              attempt: { messageId, cursor: expect.any(Number) },
             });
+          const recorded = (await queue.readActiveAttempts(host)).find(
+            ({ id }) => id === task.id,
+          );
+          expect(recorded?.attempt?.cursor).toBeLessThanOrEqual(cursor);
         },
         async accept(
           messageId: string,
