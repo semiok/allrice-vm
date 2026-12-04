@@ -399,15 +399,31 @@ suite(
           .click();
         await nativePanel().waitFor({ state: 'hidden' });
       };
-      let delayed = false;
+      let initialReads = 0;
       await page.route(
         '**/api/settings/describe',
         async (route) => {
-          delayed = true;
+          if (++initialReads === 1) {
+            const { rpcId } = route.request().postDataJSON();
+            await route.fulfill({
+              json: {
+                type: 'server-response',
+                rpcId,
+                result: {
+                  ok: false,
+                  error: {
+                    code: 'gateway/internal',
+                    message: 'Fixture first read unavailable',
+                  },
+                },
+              },
+            });
+            return;
+          }
           await new Promise<void>((resolve) => setTimeout(resolve, 650));
           await route.continue();
         },
-        { times: 1 },
+        { times: 2 },
       );
       await page.reload();
       await history.waitFor();
@@ -442,7 +458,7 @@ suite(
       expect(
         await page.evaluate(() => window.__allriceDetailedUsagePainted),
       ).toBe(false);
-      expect(delayed).toBe(true);
+      expect(initialReads).toBe(2);
 
       async function setUsage(
         previous: string,

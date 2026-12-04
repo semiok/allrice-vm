@@ -547,10 +547,19 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             page.locator(
               `[data-conversation-session="${id}"] [data-composer-input][contenteditable="true"]`,
             );
-          const button = (employee: 'a' | 'b') =>
-            page.getByRole('treeitem', {
-              name: employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
-            });
+          const thread = (employee: 'a' | 'b') =>
+            page.locator(`[data-row-key="session:thread-${employee}"]`);
+          async function selectThread(employee: 'a' | 'b') {
+            const row = thread(employee);
+            if (!(await row.isVisible()))
+              await page
+                .getByRole('treeitem', {
+                  name:
+                    employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
+                })
+                .click();
+            await row.click();
+          }
           const send = async (id: string, text: string) => {
             await editor(id)
               .waitFor()
@@ -640,10 +649,10 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             window.__a6Creation!.receipt.resolve('thread-a');
             delete window.__a6Creation;
           });
-          await button('b').click();
+          await selectThread('b');
           await editor(b.nativeSessionId).waitFor();
           expect(await bubble(b.nativeSessionId)).not.toBe(firstBubble);
-          await button('a').click();
+          await selectThread('a');
           await send(a.nativeSessionId, '发送给员工 A');
           const modelRequests = async () => {
             try {
@@ -657,7 +666,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             }
           };
           await expect.poll(modelRequests).toEqual(['a']);
-          await button('b').click();
+          await selectThread('b');
           await send(b.nativeSessionId, '发送给员工 B');
           await expect.poll(modelRequests).toEqual(['a', 'b']);
           const draftWithReference = async (
@@ -688,14 +697,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             );
           };
           await draftWithReference(b, '员工 B 的独立草稿');
-          await button('a').click();
+          await selectThread('a');
           await draftWithReference(a, '员工 A 的独立草稿');
 
           const switches: { selected: number; usable: number }[] = [];
           for (let index = 0; index < 20; index++) {
             const next = index % 2 === 0 ? b : a;
             switches.push(
-              await button(next.employee).evaluate(async (node, target) => {
+              await thread(next.employee).evaluate(async (node, target) => {
                 const start = performance.now();
                 (node as HTMLElement).click();
                 const deadline = start + 5000;
@@ -745,7 +754,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await writeFile(join(fixture, 'release-b'), '');
           await writeFile(join(fixture, 'release-a'), '');
           await visibleText(page, 'A6-a-start A6-a-complete');
-          await button('b').click();
+          await selectThread('b');
           await visibleText(page, 'A6-b-start A6-b-complete');
           expect(await modelRequests()).toEqual(['a', 'b']);
           expect(docRequests).toEqual([host.origin + '/']);
@@ -777,7 +786,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .getByText('断线恢复后发送', { exact: true })
             .first()
             .waitFor();
-          await button('a').click();
+          await selectThread('a');
           expect(await editor(a.nativeSessionId).innerText()).toContain(
             '员工 A 的独立草稿',
           );
@@ -900,7 +909,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page.getByRole('button', { name: '打开同事的会话' }).click();
           await editor(b.referenceNativeSessionId).waitFor();
           await page.setViewportSize({ width: 1440, height: 900 });
-          await button('a').click();
+          await selectThread('a');
           await editor(a.nativeSessionId).waitFor();
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
           await page

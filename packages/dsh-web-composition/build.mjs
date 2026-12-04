@@ -101,7 +101,11 @@ ${js}
       });
       // Join the native settings read during plugin boot so Chat paints with
       // the accepted Host preference on its first render.
-      return ctx.configForms.describe().ensure();
+      const settingsMirror = ctx.configForms.describe();
+      // The native mirror returns to idle after an unsuccessful first read.
+      return settingsMirror.ensure().then(() => {
+        if (settingsMirror.getSnapshot().status === 'idle') return settingsMirror.ensure();
+      });
     };
     exports.ChatSidebarFrame = sidebar.ChatSidebarFrame;
     exports.EmployeeSidebarView = sidebar.EmployeeSidebarView;
