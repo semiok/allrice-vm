@@ -296,12 +296,26 @@ async function assertSourceRun(
       and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
       and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
       ${lock ? tx`for share of er,r` : tx``}`;
-  if (!row) fail('source_unavailable');
+  const native = row
+    ? undefined
+    : (
+        await tx<{ session_id: string }[]>`
+    select q.thread_id as session_id from allrice_d_entry_task_queue q
+    join allrice_runs r on r.id=q.id and r.organization_id=q.organization_id
+      and r.workspace_id=q.workspace_id and r.owner_id=q.person_id
+    where q.id=${runId} and q.organization_id=${scope.organizationId}
+      and q.workspace_id=${scope.workspaceId} and q.person_id=${scope.ownerId}
+      and q.employee_instance_id=${scope.instanceId} and q.source='prompt'
+      and q.input->'brandMediaAi'->'input'->>'operation'='topics'
+      ${lock ? tx`for share of q,r` : tx``}`
+      )[0];
+  const source = row ?? native;
+  if (!source) fail('source_unavailable');
   await assertBrandContentSession(
     tx,
     context,
     scope,
-    row.session_id,
+    source.session_id,
     false,
     lock,
   );

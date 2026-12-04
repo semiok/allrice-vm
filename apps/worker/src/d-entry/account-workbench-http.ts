@@ -4,6 +4,8 @@ import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  BrandMediaAiRunSchema,
+  BrandMediaAiTicketSchema,
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamRequestSchema,
@@ -32,10 +34,12 @@ import {
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type RequestContext,
+  type BrandMediaAiTicket,
   UuidSchema,
 } from '@allrice/contracts';
 import {
   authenticateSession,
+  BrandMediaError,
   assertDEntryCutoverOpen,
   DataAccessError,
 } from '@allrice/database';
@@ -159,6 +163,10 @@ async function writeObservedSessionList(
 
 const organizationId = UuidSchema;
 const inputs = {
+  'brand-media-ai': z.strictObject({
+    organizationId,
+    ticket: BrandMediaAiTicketSchema,
+  }),
   bootstrap: z.strictObject({
     organizationId,
     selection: DEntrySelectionInputSchema,
@@ -288,6 +296,11 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  startBrandMediaAi?(
+    context: RequestContext,
+    ticket: BrandMediaAiTicket,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof BrandMediaAiRunSchema>>;
   prepare?(
     context: RequestContext,
     fields: z.infer<typeof accountPreparationRequest>,
@@ -621,6 +634,52 @@ export function createDEntryAccountWorkbenchHandlers(
       );
       const owner = dependencies.owner();
       if (!owner) throw unavailable();
+      if (operation === 'brand-media-ai') {
+        const { organizationId, ticket } = inputs[operation].parse(body);
+        if (
+          !owner.startBrandMediaAi ||
+          organizationId !== ticket.identity.organizationId
+        )
+          throw denied();
+        const login = await context(
+          token,
+          organizationId,
+          ticket.identity.workspaceId,
+          signal,
+        );
+        try {
+          // The accepted button action owns admission even if its observer closes.
+          const run = await owner.startBrandMediaAi(
+            login,
+            ticket,
+            AbortSignal.any([service, AbortSignal.timeout(60_000)]),
+          );
+          if (!response.destroyed)
+            json(response, BrandMediaAiRunSchema.parse(run));
+        } catch (cause) {
+          if (
+            !(cause instanceof BrandMediaError) ||
+            !['version_conflict', 'request_conflict', 'invalid_state'].includes(
+              cause.code,
+            )
+          )
+            throw cause;
+          if (!response.destroyed)
+            json(
+              response,
+              {
+                error: {
+                  code: 'CONFLICT',
+                  message: '选题或稿件已有更新，请刷新后重试。',
+                  requestId: login.requestId,
+                  retryable: false,
+                },
+              },
+              409,
+            );
+        }
+        return true;
+      }
       if (operation === 'first-entry') {
         const { organizationId, ...fields } = inputs[operation].parse(body);
         const login = await context(

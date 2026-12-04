@@ -28,11 +28,23 @@ export async function requestCodexImage(input: {
   prompt: string;
   source?: { mediaType: string; data: string };
   signal?: AbortSignal;
+  subscriptionSlot?: 1 | 2;
   dispatchBrandMedia?: BrandMediaDispatch;
 }) {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
-  const client = await createCodexProviderClient('codex-images');
+  const client = await createCodexProviderClient(
+    'codex-images',
+    input.subscriptionSlot && input.signal
+      ? {
+          selection: {
+            slot: input.subscriptionSlot,
+            model: input.configuration.workModel,
+          },
+          signal: input.signal,
+        }
+      : undefined,
+  );
   // Cancellation and final cleanup must join the same owned operation. The
   // event listener observes rejection immediately; the awaited owner below
   // still propagates it, including when generation also fails.

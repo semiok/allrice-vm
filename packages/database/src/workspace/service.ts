@@ -2,6 +2,7 @@ import {
   accountDelegationPrepared,
   accountDelegationPublished,
 } from '../d-entry-delegation.ts';
+import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
@@ -936,6 +937,7 @@ async function readChatSessionPage(
     where organization_id = ${context.organizationId}
       and workspace_id = ${workspaceId}
       ${publishedSession}
+      and not ${accountBrandMediaRoot(sql)}
       and (${employeeAssignmentId}::uuid is null or employee_assignment_id = ${employeeAssignmentId}::uuid)
       and (${employeeInstanceId}::uuid is null or coalesce(employee_instance_id,employee_assignment_id)=${employeeInstanceId}::uuid)
       ${archivedSessionFilter}

@@ -1,3 +1,4 @@
+import { POST as brandMediaAi } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/ai/route';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -50,7 +51,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -122,6 +123,8 @@ export async function serveAccountBrandMedia(
           return context(request, route);
         case 'brand-media/workspace/events':
           return events(request, route);
+        case 'brand-media/workspace/ai':
+          return brandMediaAi(request, route);
         case 'brand-media/workspace/files':
           return upload(request, route);
         default:
@@ -180,7 +183,12 @@ type CaptureAccountBrandMedia = (
     | 'workspace'
     | 'topics-empty'
     | 'topic-form'
-    | 'topic-draft'
+    | 'topics-ai-running'
+    | 'topics-ai-complete'
+    | 'article-ai-running'
+    | 'article-ai-complete'
+    | 'images-ai-complete'
+    | 'calendar-ai'
     | 'vocational'
     | 'topbar'
     | 'general-skill-detail'
@@ -240,7 +248,6 @@ export async function expectPluginCardLayout(
 
 export async function exerciseAccountBrandMedia({
   page,
-  observe,
   editor,
   instanceId,
   title,
@@ -249,11 +256,9 @@ export async function exerciseAccountBrandMedia({
   revoke,
   promptCount,
   verifyTopic,
-  cancelNavigation,
-  openDetailsDialog,
+  finishAi,
 }: {
   page: Page;
-  observe: <T>(stage: string, observed: Promise<T>) => Promise<T>;
   editor: Locator;
   instanceId: string;
   title: string;
@@ -262,8 +267,7 @@ export async function exerciseAccountBrandMedia({
   revoke: () => Promise<void>;
   promptCount: () => number;
   verifyTopic: () => Promise<void>;
-  cancelNavigation: () => Promise<void>;
-  openDetailsDialog: () => Promise<Locator>;
+  finishAi: (id: string) => Promise<void>;
 }) {
   const navigation = page.getByRole('button', {
     name: '职业技能',
@@ -373,9 +377,11 @@ export async function exerciseAccountBrandMedia({
   await topicsTab.click();
   await workspace.getByText('还没有选题', { exact: true }).waitFor();
   expect(await workspace.getByText(/4\.0 会话接入/).count()).toBe(0);
-  expect(await ai.count()).toBe(2);
-  expect(await addTopic.count()).toBe(2);
+  expect(await ai.count()).toBe(1);
+  expect(await addTopic.count()).toBe(1);
   await capture('topics-empty');
+  await workspace.getByRole('button', { name: '返回聊天' }).click();
+  await workspace.waitFor({ state: 'hidden' });
 
   const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
   async function reopenTopics() {
@@ -385,156 +391,6 @@ export async function exerciseAccountBrandMedia({
   }
   const threadUrl = page.url();
   const sent = promptCount();
-  // A revoked stream may deliver a buffered ready frame followed by EOF.
-  const grantRoute = (url: URL) => url.pathname === workspacePath + '/events';
-  const checking = Promise.withResolvers<void>();
-  const releaseGrant = Promise.withResolvers<void>();
-  await page.route(grantRoute, async (route) => {
-    if (!route.request().headers()['x-allrice-expected-session-id'])
-      return route.fallback();
-    checking.resolve();
-    await releaseGrant.promise;
-    await route.fulfill({
-      status: 200,
-      contentType: 'text/event-stream',
-      body: 'event: ready\ndata: {}\n\n',
-    });
-  });
-  try {
-    await ai.first().click();
-    await workspace.waitFor({ state: 'hidden' });
-    await editor.waitFor();
-    await observe('the thread-bound draft grant stream', checking.promise);
-    expect(await editor.innerHTML()).toBe(before);
-    releaseGrant.resolve();
-    await page
-      .getByText('暂时无法填入选题草稿，请重试。', { exact: true })
-      .waitFor();
-    expect(await editor.innerHTML()).toBe(before);
-  } finally {
-    releaseGrant.resolve();
-    await page.unroute(grantRoute);
-  }
-
-  const contextRoute = (url: URL) =>
-    url.pathname === workspacePath + '/context';
-  async function duringDraftVerification(
-    complete: (release: () => void) => Promise<void>,
-    beforeClick?: () => Promise<void>,
-  ) {
-    await reopenTopics();
-    await workspace.getByText('栏目', { exact: true }).waitFor();
-    const pending = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    await page.route(contextRoute, async (route) => {
-      pending.resolve();
-      await release.promise;
-      await route.fallback().catch(() => {});
-    });
-    try {
-      await beforeClick?.();
-      await ai.first().click();
-      await editor.waitFor();
-      await observe('the draft context read', pending.promise);
-      await complete(release.resolve);
-    } finally {
-      release.resolve();
-      await page.unroute(contextRoute);
-    }
-  }
-  async function expectAbandonedDraft(supersede: () => Promise<void>) {
-    await duringDraftVerification(async (release) => {
-      const aborted = page.waitForEvent('requestfailed', (request) =>
-        contextRoute(new URL(request.url())),
-      );
-      await supersede();
-      release();
-      await aborted;
-      expect(await editor.innerHTML()).toBe(before);
-      expect(page.url()).toBe(threadUrl);
-    });
-  }
-  await expectAbandonedDraft(cancelNavigation);
-  await expectAbandonedDraft(async () => {
-    const details = await openDetailsDialog();
-    await expect
-      .poll(() => details.evaluate((el) => el.contains(document.activeElement)))
-      .toBe(true);
-  });
-  await page.keyboard.press('Escape');
-
-  await duringDraftVerification(
-    async (release) => {
-      await editor.focus();
-      await editor.evaluate((el) => {
-        const selection = window.getSelection();
-        if (selection) {
-          selection.selectAllChildren(el);
-          selection.collapseToEnd();
-        }
-      });
-      const aborted = page.waitForEvent('requestfailed', (request) =>
-        contextRoute(new URL(request.url())),
-      );
-      await editor.press('Shift+ArrowLeft');
-      expect(
-        await page.locator('html').getAttribute('data-brand-draft-key-abort'),
-      ).toBe('false:true');
-      await aborted;
-      release();
-      expect(await editor.innerHTML()).toBe(before);
-      expect(await page.evaluate(() => getSelection()?.toString())).toBe('。');
-    },
-    () =>
-      page.evaluate((path) => {
-        const original = window.fetch;
-        let signal: AbortSignal | null | undefined;
-        window.fetch = (resource, init) => {
-          const request = resource instanceof Request ? resource : undefined;
-          if (
-            new URL(request?.url ?? String(resource), location.href)
-              .pathname === path
-          ) {
-            signal = init?.signal ?? request?.signal;
-            window.fetch = original;
-          }
-          return original(resource, init);
-        };
-        document.addEventListener(
-          'keydown',
-          function observeArrow(event) {
-            if (event.key !== 'ArrowLeft' || !event.shiftKey) return;
-            document.removeEventListener('keydown', observeArrow, true);
-            // Read the same signal before the product listener and at the target.
-            const beforeKey = signal?.aborted;
-            event.target?.addEventListener(
-              'keydown',
-              () => {
-                document.documentElement.dataset.brandDraftKeyAbort = `${beforeKey}:${signal?.aborted}`;
-              },
-              { capture: true, once: true },
-            );
-          },
-          true,
-        );
-      }, workspacePath + '/context'),
-  );
-
-  await duringDraftVerification(async () => page.keyboard.press('Shift'));
-  await workspace.waitFor({ state: 'hidden' });
-  await expect
-    .poll(() => editor.innerText())
-    .toMatch(
-      /保留这份尚未发送的账号草稿。[\s\S]*行业热点[\s\S]*已启用「品牌选题」工作流时/,
-    );
-  await expect
-    .poll(() => editor.evaluate((el) => el === document.activeElement))
-    .toBe(true);
-  expect(page.url()).toBe(threadUrl);
-  expect(promptCount()).toBe(sent);
-  await capture('topic-draft');
-  await editor.fill('保留这份尚未发送的账号草稿。');
-
   const topicsRead = (url: URL) =>
     url.pathname === workspacePath && url.searchParams.get('view') === 'topics';
   const blockedList = {
@@ -679,46 +535,137 @@ export async function exerciseAccountBrandMedia({
   expect(await editor.innerHTML()).toBe(before);
 
   await reopenTopics();
-  const historyTarget = new URL(threadUrl);
-  const pendingThread = crypto.randomUUID();
-  historyTarget.searchParams.set('threadId', pendingThread);
-  const selecting = Promise.withResolvers<void>();
-  const releaseSelection = Promise.withResolvers<void>();
-  const selectRoute = (url: URL) =>
-    url.pathname === '/api/v1/d-entry/account/select';
-  await page.route(selectRoute, async (route) => {
-    if (route.request().postDataJSON()?.selection?.threadId !== pendingThread)
-      return route.fallback();
-    selecting.resolve();
-    await releaseSelection.promise;
-    await route.fulfill({ status: 404 });
-  });
-  try {
-    await page.evaluate((backUrl) => {
-      const current = location.href;
-      history.pushState(history.state, '', backUrl);
-      history.pushState(history.state, '', current);
-    }, historyTarget.href);
-    await page.goBack();
-    await observe('the pending history selection', selecting.promise);
-    await ai.first().click();
-    await workspace
-      .getByRole('alert')
-      .getByText('当前对话已切换，请重新打开品牌自媒体。')
-      .waitFor();
-    expect(page.url()).toBe(historyTarget.href);
+  const aiPath = workspacePath + '/ai';
+  async function startAi(click: () => Promise<void>, operation: string) {
+    const admitted = page.waitForResponse((response) => {
+      const sent = response.request();
+      return (
+        new URL(response.url()).pathname === aiPath &&
+        sent.method() === 'POST' &&
+        sent.postDataJSON()?.input?.operation === operation
+      );
+    });
+    await click();
+    const reply = await admitted;
+    expect(reply.status(), await reply.text()).toBe(200);
     expect(await workspace.isVisible()).toBe(true);
-    releaseSelection.resolve();
-    await page.waitForURL(threadUrl);
-  } finally {
-    releaseSelection.resolve();
-    await page.unroute(selectRoute);
+    expect(page.url()).toBe(threadUrl);
+    expect(promptCount()).toBe(sent);
+    await workspace.getByText(/生成中…$/u).waitFor();
+    return {
+      run: (await reply.json()) as { id: string; input: unknown },
+      request: reply.request(),
+    };
   }
+  async function startDialog(
+    trigger: Locator,
+    fill?: { label: string; value: string },
+  ) {
+    await trigger.click();
+    const dialog = page.getByRole('dialog');
+    if (fill) await dialog.getByLabel(fill.label).fill(fill.value);
+    await dialog.getByRole('button', { name: '开始生成', exact: true }).click();
+  }
+  const topics = await startAi(() => startDialog(ai), 'topics');
+  await capture('topics-ai-running');
+  await workspace.getByRole('button', { name: '返回聊天' }).click();
+  await editor.waitFor();
+  expect(await editor.innerHTML()).toBe(before);
+  await finishAi(topics.run.id);
+  await reopenTopics();
+  await workspace.getByText('冬季门店里的暖意', { exact: true }).waitFor();
+  await workspace
+    .getByText('AI 生成选题 · 已加入选题库', { exact: true })
+    .waitFor();
+  await capture('topics-ai-complete');
+
+  const draft = await startAi(
+    () =>
+      startDialog(
+        workspace.getByRole('button', { name: 'AI 撰稿', exact: true }),
+      ),
+    'draft',
+  );
+  await finishAi(draft.run.id);
+  await workspace
+    .getByRole('button', { name: '查看稿件', exact: true })
+    .click();
+  await workspace
+    .getByRole('heading', { name: '这一年，谢谢你常来', exact: true })
+    .waitFor();
+  await workspace.getByText(/天一冷，店里就会换上一盏暖光/u).waitFor();
+  const rewrite = await startAi(async () => {
+    await workspace
+      .getByLabel('改稿要求', { exact: true })
+      .fill('把开头写短一点。');
+    await workspace
+      .getByRole('button', { name: 'AI 改稿', exact: true })
+      .click();
+  }, 'rewrite');
+  await capture('article-ai-running');
+  await finishAi(rewrite.run.id);
+  await workspace
+    .getByText('AI 改稿 · 新版本已回填', { exact: true })
+    .waitFor();
+  await workspace.getByText(/天冷了，店里见。/u).waitFor();
+  await capture('article-ai-complete');
+
+  const image = await startAi(
+    () =>
+      startDialog(
+        workspace.getByRole('button', { name: '加配图', exact: true }),
+        {
+          label: '画面描述',
+          value: '冬日傍晚，暖光照进门店。',
+        },
+      ),
+    'image',
+  );
+  await finishAi(image.run.id);
+  await workspace.getByRole('img', { name: '封面图' }).waitFor();
+  await capture('images-ai-complete');
+
+  const conflict = await startAi(async () => {
+    await workspace.getByLabel('改稿要求', { exact: true }).fill('保留冲突稿');
+    await workspace
+      .getByRole('button', { name: 'AI 改稿', exact: true })
+      .click();
+  }, 'rewrite');
+  await workspace.getByRole('button', { name: '排期', exact: true }).click();
+  const schedule = page.getByRole('dialog', { name: '修改排期' });
+  const tomorrow = new Date(Date.now() + 86_400_000);
+  tomorrow.setMinutes(tomorrow.getMinutes() - tomorrow.getTimezoneOffset());
+  await schedule
+    .getByLabel('发布时间')
+    .fill(tomorrow.toISOString().slice(0, 16));
+  await schedule.getByRole('button', { name: '保存排期' }).click();
+  await schedule.waitFor({ state: 'hidden' });
+  await finishAi(conflict.run.id);
+  await workspace.getByText(/已有更新，未覆盖当前版本/u).waitFor();
+  await workspace.getByText('查看保留的 AI 稿', { exact: true }).click();
+  await workspace.getByText(/冬日活动已调整。/u).waitFor();
+  expect(await workspace.getByText(/天冷了，店里见。/u).count()).toBe(1);
+  await workspace.getByRole('tab', { name: '排期表' }).click();
+  await workspace.getByRole('button', { name: '这一年，谢谢你常来' }).waitFor();
+  await capture('calendar-ai');
+
   await workspace.getByRole('tab', { name: '文章库' }).click();
   await workspace.getByRole('button', { name: title, exact: true }).click();
   await workspace.getByRole('button', { name: '排期', exact: true }).click();
   await page.getByRole('dialog', { name: '修改排期' }).waitFor();
   await revoke();
+  const headers = await topics.request.allHeaders();
+  const revoked = await page.request.post(topics.request.url(), {
+    headers,
+    data: {
+      action: 'start',
+      input: {
+        ...(topics.run.input as object),
+        requestId: crypto.randomUUID(),
+      },
+    },
+  });
+  expect([403, 409]).toContain(revoked.status());
   await workspace.waitFor({ state: 'hidden' });
   await page
     .getByRole('dialog', { name: '修改排期' })

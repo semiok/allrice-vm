@@ -65,6 +65,7 @@ import {
   type GoalEvidence,
 } from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
+import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
 import {
   dEntryTeamReturnContext,
@@ -424,7 +425,8 @@ async function currentStopLease(
 }
 
 function visible(tx: TransactionSql, context: RequestContext) {
-  return tx`q.source<>'goal' and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+  return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
+    and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
     and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
     and exists (select 1 from allrice_memberships m
       where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active
@@ -956,6 +958,8 @@ export function createDEntryTaskQueue(
           and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
           and s.employee_instance_id=${binding.employeeInstanceId} and s.archived_at is null
           and s.visibility='private' and s.execution_generation='4.0' and e.archived_at is null
+          and ${source === 'prompt' && input.input.brandMediaAi !== undefined}
+            = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
       await tx`insert into allrice_d_entry_task_quotas(person_id)
@@ -1759,12 +1763,18 @@ export function createDEntryTaskQueue(
       address: DEntryEmployeeSessionAddress,
       input: DEntryTaskEnqueue,
       signal: AbortSignal,
+      authorizeBrandMedia?: (
+        tx: TransactionSql,
+        binding: DEntryEmployeeSessionBinding,
+      ) => Promise<void>,
     ) {
       if (
         !context.sessionId ||
         context.actor.type !== 'user' ||
         context.actor.id !== address.personId ||
-        context.organizationId !== address.organizationId
+        context.organizationId !== address.organizationId ||
+        (input.input.brandMediaAi !== undefined) !==
+          Boolean(authorizeBrandMedia)
       )
         return deny();
       return enqueue(
@@ -1789,6 +1799,7 @@ export function createDEntryTaskQueue(
             binding.employeeInstanceId,
             tx,
           );
+          await authorizeBrandMedia?.(tx, binding);
           return context.sessionId;
         },
         signal,

@@ -114,6 +114,7 @@ import {
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
+import { openBrandMediaAiBrowserRunner } from './fixtures/account-brand-media-ai-browser';
 
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import {
@@ -1938,7 +1939,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   () => {
     it(
       'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
-      { timeout: 120_000 },
+      { timeout: 240_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
         let browserOpening: ReturnType<typeof chromium.launch> | undefined;
@@ -1968,6 +1969,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
         let storageMock: { mockRestore(): void } | undefined;
+        let brandAi:
+          Awaited<ReturnType<typeof openBrandMediaAiBrowserRunner>> | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -2040,6 +2043,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await closeAcquired(hostOpening, (host) => host.close());
               } finally {
                 try {
+                  await brandAi?.close();
                   await taskRuntime?.close();
                 } finally {
                   // Closing a socket does not join its async request handler.
@@ -3285,6 +3289,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           };
           const owner: DEntryAccountWorkbenchOwner = {
+            startBrandMediaAi(login, ticket, signal) {
+              if (!brandAi)
+                throw Error('Browser BrandMedia runner has not started');
+              return brandAi.start(login, ticket, signal);
+            },
             bootstrap: async (login, selection, signal) => {
               const initial = {
                 ...selection,
@@ -5679,16 +5688,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const title = '账号工作台品牌选题';
           await page.setViewportSize({ width: 1440, height: 900 });
+          await runtime.close();
+          expect(
+            await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
+          ).toBe(true);
+          const aiRunner = (brandAi = await openBrandMediaAiBrowserRunner({
+            host: hostKey,
+            store: accountStore,
+            queue: taskQueue,
+            jobId,
+            nativeWorkspaceId: pendingB.nativeWorkspaceId,
+            storageRoot: isolated.storageRoot,
+            signal: active,
+          }));
+          vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
           await exerciseAccountBrandMedia({
             page,
-            observe: (stage, observed) =>
-              waitForAccountFixture(stage, whileFixtureOpen(observed)),
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
-            cancelNavigation: () =>
-              page.evaluate(() => window.__a6Observed!.cancelNavigation()),
-            openDetailsDialog: () => openDetails('数据分析'),
+            finishAi: (id) => aiRunner.finish(id),
             promptCount: () =>
               calls.filter(({ method }) => method === 'session/prompt').length,
             async verifyTopic() {

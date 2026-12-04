@@ -19,6 +19,7 @@ import { readNativeWebEmployeeIds } from './employees/native-web-roster.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
 import { accountDelegationPrepared } from './d-entry-delegation.ts';
+import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import {
   readDEntryEmployeeDirectory,
   requireDEntryNativeIdentity,
@@ -158,12 +159,14 @@ function readExistingAccountThread(
   tx: TransactionSql,
   identity: DEntryIdentity,
   operationId?: string,
+  brandMedia = false,
 ) {
   return tx<{ id: string }[]>`
     select id from allrice_chat_sessions s where organization_id=${identity.organizationId}
       and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
       and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0'
       and archived_at is null and visibility='private'
+      and ${brandMedia}=${accountBrandMediaRoot(tx)}
       ${
         operationId
           ? tx`and id=${operationId}`
@@ -192,6 +195,7 @@ export async function openDEntryAccountThread(
   operationId: string | undefined,
   signal: AbortSignal,
   authorizeDelegation?: (tx: TransactionSql) => Promise<void>,
+  purpose?: 'brand-media',
 ) {
   if (
     context.actor.type !== 'user' ||
@@ -201,8 +205,13 @@ export async function openDEntryAccountThread(
   if (selection.threadId) {
     if (operationId) throw denied();
     await requireDEntryNativeIdentity(context, selection);
+    const sql = getDatabase();
+    const [hidden] = await sql`select id from allrice_chat_sessions s
+      where id=${selection.threadId} and ${accountBrandMediaRoot(sql)}`;
+    if (hidden) throw denied();
     return { ...selection, threadId: selection.threadId };
   }
+  if (purpose && (!authorizeDelegation || !operationId)) throw denied();
   const identity = await requireDEntryNativeIdentity(context, selection);
   const scope = { ...context, workspaceId: identity.workspaceId };
   const { threadId } = await getDatabase().begin(async (tx) => {
@@ -225,6 +234,7 @@ export async function openDEntryAccountThread(
       tx,
       identity,
       operationId,
+      purpose === 'brand-media',
     );
     if (!existing && !operationId) throw new DataAccessError('not_found');
     const thread =
@@ -235,7 +245,7 @@ export async function openDEntryAccountThread(
           workspaceId: identity.workspaceId,
           employeeInstanceId: employee.id,
           employeeAssignmentId: employee.assignmentId,
-          title: '新建对话',
+          title: purpose === 'brand-media' ? '品牌自媒体' : '新建对话',
         },
         { executionGeneration: '4.0', sessionId: operationId },
         tx,
@@ -244,7 +254,8 @@ export async function openDEntryAccountThread(
       await tx`insert into allrice_audit_events
         (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
         values (${identity.organizationId},${identity.workspaceId},${identity.personId},
-          'session.delegation.prepare','chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
+          ${purpose === 'brand-media' ? 'session.brand_media.prepare' : 'session.delegation.prepare'},
+          'chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
     signal.throwIfAborted();
     return { threadId: thread.id };
   });

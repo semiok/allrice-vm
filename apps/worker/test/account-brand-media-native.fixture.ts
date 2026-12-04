@@ -4,10 +4,12 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type {
+  BrandMediaAiOutput,
   DEntryAccountHostKey,
   DEntryIdentity,
   RequestContext,
 } from '@allrice/contracts';
+import { brandMediaAiTool } from '@allrice/contracts';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect } from 'vitest';
@@ -46,6 +48,7 @@ export async function openBrandMediaNativeFixture(input: {
     firstModel: ReturnType<typeof deferred<void>>;
     result: ReturnType<typeof deferred<void>>;
     rounds: number;
+    ai?: { text: string; output: BrandMediaAiOutput; expectedState: string };
   };
   let turn: Turn | undefined;
   const server = createServer((request, response) => {
@@ -89,8 +92,25 @@ export async function openBrandMediaNativeFixture(input: {
         const projected = JSON.stringify(payload);
         const offered =
           body.tools?.some(({ name }) => name === readTool) ?? false;
-        expect(offered).toBe(current.enabled);
-        if (current.enabled && ++current.rounds === 1) {
+        if (!current.ai) expect(offered).toBe(current.enabled);
+        if (current.ai && ++current.rounds === 1) {
+          expect(body.tools?.map(({ name }) => name)).toEqual([
+            brandMediaAiTool,
+          ]);
+          expect(projected).toContain(
+            JSON.stringify(current.ai.text).slice(1, -1),
+          );
+          tool = {
+            name: brandMediaAiTool,
+            argumentsDelta: JSON.stringify(current.ai.output),
+          };
+        } else if (current.ai) {
+          expect(body.tools ?? []).toEqual([]);
+          expect(JSON.stringify(body.messages)).toContain(
+            current.ai.expectedState,
+          );
+          current.result.resolve();
+        } else if (current.enabled && ++current.rounds === 1) {
           expect(projected).toContain(skillName);
           tool = {
             name: 'skill',
@@ -207,6 +227,7 @@ export async function openBrandMediaNativeFixture(input: {
         requestId: string,
         enabled: boolean,
         accept: (messageId: string, cursor: number) => Promise<void>,
+        ai?: Turn['ai'],
       ) {
         const current = {
           enabled,
@@ -214,6 +235,7 @@ export async function openBrandMediaNativeFixture(input: {
           firstModel: deferred(),
           result: deferred(),
           rounds: 0,
+          ai,
         };
         void current.result.promise.catch(() => {});
         turn = current;
@@ -248,7 +270,10 @@ export async function openBrandMediaNativeFixture(input: {
                       requestId,
                       mode: 'queue',
                       content: [
-                        { type: 'text', text: '请读取当前员工的品牌选题。' },
+                        {
+                          type: 'text',
+                          text: ai?.text ?? '请读取当前员工的品牌选题。',
+                        },
                       ],
                     },
                   }),

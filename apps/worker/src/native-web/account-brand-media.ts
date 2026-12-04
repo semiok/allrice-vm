@@ -40,6 +40,7 @@ const isVocationalTool = (name: string) =>
 
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
+  writeTool?: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
   toolNames: readonly string[];
   skillName: string;
   skillContent: string;
@@ -58,6 +59,9 @@ type AccountBrandMediaAuthority = {
     input: unknown,
     signal: AbortSignal,
   ): Promise<unknown>;
+  isAiRoot?(agent: Agent): boolean;
+  pendingAi?(agent: Agent, signal: AbortSignal): Promise<boolean>;
+  submit?(agent: Agent, output: unknown, signal: AbortSignal): Promise<unknown>;
 };
 
 /** Read-only native scope. Managed mutations still require an independently
@@ -68,8 +72,10 @@ export function createAccountBrandMedia(
   lifetime: AbortSignal,
   descriptor: AccountBrandMediaDescriptor,
 ) {
-  const { readTool, toolNames, skillName, skillContent } = descriptor;
+  const { readTool, writeTool, toolNames, skillName, skillContent } =
+    descriptor;
   const mounted = new WeakMap<Agent, ToolDefinition>();
+  const writers = new WeakMap<Agent, ToolDefinition>();
   const catalog = new WeakMap<Agent, SkillProviderControl>();
   const assembled = new WeakMap<
     AbortSignal,
@@ -77,7 +83,12 @@ export function createAccountBrandMedia(
   >();
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
   const vocationalBlocked = new WeakMap<AbortSignal, Agent>();
-  const toolScope = new AsyncLocalStorage<{ agent: Agent; grant: string }>();
+  const toolScope = new AsyncLocalStorage<{
+    agent: Agent;
+    grant: string;
+    write: boolean;
+  }>();
+  const aiApprovals = new WeakSet<AbortSignal>();
   const listening = new WeakMap<Agent, string>();
   const turns = new WeakMap<
     Agent,
@@ -166,16 +177,50 @@ export function createAccountBrandMedia(
     return true;
   }
 
+  function mountWriter(agent: Agent) {
+    if (!writeTool || !authority.isAiRoot?.(agent) || writers.has(agent))
+      return false;
+    const tools = agent.ctx.get('tools');
+    if (!tools || ctx.tools.get(writeTool.name, agent))
+      throw accountBrandMediaUnavailable('tool-registration');
+    const definition: ToolDefinition = {
+      ...writeTool,
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render(_args, result) {
+          return [{ type: 'text', text: JSON.stringify(result) }];
+        },
+      },
+      async execute(output, execution) {
+        const proof = toolScope.getStore();
+        if (
+          !authority.submit ||
+          execution.agent !== agent ||
+          proof?.agent !== agent ||
+          !proof.write
+        )
+          throw accountBrandMediaUnavailable('tool-execution-scope');
+        const signal = AbortSignal.any([lifetime, execution.signal]);
+        return authority.submit(agent, output, signal);
+      },
+    };
+    tools.register(definition);
+    writers.set(agent, definition);
+    return true;
+  }
+
   return {
     definition(agent: Agent, name: string) {
-      return name === readTool.name && listening.has(agent)
-        ? mounted.get(agent)
-        : undefined;
+      if (!listening.has(agent)) return;
+      if (name === writeTool?.name) return writers.get(agent);
+      if (name === readTool.name && !authority.isAiRoot?.(agent))
+        return mounted.get(agent);
     },
     async observe(agent: Agent, signal?: AbortSignal) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
+        aiApprovals.delete(signal);
       }
       const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
       const previous = listening.get(agent);
@@ -186,8 +231,9 @@ export function createAccountBrandMedia(
       if (signal) assembled.set(signal, { agent, grant });
       if (!grant) return false;
       const changed = mount(agent);
+      const writer = mountWriter(agent);
       listening.set(agent, grant);
-      return changed;
+      return changed || writer;
     },
     requiresGrant(name: string, args: unknown) {
       return (
@@ -221,10 +267,16 @@ export function createAccountBrandMedia(
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
       vocationalBlocked.set(assembledSignal, agent);
-      return toolScope.run(proof, next);
+      return toolScope.run(
+        { ...proof, write: aiApprovals.has(assembledSignal) },
+        next,
+      );
     },
     async prepare(request: GenerateOptions, join: typeof joinContextSections) {
-      if (request.signal) permitted.delete(request.signal);
+      if (request.signal) {
+        permitted.delete(request.signal);
+        aiApprovals.delete(request.signal);
+      }
       const proof =
         !request.purpose && request.signal && assembled.get(request.signal);
       const signal = request.signal
@@ -283,6 +335,41 @@ export function createAccountBrandMedia(
           permitted.set(request.signal, active);
       }
       const admitted = request.signal && permitted.get(request.signal);
+      const aiRoot = proof && authority.isAiRoot?.(proof.agent);
+      if (aiRoot) {
+        const grant = request.signal && admitted;
+        if (!grant || !writeTool || !authority.pendingAi)
+          throw accountBrandMediaUnavailable('tool-current-grant');
+        const pending = await authority.pendingAi(grant.agent, signal);
+        const tools = pending
+          ? (request.tools?.filter(({ name }) => name === writeTool.name) ?? [])
+          : [];
+        if (pending && !tools.length)
+          throw accountBrandMediaUnavailable('tool-registration');
+        signal.throwIfAborted();
+        if (pending && request.signal) aiApprovals.add(request.signal);
+        const projected = projectAccountBrandMediaRequest(
+          request,
+          true,
+          join,
+          descriptor,
+          currentInput,
+          true,
+        );
+        return {
+          request: {
+            ...projected,
+            tools,
+            toolHistory: undefined,
+            messages: projected.messages.filter(
+              (message) =>
+                message.role !== 'developer' ||
+                message.source.kind !== 'tool-registry',
+            ),
+          },
+          grant: grant.grant,
+        };
+      }
       const turn = proof && turns.get(proof.agent);
       const hideVocational =
         brandDerived ||

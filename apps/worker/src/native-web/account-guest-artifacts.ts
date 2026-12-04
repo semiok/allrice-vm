@@ -3,6 +3,8 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
 import {
+  BrandMediaAiOutputSchema,
+  brandMediaAiTool,
   brandMediaNativeParameters,
   brandMediaTools,
   brandMediaUsage,
@@ -17,7 +19,16 @@ export const accountBrandMediaDescriptor = {
     description: brandMediaTools[0].description,
     parameters: brandMediaNativeParameters(brandMediaTools[0].input),
   },
-  toolNames: brandMediaTools.map(({ dshWireName }) => dshWireName),
+  writeTool: {
+    name: brandMediaAiTool,
+    description:
+      'Deliver the structured result of the currently admitted BrandMedia page action.',
+    parameters: brandMediaNativeParameters(BrandMediaAiOutputSchema),
+  },
+  toolNames: [
+    ...brandMediaTools.map(({ dshWireName }) => dshWireName),
+    brandMediaAiTool,
+  ],
   // rc.2 accepts this name. Personal ZIP Skill names are limited to 64
   // characters, so their name-only invocation and history stay distinct.
   skillName:

@@ -18,12 +18,15 @@ import {
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
+import { deliverAccountBrandMedia } from './account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationToolInputSchema,
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaToolReadSchema,
+  BrandMediaAiOutputSchema,
+  BrandMediaAiTicketSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalMutationSchema,
@@ -50,6 +53,11 @@ import {
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
+  assertBrandMediaAiTicket,
+  assertDEntryBusinessRunOrigin,
+  brandMediaAiScope,
+  isAccountBrandMediaAiRoot,
+  readBrandMediaAiReceipt,
   dEntryBusinessRootDigest,
   dEntryDelegationDeliveryIds,
   dEntryTeamReturnContext,
@@ -938,6 +946,17 @@ const reverseRequest = z.discriminatedUnion('command', [
     command: z.literal('read-brand-media-grant'),
     generation: z.uuid(),
     args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
+    command: z.literal('brand-media-ai'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      id: nativeId,
+      requestId: nativeId,
+      messageId: nativeId,
+      cursor: z.int().nonnegative(),
+      output: BrandMediaAiOutputSchema.optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('read-subagent-grant'),
@@ -2446,6 +2465,24 @@ export function createProductionStageAAccountControl(input: {
           };
         }
       }
+      if (task.state === 'running' && task.input.brandMediaAi) {
+        const scope = brandMediaAiScope(
+          BrandMediaAiTicketSchema.parse(task.input.brandMediaAi),
+        );
+        const receipt = await getDatabase().begin((tx) =>
+          readBrandMediaAiReceipt(tx, scope, task.id),
+        );
+        if (receipt?.state === 'cancelled') {
+          const { binding } = await taskOrigin(entry, task);
+          await call(
+            entry,
+            'cancel-brand-media',
+            { binding, requestId: task.requestId },
+            signal,
+            owner,
+          );
+        }
+      }
       return observeCurrentTask(task, signal);
     }
     const nativeInbox: DEntryTaskNativeInbox = {
@@ -2487,7 +2524,7 @@ export function createProductionStageAAccountControl(input: {
             .input({ strict: true })
             .create()
             .parse(
-              source === 'delegation'
+              source === 'delegation' || task.input.brandMediaAi
                 ? { request: task.input.request }
                 : task.input,
             );
@@ -2588,6 +2625,15 @@ export function createProductionStageAAccountControl(input: {
               await withInboxAuthority(async (active, tx) => {
                 const job = entry.job;
                 if (!job || entry.owner !== owner) throw unavailable();
+                if (task.input.brandMediaAi)
+                  await assertBrandMediaAiTicket(
+                    tx,
+                    authority.context,
+                    task.input.brandMediaAi,
+                    active,
+                    binding,
+                    task.id,
+                  );
                 if (report) {
                   stage = 'team-return-authority';
                   await report.assertBeforeOffer(tx, active);
@@ -2954,7 +3000,7 @@ export function createProductionStageAAccountControl(input: {
         signal.throwIfAborted();
         const chunk = Buffer.from(raw as Uint8Array);
         bytes += chunk.byteLength;
-        if (bytes > 16384) throw denied();
+        if (bytes > 256 * 1024) throw denied();
         chunks.push(chunk);
       }
       const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -2970,7 +3016,14 @@ export function createProductionStageAAccountControl(input: {
         throw parsed.error;
       }
       const body = parsed.data;
-      if (bytes > 4096 && body.command !== 'authorize-goal') throw denied();
+      if (
+        bytes > 4096 &&
+        !(
+          body.command === 'brand-media-ai' ||
+          (body.command === 'authorize-goal' && bytes <= 16384)
+        )
+      )
+        throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
       const sessionRead = body.command === 'read-session';
@@ -3068,15 +3121,128 @@ export function createProductionStageAAccountControl(input: {
           if (body.command === 'read-brand-media-grant') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();
-            const grant = await getDatabase().begin((tx) =>
-              readAccountBrandMediaGrant(tx, origin.binding),
-            );
+            const value = await getDatabase().begin(async (tx) => {
+              const grant = await readAccountBrandMediaGrant(
+                tx,
+                origin.binding,
+              );
+              const aiRoot = await isAccountBrandMediaAiRoot(
+                tx,
+                origin.binding,
+              );
+              return { grant, ...(aiRoot && { aiRoot: true }) };
+            });
             await verify(active);
             response.writeHead(200, {
               'content-type': 'application/json',
               'cache-control': 'no-store',
             });
-            response.end(JSON.stringify({ grant }));
+            response.end(JSON.stringify(value));
+            return;
+          }
+          if (body.command === 'brand-media-ai') {
+            if (!origin || origin.binding.parentNativeSessionId !== null)
+              throw denied();
+            const binding = origin.binding;
+            const { args } = body;
+            const current: Parameters<
+              typeof deliverAccountBrandMedia
+            >[0] = async (tx, apply) => {
+              await assertDEntryAccountHostWriter(tx, entry.host, true);
+              active.throwIfAborted();
+              const accepted = await readLockedDEntryTaskModelAdmission(
+                tx,
+                entry.host,
+                binding,
+                'prompt',
+                args.messageId,
+                args.cursor,
+              );
+              // Prompt assembly can precede the ACK commit. This fallback
+              // only projects a schema. Delivery still needs A4 acceptance
+              // and an A5 Run under the same message and current Host.
+              const task =
+                accepted ??
+                (args.output
+                  ? undefined
+                  : (
+                      await tx<
+                        {
+                          id: string;
+                          login_session_id: string | null;
+                          request_id: string;
+                          input: { brandMediaAi?: unknown };
+                        }[]
+                      >`select id,login_session_id,request_id,input from allrice_d_entry_task_queue
+                  where organization_id=${binding.organizationId} and person_id=${binding.personId}
+                    and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
+                    and vm_id=${binding.vmId} and thread_id=${binding.threadId}
+                    and native_session_id=${binding.nativeSessionId} and request_id=${args.requestId}
+                    and source='prompt' and state='dispatching' and input ? 'brandMediaAi'
+                    and claim_generation=${entry.host.generation} and claim_epoch=${entry.host.leaseEpoch}
+                    and claim_instance_id=${entry.host.instanceId} for share`
+                    )[0]);
+              if (
+                !task?.login_session_id ||
+                task.request_id !== args.requestId ||
+                !task.input.brandMediaAi
+              )
+                throw denied();
+              const context: RequestContext = {
+                requestId: task.id,
+                sessionId: task.login_session_id,
+                actor: { type: 'user', id: personId },
+                organizationId,
+                workspaceId: binding.workspaceId,
+                memberships: [],
+                authenticatedAt: new Date().toISOString(),
+              };
+              const ticket = await assertBrandMediaAiTicket(
+                tx,
+                context,
+                task.input.brandMediaAi,
+                active,
+                binding,
+                task.id,
+              );
+              const source = { kind: 'human', context } as const;
+              if (args.output) {
+                await withDEntryBusinessAuthority(
+                  { address: binding, host: entry.host, source },
+                  active,
+                  (scope, locked) =>
+                    assertDEntryBusinessRunOrigin(
+                      locked,
+                      scope,
+                      task.id,
+                      source,
+                    ),
+                  (use) => use(tx),
+                );
+              }
+              const result = await apply(context, ticket, task.id);
+              active.throwIfAborted();
+              return result;
+            };
+            const result = args.output
+              ? await deliverAccountBrandMedia(current, args.output, active)
+              : await getDatabase().begin((tx) =>
+                  current(tx, async (_context, ticket, id) => ({
+                    operation: (await readBrandMediaAiReceipt(
+                      tx,
+                      brandMediaAiScope(ticket),
+                      id,
+                    ))
+                      ? null
+                      : ticket.input.operation,
+                  })),
+                );
+            await verify(active);
+            response.writeHead(200, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify({ result }));
             return;
           }
           if (body.command === 'brand-media') {

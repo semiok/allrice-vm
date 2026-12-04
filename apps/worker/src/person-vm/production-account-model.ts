@@ -11,6 +11,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  assertBrandMediaAiTicket,
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
@@ -610,6 +611,12 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
+    const brandMediaAi = task.input.brandMediaAi;
+    if (
+      brandMediaAi &&
+      (parent || rootRelay || messages || goalInput || kind !== 'assistant')
+    )
+      return denied();
     async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
@@ -622,6 +629,28 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
+      if (brandMediaAi) {
+        if (tx)
+          await assertBrandMediaAiTicket(
+            tx,
+            context,
+            brandMediaAi,
+            signal,
+            session,
+            exactTaskId,
+          );
+        else
+          await getDatabase().begin((locked) =>
+            assertBrandMediaAiTicket(
+              locked,
+              context,
+              brandMediaAi,
+              signal,
+              session,
+              exactTaskId,
+            ),
+          );
+      }
       if (wanted.brandMediaGrant) {
         const grant = tx
           ? await readAccountBrandMediaGrant(tx, teamEmployee, true)

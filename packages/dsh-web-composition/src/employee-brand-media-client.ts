@@ -1,5 +1,7 @@
 import {
   ApiErrorSchema,
+  BrandMediaAiActionSchema,
+  BrandMediaAiRunSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
@@ -9,6 +11,7 @@ import {
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
+  type BrandMediaAiInput,
   type BrandMediaWorkspaceCommand,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -126,6 +129,25 @@ export function createEmployeeBrandMediaClient(
   }
 
   return {
+    async aiRuns() {
+      return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
+    },
+    async startAi(input: BrandMediaAiInput) {
+      return BrandMediaAiRunSchema.parse(
+        await json(
+          '/ai',
+          BrandMediaAiActionSchema.parse({ action: 'start', input }),
+        ),
+      );
+    },
+    async cancelAi(id: string) {
+      return BrandMediaAiRunSchema.parse(
+        await json(
+          '/ai',
+          BrandMediaAiActionSchema.parse({ action: 'cancel', id }),
+        ),
+      );
+    },
     async context() {
       return BrandMediaWorkspaceContextSchema.parse(await json('/context'));
     },
