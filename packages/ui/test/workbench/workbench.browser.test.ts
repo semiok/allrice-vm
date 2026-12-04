@@ -240,8 +240,9 @@ async function startNative(directory: string) {
     id: '@allrice/composition-test-fixture',
     factory: (require) => {
       const module = { exports: {} };
-      const exports = module.exports;
-      ${js}
+      ((module, exports) => {
+        ${js}
+      })(module, module.exports);
       const apply = module.exports.apply;
       return { ...module.exports, apply(ctx) {
         ctx.effect(() => {
@@ -673,6 +674,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 }
                 expect(backgrounds[0]).not.toBe(backgrounds[1]);
                 expect(errors).toEqual([]);
+              } catch (cause) {
+                await page
+                  .screenshot({
+                    path: join(
+                      evidence,
+                      carrier.toLowerCase() + '-' + size + '-failed.png',
+                    ),
+                  })
+                  .catch(() => undefined);
+                throw Error(
+                  `${carrier} ${size} browser contract failed. Evidence: ${evidence}\n` +
+                    errors.join('\n'),
+                  { cause },
+                );
               } finally {
                 await page.close();
               }
