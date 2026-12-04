@@ -34,6 +34,7 @@ export {
 export { createNativeModelCallReferences } from './native-call-reference.ts';
 export { createPostgresModelGatewayStore } from './postgres-store.ts';
 export {
+  registerModelDispatchRetryBudget,
   runWithOwnedNativeFetch,
   withGatewayAuthTransaction,
 } from './transport.ts';

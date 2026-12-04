@@ -18,7 +18,10 @@ import { ModelGatewayError } from './contract.ts';
 import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
 import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
-import { withGatewayAuthTransaction } from './transport.ts';
+import {
+  registerModelDispatchRetryBudget,
+  withGatewayAuthTransaction,
+} from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
 import { DEEPSEEK_CHAT_URL, DEEPSEEK_RESPONSES_URL } from './deepseek-api.ts';
 import { OPENAI_RESPONSES_URL } from './openai-responses.ts';
@@ -349,10 +352,13 @@ it.each([
 );
 it.each([
   'backoff',
+  'rollback',
   'proof',
   'grant',
   'before-write',
+  'socket-write',
   'reconnect',
+  'handshake',
   'acquired',
 ] as const)(
   'bounds predispatch recovery without canceling an authorized write (%s)',
@@ -365,18 +371,60 @@ it.each([
     const budget = new AbortController();
     const expired = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
     const socketClosed = deferred();
+    let elapsed = false;
+    const recovery = {
+      signal: budget.signal,
+      assertCurrent() {
+        if (elapsed) throw expired;
+      },
+    };
     let connections = 0;
     upstream.server.on('connection', (socket) => {
       connections++;
-      socket.once('close', () => socketClosed.resolve());
+      socket.once('close', () => {
+        if (expires === 'reconnect') elapsed = true;
+        socketClosed.resolve();
+      });
     });
-    let elapsed = false;
     let followCurrent = true;
     let loginChecks = 0;
     let grants = 0;
     let observedRetry = false;
+    let ownsProvider = provider;
+    if (expires === 'handshake') {
+      const connect = buildConnector({ allowH2: false });
+      let connectCount = 0;
+      let retrySocketClosed = false;
+      const dispatcher = new Agent({
+        connect(options, callback) {
+          const number = ++connectCount;
+          connect(options, (error, socket) => {
+            if (error || number !== 2) {
+              callback(error, socket);
+              return;
+            }
+            socket!.once('close', () => {
+              retrySocketClosed = true;
+            });
+            budget.abort(expired);
+            setTimeout(() => callback(null, socket), 25);
+          });
+        },
+      });
+      cleanup.push(() => dispatcher.destroy());
+      ownsProvider = {
+        ...provider,
+        fetchOwned: (fetch, input, init) =>
+          fetch(input, { ...init, dispatcher }),
+      };
+      const finishAttempt = store.finishAttempt.bind(store);
+      vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
+        expect(retrySocketClosed).toBe(true);
+        return finishAttempt(receipt);
+      });
+    }
     const f = await gatewayFixture({
-      provider,
+      provider: ownsProvider,
       store,
       authority: {
         async assertCall(_binding, signal) {
@@ -385,15 +433,7 @@ it.each([
         openDelivery: () => ({
           signal: new AbortController().signal,
           canDispatch: () => followCurrent,
-          retryBeforeDispatch: (error) =>
-            error === busy
-              ? {
-                  signal: budget.signal,
-                  assertCurrent() {
-                    if (elapsed) throw expired;
-                  },
-                }
-              : false,
+          retryBeforeDispatch: (error) => (error === busy ? recovery : false),
           async deliver(_signal, write) {
             await write(() => {});
           },
@@ -418,6 +458,11 @@ it.each([
           if (++grants === 1) {
             if (expires === 'backoff')
               setTimeout(() => budget.abort(expired), 5);
+            if (expires === 'rollback') {
+              registerModelDispatchRetryBudget(recovery);
+              budget.abort(expired);
+              await socketClosed.promise;
+            }
             throw busy;
           }
           if (expires === 'grant') {
@@ -427,10 +472,10 @@ it.each([
           }
           if (expires === 'before-write') elapsed = true;
           await write(undefined, () => {
-            if (expires === 'reconnect' && ++loginChecks === 2) {
+            if (++loginChecks !== 2) return;
+            if (expires === 'reconnect' || expires === 'handshake')
               followCurrent = false;
-              elapsed = true;
-            }
+            if (expires === 'socket-write') elapsed = true;
           });
           budget.abort(expired);
           signal.throwIfAborted();
@@ -453,9 +498,14 @@ it.each([
       type: 'finish',
       reason: { kind: completed ? 'stop' : 'error' },
     });
-    expect(grants).toBe(completed || expires === 'grant' || elapsed ? 2 : 1);
+    expect(grants).toBe(
+      completed || expires === 'grant' || expires === 'handshake' || elapsed
+        ? 2
+        : 1,
+    );
     expect(upstream.requests).toHaveLength(completed ? 1 : 0);
     if (expires === 'reconnect') expect(connections).toBe(1);
+    if (expires === 'handshake') expect(connections).toBeGreaterThanOrEqual(2);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: completed },
     ]);

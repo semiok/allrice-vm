@@ -41,6 +41,7 @@ import {
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import {
   ModelGatewayError,
+  registerModelDispatchRetryBudget,
   type ModelCallBinding,
   type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
@@ -666,6 +667,7 @@ export function createProductionAccountModel(
               };
               setTimeout(() => stop.abort(unavailable), 1_500).unref();
             }
+            registerModelDispatchRetryBudget(subagentGrantRetry);
             subagentGrantRetry.assertCurrent();
             throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
           }

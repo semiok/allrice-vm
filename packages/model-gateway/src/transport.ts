@@ -75,6 +75,15 @@ type FetchScope = {
 };
 const scopes = new AsyncLocalStorage<FetchScope>();
 const authTransactions = new AsyncLocalStorage<symbol>();
+const dispatchRetryBudgets = new AsyncLocalStorage<
+  (budget: ModelDispatchRetryBudget) => void
+>();
+
+export function registerModelDispatchRetryBudget(
+  budget: ModelDispatchRetryBudget,
+) {
+  dispatchRetryBudgets.getStore()?.(budget);
+}
 let users = 0;
 let original: Fetch;
 let wrapper: Fetch;
@@ -657,15 +666,24 @@ export function createMeteredTransport(options: {
             let retryDeadlineListener: Disposable | undefined;
             const observeRetryBudget = (budget: ModelDispatchRetryBudget) => {
               wireSignal.throwIfAborted();
-              budget.assertCurrent();
-              budget.signal.throwIfAborted();
-              retryDeadlineListener = addAbortListener(budget.signal, () =>
-                stopWire.abort(budget.signal.reason),
+              retryBudget ??= budget;
+              const current = retryBudget;
+              try {
+                current.assertCurrent();
+                current.signal.throwIfAborted();
+              } catch (error) {
+                stopWire.abort(error);
+                throw error;
+              }
+              retryDeadlineListener ??= addAbortListener(current.signal, () =>
+                stopWire.abort(current.signal.reason),
               );
             };
             let sending: Promise<Response> | undefined;
             try {
-              if (retryBudget) observeRetryBudget(retryBudget);
+              wireSignal.throwIfAborted();
+              retryBudget?.assertCurrent();
+              retryBudget?.signal.throwIfAborted();
               sending = send({ ...dispatchInit, signal: wireSignal, body });
               void sending.then(
                 () => {
@@ -679,6 +697,9 @@ export function createMeteredTransport(options: {
                 },
               );
               await waitForWire(wire.headersReady, wireSignal, sending);
+              // Let the connector settle until we have native socket evidence
+              // before applying the retry cutoff to this zero-byte reconnect.
+              if (retryBudget) observeRetryBudget(retryBudget);
               const writeFirst = async (
                 active: AbortSignal,
                 assertLoginCurrent?: () => void,
@@ -691,15 +712,17 @@ export function createMeteredTransport(options: {
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 assertLoginCurrent?.();
                 retryBudget?.assertCurrent();
-                // The bounded recovery is over before we hand off the body.
-                retryDeadlineListener?.[Symbol.dispose]();
                 assertFirstPayload = () => {
                   active.throwIfAborted();
                   assertLoginCurrent?.();
+                  if (!wire.wroteBody) retryBudget?.assertCurrent();
                 };
                 authorized = true;
                 bodyController.enqueue(first);
                 releaseBody();
+                void wire.bodyWritten.then(() =>
+                  retryDeadlineListener?.[Symbol.dispose](),
+                );
                 try {
                   await waitForWire(
                     options.requireCompleteBody
@@ -721,6 +744,12 @@ export function createMeteredTransport(options: {
                   throw denial;
                 }
               };
+              const withContext: typeof options.withContextCurrent = (
+                ...args
+              ) =>
+                dispatchRetryBudgets.run(observeRetryBudget, () =>
+                  options.withContextCurrent!(...args),
+                );
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
@@ -729,7 +758,6 @@ export function createMeteredTransport(options: {
                 // before dispatch. Each retry attaches only to its own proof.
                 if (observed) await waitForWire(observed, wireSignal);
                 try {
-                  const withContext = options.withContextCurrent;
                   if (goalWrite) {
                     if (!options.withGoalFirstWrite)
                       throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -779,10 +807,7 @@ export function createMeteredTransport(options: {
                     error === proofPending ||
                     options.retryModelDelivery?.(error);
                   if (!retry) throw error;
-                  if (typeof retry === 'object' && !retryDeadlineListener) {
-                    retryBudget ??= retry;
-                    observeRetryBudget(retryBudget);
-                  }
+                  if (typeof retry === 'object') observeRetryBudget(retry);
                   if (options.waitForModelDelivery)
                     await delay(100, undefined, { signal: wireSignal }).catch(
                       (reason: unknown) => {
@@ -808,7 +833,11 @@ export function createMeteredTransport(options: {
                 error === proofPending &&
                 wireProofPending &&
                 wire.rejectedBeforeFlush &&
-                (await wire.waitForSettlement(AbortSignal.timeout(3_000), true))
+                (await wire.waitForSettlement(
+                  AbortSignal.timeout(3_000),
+                  true,
+                )) &&
+                !requestSignal.aborted
               ) {
                 // The original socket is gone and no HTTP bytes were flushed.
                 // Read a fresh proof outside the rolled-back SQL transaction.
@@ -818,8 +847,12 @@ export function createMeteredTransport(options: {
                 nativeClose = observeWire();
                 continue;
               }
-              await cancelSource(error);
-              throw error;
+              const failure =
+                error === proofPending && requestSignal.aborted
+                  ? requestSignal.reason
+                  : error;
+              await cancelSource(failure);
+              throw failure;
             } finally {
               retryDeadlineListener?.[Symbol.dispose]();
             }
