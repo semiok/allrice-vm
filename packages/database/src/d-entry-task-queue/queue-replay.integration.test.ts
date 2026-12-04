@@ -5,6 +5,7 @@ import {
   type DEntryTaskQueueState,
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createDedicatedDatabase } from '../core/client.ts';
 import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
 import {
   claimDEntryEmployeeSessionRoot,
@@ -236,12 +237,43 @@ suite('A4 replay of rows persisted before the queue split', () => {
         receiptId: 'no-intake',
       }),
     ).toBe(true);
+    expect(await live.prepareDispatch(host)).toMatchObject({
+      kind: 'unaccepted',
+      task: { id: first.id, attempt: first.attempt },
+    });
     expect(await live.unsent(host, first, true, 'no-intake')).toBe(true);
-    // Make the retried item due without changing the queue's clock or waiting.
+    await db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()+interval '45 seconds' where id=${ticket.id}`;
+    const delayed = await live.prepareDispatch(host);
+    expect(delayed).toMatchObject({ kind: 'idle' });
+    if (delayed?.kind !== 'idle') throw Error('fixture_expected_delay');
+    expect(delayed.retryAfterMs).toBeGreaterThan(0);
+    expect(delayed.retryAfterMs).toBeLessThanOrEqual(45_000);
     await db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp() where id=${ticket.id}`;
-    const reserved = await live.reserve(host);
-    if (!reserved) throw Error('fixture_retry_reservation');
-    const armed = await live.arm(host, reserved, 'dispatch');
+    const otherDb = createDedicatedDatabase(db);
+    let armed: DEntryTaskClaim | null | undefined;
+    try {
+      const other = createDEntryTaskQueue(
+        otherDb,
+        createDEntryAccountHostStore(otherDb),
+      );
+      const [a, b] = await Promise.all([
+        live.prepareDispatch(host),
+        other.prepareDispatch(host),
+      ]);
+      if (a?.kind !== 'reserved' || b?.kind !== 'reserved')
+        throw Error('fixture_expected_claims');
+      expect(a.task.id).toBe(ticket.id);
+      expect(b.task.id).toBe(ticket.id);
+      expect(a.task.claimId).not.toBe(b.task.claimId);
+      const attempts = await Promise.all([
+        live.arm(host, a.task, 'dispatch'),
+        other.arm(host, b.task, 'dispatch'),
+      ]);
+      expect(attempts.filter(Boolean)).toHaveLength(1);
+      armed = attempts.find(Boolean);
+    } finally {
+      await otherDb.end();
+    }
     if (!armed?.attempt) throw Error('fixture_second_attempt');
     expect(armed.attempt.attemptId).not.toBe(first.attempt.attemptId);
     const joined = await live.reconcileUncertain(host, armed.id, armed);

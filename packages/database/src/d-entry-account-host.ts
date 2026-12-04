@@ -1028,7 +1028,8 @@ export function createDEntryAccountHostStore(
       return sql.begin(async (tx) => {
         await lockCurrentVm(tx, key);
         await exact(tx, key, ['starting', 'running']);
-        await tx`update allrice_d_entry_account_execution_fences
+        const [recorded] =
+          await tx`update allrice_d_entry_account_execution_fences
           set recovery=${decision.state},recovery_generation=${key.generation},recovery_cursor=${cursor}
           where person_id=${key.personId} and organization_id=${key.organizationId}
             and execution_id=${prior.executionId} and native_session_id=${prior.nativeSessionId}
@@ -1036,7 +1037,13 @@ export function createDEntryAccountHostStore(
             and cursor is not distinct from ${prior.cursor}::bigint
             and vm_id=${prior.vmId} and stage=${prior.stage} and generation=${prior.generation}
             and generation<>${key.generation} and superseded_by is null
-            and recovery_generation is distinct from ${key.generation}`;
+            and recovery_generation is distinct from ${key.generation} returning execution_id`;
+        if (recorded)
+          await stageDEntryTaskWake(tx, {
+            personId: key.personId,
+            kind: 'observe',
+            taskId: prior.executionId,
+          });
       });
     },
 
