@@ -4,6 +4,7 @@ import {
   brandMediaAiThread,
   DataAccessError,
   getDatabase,
+  readPlatformModelSettings,
 } from '@allrice/database';
 import {
   createPostgresModelGatewayStore,
@@ -11,13 +12,12 @@ import {
   type ModelAttemptStart,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
-import type { TransactionSql } from 'postgres';
 import { HandlerError } from '../errors.js';
 
 /** The completed assistant attempt chose the route. The delivery tool cannot
  * choose a provider, credential or accounting principal. */
 export async function readBrandMediaImageModel(
-  tx: TransactionSql,
+  tx: NonNullable<Parameters<typeof readPlatformModelSettings>[0]>,
   ticket: BrandMediaAiTicket,
   runId: string,
   connectionId: string,

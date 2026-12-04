@@ -73,13 +73,13 @@ export async function startAccountBrandMedia(
       throw new BrandMediaError('source_too_long');
   }
   const references = [...(material?.excerpts ?? [])];
-  for (const file of material?.files ?? []) {
+  for (const [index, file] of (material?.files ?? []).entries()) {
     signal.throwIfAborted();
     const textFile =
       file.object.mediaType.startsWith('text/') ||
       file.object.mediaType === 'application/json';
     references.push({
-      label: file.fileName,
+      label: '参考资料 ' + (index + 1),
       content:
         textFile && file.object.sizeBytes <= 32_000
           ? await readKnowledgeText(storage, file.object, true)
