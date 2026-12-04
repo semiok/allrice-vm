@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
+import { processSession } from './native-history.mjs';
 
 const delegationId = '55555555-5555-4555-8555-555555555555';
 const secondDelegationId = '66666666-6666-4666-8666-666666666666';
@@ -26,6 +27,8 @@ type Trace = {
   events: string[];
   setTheme(value: 'light' | 'dark'): void;
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
+  retained(nativeId: string): number;
+  refreshDirectory(): void;
   inspect(): {
     rootKnown: boolean;
     nativeSession: boolean;
@@ -201,6 +204,173 @@ function composer(page: Page, sessionId: string) {
   );
 }
 
+async function assertTeamSidebar(
+  page: Page,
+  fixture: ReturnType<typeof accountFixture>,
+  releaseColleague: () => Promise<void>,
+) {
+  const { first, colleague, secondColleague, bootstrap } = fixture;
+  const leadEditor = composer(page, first.nativeSessionId);
+  const draft = '先核对方案，保留这条未发送的草稿。';
+  await leadEditor.fill(draft);
+  const main = page.url();
+  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const subagents = page.getByRole('button', {
+    name: '1 个子智能体',
+    exact: true,
+  });
+  await subagents.waitFor();
+  expect((await trigger.boundingBox())!.x).toBeLessThan(
+    (await subagents.boundingBox())!.x,
+  );
+  const menu = page.getByRole('menu').filter({ hasText: '共享任务 3' });
+  const show = async () => {
+    await trigger.click();
+    await menu.waitFor();
+    expect(await trigger.getAttribute('aria-expanded')).toBe('true');
+  };
+  const theme = async (mode: 'light' | 'dark') => {
+    await page.emulateMedia({ colorScheme: mode });
+    await page.evaluate(
+      (value) => window.__delegationNavigation.setTheme(value),
+      mode,
+    );
+    await page.waitForFunction(
+      (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+      mode === 'dark',
+    );
+  };
+  const output =
+    process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
+      ? await createBrowserArtifacts()
+      : undefined;
+  const capture = (name: string) =>
+    output &&
+    page.screenshot({
+      path: join(output, name + '.png'),
+      animations: 'disabled',
+    });
+  const retained = (id: string) =>
+    page.evaluate((value) => window.__delegationNavigation.retained(value), id);
+  const pane = page.locator('[data-team-conversation]');
+  const tab = (name: string) => page.getByRole('tab', { name });
+  const member = (name: string) =>
+    menu.getByRole('menuitem').filter({ hasText: name });
+  const confirmMain = async () => {
+    expect(page.url()).toBe(main);
+    expect(await leadEditor.textContent()).toBe(draft);
+    expect(await leadEditor.isVisible()).toBe(true);
+    expect(await pane.locator('[data-composer-input], textarea').count()).toBe(
+      0,
+    );
+  };
+
+  await show();
+  await member('发起员工').click();
+  await menu.waitFor({ state: 'hidden' });
+  expect(
+    await leadEditor.evaluate((node) => node === document.activeElement),
+  ).toBe(true);
+  expect(await pane.count()).toBe(0);
+
+  const verifyAnchor = async () => {
+    const anchor = (await trigger.boundingBox())!;
+    const surface = (await menu.boundingBox())!;
+    expect(surface.y - (anchor.y + anchor.height)).toBeGreaterThanOrEqual(0);
+    expect(surface.y - (anchor.y + anchor.height)).toBeLessThanOrEqual(8);
+    expect(Math.abs(surface.x - anchor.x)).toBeLessThanOrEqual(1);
+    expect(
+      await menu.evaluate((node) => {
+        const style = getComputedStyle(node);
+        const color = style.getPropertyValue('--dsw-menu-surface-fill').trim();
+        return (
+          style.getPropertyValue('--dsw-menu-backdrop-filter').trim() ===
+            'none' &&
+          CSS.supports('color', color) &&
+          !color.includes('rgba(') &&
+          node.getBoundingClientRect().right <= innerWidth
+        );
+      }),
+    ).toBe(true);
+  };
+
+  for (const mode of ['light', 'dark'] as const) {
+    await theme(mode);
+    await show();
+    await verifyAnchor();
+    expect(
+      await menu
+        .getByRole('menuitem', { name: /会话归属不符.*查看会话/ })
+        .isDisabled(),
+    ).toBe(true);
+    await capture('team-menu-1440-' + mode);
+    await member('协作员工').filter({ hasText: '数据分析' }).click();
+    await tab('数据分析').waitFor();
+    await pane.getByText('A6-b-start', { exact: true }).waitFor();
+    await confirmMain();
+    await capture('member-sidebar-1440-' + mode);
+    await tab('数据分析')
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
+  }
+
+  await show();
+  await member('协作员工').filter({ hasText: '数据分析' }).click();
+  await pane.getByText('A6-b-start', { exact: true }).waitFor();
+  await show();
+  await menu
+    .getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ })
+    .click();
+  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await tab('数据分析').waitFor();
+  await tab('实验助理').waitFor();
+  await tab('数据分析').click();
+  await pane.getByText('A6-b-start', { exact: true }).waitFor();
+  await releaseColleague();
+  await pane.getByText('A6-b-start A6-b-complete', { exact: true }).waitFor();
+  await confirmMain();
+
+  // A cold native catalog still follows by the directory's exact A1 address.
+  // An authenticated directory revocation ends the retain and removes content.
+  await page.route('**/api/v1/d-entry/account/status', (route) =>
+    route.fulfill({
+      json: {
+        ...bootstrap.directory,
+        revision: 2,
+        roots: bootstrap.directory.roots.filter(
+          (root) => root.threadId !== colleague.threadId,
+        ),
+      },
+    }),
+  );
+  await page.evaluate(() => window.__delegationNavigation.refreshDirectory());
+  await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
+  expect(
+    await pane.getByText('A6-b-start A6-b-complete', { exact: true }).count(),
+  ).toBe(0);
+  await tab('实验助理').click();
+  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await confirmMain();
+  for (const name of ['实验助理', '数据分析'])
+    await tab(name).getByRole('button', { name: '关闭', exact: true }).click();
+  await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  for (const mode of ['light', 'dark'] as const) {
+    await theme(mode);
+    await show();
+    const bounds = (await menu.boundingBox())!;
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);
+    await capture('team-menu-390-' + mode);
+    await trigger.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
+  }
+  if (output)
+    console.info('Team popover and member sidebar screenshots:', output);
+}
+
 async function delegationLink(page: Page) {
   const result = page.getByText(resultText, { exact: true });
   await result.waitFor({ state: 'attached' });
@@ -247,7 +417,10 @@ suite(
               patch: [
                 {
                   id: 'composition-test-fixture',
-                  config: { thirdEmployee: true },
+                  config: {
+                    thirdEmployee: true,
+                    teamLeadSession: processSession,
+                  },
                 },
                 {
                   id: 'agent-default-model',
@@ -261,24 +434,35 @@ suite(
           },
         );
         try {
-          await writeFile(join(host.root, 'fixture-plugin/release-a'), '');
-          const { roots } = await vi.waitFor(
+          await Promise.all(
+            ['a', 'c'].map((id) =>
+              writeFile(join(host.root, 'fixture-plugin/release-' + id), ''),
+            ),
+          );
+          const { roots, teamLead } = await vi.waitFor(
             async () => {
               const fixture = JSON.parse(
                 await readFile(
                   join(host.root, 'fixture-plugin/account-workbench.json'),
                   'utf8',
                 ),
-              ) as { roots?: NativeRoot[]; error?: string };
-              if (fixture.error || fixture.roots?.length !== 3)
+              ) as {
+                roots?: NativeRoot[];
+                teamLead?: NativeRoot;
+                error?: string;
+              };
+              if (
+                fixture.error ||
+                fixture.roots?.length !== 3 ||
+                !fixture.teamLead
+              )
                 throw Error(
                   fixture.error ?? 'Three native employee roots are required',
                 );
-              return { roots: fixture.roots };
+              return { roots: fixture.roots, teamLead: fixture.teamLead };
             },
             { timeout: 15_000 },
           );
-          const fixture = accountFixture(roots);
           const browser = await chromium.launch({
             headless: true,
             executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
@@ -299,11 +483,12 @@ suite(
               'coldRootUnknown',
               'warmRootKnown',
               'cancelColdRootKnown',
-              'coldTeamRoster',
-              'coldSecondRoster',
+              'teamSidebar',
             ] as const) {
-              const roster =
-                mode === 'coldTeamRoster' || mode === 'coldSecondRoster';
+              const roster = mode === 'teamSidebar';
+              const fixture = accountFixture(
+                roster ? [teamLead, ...roots.slice(1)] : roots,
+              );
               const page = await browser.newPage({
                 storageState,
                 ...(roster && { viewport: { width: 1440, height: 900 } }),
@@ -314,10 +499,7 @@ suite(
               try {
                 page.setDefaultTimeout(7000);
                 const { bootstrap, first, colleagues } = fixture;
-                const second = mode === 'coldSecondRoster';
-                const target = second
-                  ? fixture.secondColleague
-                  : fixture.colleague;
+                const target = fixture.colleague;
                 const selection = fixture.selection(target);
                 let serverThread = first.threadId;
                 const initial =
@@ -372,7 +554,17 @@ suite(
                             accentColor: 'amber',
                           },
                           leadRunning: false,
-                          tasks: colleagues,
+                          tasks: [
+                            { ...colleagues[0], state: 'running' },
+                            colleagues[1],
+                            {
+                              ...colleagues[1],
+                              id: randomUUID(),
+                              employeeInstanceId: randomUUID(),
+                              employeeName: '会话归属不符',
+                              description: '会话归属不符',
+                            },
+                          ],
                         },
                       });
                       return;
@@ -425,6 +617,21 @@ suite(
                 await page.goto(host.origin);
                 const firstComposer = composer(page, first.nativeSessionId);
                 await firstComposer.waitFor();
+                if (roster) {
+                  await page.evaluate(
+                    (value) => window.__delegationNavigation.setCold(value),
+                    {
+                      sessions: true,
+                      workspaces: true,
+                    },
+                  );
+                  await assertTeamSidebar(page, fixture, () =>
+                    writeFile(join(host.root, 'fixture-plugin/release-b'), ''),
+                  );
+                  expect(selects).toEqual([]);
+                  expect(teamStatuses).toEqual([]);
+                  continue;
+                }
                 if (mode === 'coldRootKnown') {
                   const send = page.getByRole('button', {
                     name: '发送消息',
@@ -439,17 +646,14 @@ suite(
                   await firstComposer.fill('把这一项委派给同事');
                   await send.click();
                 }
-                const link = roster
-                  ? page.getByRole('button', {
-                      name: `查看${second ? '实验助理' : '数据分析'}的执行过程`,
-                      exact: true,
-                    })
-                  : await delegationLink(page).catch(async (cause: unknown) => {
-                      throw new Error(
-                        `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
-                        { cause },
-                      );
-                    });
+                const link = await delegationLink(page).catch(
+                  async (cause: unknown) => {
+                    throw new Error(
+                      `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
+                      { cause },
+                    );
+                  },
+                );
                 const inspect = () =>
                   page.evaluate(() => window.__delegationNavigation.inspect());
                 const events = () =>
@@ -474,86 +678,6 @@ suite(
                   selected: first.threadId,
                   waiters: noWaiters,
                 });
-                if (roster) {
-                  expect(
-                    await page
-                      .getByRole('treeitem', {
-                        name: /同事的独立复核|实验助理的独立执行/,
-                      })
-                      .count(),
-                  ).toBe(0);
-                  const header = page.getByRole('button', {
-                    name: '智能体团队',
-                    exact: true,
-                  });
-                  const subagents = page.getByRole('button', {
-                    name: '1 个子智能体',
-                  });
-                  const employeeTools = page.getByRole('button', {
-                    name: '员工工具',
-                  });
-                  await employeeTools.waitFor();
-                  expect((await header.boundingBox())!.x).toBeLessThan(
-                    (await subagents.boundingBox())!.x,
-                  );
-                  expect((await subagents.boundingBox())!.x).toBeLessThan(
-                    (await employeeTools.boundingBox())!.x,
-                  );
-                  await header.click();
-                  const panel = page.getByRole('dialog', {
-                    name: '智能体团队',
-                    exact: true,
-                  });
-                  await panel
-                    .getByText('已完成', { exact: true })
-                    .first()
-                    .waitFor();
-                  await panel
-                    .getByRole('heading', { name: '共享任务 2' })
-                    .waitFor();
-                  if (
-                    !second &&
-                    process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
-                  ) {
-                    const output = await createBrowserArtifacts();
-                    for (const width of [1440, 390]) {
-                      await page.setViewportSize({ width, height: 900 });
-                      for (const theme of ['light', 'dark'] as const) {
-                        await page.emulateMedia({ colorScheme: theme });
-                        await page.evaluate(
-                          (mode) =>
-                            window.__delegationNavigation.setTheme(mode),
-                          theme,
-                        );
-                        await page.waitForFunction(
-                          (dark) =>
-                            document.body.hasAttribute('data-ds-dark-theme') ===
-                            dark,
-                          theme === 'dark',
-                        );
-                        expect(
-                          await panel.evaluate((dialog) => {
-                            const bounds = dialog.getBoundingClientRect();
-                            return (
-                              bounds.left >= 0 &&
-                              bounds.right <= window.innerWidth &&
-                              dialog.scrollWidth <= dialog.clientWidth
-                            );
-                          }),
-                        ).toBe(true);
-                        await page.screenshot({
-                          path: join(
-                            output,
-                            `team-roster-${width}-${theme}.png`,
-                          ),
-                          animations: 'disabled',
-                        });
-                      }
-                    }
-                    await page.setViewportSize({ width: 1440, height: 900 });
-                    console.info('Team roster screenshots:', output);
-                  }
-                }
                 await link.click();
                 try {
                   await expect
@@ -614,20 +738,18 @@ suite(
                     );
                     continue;
                   }
-                  if (!roster) {
-                    const workspaceFirst = mode === 'coldRootKnown';
-                    await setCold({
-                      sessions: workspaceFirst,
-                      workspaces: !workspaceFirst,
-                    });
-                    expect(await inspect()).toMatchObject({
-                      nativeSession: !workspaceFirst,
-                      nativeWorkspace: workspaceFirst,
-                      selected: first.threadId,
-                      waiters: waiting,
-                    });
-                    expect(teamStatuses).toEqual([]);
-                  }
+                  const workspaceFirst = mode === 'coldRootKnown';
+                  await setCold({
+                    sessions: workspaceFirst,
+                    workspaces: !workspaceFirst,
+                  });
+                  expect(await inspect()).toMatchObject({
+                    nativeSession: !workspaceFirst,
+                    nativeWorkspace: workspaceFirst,
+                    selected: first.threadId,
+                    waiters: waiting,
+                  });
+                  expect(teamStatuses).toEqual([]);
                   await setCold(ready);
                 }
                 await composer(page, target.nativeSessionId).waitFor();

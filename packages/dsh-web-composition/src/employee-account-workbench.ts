@@ -39,6 +39,7 @@ import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
+import { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { bindEmployeeDelegationTeam } from './employee-delegation-team';
 import {
   bindEmployeeVocationalSkills,
@@ -777,10 +778,7 @@ export function bindEmployeeAccountWorkbench(
           native,
           teamDock,
           port.readDelegationTeam,
-          (target) => {
-            if (getSelected()?.root.target.threadId !== target.threadId)
-              openDelegation(target);
-          },
+          bindEmployeeDelegationSidebar(native, port, selection, active),
           (threadId) =>
             port
               .getDirectory()

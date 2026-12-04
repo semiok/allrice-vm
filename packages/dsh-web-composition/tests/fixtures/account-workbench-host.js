@@ -1,4 +1,5 @@
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { argv } from 'node:process';
@@ -25,7 +26,7 @@ async function publish(file, value) {
   await rename(path + '.tmp', path);
 }
 
-export function apply(ctx, { thirdEmployee = false } = {}) {
+export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
   ctx.skills.register({
     name: 'alphaear-stock',
     description:
@@ -213,7 +214,34 @@ export function apply(ctx, { thirdEmployee = false } = {}) {
           referenceTitle,
         });
       }
-      await publish('account-workbench.json', { roots });
+      let teamLead;
+      if (teamLeadSession) {
+        const workspace = await ctx.workspaceRegistry.create(
+          join(fixture, '..', 'workspace'),
+          '产品策划',
+        );
+        await workspace.attachSession(teamLeadSession);
+        teamLead = {
+          employee: 'a',
+          nativeWorkspaceId: workspace.id,
+          nativeSessionId: teamLeadSession,
+        };
+        for (const root of roots.slice(1)) {
+          const text =
+            root.employee === 'b' ? '请核对报告里的数字。' : '请整理实验记录。';
+          const result = await ctx.sessionController.prompt(
+            {
+              sessionId: root.nativeSessionId,
+              requestId: randomUUID(),
+              mode: 'queue',
+              content: [{ type: 'text', text }],
+            },
+            AbortSignal.timeout(5000),
+          );
+          if (!result.accepted) throw Error('Native colleague prompt denied');
+        }
+      }
+      await publish('account-workbench.json', { roots, teamLead });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
     );
