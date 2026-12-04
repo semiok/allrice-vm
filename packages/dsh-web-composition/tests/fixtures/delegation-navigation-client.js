@@ -97,6 +97,19 @@ window.__ModuleLoader__.load({
         );
       });
       Object.assign(window.__delegationNavigation, {
+        attachments() {
+          return ctx.slots
+            .entries('conversation.input.attachments')
+            .map((entry) => ({
+              name:
+                typeof entry.component === 'function'
+                  ? entry.component.name
+                  : '',
+              registrant: entry.registrant,
+              locale: entry.locale,
+              options: entry.options,
+            }));
+        },
         retained(id) {
           return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
         },

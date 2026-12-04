@@ -144,6 +144,7 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     threadId: string,
     signal: AbortSignal,
+    deliver?: (team: z.infer<typeof DEntryDelegationTeamSchema>) => void,
   ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
   select(
     context: RequestContext,
@@ -704,21 +705,23 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (operation === 'delegation') {
         const input = inputs.delegation.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
-        const read = async () => {
-          if ('id' in input) {
-            if (!document.delegationStatus) throw unavailable();
-            return DEntryDelegationStatusSchema.parse(
-              await document.delegationStatus(login, input.id, active),
-            );
-          }
-          if (!document.delegationTeam) throw unavailable();
-          return DEntryDelegationTeamSchema.parse(
-            await document.delegationTeam(login, input.threadId, active),
+        if ('id' in input) {
+          if (!document.delegationStatus) throw unavailable();
+          const status = DEntryDelegationStatusSchema.parse(
+            await document.delegationStatus(login, input.id, active),
           );
-        };
-        const view = await read();
-        await current(active);
-        json(response, view);
+          await current(active);
+          json(response, status);
+        } else {
+          if (!document.delegationTeam) throw unavailable();
+          const publish = (
+            team: z.infer<typeof DEntryDelegationTeamSchema>,
+          ) => {
+            active.throwIfAborted();
+            json(response, DEntryDelegationTeamSchema.parse(team));
+          };
+          await document.delegationTeam(login, input.threadId, active, publish);
+        }
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
         const input = { accountId, selection, operationId };
@@ -774,17 +777,23 @@ export function createDEntryAccountWorkbenchHandlers(
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
           await awaitAccountAuthorityRead(active, () => current(active));
-          await guard?.verify(active);
-          active.throwIfAborted();
-          if (response.destroyed) return true;
-          if (guard) response.once('close', release);
-          response
-            .writeHead(reply.status, {
-              'content-type': contentType,
-              'cache-control': 'private, no-store',
-            })
-            .end(bytes, guard ? release : undefined);
-          writing = Boolean(guard);
+          const write = (body?: string) => {
+            active.throwIfAborted();
+            if (response.destroyed) return;
+            if (guard) response.once('close', release);
+            response
+              .writeHead(reply.status, {
+                'content-type': contentType,
+                'cache-control': 'private, no-store',
+              })
+              .end(body ?? bytes, guard ? release : undefined);
+            writing = Boolean(guard);
+          };
+          if (guard && 'publish' in guard) await guard.publish(write, active);
+          else {
+            await guard?.verify(active);
+            write();
+          }
         } catch (error) {
           if (
             active.aborted &&

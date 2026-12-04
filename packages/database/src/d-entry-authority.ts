@@ -230,7 +230,7 @@ export async function subscribeDEntryScopedChanges(
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
-  teamSource?: DEntryIdentity,
+  accountTeam = false,
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -267,28 +267,33 @@ export async function subscribeDEntryScopedChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (change.table === dEntryTeamTaskPluginChange) {
-          if (teamSource) changed();
+          if (accountTeam) changed();
           return;
         }
-        const matches = (
-          scope: typeof identity,
-          scopeThread: DEntryIdentity['threadId'] | undefined,
-        ) =>
-          (!change.workspaceId || change.workspaceId === scope.workspaceId) &&
-          (!scopeThread ||
-            change.table !== 'allrice_chat_sessions' ||
-            change.id === scopeThread) &&
-          ((change.table !== 'allrice_employee_instances' &&
-            change.table !== 'allrice_employee_content_sets') ||
-            change.id === scope.employeeInstanceId) &&
-          (change.table !== dEntryOfficialSkillChange ||
-            (includeOfficialSkillChanges &&
-              (!change.id || change.id === scope.employeeInstanceId)));
-        if (
-          !matches(identity, threadId) &&
-          !(teamSource && matches(teamSource, teamSource.threadId))
-        )
-          return;
+        // A delegated read can depend on the lead as well as the selected
+        // employee and recipient. Their workspaces are independently revocable.
+        if (!accountTeam) {
+          if (change.workspaceId && change.workspaceId !== identity.workspaceId)
+            return;
+          if (
+            change.table === dEntryOfficialSkillChange &&
+            (!includeOfficialSkillChanges ||
+              (change.id && change.id !== identity.employeeInstanceId))
+          )
+            return;
+          if (
+            threadId &&
+            change.table === 'allrice_chat_sessions' &&
+            change.id !== threadId
+          )
+            return;
+          if (
+            (change.table === 'allrice_employee_instances' ||
+              change.table === 'allrice_employee_content_sets') &&
+            change.id !== identity.employeeInstanceId
+          )
+            return;
+        }
         changed();
       },
       lost,

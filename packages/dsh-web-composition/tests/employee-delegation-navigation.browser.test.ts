@@ -26,6 +26,8 @@ type NativeRoot = {
 
 type Trace = {
   events: string[];
+  attachments(): unknown;
+
   setTheme(value: 'light' | 'dark'): void;
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   retained(nativeId: string): number;
@@ -153,7 +155,9 @@ function accountFixture(native: NativeRoot[], crossWorkspace = false) {
         employeeName: names.b,
         accentColor: 'blue',
         state: 'succeeded',
-        description: '独立复核报告表中的数字，并提交结果和用于核对的依据。',
+        description:
+          '独立复核报告表中的数字，并提交结果和用于核对的依据。' +
+          '请对照底稿、复核行项、补全取数来源和更新日期。'.repeat(4),
       },
       {
         ...selection(secondColleague),
@@ -327,6 +331,16 @@ async function assertTeamSidebar(
   await trigger.click();
   expect(await menu.isVisible()).toBe(true);
   expect(await trigger.locator('svg').count()).toBe(1);
+  const summary = menu
+    .getByRole('article')
+    .filter({ hasText: '独立复核报告表中的数字' });
+  await summary.getByRole('button', { name: '展开', exact: true }).click();
+  const collapseTask = summary.getByRole('button', {
+    name: '收起',
+    exact: true,
+  });
+  expect(await collapseTask.getAttribute('aria-expanded')).toBe('true');
+  await collapseTask.click();
   const currentBadge = member('产品策划').getByText('当前会话', {
     exact: true,
   });
@@ -337,16 +351,31 @@ async function assertTeamSidebar(
       node.style.setProperty('--dsw-alias-state-business-primary', '#06B6D4');
       const comparison = getComputedStyle(node).backgroundColor;
       node.style.removeProperty('--dsw-alias-state-business-primary');
+      const baseline = (element: Element) => {
+        const text = element.firstChild!;
+        const line = document.createElement('span');
+        const marker = document.createElement('span');
+        marker.style.cssText = 'display:inline-block;width:0;height:0';
+        line.append(text, marker);
+        element.append(line);
+        const y = marker.getBoundingClientRect().top;
+        element.replaceChild(text, line);
+        return y;
+      };
       return {
         accent: style
           .getPropertyValue('--dsw-alias-state-business-primary')
           .trim(),
         usesEmployeeColor: background !== comparison,
+        baselineDifference: Math.abs(
+          baseline(node) - baseline(node.previousElementSibling!),
+        ),
       };
     });
   expect(await assertEmployeeAccent()).toEqual({
     accent: '#EAB308',
     usesEmployeeColor: true,
+    baselineDifference: 0,
   });
   await member('产品策划').click();
   await menu.waitFor({ state: 'hidden' });
@@ -383,6 +412,7 @@ async function assertTeamSidebar(
     expect(await assertEmployeeAccent()).toEqual({
       accent: '#EAB308',
       usesEmployeeColor: true,
+      baselineDifference: 0,
     });
     await capture('team-menu-1440-' + mode);
     if (mode === 'light') holdCatalogRead();
@@ -465,15 +495,37 @@ async function assertTeamSidebar(
     );
     return route.continue();
   });
-  await leadEditor.evaluate((node) => {
-    const dataTransfer = new DataTransfer();
-    dataTransfer.items.add(
+  const transfer = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    data.items.add(
       new File(['main draft only'], 'main-only.txt', { type: 'text/plain' }),
     );
-    node.dispatchEvent(
-      new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }),
-    );
+    return data;
   });
+  try {
+    await leadEditor.dispatchEvent('dragenter', { dataTransfer: transfer });
+    await leadEditor.dispatchEvent('dragover', { dataTransfer: transfer });
+    await page
+      .getByText('文件或图片拖动到此处即可添加', { exact: true })
+      .waitFor()
+      .catch(async (cause: unknown) => {
+        throw Error(
+          JSON.stringify({
+            attachments: await page.evaluate(() =>
+              window.__delegationNavigation.attachments(),
+            ),
+            statuses: await page.getByRole('status').allTextContents(),
+          }),
+          { cause },
+        );
+      });
+    expect(
+      await page.getByText('当前无法添加文件或图片', { exact: true }).count(),
+    ).toBe(0);
+    await leadEditor.dispatchEvent('drop', { dataTransfer: transfer });
+  } finally {
+    await transfer.dispose();
+  }
   await expect.poll(() => uploadedTo).toEqual([first.nativeSessionId]);
 
   // A cold native catalog still follows by the directory's exact A1 address.

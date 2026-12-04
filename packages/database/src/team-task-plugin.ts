@@ -237,7 +237,7 @@ export function changeTeamTaskPlugin(
       set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()
       returning id`;
     await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-      'schema',current_schema(),'table',${dEntryTeamTaskPluginChange},'id',null,
+      'schema',current_schema(),'table',${dEntryTeamTaskPluginChange}::text,'id',null,
       'organizationId',${identity.organizationId}::text,'workspaceId',null,
       'personId',${identity.personId}::text)::text)`;
     await tx`insert into allrice_audit_events

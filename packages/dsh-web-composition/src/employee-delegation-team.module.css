@@ -147,6 +147,7 @@
 }
 
 .memberName {
+  align-items: baseline;
   gap: 5px;
   min-inline-size: 0;
 }
@@ -216,6 +217,13 @@
   white-space: pre-wrap;
 }
 
+.clampedDescription {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 .taskState {
   flex: none;
   gap: 6px;
@@ -225,6 +233,16 @@
 .meta {
   justify-content: space-between;
   gap: var(--ar-space-2);
+}
+
+.taskActions {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-1);
+}
+
+.taskAction[aria-expanded='true'] svg {
+  transform: rotate(180deg);
 }
 
 .meta .taskAction {

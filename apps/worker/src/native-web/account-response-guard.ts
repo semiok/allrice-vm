@@ -1,9 +1,13 @@
-/** Private evidence bound to the trusted Worker Response object, never to an
- * HTTP header or a client-supplied resource address. */
+/** Worker-only proof bound to a Response, never to browser request data. */
 export const accountResponseGuard = new WeakMap<
   Response,
-  {
-    verify(signal: AbortSignal): Promise<void>;
-    release(): void;
-  }
+  (
+    | { verify(signal: AbortSignal): Promise<void> }
+    | {
+        publish(
+          write: (body?: string) => void,
+          signal: AbortSignal,
+        ): Promise<void>;
+      }
+  ) & { release(): void }
 >();

@@ -129,7 +129,12 @@ suite('account stream authority on committed PostgreSQL changes', () => {
     },
   );
 
-  it.each(['source session', 'target session', 'source plugin'] as const)(
+  it.each([
+    'source session',
+    'target session',
+    'lead session',
+    'source plugin',
+  ] as const)(
     'fences a queued team frame after committed %s withdrawal',
     async (change) => {
       const { db } = fixture;
@@ -158,8 +163,14 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         employeeInstanceId: randomUUID(),
         threadId: randomUUID(),
       };
-      const source = change === 'target session' ? other : actual;
-      const target = change === 'target session' ? actual : other;
+      const source =
+        change === 'target session' || change === 'lead session'
+          ? other
+          : actual;
+      const target =
+        change === 'target session'
+          ? actual
+          : { ...other, workspaceId: randomUUID(), threadId: randomUUID() };
       const caller = new AbortController();
       const plugin = change === 'source plugin';
       if (plugin) {
@@ -187,7 +198,7 @@ suite('account stream authority on committed PostgreSQL changes', () => {
           if (!allowed) throw withdrawn;
         },
         undefined,
-        { workbenchDelivery: true, teamSource: source },
+        { workbenchDelivery: true, accountTeam: true },
       );
       const writes: string[] = [];
       const deliver = (marker: string) =>

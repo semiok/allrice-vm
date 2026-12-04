@@ -1,12 +1,17 @@
 import {
+  type ComponentType,
   createContext,
+  useContext,
   useEffect,
   useState,
   useSyncExternalStore,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
-import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type {
+  ComposerAttachmentsProps,
+  ConversationViewsProps,
+} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRenderFactories,
@@ -123,6 +128,38 @@ export function bindEmployeeDelegationSidebar(
     EmployeeAccountActiveRoot,
     Map<string, ConversationTab>
   >();
+  const attachments = 'conversation.input.attachments';
+  const attachmentEntry = () =>
+    ctx.slots
+      .entries(attachments)
+      .find(
+        (entry) =>
+          (entry.options.priority ?? 0) === 0 &&
+          typeof entry.component === 'function' &&
+          entry.locale === 'conversation' &&
+          !entry.store &&
+          !entry.inject &&
+          !entry.children,
+      );
+  // Reuse the native slot occupant for the main composer. An embedded
+  // read-only occurrence must not mount the document-wide drag/drop listener.
+  ctx.slots.inject(attachments, () =>
+    ctx.slots.register(
+      { name: attachments, priority: -100, locale: 'conversation' },
+      function TeamAttachmentGate(props: ComposerAttachmentsProps) {
+        const readOnly = useContext(EmployeeDelegationReadOnly);
+        const entry = useSyncExternalStore(
+          (listener) => ctx.slots.subscribe(attachments, listener),
+          attachmentEntry,
+        );
+        if (readOnly || !entry) return null;
+        const NativeAttachments =
+          entry.component as ComponentType<ComposerAttachmentsProps>;
+        return <NativeAttachments {...props} />;
+      },
+    ),
+  );
+
   const observers = new Set<() => void>();
   const publish = () => observers.forEach((listener) => listener());
 
@@ -241,7 +278,6 @@ export function bindEmployeeDelegationSidebar(
             ctx.sessions.list.getSnapshot().ids.includes(id),
         );
         const [held, setHeld] = useState<HeldConversation | null>(null);
-        const [failed, setFailed] = useState(false);
         useEffect(() => {
           if (!target || !id) return;
           const stop = new AbortController();
@@ -253,7 +289,6 @@ export function bindEmployeeDelegationSidebar(
             lifetime,
           ]);
           if (signal.aborted) return;
-          setFailed(false);
           const closed = () => forget(target);
           tab.signal.addEventListener('abort', closed, { once: true });
           if (known) {
@@ -290,7 +325,7 @@ export function bindEmployeeDelegationSidebar(
                 },
               });
             } catch {
-              setFailed(true);
+              forget(target);
               stop.abort();
             }
           } else {
@@ -310,10 +345,10 @@ export function bindEmployeeDelegationSidebar(
                   !signal.aborted &&
                   !ctx.sessions.list.getSnapshot().ids.includes(id)
                 )
-                  setFailed(true);
+                  forget(target);
               })
               .catch(() => {
-                if (!signal.aborted) setFailed(true);
+                if (!signal.aborted) forget(target);
               });
           }
           return () => {
@@ -322,8 +357,7 @@ export function bindEmployeeDelegationSidebar(
           };
         }, [target, id, known, tab.signal, tab.navigation.revision]);
 
-        if (!target || failed)
-          return <p role="status">暂时无法查看这段会话。</p>;
+        if (!target) return <p role="status">暂时无法查看这段会话。</p>;
         return (
           <div className={css.transcript} data-team-conversation="">
             {held?.target === target && !held.signal.aborted ? (

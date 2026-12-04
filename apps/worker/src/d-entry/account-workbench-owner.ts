@@ -745,11 +745,18 @@ export function createStageAAccountWorkbenchOwner(input: {
           ...(carrier.delegationStatus && {
             delegationStatus: carrier.delegationStatus,
           }),
-          delegationTeam(next, threadId, signal) {
-            return (
-              carrier.delegationTeam?.(next, threadId, signal) ??
-              readDEntryDelegationTeam(next, control.host, threadId, signal)
+          async delegationTeam(next, threadId, signal, deliver) {
+            if (carrier.delegationTeam)
+              return carrier.delegationTeam(next, threadId, signal, deliver);
+            const team = await readDEntryDelegationTeam(
+              next,
+              control.host,
+              threadId,
+              signal,
             );
+            signal.throwIfAborted();
+            deliver?.(team);
+            return team;
           },
           ...(carrier.uploadAttachment && {
             uploadAttachment: carrier.uploadAttachment,

@@ -7,6 +7,7 @@ import {
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
+  type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
 import type {
@@ -441,7 +442,7 @@ export function createProductionAccountCarrier(
     let teamCatalog:
       | {
           signal: AbortSignal;
-          sessions: ReadonlySet<string>;
+          sessions: Set<string>;
         }
       | undefined;
     let goalSelection = new AbortController();
@@ -534,12 +535,8 @@ export function createProductionAccountCarrier(
       return facts;
     }
 
-    const peersInOtherWorkspaces = (
-      team: Awaited<ReturnType<typeof readDEntryDelegationTeam>>,
-    ) =>
-      [team.lead, ...team.tasks].filter(
-        (member) => member.workspaceId !== input.workspaceId,
-      );
+    type Team = Awaited<ReturnType<typeof readDEntryDelegationTeam>>;
+    const membersOf = (team: Team) => [team.lead, ...team.tasks];
 
     async function examineTeam(
       context: RequestContext,
@@ -555,7 +552,7 @@ export function createProductionAccountCarrier(
         active,
       );
       active.throwIfAborted();
-      return peersInOtherWorkspaces(team);
+      return membersOf(team);
     }
 
     async function teamSessionCatalog(
@@ -575,6 +572,7 @@ export function createProductionAccountCarrier(
         const peers = await examineTeam(context, source, hint.signal, signal);
         return new Set(
           peers
+            .filter((peer) => peer.workspaceId !== input.workspaceId)
             .map((peer) => peer.nativeSessionId)
             .filter((id) => hint.sessions.has(id)),
         );
@@ -601,9 +599,12 @@ export function createProductionAccountCarrier(
         })
       )?.binding;
       if (!found) throw denied();
-      if (found.workspaceId !== input.workspaceId) {
-        const source = selection;
-        const hint = teamCatalog;
+      const source = selection;
+      const hint = teamCatalog;
+      if (
+        found.workspaceId !== input.workspaceId ||
+        (canReadDelegation && hint?.sessions.has(resourceId))
+      ) {
         if (
           !canReadDelegation ||
           found.parentNativeSessionId !== null ||
@@ -995,6 +996,36 @@ export function createProductionAccountCarrier(
       );
     type AccountInvocation = Awaited<ReturnType<typeof invocation>>;
 
+    async function publishTeamRead<T>(
+      identity: DEntryIdentity,
+      context: RequestContext,
+      caller: AbortSignal,
+      read: (signal: AbortSignal) => Promise<T>,
+      publish: (value: T) => void,
+    ) {
+      let value!: T;
+      const authority = await openAccountStreamAuthority(
+        identity,
+        context.sessionId,
+        caller,
+        async (active) => {
+          value = await read(active);
+          active.throwIfAborted();
+        },
+        undefined,
+        { workbenchDelivery: true, accountTeam: true },
+      );
+      try {
+        return await authority.deliver(async (assertObserved) => {
+          assertObserved();
+          publish(value);
+          return value;
+        }, caller);
+      } finally {
+        await authority.close();
+      }
+    }
+
     function confirmTeamRead(
       reply: Response,
       context: RequestContext,
@@ -1007,23 +1038,31 @@ export function createProductionAccountCarrier(
       const source = first.teamSource;
       if (!source) return reply;
       accountResponseGuard.set(reply, {
-        async verify(signal) {
-          const active = AbortSignal.any([caller, signal, source]);
-          active.throwIfAborted();
-          const { resource } = await invocation(
+        async publish(write, signal) {
+          await publishTeamRead(
+            first.proof.identity,
             context,
-            endpoint,
-            payload,
-            'http',
-            active,
+            AbortSignal.any([caller, signal, source]),
+            async (active) => {
+              const { resource } = await invocation(
+                context,
+                endpoint,
+                payload,
+                'http',
+                active,
+              );
+              if (
+                resource.teamSource !== source ||
+                resource.bindingRef !== first.bindingRef ||
+                !sameDEntryIdentity(
+                  resource.proof.identity,
+                  first.proof.identity,
+                )
+              )
+                throw denied();
+            },
+            () => write(),
           );
-          if (
-            resource.teamSource !== first.teamSource ||
-            resource.bindingRef !== first.bindingRef ||
-            !sameDEntryIdentity(resource.proof.identity, first.proof.identity)
-          )
-            throw denied();
-          active.throwIfAborted();
         },
         release() {},
       });
@@ -1139,32 +1178,44 @@ export function createProductionAccountCarrier(
             ),
           ),
       }),
-      delegationTeam: (context, threadId, caller) =>
+      delegationTeam: (context, threadId, caller, deliver) =>
         own(
           (async () => {
-            const active = AbortSignal.any([caller, revoked]);
             const source = selection;
             const focus = goalSelection.signal;
             if (source.threadId !== threadId) throw denied();
-            const scoped = AbortSignal.any([active, focus]);
-            await native.assertCurrent(context, scoped);
-            const team = await readDEntryDelegationTeam(
-              context,
-              native.host,
-              threadId,
-              scoped,
-            );
-            await native.assertCurrent(context, scoped);
-            scoped.throwIfAborted();
-            teamCatalog = {
-              signal: focus,
-              sessions: new Set(
-                peersInOtherWorkspaces(team).map(
-                  (peer) => peer.nativeSessionId,
-                ),
-              ),
+            const scoped = AbortSignal.any([caller, revoked, focus]);
+            const read = async (active: AbortSignal) => {
+              await native.assertCurrent(context, active);
+              return readDEntryDelegationTeam(
+                context,
+                native.host,
+                threadId,
+                active,
+              );
             };
-            return team;
+            const publish = (team: Team) => {
+              scoped.throwIfAborted();
+              if (teamCatalog?.signal !== focus)
+                teamCatalog = { signal: focus, sessions: new Set() };
+              for (const member of membersOf(team))
+                if (member.nativeSessionId !== source.nativeSessionId)
+                  teamCatalog.sessions.add(member.nativeSessionId);
+              deliver?.(team);
+            };
+            if (!deliver) {
+              const team = await read(scoped);
+              publish(team);
+              return team;
+            }
+            const proof = await pin(context, source, scoped);
+            return publishTeamRead(
+              proof.identity,
+              context,
+              scoped,
+              read,
+              publish,
+            );
           })(),
         ),
       setSelection(next) {
@@ -1175,6 +1226,7 @@ export function createProductionAccountCarrier(
         if (selection.nativeSessionId !== next.nativeSessionId) {
           goalSelection.abort(denied());
           goalSelection = new AbortController();
+          teamCatalog = undefined;
         }
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
@@ -1811,22 +1863,12 @@ export function createProductionAccountCarrier(
                     await invocation(context, method, payload, 'http', active);
                   if (catalogTarget)
                     await authorize(context, catalogTarget, active);
-                  const peers =
-                    method === 'session/list'
-                      ? await teamSessionCatalog(context, selectedRoot, active)
-                      : undefined;
                   const current =
                     method === 'session/list'
                       ? await directory(context, active)
                       : undefined;
                   const value = current
-                    ? projectAccountCatalog(
-                        method,
-                        result.value,
-                        current,
-                        undefined,
-                        peers,
-                      )
+                    ? projectAccountCatalog(method, result.value, current)
                     : method === 'session/modelCatalog'
                       ? await modelCatalog(result.value, selectedRoot)
                       : result.value;
@@ -1846,19 +1888,53 @@ export function createProductionAccountCarrier(
                       checked,
                       signal,
                     );
-                  if (peers?.size)
+                  const team = teamCatalog;
+                  if (
+                    current &&
+                    team?.sessions.size &&
+                    !result.attachments.length
+                  )
                     accountResponseGuard.set(reply, {
-                      async verify(final) {
-                        const permitted = await teamSessionCatalog(
-                          context,
-                          selectedRoot,
-                          final,
-                        );
-                        if (
-                          !permitted ||
-                          [...peers].some((id) => !permitted.has(id))
-                        )
-                          throw denied();
+                      async publish(write, final) {
+                        let published = false;
+                        try {
+                          await publishTeamRead(
+                            facts.identity,
+                            context,
+                            AbortSignal.any([signal, final, team.signal]),
+                            async (signal) => {
+                              const peers = await teamSessionCatalog(
+                                context,
+                                selectedRoot,
+                                signal,
+                              );
+                              if (!peers?.size) return;
+                              const projected = projectAccountCatalog(
+                                method,
+                                result.value,
+                                current,
+                                undefined,
+                                peers,
+                              );
+                              return JSON.stringify({
+                                type: 'server-response',
+                                rpcId,
+                                result: { ok: true, value: projected },
+                              });
+                            },
+                            (body) => {
+                              published = true;
+                              write(body);
+                            },
+                          );
+                        } catch (error) {
+                          if (published) throw error;
+                          signal.throwIfAborted();
+                          final.throwIfAborted();
+                          // Directory reads retain their ordinary same-workspace
+                          // result when the independent team proof is gone.
+                          write();
+                        }
                       },
                       release() {},
                     });
@@ -2231,7 +2307,9 @@ export function createProductionAccountCarrier(
                       undefined,
                       {
                         workbenchDelivery: true,
-                        teamSource: checked.resource.teamIdentity,
+                        accountTeam: checked.resource.teamSource
+                          ? true
+                          : undefined,
                       },
                     ));
                   await use(

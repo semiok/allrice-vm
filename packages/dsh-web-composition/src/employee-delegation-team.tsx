@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
+  IconChevronDownOutlineRegular,
   IconUserOutlineRegular,
   IconUsersOutlineRegular,
   StateDot,
@@ -157,25 +158,57 @@ function TaskCard({
   onOpen(): void;
 }) {
   const [label, dot] = status[task.state];
+  const summary = useRef<HTMLElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clamped, setClamped] = useState(false);
+  useLayoutEffect(() => {
+    const paragraph = summary.current;
+    if (expanded || !paragraph) return;
+    const measure = () =>
+      setClamped(paragraph.scrollHeight > paragraph.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(paragraph);
+    return () => observer.disconnect();
+  }, [expanded, task.description]);
   return (
     <article className={css.task}>
       <div className={css.taskTitle}>
-        <strong>{task.description || '委派任务'}</strong>
+        <strong
+          ref={summary}
+          className={expanded ? undefined : css.clampedDescription}
+        >
+          {task.description || '委派任务'}
+        </strong>
         <span className={css.taskState}>
           <StateDot state={dot} /> {task.state === 'running' ? '进行中' : label}
         </span>
       </div>
       <div className={css.meta}>
         <span>{task.employeeName}</span>
-        <Button
-          variant="ghost"
-          size="sm"
-          className={css.taskAction}
-          disabled={disabled}
-          onClick={onOpen}
-        >
-          查看会话
-        </Button>
+        <div className={css.taskActions}>
+          {(clamped || expanded) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className={css.taskAction}
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? '收起' : '展开'}
+              <IconChevronDownOutlineRegular size={12} />
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className={css.taskAction}
+            disabled={disabled}
+            onClick={onOpen}
+          >
+            查看会话
+          </Button>
+        </div>
       </div>
     </article>
   );
