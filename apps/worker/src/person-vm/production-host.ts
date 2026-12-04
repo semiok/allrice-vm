@@ -100,6 +100,7 @@ import {
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
+  trackAccountUpgradeStop,
 } from './host-lifecycle/account-upgrade-receipt.js';
 import type {
   ProductionAccountControlService,
@@ -1767,7 +1768,15 @@ export function createProductionPersonVmHost(input: {
                   // After a restart, ownedVms has no record of a stop the
                   // previous Worker joined without publishing its receipt.
                   await inspectIdle(binding, async (signal) => {
-                    await vm.recoverJoinedIdleStop(binding, signal);
+                    const recover = () =>
+                      vm.recoverJoinedIdleStop(binding, signal);
+                    if (accountWorkbench)
+                      await trackAccountUpgradeStop(
+                        binding,
+                        undefined,
+                        recover,
+                      );
+                    else await recover();
                   });
                 }
               }

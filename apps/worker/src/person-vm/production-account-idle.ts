@@ -172,7 +172,6 @@ export function createProductionAccountIdle(input: {
     const carrier: DEntryAccountDocument = {
       ...document,
       async assertCurrent(context, signal) {
-        if (disconnect) return document.assertCurrent(context, signal);
         const { personId, vmId } = document;
         if (upgradeBrowserFences.get(personId)?.vmId === vmId)
           throw new PersonVmError('LEASE_CONFLICT');

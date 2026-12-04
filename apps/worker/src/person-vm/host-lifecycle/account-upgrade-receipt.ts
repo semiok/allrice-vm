@@ -17,7 +17,7 @@ import {
 const detachAction = 'stop.account-upgrade-detach';
 const stop = new AsyncLocalStorage<{
   binding: PersonVmBinding;
-  requestId: string;
+  requestId: string | undefined;
   active: boolean;
   owner?: string;
 }>();
@@ -30,7 +30,7 @@ export function isAccountUpgradeStop() {
 
 export async function trackAccountUpgradeStop<T>(
   binding: PersonVmBinding,
-  requestId: string,
+  requestId: string | undefined,
   work: () => Promise<T>,
 ) {
   const scope: NonNullable<ReturnType<typeof stop.getStore>> = {
@@ -68,7 +68,8 @@ export function withAccountUpgradeDetachReceipt(
   ) => {
     await disk.detach(target, signal, onDetached);
     const scope = stop.getStore();
-    if (!scope?.owner || scope.binding.vmId !== target.vmId) return;
+    if (!scope?.owner || !scope.requestId || scope.binding.vmId !== target.vmId)
+      return;
     const { binding, owner, requestId } = scope;
     await withOwnedPersonVmAuthorityTransaction(
       database(),
@@ -143,22 +144,46 @@ export function createAccountUpgradeLeaseFence(
  * Both local and cross-process recovery of a joined stop use the new lease
  * token for any detach receipt. */
 export class AccountUpgradeVmStore extends PostgresPersonVmStore {
+  private async replayJoinedStop<T>(
+    lease: VmLease,
+    work: (lease: VmLease) => Promise<T>,
+  ) {
+    const row = lease.row;
+    const owner = lease.ownerToken;
+    if (!owner || !row?.instanceId) return work(lease);
+    const binding = { ...row, instanceId: row.instanceId };
+    const attempt = await lease.idleStopReceipt?.(binding);
+    if (!attempt) return work(lease);
+    return trackAccountUpgradeStop(binding, attempt.requestId, () => {
+      rememberAccountUpgradeLease(binding, owner);
+      return work(lease);
+    });
+  }
+
+  override withLease<T>(
+    personId: string,
+    options: Parameters<PostgresPersonVmStore['withLease']>[1],
+    work: (lease: VmLease) => Promise<T>,
+  ) {
+    // The previous owner may have released normally after an incomplete
+    // detach. Maintenance can replay its join under a regular new lease.
+    const scope = stop.getStore();
+    return super.withLease(
+      personId,
+      options,
+      scope?.active && scope.binding.personId === personId
+        ? (lease) => this.replayJoinedStop(lease, work)
+        : work,
+    );
+  }
+
   override recover<T>(
     personId: string,
     options: Parameters<PostgresPersonVmStore['recover']>[1],
     work: (lease: VmLease) => Promise<T>,
   ) {
-    return super.recover(personId, options, async (lease) => {
-      const row = lease.row;
-      const owner = lease.ownerToken;
-      if (!owner || !row?.instanceId) return work(lease);
-      const binding = { ...row, instanceId: row.instanceId };
-      const attempt = await lease.idleStopReceipt?.(binding);
-      if (!attempt) return work(lease);
-      return trackAccountUpgradeStop(binding, attempt.requestId, () => {
-        rememberAccountUpgradeLease(binding, owner);
-        return work(lease);
-      });
-    });
+    return super.recover(personId, options, (lease) =>
+      this.replayJoinedStop(lease, work),
+    );
   }
 }
