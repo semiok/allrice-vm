@@ -320,6 +320,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             aborted: boolean;
           }
         | undefined;
+      let upgradeGrantTimeout: { reads: number; closed: number } | undefined;
       type ToggleProfile = {
         id: string;
         reverseDelayMs: number;
@@ -511,6 +512,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
             }
             if (body.command === 'read-subagent-grant') {
+              const fault = upgradeGrantTimeout;
+              // Let the next step assemble with a valid subagent grant. Hold
+              // both attempts at its pre-dispatch recheck, after the tool ran.
+              if (
+                fault &&
+                turns.get(body.args.id)?.frames === 1 &&
+                ++fault.reads >= 2 &&
+                fault.reads <= 3
+              ) {
+                const closed = deferred();
+                response.once('close', () => {
+                  fault.closed++;
+                  closed.resolve();
+                });
+                await waitForPromptFact(closed.promise, signal);
+                return;
+              }
               const origin = await readCurrentAccountGuestSessionOrigin(
                 host,
                 body.args.id,
@@ -592,15 +610,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const teamOnThisTurn = teamEnabled && !turn.delegated;
             const names: string[] =
               body.tools?.map(({ name }: { name: string }) => name) ?? [];
-            expect(names.includes('subagent')).toBe(!turn.delegated);
-            if (turn.delegated)
+            const staleListAgents = upgradeGrantTimeout && turn.frames === 2;
+            const withoutSubagents = Boolean(turn.delegated || staleListAgents);
+            expect(names.includes('subagent')).toBe(!withoutSubagents);
+            if (withoutSubagents)
               expect(
                 ['send_message', 'interrupt_agent', 'list_agents'].some(
                   (tool) => names.includes(tool),
                 ),
               ).toBe(false);
+            if (staleListAgents)
+              expect(
+                body.toolHistory?.tools?.map(
+                  ({ name }: { name: string }) => name,
+                ) ?? [],
+              ).not.toContain('subagent');
             expect(Boolean(pluginDispatch)).toBe(
-              !turn.delegated || turn.armed?.input.teamReturnToLead === true,
+              !withoutSubagents || turn.armed?.input.teamReturnToLead === true,
             );
             if (pluginDispatch) {
               const check = () => db.begin((tx) => pluginDispatch(tx));
@@ -680,7 +706,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             callQuote = turn.expected && turn.frames === 1;
             if (turn.expected) await readTeamStatus();
             const next = turn.nativeCalls[turn.frames - 1];
-            if (next)
+            if (staleListAgents) expect(next?.name).toBe('list_agents');
+            else if (next)
               expect(body.tools).toEqual(
                 expect.arrayContaining([
                   expect.objectContaining({ name: next.name }),
@@ -1366,7 +1393,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ]),
         ).resolves.toBe('ended');
         const expectedFrames = turn.expected ? 2 : turn.nativeCalls.length + 1;
-        if (delayedGrant || turn.frames !== expectedFrames) {
+        if (
+          delayedGrant ||
+          upgradeGrantTimeout ||
+          turn.frames !== expectedFrames
+        ) {
           const facts = await fixtureControl(
             'fixture-turn-facts',
             { id: root.nativeSessionId },
@@ -1387,6 +1418,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               facts,
             }),
           );
+          if (upgradeGrantTimeout) {
+            const drafts =
+              await db`select preview->'card'->>'version' as version
+              from allrice_employee_authored_skill_drafts where run_id=${armed.id}`;
+            console.info('Authored upgrade continuation', {
+              ...upgradeGrantTimeout,
+              drafts,
+            });
+          }
         }
         expect(turn.frames).toBe(expectedFrames);
 
@@ -1489,6 +1529,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         );
         const terminal = await finishTurn(active);
+        if (upgradeGrantTimeout) expect(terminal.reason).toBe('completed');
         expect(
           await queue.terminal(host, armed, 'succeeded', randomUUID()),
         ).toBe(true);
@@ -2308,12 +2349,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         'x-allrice-organization-id': org,
         'x-allrice-workspace-id': workspace,
       };
-      const submitSkill = (args: unknown, beforeTool?: () => Promise<void>) =>
+      const submitSkill = (
+        args: unknown,
+        beforeTool?: () => Promise<void>,
+        moreCalls?: NativeCall[],
+      ) =>
         prompt(
           false,
           false,
           { name: employeeSkillAuthorTool, args },
-          { beforeTool },
+          { beforeTool, moreCalls },
         );
       const name = 'employee-report-review';
       const marker = randomUUID();
@@ -2341,7 +2386,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         invocable = true,
         beforeTool?: () => Promise<void>,
       ) => {
-        const { callId, result } = await submitSkill(
+        const { callId, result, results } = await submitSkill(
           {
             operation,
             installationId: null,
@@ -2358,8 +2403,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
           beforeTool,
+          upgradeGrantTimeout
+            ? [{ name: 'list_agents', args: { scope: 'children' } }]
+            : undefined,
         );
         expect(result?.isError).toBe(false);
+        if (upgradeGrantTimeout)
+          expect(results[1]).toMatchObject({
+            isError: true,
+            text: expect.stringContaining(
+              'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+            ),
+          });
         const { draftId } = EmployeeSkillAuthorResultSchema.parse(
           JSON.parse(result!.text),
         );
@@ -2536,7 +2591,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nextOffset: 16_384,
         resourcePin: expect.stringMatching(/^sha256:/),
       });
-      const upgrade = await openDraft('update', '1.1.0', marker + ' upgraded');
+      const timeout = { reads: 0, closed: 0 };
+      upgradeGrantTimeout = timeout;
+      const upgrade = await openDraft(
+        'update',
+        '1.1.0',
+        marker + ' upgraded',
+      ).finally(() => {
+        upgradeGrantTimeout = undefined;
+      });
+      expect(timeout).toEqual({ reads: 3, closed: 2 });
       const updatedSkill = await upgrade.confirm([]);
       expect(updatedSkill.status).toBe(200);
       expect(await updatedSkill.json()).toMatchObject({
