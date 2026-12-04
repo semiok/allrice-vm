@@ -56,18 +56,15 @@ function same(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** Reproduce the initial allowance from the exact historical source tree. */
-function verifyInitialSeed(root, seed, scope, base, readGraph) {
-  execFileSync('git', ['merge-base', '--is-ancestor', seed.source, base], {
-    cwd: root,
-  });
+/** Read the actual comparison tree. This also works in a shallow CI checkout. */
+function debtAtCommit(root, commit, scope, readGraph) {
   const snapshot = mkdtempSync(join(tmpdir(), 'allrice-ui-baseline-'));
   try {
     const archive = execFileSync(
       'git',
       [
         'archive',
-        seed.source,
+        commit,
         'apps/web',
         'packages/dsh-web-composition',
         'packages/ui',
@@ -77,11 +74,7 @@ function verifyInitialSeed(root, seed, scope, base, readGraph) {
     );
     execFileSync('tar', ['-xf', '-', '-C', snapshot], { input: archive });
     const { roots, graph } = readGraph(snapshot);
-    const actual = workbenchDebt(
-      collectWorkbenchIssues(snapshot, roots, scope, graph),
-    );
-    if (!same(seed.debt, actual))
-      throw Error('Workbench debt does not match its pinned source tree');
+    return workbenchDebt(collectWorkbenchIssues(snapshot, roots, scope, graph));
   } finally {
     rmSync(snapshot, { recursive: true, force: true });
   }
@@ -108,8 +101,9 @@ export function assertWorkbenchPolicy(root, roots, graph, readGraph, base) {
     (!same(previousSeed, seed) || !same(atCommit(root, base, scopePath), scope))
   )
     throw Error('Frozen workbench scope and debt seed must be preserved');
-  if (base && !previousSeed)
-    verifyInitialSeed(root, seed, scope, base, readGraph);
+  const before = base && debtAtCommit(root, base, scope, readGraph);
+  if (base === seed.source && !same(seed.debt, before))
+    throw Error('Workbench debt does not match its pinned source tree');
 
   const problems = [];
   const effective = {};
@@ -135,12 +129,18 @@ export function assertWorkbenchPolicy(root, roots, graph, readGraph, base) {
   const allowance = JSON.parse(JSON.stringify(effective));
   for (const issue of issues) {
     const approved = allowance[issue.domain][issue.file];
-    const index = issue.migrated ? -1 : (approved?.indexOf(keyOf(issue)) ?? -1);
-    if (index < 0)
+    const stillPresent = before && before[issue.domain][issue.file];
+    const key = keyOf(issue);
+    const index = approved?.indexOf(key) ?? -1;
+    const previousIndex = stillPresent ? stillPresent.indexOf(key) : -1;
+    if (issue.migrated || index < 0 || (before && previousIndex < 0))
       problems.push(
         `${issue.file}:${issue.line} [${issue.rule}] ${issue.detail}`,
       );
-    else approved.splice(index, 1);
+    else {
+      approved.splice(index, 1);
+      if (stillPresent) stillPresent.splice(previousIndex, 1);
+    }
   }
   if (problems.length)
     throw Error('Workbench UI conventions failed\n' + problems.join('\n'));

@@ -9,6 +9,6 @@
 
 账号文档所有者在通过准入后创建 `createWorkbenchQueryDocument(identity, documentSignal)`。每个模块用实际工作区、员工实例、root 实例和模块修订调用 `openScope(address, authoritySignal)`，把返回的 scope 交给 `WorkbenchQueryProvider`。读取用 `useWorkbenchQuery({ resource, params, read })`，预取和无 React 的读取可用该 scope 的 `prefetch`、`fetch`。`read` 应把收到的 `AbortSignal` 传到 HTTP 层。
 
-文档替换时调用 `dispose()` 或中止文档信号。撤销模块授权时由所有者中止该 scope 的授权信号，受保护的子树立刻退回 `fallback`，旧缓存和在途读取被清除。重新准入使用新的授权信号。授权回执来自生产边界，查询层根据回执管理可见数据的生命周期。聊天历史、草稿、发送、工具卡和消息重放继续由 DSH 管理。
+文档替换时调用 `dispose()` 或中止文档信号。撤销模块授权时由所有者中止该 scope 的授权信号，受保护的子树立刻退回 `fallback`，旧缓存和在途读取被清除。重新准入使用新的授权信号和独立的缓存代次。写回执后用 `scope.invalidate` 取消同一资源的在途旧读并刷新。Hook 提供数据与状态，重新读取通过当前 scope 发起。聊天历史、草稿、发送、工具卡和消息重放继续由 DSH 管理。
 
 消费 `@allrice/ui/workbench` 的业务模块及其 CSS Modules 按新门禁受检。历史债按文件和出现次数登记，各迁移批次可缩减对应域的清单。新增 UI 不得扩张历史债。

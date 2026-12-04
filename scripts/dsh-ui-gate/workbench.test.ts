@@ -132,7 +132,7 @@ describe('workbench style policy', () => {
         import styles from './page.module.css';
         export const Page = ({ size, items }) => <>
           <DialogContent style={{width: size}} />
-          {items.map(item => <div className={styles.tile}>{item.name}</div>)}
+          {items.map(item => <li className={styles.tile}>{item.name}</li>)}
         </>;`,
       [prefix + 'page.module.css']:
         `.tile { border: 1px solid var(--dsw-alias-border-l2);
@@ -141,6 +141,27 @@ describe('workbench style policy', () => {
     expect(issues).toEqual([
       expect.objectContaining({ rule: 'ui-capability-card', migrated: true }),
       expect.objectContaining({ rule: 'ui-dialog-size', migrated: true }),
+    ]);
+  });
+
+  it('checks helpers across the production graph and distinguishes a dialog from its content', () => {
+    const helper = 'apps/web/components/capability-detail.tsx';
+    const issues = inspect({
+      [entry]: `import '../../../apps/web/components/capability-detail.tsx';`,
+      [helper]: `import { Button, DialogContent } from '@allrice/ui/workbench';
+        import s from './capability-detail.module.css';
+        export const Show = () => <DialogContent className={s.dialog}>
+          <div className={s.avatar} />
+          <Button style={{height: 97}}>保存</Button>
+        </DialogContent>;`,
+      'apps/web/components/capability-detail.module.css': `
+        .dialog .avatar { width: 24px; }
+        button { background: var(--dsw-alias-bg-layer-2); }
+      `,
+    });
+    expect(issues.map(({ rule }) => rule).sort()).toEqual([
+      'ui-control-size',
+      'ui-shell-style',
     ]);
   });
 

@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import {
   mkdtemp,
+  copyFile,
   mkdir,
   readFile,
   realpath,
@@ -11,10 +12,11 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -25,6 +27,7 @@ import { startInstalledProfile } from '../../../dsh-web-composition/tests/instal
 const fixture = fileURLToPath(new URL('./', import.meta.url));
 const repo = fileURLToPath(new URL('../../../../', import.meta.url));
 const web = join(repo, 'apps/web');
+const run = promisify(execFile);
 const sheet = (name: string) => join(web, 'app/dsh-upstream', name + '.css');
 const cssPaths = [
   sheet('design-platform'),
@@ -35,7 +38,12 @@ const cssPaths = [
   sheet('ui-content-tokens'),
   join(repo, 'packages/ui/src/tokens.css'),
 ];
-const externals = ['react', 'react-dom', 'react/jsx-runtime'];
+const externals = [
+  'react',
+  'react-dom',
+  'react/jsx-runtime',
+  '@deepseek-ai/dsh-client-ui-primitives',
+];
 const galleryCss =
   'body{margin:0;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}';
 
@@ -80,40 +88,65 @@ async function startNext(directory: string) {
   );
   await writeFile(
     join(app, 'page.jsx'),
-    `export { WorkbenchGallery as default } from ${JSON.stringify(join(fixture, 'gallery.tsx'))};\n`,
+    `import {WorkbenchGallery} from ${JSON.stringify(join(fixture, 'gallery.tsx'))};
+import {QueryProbe} from ${JSON.stringify(join(fixture, 'query-probe.tsx'))};
+export default function Page() { return <><WorkbenchGallery/><QueryProbe/></> }
+`,
   );
   await writeFile(join(app, 'gallery.css'), galleryCss);
   await writeFile(
     join(directory, 'package.json'),
     JSON.stringify({ name: 'workbench-next-fixture', private: true }),
   );
+  await copyFile(
+    join(web, 'next.config.ts'),
+    join(directory, 'next.config.ts'),
+  );
+  await copyFile(
+    join(web, 'tsconfig.next-build.json'),
+    join(directory, 'tsconfig.next-build.json'),
+  );
+  const tsconfig = JSON.parse(
+    await readFile(join(web, 'tsconfig.json'), 'utf8'),
+  );
   await writeFile(
-    join(directory, 'next.config.mjs'),
-    "export default { transpilePackages: ['@allrice/ui'], devIndicators: false };\n",
+    join(directory, 'tsconfig.json'),
+    JSON.stringify({
+      ...tsconfig,
+      extends: join(repo, 'tsconfig.base.json'),
+    }),
   );
   const next = createRequire(join(web, 'package.json')).resolve(
     'next/dist/bin/next',
   );
+  const env = {
+    PATH: process.env.PATH,
+    HOME: directory,
+    NEXT_TELEMETRY_DISABLED: '1',
+  };
+  try {
+    await run(process.execPath, [next, 'build'], {
+      cwd: directory,
+      env,
+      timeout: 90_000,
+    });
+  } catch (cause) {
+    const { stdout, stderr } = cause as { stdout?: string; stderr?: string };
+    throw Error(
+      'Next production gallery build failed: ' +
+        (stdout ?? '') +
+        (stderr ?? ''),
+      { cause },
+    );
+  }
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const child = spawn(
     process.execPath,
-    [
-      next,
-      'dev',
-      '--webpack',
-      '--hostname',
-      '127.0.0.1',
-      '--port',
-      String(port),
-    ],
+    [next, 'start', '--hostname', '127.0.0.1', '--port', String(port)],
     {
       cwd: directory,
-      env: {
-        PATH: process.env.PATH,
-        HOME: directory,
-        NEXT_TELEMETRY_DISABLED: '1',
-      },
+      env,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -158,6 +191,9 @@ async function bundleGallery(
     target: 'es2022',
     metafile: true,
     minify: true,
+    // The installed profile has a separate, prebuilt CSS Modules graph.
+    // Keep this fixture's module names instead of reusing its short names.
+    minifyIdentifiers: !native,
   });
   const js = result.outputFiles.find((file) => file.path.endsWith('.js'))?.text;
   const css = result.outputFiles.find((file) =>
@@ -187,6 +223,13 @@ async function bundleGallery(
 
 async function startNative(directory: string) {
   const { js, css } = await bundleGallery('native.tsx', directory, true);
+  console.info(
+    'Workbench standalone Cordis contribution bytes (raw/gzip):',
+    JSON.stringify({
+      js: [Buffer.byteLength(js), gzipSync(js).length],
+      css: [Buffer.byteLength(css), gzipSync(css).length],
+    }),
+  );
   const target = join(directory, 'gallery-client.js');
   await writeFile(
     target,
@@ -200,6 +243,7 @@ async function startNative(directory: string) {
       return { ...module.exports, apply(ctx) {
         ctx.effect(() => {
           const style = document.createElement('style');
+          style.dataset.workbenchGallery = '';
           style.textContent = ${JSON.stringify(css)};
           document.head.appendChild(style);
           return () => style.remove();
@@ -224,7 +268,16 @@ async function savePreview(directory: string) {
 }
 
 type Harness = { open(): void; theme(mode: 'light' | 'dark'): void };
-type GalleryWindow = Window & { __workbenchGallery?: Harness };
+type GalleryWindow = Window & {
+  __workbenchGallery?: Harness;
+  __workbenchQueryProbe: {
+    start(): void;
+    mounted(value: boolean): void;
+    complete(): Promise<string>;
+    revoke(): void;
+    admit(): void;
+  };
+};
 
 async function nativeGallery(
   page: Page,
@@ -240,6 +293,26 @@ async function nativeGallery(
   await page.evaluate(() =>
     (window as GalleryWindow).__workbenchGallery!.open(),
   );
+  const collisions = await page.evaluate(() => {
+    const classes = (sheet: CSSStyleSheet) =>
+      [...sheet.cssRules].flatMap((rule) =>
+        [...rule.cssText.matchAll(/\.([\w-]+)(?=[\s,{.:[>+~])/g)].map(
+          ([, name]) => name,
+        ),
+      );
+    const sheets = [...document.styleSheets];
+    const fixture = sheets.find(
+      ({ ownerNode }) =>
+        ownerNode instanceof HTMLStyleElement &&
+        ownerNode.hasAttribute('data-workbench-gallery'),
+    );
+    if (!fixture) throw Error('Missing gallery CSS Modules');
+    const original = new Set(
+      sheets.filter((sheet) => sheet !== fixture).flatMap(classes),
+    );
+    return classes(fixture).filter((name) => original.has(name));
+  });
+  expect(collisions).toEqual([]);
 }
 
 async function setTheme(page: Page, native: boolean, mode: 'light' | 'dark') {
@@ -270,6 +343,14 @@ async function controls(page: Page, size: number) {
   await page.keyboard.press('Enter');
   await people.waitFor();
   expect(await people.getAttribute('aria-selected')).toBe('true');
+  const employeeGrid = page
+    .getByRole('tabpanel', { name: '员工启停' })
+    .locator('[data-slot="workbench-capability-grid"]');
+  expect(
+    await employeeGrid.evaluate(
+      (el) => getComputedStyle(el).gridTemplateColumns.split(' ').length,
+    ),
+  ).toBe(size === 1440 ? 2 : 1);
   const employeeSwitch = page.getByRole('switch', {
     name: '资料整理',
     exact: true,
@@ -314,6 +395,22 @@ async function controls(page: Page, size: number) {
   expect(new Set(edges.map(({ x }) => x)).size).toBe(size === 1440 ? 3 : 1);
   if (size === 1440)
     expect(new Set(edges.map(({ height }) => height)).size).toBe(1);
+  if (size === 1440) {
+    const grid = page
+      .getByRole('tabpanel', { name: '能力目录' })
+      .locator('[data-slot="workbench-capability-grid"]');
+    expect(
+      await grid.evaluate((el) => {
+        const host = el.parentElement!;
+        host.style.inlineSize = '680px';
+        try {
+          return getComputedStyle(el).gridTemplateColumns.split(' ').length;
+        } finally {
+          host.style.removeProperty('inline-size');
+        }
+      }),
+    ).toBe(2);
+  }
 
   const mainCta = catalogCards.getByRole('button', { name: '打开' });
   const outline = catalogCards.getByRole('button', {
@@ -337,6 +434,61 @@ async function controls(page: Page, size: number) {
       (el) => getComputedStyle(el, '::before').backgroundColor,
     ),
   ).toBe('rgb(0, 0, 0)');
+  if (size === 390) {
+    const actions = catalogCards.first().getByRole('button');
+    const touch = await actions.evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const { width, height, left, right } = button.getBoundingClientRect();
+        return { width, height, left, right };
+      }),
+    );
+    expect(touch).toHaveLength(2);
+    expect(
+      touch.every(({ width, height }) => width >= 44 && height >= 44),
+    ).toBe(true);
+    expect(touch[0]!.right).toBeLessThanOrEqual(touch[1]!.left);
+  }
+}
+
+async function queryContract(page: Page) {
+  await page.waitForFunction(
+    () => !!(window as GalleryWindow).__workbenchQueryProbe,
+  );
+  const probe = page.locator('[data-workbench-probe]');
+  await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.start(),
+  );
+  await expect.poll(() => probe.textContent()).toBe('pending');
+  await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.mounted(false),
+  );
+  await probe.waitFor({ state: 'detached' });
+  expect(
+    await page.evaluate(() =>
+      (window as GalleryWindow).__workbenchQueryProbe.complete(),
+    ),
+  ).toBe('first grant');
+  await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.mounted(true),
+  );
+  await expect.poll(() => probe.textContent()).toBe('first grant');
+  await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.revoke(),
+  );
+  await expect.poll(() => probe.textContent()).toBe('revoked');
+  await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.admit(),
+  );
+  await expect.poll(() => probe.textContent()).toBe('second grant');
+}
+
+async function nativeDialogHandoff(page: Page) {
+  const trigger = page.getByRole('button', { name: '原生对话框', exact: true });
+  await trigger.click();
+  const native = page.getByRole('dialog', { name: '原生对话框' });
+  await native.waitFor();
+  await native.getByRole('button', { name: '关闭原生对话框' }).click();
+  await native.waitFor({ state: 'hidden' });
 }
 
 async function dialogContract(
@@ -371,6 +523,13 @@ async function dialogContract(
 
   const session = await page.context().newCDPSession(page);
   try {
+    await session.send('Input.imeSetComposition', {
+      text: '分配完成',
+      selectionStart: 4,
+      selectionEnd: 4,
+    });
+    await page.keyboard.press('Escape');
+    expect(await dialog.isVisible()).toBe(true);
     await session.send('Input.imeSetComposition', {
       text: '分配完成',
       selectionStart: 4,
@@ -425,8 +584,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     let evidence: string;
 
     beforeAll(async () => {
+      const staging = join(repo, '.local');
+      await mkdir(staging, { recursive: true });
       directory = await realpath(
-        await mkdtemp(join(tmpdir(), 'allrice-workbench-')),
+        await mkdtemp(join(staging, 'allrice-workbench-')),
       );
       evidence = await createBrowserArtifacts();
     });
@@ -437,7 +598,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
 
     it.each(['Next', 'DSH'] as const)(
       'renders the same accessible controls in %s',
-      { timeout: 150_000 },
+      { timeout: 170_000 },
       async (carrier) => {
         const native = carrier === 'DSH';
         const child = native
@@ -467,6 +628,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   .getByRole('heading', { name: '工作台组件' })
                   .waitFor();
                 await controls(page, size);
+                if (size === 1440) await queryContract(page);
 
                 const backgrounds: string[] = [];
                 for (const mode of ['light', 'dark'] as const) {
@@ -492,7 +654,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   await page.screenshot({
                     path: join(evidence, name + '.png'),
                   });
+                  if (native && size === 1440) await nativeDialogHandoff(page);
                   await dialogContract(page, evidence, name, size);
+                  if (native && size === 1440) await nativeDialogHandoff(page);
                   const card = page.getByRole('article', { name: '资料整理' });
                   backgrounds.push(
                     await card.evaluate(

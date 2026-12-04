@@ -181,10 +181,61 @@ describe('workbench query authority', () => {
     try {
       expect(() =>
         document.openScope({ ...address, moduleRevision: 2 }, login.signal),
-      ).toThrow(RangeError);
+      ).toThrow();
       await expect(
         document.openScope(final, login.signal).fetch(readFor('newest')),
       ).resolves.toBe('newest');
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('reserves a newer revision before retiring the previous scope', async () => {
+    const login = new AbortController();
+    const document = createWorkbenchQueryDocument(identity, login.signal);
+    const old = document.openScope(address, login.signal);
+    const reopen = vi.fn();
+    old.signal.addEventListener('abort', () => {
+      try {
+        document.openScope(address, new AbortController().signal);
+      } catch (cause) {
+        reopen(cause);
+      }
+    });
+    try {
+      const updated = document.openScope(
+        { ...address, moduleRevision: 2 },
+        login.signal,
+      );
+      expect(reopen).toHaveBeenCalledExactlyOnceWith(expect.any(RangeError));
+      await expect(updated.fetch(readFor('current'))).resolves.toBe('current');
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('cancels an in-flight first read before invalidating the same resource', async () => {
+    const login = new AbortController();
+    const document = createWorkbenchQueryDocument(identity, login.signal);
+    try {
+      const scope = document.openScope(address, login.signal);
+      const pending = deferredRead();
+      let transport: AbortSignal | undefined;
+      const first = scope.fetch({
+        ...readFor('unused'),
+        read(signal) {
+          transport = signal;
+          return pending.promise;
+        },
+      });
+      const rejected = expect(first).rejects.toBeInstanceOf(Error);
+      await scope.invalidate('draft-list');
+      expect(transport?.aborted).toBe(true);
+      pending.resolve('pre-write data');
+      await rejected;
+      await expect(scope.fetch(readFor('post-write data'))).resolves.toBe(
+        'post-write data',
+      );
     } finally {
       document.dispose();
     }

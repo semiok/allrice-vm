@@ -1,5 +1,7 @@
 import { WorkbenchGallery } from './gallery';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { QueryProbe } from './query-probe';
 
 type Theme = 'light' | 'dark';
 
@@ -19,10 +21,24 @@ interface GalleryHost {
 export const inject = ['slots', 'layout', 'theme'];
 const id = 'allrice-workbench-gallery';
 
+function NativeGallery() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <WorkbenchGallery />
+      <Button onClick={() => setOpen(true)}>原生对话框</Button>
+      <Modal open={open} title="原生对话框" onClose={() => setOpen(false)}>
+        <Button onClick={() => setOpen(false)}>关闭原生对话框</Button>
+      </Modal>
+      <QueryProbe />
+    </>
+  );
+}
+
 export function apply(ctx: GalleryHost) {
   ctx.effect(() => {
     const remove = ctx.slots.inject('main', () =>
-      ctx.slots.register({ name: 'main', key: id }, () => <WorkbenchGallery />),
+      ctx.slots.register({ name: 'main', key: id }, () => <NativeGallery />),
     );
     const harness = {
       open: () => ctx.layout.selectPanel(id),

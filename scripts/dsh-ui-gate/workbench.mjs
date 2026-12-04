@@ -46,9 +46,7 @@ const backgroundWords = new Set(
 const syntaxOnly = { inspect() {} };
 
 function governs(file) {
-  return /^(?:apps\/web\/app\/(?:chatflow\/|workspace\/mcp\/connected-apps)|packages\/dsh-web-composition\/src\/)/.test(
-    file,
-  );
+  return /^(?:apps\/web\/|packages\/dsh-web-composition\/src\/)/.test(file);
 }
 
 function roleOf(name) {
@@ -153,35 +151,31 @@ function neutralValue(value, tokenRule, definitions, seen = new Set()) {
   return words.every((word) => backgroundWords.has(word));
 }
 
-function cssRole(selector, tracked) {
-  selector = selector.replace(/:global\(([^)]*)\)/g, '$1');
-  if (
-    /\[\s*role\s*=\s*['"]?(?:alertdialog|dialog)\b|\[\s*data-slot\s*=\s*['"]?workbench-dialog-content\b|(?:^|[\s>+~])dialog\b/.test(
-      selector,
-    )
-  )
-    return 'dialog';
-  if (
-    /\[\s*role\s*=\s*['"]?(?:tab|switch|menuitem|option|combobox)\b|\[\s*data-slot\s*=\s*['"]?workbench-(?:button|switch|tabs-trigger|select-(?:trigger|item)|menu-item)\b|(?:^|[\s>+~])(?:button|select|textarea)\b/.test(
-      selector,
-    )
-  )
-    return 'control';
-  for (const [, name] of selector.matchAll(/\.([\w-]+)/g)) {
-    const role = tracked?.get(name);
-    if (role) return role;
-  }
+function cssRole(subjects, tracked, property) {
+  return subjects
+    .map((subject) => {
+      if (
+        /^\[role=['"]?(?:alertdialog|dialog)\b|^\[data-slot=['"]?workbench-dialog-content\b/.test(
+          subject,
+        )
+      )
+        return 'dialog';
+      if (
+        /^\[role=['"]?(?:tab|switch|menuitem|option|combobox)\b|^\[data-slot=['"]?workbench-(?:button|switch|tabs-trigger|select-(?:trigger|item)|menu-item)\b/.test(
+          subject,
+        )
+      )
+        return 'control';
+      if (subject.startsWith('.')) return tracked?.get(subject.slice(1));
+      return roleOf(subject);
+    })
+    .find((role) => role && sizes[role].test(property));
 }
 
 function globalTarget(selector) {
   return selector.split(/,(?![^()]*\))/).some((part) => {
     const local = part.replace(/:global\([^)]*\)/g, '');
-    return (
-      !/\.[\w-]+/.test(local) &&
-      /(?:^|[\s(])(?:body|html|:root|:global\(|\[data-ds-dark-theme)/.test(
-        part.trim(),
-      )
-    );
+    return part.trim() && part.trim() !== ':export' && !/\.[\w-]+/.test(local);
   });
 }
 
@@ -384,12 +378,8 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     const properties = new Set(
       css
         .get(file)
-        ?.declarations.filter(({ scope }) =>
-          scope.some((item) =>
-            [...item.matchAll(/\.([\w-]+)/g)].some(
-              ([, name]) => className === name,
-            ),
-          ),
+        ?.declarations.filter(({ subjects }) =>
+          subjects.includes('.' + className),
         )
         .map(({ property }) => property),
     );
@@ -517,7 +507,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
           report(
             file,
             'ui-control-owner',
-            [tagName, target],
+            [tagName, node.getText(source).replace(/\s+/g, ' ')],
             line,
             `${target} → 使用 ${publicUi}`,
           );
@@ -550,7 +540,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       }
       if (domainOf(file) === 'capabilities') {
         let card = tagName === 'article';
-        if (tagName === 'div' && isMappedRow(node))
+        if (['div', 'li', 'section'].includes(tagName) && isMappedRow(node))
           forClasses(file, entry, classNames, (target, name) => {
             card ||= isCardSurface(target, name);
           });
@@ -587,12 +577,21 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
 
   for (const [file, { declarations }] of css) {
     if (!isOwned(file) || (!governs(file) && !styledRoles.has(file))) continue;
-    for (const { property, value, scope: selectors, line } of declarations) {
+    for (const {
+      property,
+      value,
+      scope: selectors,
+      subjects,
+      line,
+    } of declarations) {
       if (property.startsWith('--')) remember(property, value);
       const selector = selectors
         .filter((item) => !item.startsWith('@'))
         .join(' ');
-      if (globalTarget(selector))
+      if (
+        !selectors.some((item) => /^@(?:-\w+-)?keyframes\b/.test(item)) &&
+        globalTarget(selector)
+      )
         report(
           file,
           'ui-shell-style',
@@ -606,7 +605,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         value,
         line,
         selectors,
-        cssRole(selector, styledRoles.get(file)),
+        cssRole(subjects, styledRoles.get(file), property),
       ]);
     }
   }

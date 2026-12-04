@@ -128,10 +128,12 @@ export function createVisualTracker(knownTokens) {
         if (seen.has(key)) continue;
         seen.add(key);
         for (const definition of definitions.get(name) ?? []) {
-          if (
-            !definition.canonical &&
-            hardcodedVisual(property, definition.value)
-          )
+          const canonical =
+            definition.canonical &&
+            (name === '--ar-radius-pill'
+              ? property.endsWith('radius')
+              : colors.test(property));
+          if (!canonical && hardcodedVisual(property, definition.value))
             fail(definition.report);
           readTokens(property, definition.value, definition.report);
         }
@@ -192,6 +194,27 @@ function readClasses(node, local, classes, restore) {
   }
 }
 
+function* selectorSubjects(node, restore) {
+  if (node.type === 'selector-selector') {
+    const children = node.nodes ?? [];
+    const boundary = children.findLastIndex(
+      (child) => child.type === 'selector-combinator',
+    );
+    for (const child of children.slice(boundary + 1))
+      yield* selectorSubjects(child, restore);
+  } else if (
+    node.type === 'selector-root' ||
+    (node.type === 'selector-pseudo' &&
+      [':is', ':where', ':global', ':local'].includes(node.value))
+  ) {
+    for (const child of node.nodes ?? [])
+      yield* selectorSubjects(child, restore);
+  } else if (node.type === 'selector-class') yield '.' + restore(node.value);
+  else if (node.type === 'selector-tag') yield restore(node.value);
+  else if (node.type === 'selector-attribute')
+    yield `[${node.attribute}${node.operator ?? ''}${node.value ?? ''}]`;
+}
+
 export function scanCss(css, report = () => {}, tracker) {
   const visuals = tracker ?? createVisualTracker();
   const canonical = canonicalDefinitions.get(
@@ -201,10 +224,12 @@ export function scanCss(css, report = () => {}, tracker) {
   const classes = new Set();
   const imports = [];
   const declarations = [];
-  function visit(node, scope) {
+  function visit(node, scope, subjects) {
     if (node.type === 'css-rule' && node.selector?.type === 'selector-root') {
       const { tree: selector, restore } = decodeSelector(css, node);
       readClasses(selector, true, classes, restore);
+      const selected = [...selectorSubjects(selector, restore)];
+      if (selected.length > 0) subjects = selected;
       const raw = selectorText(css, node).trim().replace(/\s+/g, ' ');
       if (raw === ':export') {
         for (const child of node.nodes ?? []) {
@@ -240,6 +265,7 @@ export function scanCss(css, report = () => {}, tracker) {
         property,
         value,
         scope,
+        subjects,
         line: node.source.start.line,
       });
       visuals.inspect(
@@ -259,9 +285,9 @@ export function scanCss(css, report = () => {}, tracker) {
         if (specifier) imports.push(specifier);
       }
     }
-    for (const child of node.nodes ?? []) visit(child, scope);
+    for (const child of node.nodes ?? []) visit(child, scope, subjects);
   }
-  visit(tree, []);
+  visit(tree, [], []);
   if (!tracker) visuals.finish();
   return { classes, imports, declarations };
 }
