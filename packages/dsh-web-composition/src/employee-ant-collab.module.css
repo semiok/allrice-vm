@@ -32,7 +32,12 @@
 }
 
 .toggle .switch[aria-checked='true'] > span {
-  box-shadow: 0 0 0 1px var(--dsw-alias-label-secondary);
+  box-shadow: 0 0 0 1px
+    color-mix(
+      in srgb,
+      var(--dsw-alias-label-secondary) 85%,
+      var(--dsw-alias-label-primary)
+    );
 }
 
 :global(body[data-ds-dark-theme]) .toggle .switch[aria-checked='true'] {

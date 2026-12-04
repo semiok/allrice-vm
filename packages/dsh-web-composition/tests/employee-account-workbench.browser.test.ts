@@ -4571,7 +4571,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const expectedThumb = dark
                 ? mix(sendStyle.color)
                 : paint(sendStyle.color);
-              const outline = paint(thumbStyle.boxShadow.split(')')[0] + ')');
+              const outline = paint(
+                thumbStyle.boxShadow.slice(
+                  0,
+                  thumbStyle.boxShadow.indexOf(')') + 1,
+                ),
+              );
               const luminance = (rgb: number[]) =>
                 rgb.reduce((sum, value, i) => {
                   const channel = value / 255;
