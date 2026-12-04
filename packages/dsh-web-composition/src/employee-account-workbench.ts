@@ -794,6 +794,8 @@ export function bindEmployeeAccountWorkbench(
             active,
           ),
           isTeamSession,
+          (id) =>
+            employeeFor(id)?.currentVersion.manifest.appearance?.accentColor,
         );
       }
       bindEmployeeSidebar(native, {

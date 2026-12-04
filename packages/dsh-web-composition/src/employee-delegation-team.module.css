@@ -158,11 +158,21 @@
   white-space: nowrap;
 }
 
-.memberText .currentTag {
+.roster .memberText .currentTag {
   flex: 0 999 auto;
   min-inline-size: 0;
   overflow: hidden;
   padding: 0 4px;
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-business-primary) 20%,
+    var(--dsw-alias-bg-layer-2)
+  );
+  color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-business-primary) 35%,
+    var(--dsw-alias-label-primary)
+  );
   text-overflow: ellipsis;
 }
 

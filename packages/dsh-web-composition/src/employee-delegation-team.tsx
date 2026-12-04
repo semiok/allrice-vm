@@ -1,4 +1,5 @@
 import {
+  type CSSProperties,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -19,9 +20,12 @@ import {
   useDismissOnOutsidePointer,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import type {
-  DEntryDelegationTeam,
-  DEntryTaskQueueState,
+import {
+  employeeColorPalette,
+  resolveEmployeeAccent,
+  type DEntryDelegationTeam,
+  type DEntryTaskQueueState,
+  type EmployeeAccentColor,
 } from '@allrice/contracts';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type {
@@ -79,6 +83,7 @@ function MemberCard({
   dot,
   current,
   highlight,
+  accent,
   disabled,
   onOpen,
 }: {
@@ -87,9 +92,21 @@ function MemberCard({
   dot?: StateDotState;
   current: boolean;
   highlight: boolean;
+  accent?: EmployeeAccentColor;
   disabled: boolean;
   onOpen(): void;
 }) {
+  const currentStyle = current
+    ? ({
+        '--dsw-alias-state-business-primary':
+          employeeColorPalette[
+            resolveEmployeeAccent(
+              member.employeeName,
+              accent ?? member.accentColor,
+            )
+          ].value,
+      } as CSSProperties)
+    : undefined;
   return (
     <Tooltip
       label="打开成员会话"
@@ -103,6 +120,7 @@ function MemberCard({
         }
         variant="ghost"
         size="sm"
+        style={currentStyle}
         disabled={disabled}
         onClick={onOpen}
       >
@@ -169,6 +187,9 @@ export function bindEmployeeDelegationTeam(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
   sidebar: ReturnType<typeof bindEmployeeDelegationSidebar>,
   isTeamSession: (threadId: string) => boolean,
+  employeeAccent: (
+    employeeInstanceId: string,
+  ) => EmployeeAccentColor | undefined,
 ) {
   // The upstream TeamAction is registered as a closed component and jumps
   // between native child sessions. Use its public primitives and layout for
@@ -344,6 +365,11 @@ export function bindEmployeeDelegationTeam(
                             current={member.threadId === threadId}
                             highlight={
                               member.threadId === threadId && members.length > 1
+                            }
+                            accent={
+                              member.threadId === threadId
+                                ? employeeAccent(member.employeeInstanceId)
+                                : undefined
                             }
                             disabled={!sidebar.canOpen(member)}
                             onOpen={() => openConversation(member)}

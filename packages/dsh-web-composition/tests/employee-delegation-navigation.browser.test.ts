@@ -63,7 +63,13 @@ function accountFixture(native: NativeRoot[], crossWorkspace = false) {
       versions: [],
       currentVersion: {
         id: randomUUID(),
-        manifest: { name: names[employee] },
+        manifest: {
+          name: names[employee],
+          appearance: {
+            accentColor:
+              employee === 'a' ? ('amber' as const) : ('teal' as const),
+          },
+        },
       },
     };
   });
@@ -314,7 +320,27 @@ async function assertTeamSidebar(
   await trigger.press('Escape');
   await menu.waitFor({ state: 'hidden' });
   await show();
-  expect(await member('产品策划').textContent()).toContain('当前会话');
+  const currentBadge = member('产品策划').getByText('当前会话', {
+    exact: true,
+  });
+  const assertEmployeeAccent = () =>
+    currentBadge.evaluate((node) => {
+      const style = getComputedStyle(node);
+      const background = style.backgroundColor;
+      node.style.setProperty('--dsw-alias-state-business-primary', '#06B6D4');
+      const comparison = getComputedStyle(node).backgroundColor;
+      node.style.removeProperty('--dsw-alias-state-business-primary');
+      return {
+        accent: style
+          .getPropertyValue('--dsw-alias-state-business-primary')
+          .trim(),
+        usesEmployeeColor: background !== comparison,
+      };
+    });
+  expect(await assertEmployeeAccent()).toEqual({
+    accent: '#EAB308',
+    usesEmployeeColor: true,
+  });
   await member('产品策划').click();
   await menu.waitFor({ state: 'hidden' });
   expect(
@@ -347,6 +373,10 @@ async function assertTeamSidebar(
     await theme(mode);
     await show();
     await verifyAnchor();
+    expect(await assertEmployeeAccent()).toEqual({
+      accent: '#EAB308',
+      usesEmployeeColor: true,
+    });
     await capture('team-menu-1440-' + mode);
     if (mode === 'light') holdCatalogRead();
     await member('数据分析').click();
@@ -718,7 +748,7 @@ suite(
                             ...bootstrap.initial,
                             nativeSessionId: first.nativeSessionId,
                             employeeName: '产品策划',
-                            accentColor: 'amber',
+                            accentColor: 'blue',
                           },
                           leadRunning: false,
                           tasks: [
