@@ -5618,18 +5618,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '产品策划',
             exact: true,
           });
+          const analystCard = pluginShelf.getByRole('button', {
+            name: '数据分析',
+            exact: true,
+          });
+          if ((await analystCard.getAttribute('aria-expanded')) === 'true')
+            await analystCard.click();
           expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
           await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
           await pluginShelf.waitFor({ state: 'hidden' });
           await editor(roots[1]!).waitFor();
           await vocationalNavigation.click();
           await employeeToggles.click();
           expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
-          expect(
-            await pluginShelf
-              .getByRole('button', { name: '数据分析', exact: true })
-              .getAttribute('aria-expanded'),
-          ).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
