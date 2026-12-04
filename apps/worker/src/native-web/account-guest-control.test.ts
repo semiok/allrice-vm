@@ -330,6 +330,118 @@ it('rechecks the current Team grant once after its own deadline and honors denia
   }
 });
 
+it('preserves an explicit Team revocation after two unconfirmed replies', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockRejectedValueOnce(new DOMException('Socket closed', 'AbortError'))
+    .mockResolvedValueOnce(Response.json({ epoch: null }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(new Set(send.mock.calls.map(([, init]) => init?.body)).size).toBe(1);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('lets concurrent live Team reads recover after a timed Host interruption', async () => {
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const unavailableUntil = performance.now() + 250;
+  let lostReplies = 0;
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    if (performance.now() < unavailableUntil) {
+      lostReplies++;
+      return new Response(null, { status: 502 });
+    }
+    return Response.json({ epoch });
+  });
+  try {
+    const signal = new AbortController().signal;
+    const reads = ['parent', 'next-step', 'other-session'].map((id) =>
+      readAccountGuestTeamGrant(accountReverse, signal, id, signal, z, true),
+    );
+    await expect(Promise.all(reads)).resolves.toEqual([epoch, epoch, epoch]);
+    expect(lostReplies).toBeGreaterThanOrEqual(reads.length);
+    expect(send.mock.calls.length).toBeLessThanOrEqual(reads.length * 3);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('uses the remaining Team retry time after a slow unconfirmed reply', async () => {
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockImplementationOnce(async () => {
+      await delay(1_600);
+      return new Response(null, { status: 502 });
+    })
+    .mockResolvedValueOnce(Response.json({ epoch }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBe(epoch);
+    expect(send).toHaveBeenCalledTimes(3);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('does not open a third Team grant read after the retry deadline', async () => {
+  const retry = new AbortController();
+  const expired = new DOMException('Grant read deadline', 'TimeoutError');
+  const timeout = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(new AbortController().signal)
+    .mockReturnValueOnce(retry.signal);
+  const response = new Response(null, { status: 502 });
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockImplementationOnce(async () => {
+      retry.abort(expired);
+      return response;
+    });
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).rejects.toBe(expired);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(timeout.mock.calls).toEqual([[1_000], [2_000]]);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
 it('never retries a plugin grant read cancelled by the Guest or caller', async () => {
   const send = vi
     .spyOn(globalThis, 'fetch')

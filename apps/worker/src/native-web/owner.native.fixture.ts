@@ -678,6 +678,31 @@ export async function setupNativeWebFixture(
                    return Response.json({ value: reply?.data.message.content
                      .filter(block => block.type === 'text').map(block => block.text).join('') ?? null });
                  }
+                 if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-turn') {
+                   const journal = await readNativeDelegationJournal(ctx, id, signal);
+                   const events = journal.events.slice(journal.inheritedEventCount);
+                   const anchor = events.findIndex(event =>
+                     body.args.toolCallId
+                       ? event.type === 'tool/result' && event.data.message.toolCallId === body.args.toolCallId &&
+                         !event.data.message.isError
+                       : event.type === 'user/message' && event.data.id === body.args.messageId,
+                   );
+                   if (anchor < 0) return Response.json({ value: null });
+                   const suffix = events.slice(anchor + 1);
+                   const boundary = suffix.findIndex(event =>
+                     event.type === 'turn/start' || event.type === 'turn/end',
+                   );
+                   const terminal = suffix[boundary];
+                   if (terminal?.type !== 'turn/end') return Response.json({ value: null });
+                   const reply = suffix.slice(0, boundary).findLast(event =>
+                     event.type === 'assistant/message' && !event.data.interrupted,
+                   );
+                   return Response.json({ value: {
+                     reason: terminal.data.reason,
+                     reply: reply?.data.message.content
+                       .filter(block => block.type === 'text').map(block => block.text).join('') ?? null,
+                   } });
+                 }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
                      value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
