@@ -755,9 +755,21 @@ suite('real AllRice sidebar in installed native profiles', () => {
       .getByRole('button', { name: '收起侧边栏', exact: true })
       .click();
     await create.click();
+    await dialog.waitFor();
+    // The modal leaves the expanded sidebar visible behind its backdrop
+    // while keeping it out of the accessibility tree.
     await sidebar
-      .getByRole('button', { name: '收起侧边栏', exact: true })
+      .getByRole('button', {
+        name: '收起侧边栏',
+        exact: true,
+        includeHidden: true,
+      })
       .waitFor();
+    expect(
+      await sidebar
+        .getByRole('button', { name: '收起侧边栏', exact: true })
+        .count(),
+    ).toBe(0);
     await dialog.locator('[data-employee-name]').fill('资料助手');
     await submit.click();
     await dialog.waitFor({ state: 'detached' });
