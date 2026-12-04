@@ -68,12 +68,12 @@ function indexRoots(
 type Projections =
   SessionListState['projectionsBySession'][SidebarNativeSessionId]['values'];
 
-function hasContinuedQuestion(
+function projectedQuestionKind(
   projections: Projections | undefined,
   hint: Projections | undefined,
-) {
+): Session['pendingInteraction'] {
   const questions = (projections?.userQuestions ?? hint?.userQuestions)?.active;
-  if (!questions?.length) return false;
+  if (!questions?.length) return;
   const inbox = projections?.inbox ?? hint?.inbox;
   const queued = new Set<string>();
   for (const message of [
@@ -92,9 +92,16 @@ function hasContinuedQuestion(
     )
       queued.add(source.callId);
   }
-  return questions.some(
-    (row) => row.state === 'continued' && !queued.has(row.callId),
+  const pending = questions.filter(
+    (row) => row.state === 'open' || !queued.has(row.callId),
   );
+  if (
+    pending.some((row) =>
+      row.questions.some((question) => question.intent?.kind === 'plan-review'),
+    )
+  )
+    return 'plan-review';
+  if (pending.length) return 'question';
 }
 
 /** Observe the account's native catalog without retaining or opening a Session. */
@@ -154,11 +161,8 @@ export function createEmployeeSidebarStatus(
       const running = live?.running ?? nativeRow?.running ?? thread.running;
       const pendingInteraction =
         pendingKind(live?.pendingInteraction?.kind) ??
-        (hasContinuedQuestion(projections, nativeRow?.projectionValues)
-          ? 'question'
-          : live
-            ? undefined
-            : thread.pendingInteraction);
+        projectedQuestionKind(projections, nativeRow?.projectionValues) ??
+        (live ? undefined : thread.pendingInteraction);
       const completed = live?.completionUnread === true;
       const children =
         projections?.subagentCatalog ??

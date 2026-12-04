@@ -276,6 +276,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await aClock.count()).toBe(0);
       await aRow.click();
       await aClock.waitFor();
+      await composer(a.nativeSessionId).hover();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
       const sessionId = a.referenceNativeSessionId;
       expect(

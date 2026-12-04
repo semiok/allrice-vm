@@ -169,6 +169,20 @@ const nativeSessionList = TYPERT_REMOTE.methods['session/list'].result.create();
 type NativeSessionRow = ReturnType<
   typeof nativeSessionList.parse
 >['items'][number];
+type AccountRoot = DEntryAccountDirectory['roots'][number];
+
+function sameActivityParent(
+  prior: AccountRoot | undefined,
+  current: AccountRoot | undefined,
+) {
+  return (
+    current &&
+    prior?.nativeSessionId === current.nativeSessionId &&
+    prior.threadId === current.threadId &&
+    prior.employeeInstanceId === current.employeeInstanceId &&
+    prior.nativeWorkspaceId === current.nativeWorkspaceId
+  );
+}
 
 function subagentActivityRow(
   item: NativeSessionRow,
@@ -630,12 +644,12 @@ export function createProductionAccountCarrier(
       const parents = new Map(
         current.roots.map((root) => [root.nativeSessionId, root]),
       );
-      const running: ReturnType<typeof subagentActivityRow>[] = [];
+      const attached: ReturnType<typeof subagentActivityRow>[] = [];
       let checkedChildren = false;
       for (const item of items) {
         if (
           item.origin !== 'subagent' ||
-          !item.running ||
+          !(item.running || item.agentAvailable) ||
           !item.parentSessionId ||
           !parents.has(item.parentSessionId)
         )
@@ -649,7 +663,7 @@ export function createProductionAccountCarrier(
         );
         if (parent && parent === item.parentSessionId)
           // Seed activity on reconnect without publishing child paths or logs.
-          running.push(subagentActivityRow(item, item.parentSessionId));
+          attached.push(subagentActivityRow(item, item.parentSessionId));
       }
       // Resolving child origins may wait on other employees. Project the root
       // rows and the child facts against the directory current after that work.
@@ -662,16 +676,12 @@ export function createProductionAccountCarrier(
       return {
         items: [
           ...items.filter((row) => visible.has(row.sessionId)),
-          ...running.filter((row) => {
-            const prior = parents.get(row.parentSessionId);
-            const root = visible.get(row.parentSessionId);
-            return (
-              root &&
-              prior?.threadId === root.threadId &&
-              prior.employeeInstanceId === root.employeeInstanceId &&
-              prior.nativeWorkspaceId === root.nativeWorkspaceId
-            );
-          }),
+          ...attached.filter((row) =>
+            sameActivityParent(
+              parents.get(row.parentSessionId),
+              visible.get(row.parentSessionId),
+            ),
+          ),
         ],
       };
     }
@@ -687,6 +697,18 @@ export function createProductionAccountCarrier(
         accountModelSelectionEnabled(native.adapter, id),
       );
       if (value !== undefined || endpoint !== '$events') return value;
+      async function visibleChildParent(id: string) {
+        const parent = await directSubagentParent(context, id, current, signal);
+        if (!parent) return;
+        const latest = await directory(context, signal);
+        const original = current.roots.find(
+          (root) => root.nativeSessionId === parent,
+        );
+        const fresh = latest.roots.find(
+          (root) => root.nativeSessionId === parent,
+        );
+        if (sameActivityParent(original, fresh)) return parent;
+      }
       const frame = jsonObject.parse(item);
       const event = frame.event;
       if (
@@ -700,12 +722,7 @@ export function createProductionAccountCarrier(
         if (
           child?.origin === 'subagent' &&
           child.parentSessionId &&
-          (await directSubagentParent(
-            context,
-            child.sessionId,
-            current,
-            signal,
-          )) === child.parentSessionId
+          (await visibleChildParent(child.sessionId)) === child.parentSessionId
         )
           return {
             type: 'emit',
@@ -720,10 +737,7 @@ export function createProductionAccountCarrier(
         event === 'api-session/status'
           ? nativeStatusArgs.safeParse(frame.args).data
           : nativeRemovalArgs.safeParse(frame.args).data;
-      if (
-        status &&
-        (await directSubagentParent(context, status[0], current, signal))
-      )
+      if (status && (await visibleChildParent(status[0])))
         return { type: 'emit', event, args: status };
     }
 

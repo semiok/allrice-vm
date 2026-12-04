@@ -231,13 +231,17 @@ it('projects live native status by account root and retains it through the nativ
   off();
 });
 
-it('shows a continued question in an unopened employee Session until its native inbox has the reply', () => {
+it.each([
+  ['open', 'question'],
+  ['continued', 'question'],
+  ['open', 'plan-review'],
+] as const)('shows an %s native %s in an unopened Session', (state, kind) => {
   const f = fixture();
   const b1 = nativeId('b1');
   const display = () =>
     f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
       ?.pendingInteraction;
-  const publish = (reply?: { source: { kind: string; callId: string } }) =>
+  const publish = (replied = false) =>
     f.list.publish({
       ...f.list.getSnapshot(),
       projectionsBySession: {
@@ -246,19 +250,51 @@ it('shows a continued question in an unopened employee Session until its native 
           error: null,
           values: {
             userQuestions: {
-              active: [
-                { callId: 'question-call', state: 'continued', questions: [] },
-              ],
+              active:
+                replied && state === 'open'
+                  ? []
+                  : [
+                      {
+                        callId: 'question-call',
+                        state,
+                        questions: [
+                          {
+                            id: 'request',
+                            question: '请确认',
+                            ...(kind === 'plan-review' && {
+                              detail: '# 计划',
+                              options: [{ label: '批准' }],
+                              intent: {
+                                kind: 'plan-review' as const,
+                                approve: '批准',
+                              },
+                            }),
+                          },
+                        ],
+                      },
+                    ],
               settled: [],
             },
-            ...(reply && { inbox: { 'next-turn': [reply] } }),
+            ...(replied &&
+              state === 'continued' && {
+                inbox: {
+                  'next-turn': [
+                    {
+                      source: {
+                        kind: 'user-question-reply',
+                        callId: 'question-call',
+                      },
+                    },
+                  ],
+                },
+              }),
           },
         },
       },
     });
   publish();
-  expect(display()).toBe('question');
-  publish({ source: { kind: 'user-question-reply', callId: 'question-call' } });
+  expect(display()).toBe(kind);
+  publish(true);
   expect(display()).toBeUndefined();
 });
 

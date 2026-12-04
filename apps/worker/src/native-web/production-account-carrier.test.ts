@@ -62,6 +62,12 @@ describe('account browser directory', () => {
       running: true,
     };
     const childWithPrivatePath = { ...child, cwd: '/private' };
+    const idleChild = { ...child, running: false };
+    const withdrawnChild = {
+      ...childWithPrivatePath,
+      sessionId: 'withdrawn-child',
+      parentSessionId: colleague.nativeSessionId,
+    };
     const ownedStatus = {
       type: 'emit',
       event: 'api-session/status',
@@ -73,6 +79,7 @@ describe('account browser directory', () => {
       event: 'api-session/added',
       args: [childWithPrivatePath],
     };
+    const staleAdded = { ...added, args: [withdrawnChild] };
     const reminderChanged = {
       type: 'emit',
       event: 'schedule/changed',
@@ -89,6 +96,9 @@ describe('account browser directory', () => {
         scopeId,
         value: { type: 'ready', clientId: 'client', host: { home: '/work' } },
       };
+      yield { scopeId, value: staleAdded };
+      expect(roots).toEqual([root]);
+      roots = [root, colleague];
       for (const value of [foreignStatus, added, ownedStatus, reminderChanged])
         yield { scopeId, value };
       attached.add('$events');
@@ -123,7 +133,9 @@ describe('account browser directory', () => {
                 }),
               async invokePage() {
                 return {
-                  value: { items: [session, childWithPrivatePath] },
+                  value: {
+                    items: [session, { ...idleChild, cwd: '/private' }],
+                  },
                   attachments: [],
                 };
               },
@@ -149,6 +161,23 @@ describe('account browser directory', () => {
     );
     vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
       async ({ nativeSessionId }) => {
+        if (
+          nativeSessionId === withdrawnChild.sessionId ||
+          nativeSessionId === colleague.nativeSessionId
+        ) {
+          const isChild = nativeSessionId === withdrawnChild.sessionId;
+          if (isChild) roots = [root];
+          return {
+            binding: {
+              ...colleague,
+              nativeSessionId,
+              parentNativeSessionId: isChild ? colleague.nativeSessionId : null,
+              preset: { agentPreset: 'employee-v2' },
+            },
+          } as Awaited<
+            ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+          >;
+        }
         if (
           nativeSessionId !== childId &&
           nativeSessionId !== root.nativeSessionId
@@ -226,6 +255,11 @@ describe('account browser directory', () => {
       expect(received).toContainEqual(eventItem({ ...added, args: [child] }));
       expect(received).toContainEqual(eventItem(reminderChanged));
       expect(received).not.toContainEqual(eventItem(foreignStatus));
+      expect(
+        received.some((frame) =>
+          JSON.stringify(frame).includes(withdrawnChild.sessionId),
+        ),
+      ).toBe(false);
       const catalog = async () => {
         const reply = await carrier.rpc(
           input.context,
@@ -246,10 +280,13 @@ describe('account browser directory', () => {
       };
       expect(await catalog()).toEqual({
         ok: true,
-        value: { items: [session, child] },
+        value: { items: [session, idleChild] },
       });
       withdrawDuringChildProof = true;
-      expect(await catalog()).toEqual({ ok: true, value: { items: [child] } });
+      expect(await catalog()).toEqual({
+        ok: true,
+        value: { items: [idleChild] },
+      });
       roots = [root, colleague];
       carrier.setSelection?.(colleague);
       await expect
