@@ -368,7 +368,12 @@ export function createAccountTaskRuntime(input: {
               lifetime,
               full ? undefined : tickets,
               write,
-              observeTask,
+              (taskId, observe) => {
+                // A directed scan will read this ticket after the pending
+                // hint. A full scan may already hold an older DB snapshot.
+                if (!full || !observationTickets.has(taskId))
+                  observeTask(taskId, observe);
+              },
             );
             if (full || observing)
               fullObservationAt = Math.min(
