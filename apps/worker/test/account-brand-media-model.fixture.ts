@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   DEntryAccountHostKey,
@@ -69,6 +68,7 @@ export async function openBrandMediaModelFixture(input: {
     () => transport.close(),
   );
   const upstream = input.origin + '/fixture-brand-media-upstream';
+  const expectedRequests: { model: string; input: string }[] = [];
   const gateway = createModelGateway({
     ownerId: randomUUID(),
     authority: {
@@ -133,10 +133,23 @@ export async function openBrandMediaModelFixture(input: {
         return { codex, assertCurrent: () => active.throwIfAborted() };
       },
       async *stream(call, request, active) {
+        const body = {
+          model: call.model,
+          input: request.messages
+            .flatMap((message) =>
+              message.role === 'user'
+                ? message.content.flatMap((block) =>
+                    block.type === 'text' ? [block.text] : [],
+                  )
+                : [],
+            )
+            .join('\n'),
+        };
+        expectedRequests.push(body);
         const response = await fetch(upstream, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: call.model }),
+          body: JSON.stringify(body),
           signal: active,
         });
         expect(response.status).toBe(200);
@@ -214,8 +227,14 @@ export async function openBrandMediaModelFixture(input: {
     sessions,
     async handle(request: IncomingMessage, response: ServerResponse) {
       if (request.url === '/fixture-brand-media-upstream') {
-        request.resume();
-        await once(request, 'end', { signal });
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const body: unknown = JSON.parse(
+          Buffer.concat(chunks).toString('utf8'),
+        );
+        const expected = expectedRequests.shift();
+        expect(expected?.input).toBeTruthy();
+        expect(body).toEqual(expected);
         const event = JSON.stringify({
           type: 'response.completed',
           response: {
