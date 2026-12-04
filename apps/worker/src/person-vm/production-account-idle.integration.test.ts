@@ -9,12 +9,14 @@ import {
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountBrowserRelease,
   assertDEntryCutoverOpen,
   authenticateSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createSession,
   dEntryReleasePolicyKey,
+  revokeSession,
 } from '@allrice/database';
 import {
   PERSON_VM_IDLE_MS,
@@ -31,7 +33,6 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
-import { assertAccountBrowserRelease } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
 import {
   AccountWorkbenchHostLost,
@@ -346,44 +347,6 @@ suite('production account idle ownership', () => {
       };
       await db`insert into allrice_settings(scope_type,key,value)
         values ('system',${dEntryReleasePolicyKey},${db.json(policy)})`;
-      if (configured === undefined) {
-        const context = await authenticateSession(login.token, {
-          organizationId: host.organizationId,
-          workspaceId,
-        });
-        expect(context).toBeTruthy();
-        const locked = deferred();
-        const unlock = deferred();
-        const holder = db.begin(async (tx) => {
-          await tx`lock table allrice_settings in access exclusive mode`;
-          locked.resolve();
-          await unlock.promise;
-        });
-        const blocked = () =>
-          db`select pid from pg_locks where relation='allrice_settings'::regclass
-            and mode='AccessShareLock' and not granted`;
-        try {
-          await locked.promise;
-          const cancelled = new AbortController();
-          const checked = assertAccountBrowserRelease(
-            context!,
-            cancelled.signal,
-          );
-          const rejected = expect(checked).rejects.toThrow();
-          try {
-            await vi.waitFor(async () =>
-              expect(await blocked()).toHaveLength(1),
-            );
-          } finally {
-            cancelled.abort();
-            await rejected;
-          }
-          expect(await blocked()).toHaveLength(0);
-        } finally {
-          unlock.resolve();
-          await holder;
-        }
-      }
       const readingUnknown = vi.fn();
       const readingHeartbeat = vi.fn();
       const browserInput = {
@@ -398,6 +361,52 @@ suite('production account idle ownership', () => {
         },
         unexpected,
       };
+      if (configured === undefined) {
+        const browser = await openBrowser({
+          ...browserInput,
+          assertEligible: assertDEntryAccountBrowserRelease,
+        });
+        try {
+          for (const [index, relation] of [
+            'allrice_settings',
+            'allrice_sessions',
+          ].entries()) {
+            const locked = deferred();
+            const unlock = deferred();
+            const holder = db.begin(async (tx) => {
+              await tx`lock table ${tx(relation)} in access exclusive mode`;
+              locked.resolve();
+              await unlock.promise;
+            });
+            const blocked = () =>
+              db`select pid from pg_locks where relation=${relation}::regclass
+                and mode='AccessShareLock' and not granted`;
+            try {
+              await locked.promise;
+              browser.peer.ping(accountBrowserPresencePing);
+              await vi.waitFor(() =>
+                expect(browser.track).toHaveBeenCalledTimes(index + 1),
+              );
+              const rejected = expect(
+                browser.track.mock.calls[index]![2],
+              ).rejects.toThrow();
+              await vi.waitFor(async () =>
+                expect(await blocked()).toHaveLength(1),
+              );
+              await rejected;
+              await vi.waitFor(
+                async () => expect(await blocked()).toHaveLength(0),
+                { timeout: 6_000 },
+              );
+            } finally {
+              unlock.resolve();
+              await holder;
+            }
+          }
+        } finally {
+          await browser.close();
+        }
+      }
       const uncertain = await openBrowser({
         ...browserInput,
         async assertEligible(context, active) {
@@ -413,7 +422,7 @@ suite('production account idle ownership', () => {
             await finishExpiredHeartbeat.promise;
             return;
           }
-          await assertAccountBrowserRelease(context, active);
+          await assertDEntryAccountBrowserRelease(context, active);
         },
       });
       closeBrowser = uncertain.close;
@@ -422,7 +431,7 @@ suite('production account idle ownership', () => {
         async assertEligible(context, active) {
           readingHeartbeat();
           await finishHeartbeat.promise;
-          await assertAccountBrowserRelease(context, active);
+          await assertDEntryAccountBrowserRelease(context, active);
         },
       });
       closeBrowser = async () => {
@@ -464,12 +473,12 @@ suite('production account idle ownership', () => {
         db`update allrice_memberships set role=${role}
           where organization_id=${host.organizationId} and workspace_id=${workspaceId}
           and user_id=${host.personId}`;
-      async function withdraw(peer: WebSocket) {
+      async function withdraw(peer: WebSocket, expectedCode = 4403) {
         const closed = once(peer, 'close', {
           signal: AbortSignal.timeout(5_000),
         });
         peer.ping(accountBrowserPresencePing);
-        expect((await closed)[0]).toBe(4403);
+        expect((await closed)[0]).toBe(expectedCode);
       }
       if (crossesDeadline) {
         // B is still within its own proof budget when the shared wait ends.
@@ -526,10 +535,15 @@ suite('production account idle ownership', () => {
         finishExpiredHeartbeat.resolve();
         await expired;
       }
-      await db`update allrice_settings
-        set value=${db.json({ ...policy, revision: randomUUID(), selections: [] })}
-        where scope_type='system' and key=${dEntryReleasePolicyKey}`;
-      await withdraw(uncertain.peer);
+      if (crossesDeadline) {
+        await db`update allrice_settings
+          set value=${db.json({ ...policy, revision: randomUUID(), selections: [] })}
+          where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+        await withdraw(uncertain.peer);
+      } else {
+        await revokeSession(login.token);
+        await withdraw(uncertain.peer, 4401);
+      }
       await closeBrowser();
       closeBrowser = undefined;
 

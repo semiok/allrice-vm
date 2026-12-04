@@ -537,7 +537,7 @@ it.each(['disconnect', 'logout', 'revoke'] as const)(
     if (end === 'disconnect') peer.close();
     else if (end === 'revoke') f.revoke.abort();
     else {
-      f.authenticate.mockRejectedValueOnce(
+      f.assertBrowserEligible.mockRejectedValueOnce(
         new DataAccessError('authentication_required'),
       );
       peer.ping(accountBrowserPresencePing);

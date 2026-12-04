@@ -2,7 +2,6 @@ import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  hasDEntryPersonRelease,
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
@@ -13,15 +12,14 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountBrowserRelease,
   authorizeSessionHistoryOwner,
   DataAccessError,
   EmployeeInstanceError,
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
   openDEntryAccountThread,
-  readContentPrincipal,
   readDEntryAccountDirectory,
-  readDEntryReleasePolicy,
   readDEntryDelegationTeam,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
@@ -93,30 +91,6 @@ export function routeDEntryAccountWorkbenchRpc(
 
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
-
-/** The socket's exact Host was admitted during upgrade. An observation can
- * interrupt idle without acquiring a writer or granting any native RPC. */
-export async function assertAccountBrowserRelease(
-  context: RequestContext,
-  signal: AbortSignal,
-) {
-  if (context.actor.type !== 'user' || !context.workspaceId) throw denied();
-  const [policy, principal] = await Promise.allSettled([
-    readDEntryReleasePolicy(undefined, false, signal),
-    readContentPrincipal(context, undefined, false, signal),
-  ]);
-  signal.throwIfAborted();
-  if (policy.status === 'rejected') throw policy.reason;
-  if (principal.status === 'rejected') throw principal.reason;
-  if (
-    !principal.value?.writable ||
-    !hasDEntryPersonRelease(policy.value, {
-      organizationId: context.organizationId,
-      personId: context.actor.id,
-    })
-  )
-    throw denied();
-}
 
 function accountHostNeedsPreparation(error: unknown) {
   return (
@@ -651,7 +625,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           setConnected,
           ...(input.trackBrowserPresence && {
             browserPresence: {
-              assertEligible: assertAccountBrowserRelease,
+              assertEligible: assertDEntryAccountBrowserRelease,
               track: (connection, checking, proof) =>
                 input.trackBrowserPresence!(
                   control.host,

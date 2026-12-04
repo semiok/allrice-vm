@@ -92,4 +92,15 @@ describe('appearance reads', () => {
     expect(currentAppearance()).toBe('dark');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
   });
+
+  it('keeps the account preparation palette when the layout could not identify the viewer', async () => {
+    vi.stubGlobal('location', { pathname: '/chatflow/4.0' });
+    const readPreferences = vi.fn();
+    vi.stubGlobal('fetch', readPreferences);
+    document.documentElement.setAttribute('data-appearance-viewer', '');
+    setAppearance('dark');
+    await reloadAppearance();
+    expect(readPreferences).not.toHaveBeenCalled();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+  });
 });

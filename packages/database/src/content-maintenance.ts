@@ -8,7 +8,7 @@ import {
   type ContentPrincipal,
   type RequestContext,
 } from '@allrice/contracts';
-import { getDatabase, readPostgresQuery } from './core/client.ts';
+import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 
 type Sql = ReturnType<typeof getDatabase> | postgres.TransactionSql;
@@ -26,7 +26,6 @@ export async function readContentPrincipal(
   context: ContentIdentity,
   sql: Sql = getDatabase(),
   lockForWrite: boolean | 'update_user' = false,
-  readSignal?: AbortSignal,
 ): Promise<ContentPrincipal | null> {
   if (context.actor.type !== 'user') return null;
   if (lockForWrite) {
@@ -44,7 +43,7 @@ export async function readContentPrincipal(
     await sql`select id from allrice_memberships where organization_id=${context.organizationId} and user_id=${context.actor.id} and active and (workspace_id is null or workspace_id=${context.workspaceId}) order by id for share`;
     await sql`select user_id from allrice_organization_people where organization_id=${context.organizationId} and user_id=${context.actor.id} for share`;
   }
-  const principal = sql<
+  const [row] = await sql<
     {
       department_id: string | null;
       maintenance_level: string;
@@ -59,7 +58,6 @@ export async function readContentPrincipal(
       and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id and m.active and (m.workspace_id is null or m.workspace_id=${context.workspaceId}))
       and (${context.workspaceId}::uuid is null or exists(select 1 from allrice_workspaces w where w.id=${context.workspaceId} and w.organization_id=o.id and w.archived_at is null))
       and (${context.sessionId ?? null}::uuid is null or exists(select 1 from allrice_sessions s where s.id=${context.sessionId ?? null} and s.user_id=u.id and s.revoked_at is null and s.expires_at>clock_timestamp()))`;
-  const [row] = await readPostgresQuery(principal, readSignal);
   return row
     ? {
         userId: context.actor.id,

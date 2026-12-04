@@ -99,7 +99,7 @@ export async function expectStableLightReload(
         pending.resolve();
         await release.promise;
       }
-      if (attempts <= 2) {
+      if (attempts <= 4) {
         await route.fulfill({
           status: 503,
           json: { error: 'temporary fixture failure' },
@@ -183,8 +183,10 @@ export async function expectStableLightReload(
     await editor.waitFor();
     const after = await probe();
     expect(after).toEqual(before);
-    expect(statuses.slice(0, 3)).toEqual([503, 503, 200]);
-    expect(statuses.filter((status) => status >= 400)).toEqual([503, 503]);
+    expect(statuses.slice(0, 5)).toEqual([503, 503, 503, 503, 200]);
+    expect(statuses.filter((status) => status >= 400)).toEqual([
+      503, 503, 503, 503,
+    ]);
     if (artifacts)
       await page.screenshot({
         path: join(artifacts, 'light-reload-editor-ready.png'),

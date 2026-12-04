@@ -44,13 +44,14 @@ export function subscribeAppearance(listener: () => void) {
  * read keeps the current choice. */
 export async function reloadAppearance() {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
-  if (viewer === null) return;
-  if (location.pathname === '/chatflow/4.0' && viewer) {
+  if (location.pathname === '/chatflow/4.0') {
     setAppearance(
-      accountWorkbenchAppearance(viewer) ?? themeConfig.defaults.tenant,
+      (viewer ? accountWorkbenchAppearance(viewer) : null) ??
+        themeConfig.defaults.tenant,
     );
     return;
   }
+  if (viewer === null) return;
   version += 1;
   const started = version;
   try {

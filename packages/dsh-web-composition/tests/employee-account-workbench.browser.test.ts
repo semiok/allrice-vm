@@ -7594,7 +7594,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor(roots[1]!),
             themeArtifacts,
           );
-          const canvas = await page.context().newPage();
+          const canvas = await browser.newPage();
           try {
             for (const [preference, scheme, color] of [
               ['dark', 'light', 'rgb(21, 21, 23)'],

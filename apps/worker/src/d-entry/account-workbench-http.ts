@@ -523,10 +523,6 @@ export function createDEntryAccountWorkbenchHandlers(
     async function current(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
-      assertEligible?: (
-        context: RequestContext,
-        signal: AbortSignal,
-      ) => Promise<void>,
     ) {
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
@@ -544,8 +540,7 @@ export function createDEntryAccountWorkbenchHandlers(
         current.actor.id !== document!.personId
       )
         throw denied();
-      if (assertEligible) await assertEligible(current, check);
-      else await document!.assertCurrent(current, check);
+      await document!.assertCurrent(current, check);
       check.throwIfAborted();
       return current;
     }
@@ -1080,9 +1075,9 @@ export function createDEntryAccountWorkbenchHandlers(
       // VM start. Rechecks belong to this socket, including when notified from
       // that finished operation's async context.
       const check = AsyncResource.bind(admission.current);
-      const current: typeof check = (caller, options, assertEligible) =>
+      const current: typeof check = (caller, options) =>
         awaitAccountAuthorityRead(AbortSignal.any([active, caller]), () =>
-          check(caller, options, assertEligible),
+          check(caller, options),
         );
       document = admission.document;
       if (
@@ -1164,11 +1159,13 @@ export function createDEntryAccountWorkbenchHandlers(
           presence,
           AbortSignal.timeout(accountBrowserPresenceCheckMs),
         ]);
-        const proof = current(
-          checking,
-          { observe: true },
-          browserPresence.assertEligible,
-        );
+        const proof = (async () => {
+          if (dependencies.owner() !== owner) throw unavailable();
+          if ((await owner.lookup(scope.accountId)) !== admitted)
+            throw denied();
+          checking.throwIfAborted();
+          await browserPresence.assertEligible(initial, checking);
+        })();
         // At most one expired physical read may coexist with a new proof.
         unfinishedPresenceReads.add(proof);
         const join = () => unfinishedPresenceReads.delete(proof);

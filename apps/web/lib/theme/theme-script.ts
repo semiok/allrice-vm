@@ -27,8 +27,9 @@ function bootstrap(
   if (workspace !== null) {
     html.setAttribute('data-appearance-viewer', workspace.viewer || '');
     choice =
-      location.pathname === '/chatflow/4.0' && workspace.viewer
-        ? (accountAppearance(workspace.viewer) ?? config.defaults.tenant)
+      location.pathname === '/chatflow/4.0'
+        ? ((workspace.viewer ? accountAppearance(workspace.viewer) : null) ??
+          config.defaults.tenant)
         : workspace.choice;
     if (choice !== null) html.setAttribute('data-appearance', choice);
   }
