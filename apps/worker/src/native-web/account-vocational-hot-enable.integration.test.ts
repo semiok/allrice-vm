@@ -321,6 +321,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
         | undefined;
       let upgradeGrantTimeout: { reads: number; closed: number } | undefined;
+      type ToggleProfile = {
+        id: string;
+        reverseDelayMs: number;
+        started: number;
+        reverse: { command: string; ms: number }[];
+        guestMs?: number;
+        exactRootMs: number[];
+      };
+      let toggleProfile: ToggleProfile | undefined;
       const issued = new Map<string, ModelCallBinding | null>();
       const server = createServer((request, response) => {
         void (async () => {
@@ -398,6 +407,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               '3'.repeat(64),
             );
             expect(body.generation).toBe(host.generation);
+            const sample = toggleProfile;
+            if (
+              sample &&
+              sample.id === body.args.id &&
+              (body.command === 'read-session' ||
+                body.command === 'read-ant-collab-grant')
+            ) {
+              sample.reverse.push({
+                command: body.command,
+                ms: performance.now() - sample.started,
+              });
+              if (sample.reverseDelayMs)
+                await delay(sample.reverseDelayMs, undefined, {
+                  signal,
+                });
+            }
             if (body.command === 'delegate') {
               expect(turns.get(body.args.id)?.armed.nativeSessionId).toBe(
                 body.args.id,
@@ -1574,10 +1599,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           rootSessionId: id,
           state,
           signal: checking,
-          assertCurrent: exactRoot,
+          async assertCurrent() {
+            const profile = toggleProfile;
+            const started = performance.now();
+            await exactRoot();
+            profile?.exactRootMs.push(performance.now() - started);
+          },
           async invoke(command, args) {
             expect(command).toBe(state ? 'set-ant-collab' : 'read-ant-collab');
-            return nativeTeamControl(command, args, checking);
+            const profile = toggleProfile;
+            const started = performance.now();
+            const value = await nativeTeamControl(command, args, checking);
+            if (profile) profile.guestMs = performance.now() - started;
+            return value;
           },
         });
       }
@@ -2708,6 +2742,46 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await db.begin((read) => lockTeamTaskEmployee(read, receiver.root)),
         ).toBe(true);
       });
+      if (process.env.ALLRICE_RUN_TEAM_TOGGLE_PROFILE === '1') {
+        let current = switchedOff;
+        for (const reverseDelayMs of [0, 150]) {
+          for (let iteration = 0; iteration < 10; iteration++) {
+            const enabled = !current.enabled;
+            const sample: ToggleProfile = {
+              id: siblingId,
+              reverseDelayMs,
+              started: performance.now(),
+              reverse: [],
+              exactRootMs: [],
+            };
+            toggleProfile = sample;
+            try {
+              const result = await teamControl(
+                { ...current, enabled },
+                siblingId,
+              );
+              const elapsedMs = performance.now() - sample.started;
+              const { reverse, guestMs, exactRootMs } = toggleProfile;
+              expect(result.enabled).toBe(enabled);
+              expect(result.revision).toBe(current.revision + 1);
+              current = result;
+              console.info(
+                'TEAM-TOGGLE-PROFILE ' +
+                  JSON.stringify({
+                    enabled,
+                    reverseDelayMs,
+                    elapsedMs,
+                    reverse,
+                    guestMs,
+                    exactRootMs,
+                  }),
+              );
+            } finally {
+              toggleProfile = undefined;
+            }
+          }
+        }
+      }
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();

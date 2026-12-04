@@ -53,6 +53,7 @@ import {
 import {
   createAccountVocationalTools,
   nativeDelegationIssuer,
+  setAccountAntCollabStatus,
 } from './account-guest-control.js';
 import { teamReturnPreferenceMatches } from './account-team-return-authority.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
@@ -713,6 +714,37 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.liveDefinitions(f.a, f.generation.signal),
       ).resolves.toHaveProperty('size', 1);
+    } finally {
+      await f.service.close();
+    }
+  });
+
+  it('uses the exact live root grant before accepting the Guest preference command', async () => {
+    const f = fixture();
+    const state = { enabled: true, revision: 0 };
+    const set = (id: string) =>
+      setAccountAntCollabStatus(
+        { id, grantEpoch: f.epoch, state },
+        f.generation.signal,
+        f.service,
+        z,
+      );
+    try {
+      await expect(set(f.b.id)).rejects.toThrow('ANT_COLLAB_UNAVAILABLE');
+      expect(f.readGrant).toHaveBeenLastCalledWith(
+        f.b.id,
+        expect.any(AbortSignal),
+        undefined,
+      );
+      f.readGrant.mockResolvedValueOnce(null);
+      await expect(set(f.a.id)).rejects.toThrow('ANT_COLLAB_UNAVAILABLE');
+      expect(f.compareAndSet).not.toHaveBeenCalled();
+      await expect(set(f.a.id)).resolves.toEqual({
+        enabled: true,
+        revision: 1,
+      });
+      expect(f.compareAndSet).toHaveBeenCalledOnce();
+      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
     } finally {
       await f.service.close();
     }
