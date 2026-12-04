@@ -466,8 +466,8 @@ export function createAccountWorkbenchBrowser(
         scopeId: accountId,
         headers: { ...headers, 'x-allrice-account-id': accountId },
         lifetime: signal,
-        onSessionChanged: refreshDirectory,
-        onEmployeeChanged: refreshDirectory,
+        onSessionChanged: () => void refreshDirectory(),
+        onEmployeeChanged: () => void refreshDirectory(),
       },
       openEmployeeSettings() {},
     },
@@ -487,7 +487,24 @@ export function createAccountWorkbenchBrowser(
         caller,
       );
       if (!reply.ok) throw Error('Team unavailable');
-      return DEntryDelegationTeamSchema.parse(await reply.json());
+      const team = DEntryDelegationTeamSchema.parse(await reply.json());
+      // A newly delegated root can reach the team read before the account
+      // directory. Read the directory without changing the focused session.
+      if (
+        [team.lead, ...team.tasks].some(
+          (member) =>
+            directory.isWorkspace(member) &&
+            !findAccountWorkbenchRoot(
+              directory.principal,
+              directory.getDirectory(),
+              member,
+            ),
+        )
+      ) {
+        await refreshDirectory(caller);
+        caller.throwIfAborted();
+      }
+      return team;
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,
@@ -565,8 +582,8 @@ export function createAccountWorkbenchBrowser(
     },
   };
 
-  function refreshDirectory() {
-    void request('status', { workspaceId })
+  function refreshDirectory(caller?: AbortSignal) {
+    return request('status', { workspaceId }, caller)
       .then(async (reply) => {
         if (reply.ok && !signal.aborted)
           directory.publish(accountDirectorySchema.parse(await reply.json()));

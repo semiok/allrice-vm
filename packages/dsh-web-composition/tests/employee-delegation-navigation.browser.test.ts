@@ -208,6 +208,7 @@ async function assertTeamSidebar(
   page: Page,
   fixture: ReturnType<typeof accountFixture>,
   releaseColleague: () => Promise<void>,
+  introduceMismatchedRow: () => void,
 ) {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -225,7 +226,7 @@ async function assertTeamSidebar(
   expect((await trigger.boundingBox())!.x).toBeLessThan(
     (await subagents.boundingBox())!.x,
   );
-  const menu = page.getByRole('menu').filter({ hasText: '共享任务 3' });
+  const menu = page.getByRole('menu').filter({ hasText: '共享任务' });
   const show = async () => {
     await trigger.click();
     await menu.waitFor();
@@ -258,6 +259,10 @@ async function assertTeamSidebar(
   const tab = (name: string) => page.getByRole('tab', { name });
   const member = (name: string) =>
     menu.getByRole('menuitem').filter({ hasText: name });
+  const otherTask = () =>
+    menu.getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ });
+  const closeTab = (name: string) =>
+    tab(name).getByRole('button', { name: '关闭', exact: true }).click();
   const confirmMain = async () => {
     expect(page.url()).toBe(main);
     expect(await leadEditor.textContent()).toBe(draft);
@@ -303,11 +308,6 @@ async function assertTeamSidebar(
     await theme(mode);
     await show();
     await verifyAnchor();
-    expect(
-      await menu
-        .getByRole('menuitem', { name: /会话归属不符.*查看会话/ })
-        .isDisabled(),
-    ).toBe(true);
     await capture('team-menu-1440-' + mode);
     await member('协作员工').filter({ hasText: '数据分析' }).click();
     await tab('数据分析')
@@ -325,10 +325,15 @@ async function assertTeamSidebar(
       });
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await confirmMain();
+    await show();
+    await otherTask().click();
+    await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+    await tab('实验助理').waitFor();
+    await tab('数据分析').click();
+    await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await capture('member-sidebar-1440-' + mode);
-    await tab('数据分析')
-      .getByRole('button', { name: '关闭', exact: true })
-      .click();
+    await closeTab('实验助理');
+    await closeTab('数据分析');
     await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
   }
 
@@ -336,9 +341,7 @@ async function assertTeamSidebar(
   await member('协作员工').filter({ hasText: '数据分析' }).click();
   await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await show();
-  await menu
-    .getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ })
-    .click();
+  await otherTask().click();
   await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
@@ -354,7 +357,7 @@ async function assertTeamSidebar(
     route.fulfill({
       json: {
         ...bootstrap.directory,
-        revision: 2,
+        revision: 3,
         roots: bootstrap.directory.roots.filter(
           (root) => root.threadId !== colleague.threadId,
         ),
@@ -369,8 +372,7 @@ async function assertTeamSidebar(
   await tab('实验助理').click();
   await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
   await confirmMain();
-  for (const name of ['实验助理', '数据分析'])
-    await tab(name).getByRole('button', { name: '关闭', exact: true }).click();
+  for (const name of ['实验助理', '数据分析']) await closeTab(name);
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -384,6 +386,13 @@ async function assertTeamSidebar(
     await trigger.press('Escape');
     await menu.waitFor({ state: 'hidden' });
   }
+  introduceMismatchedRow();
+  await show();
+  expect(
+    await menu
+      .getByRole('menuitem', { name: /会话归属不符.*查看会话/ })
+      .isDisabled(),
+  ).toBe(true);
   expect(errors).toEqual([]);
   if (output)
     console.info('Team popover and member sidebar screenshots:', output);
@@ -531,8 +540,9 @@ suite(
                 const target = fixture.colleague;
                 const selection = fixture.selection(target);
                 let serverThread = first.threadId;
+                let mismatchedRow = false;
                 const initial =
-                  mode === 'coldRootUnknown'
+                  mode === 'coldRootUnknown' || roster
                     ? {
                         ...bootstrap,
                         directory: { ...bootstrap.directory, roots: [first] },
@@ -541,7 +551,7 @@ suite(
                 await page.addInitScript({
                   content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
                 });
-                if (roster)
+                if (roster) {
                   await page.route('**/team-task-plugin?*', (route) =>
                     route.fulfill({
                       json: {
@@ -551,6 +561,14 @@ suite(
                       },
                     }),
                   );
+                  await page.route(
+                    '**/api/v1/d-entry/account/status',
+                    (route) =>
+                      route.fulfill({
+                        json: { ...bootstrap.directory, revision: 2 },
+                      }),
+                  );
+                }
                 await page.route(
                   '**/api/v1/d-entry/account/select',
                   async (route) => {
@@ -586,13 +604,17 @@ suite(
                           tasks: [
                             { ...colleagues[0], state: 'running' },
                             colleagues[1],
-                            {
-                              ...colleagues[1],
-                              id: randomUUID(),
-                              employeeInstanceId: randomUUID(),
-                              employeeName: '会话归属不符',
-                              description: '会话归属不符',
-                            },
+                            ...(mismatchedRow
+                              ? [
+                                  {
+                                    ...colleagues[1],
+                                    id: randomUUID(),
+                                    employeeInstanceId: randomUUID(),
+                                    employeeName: '会话归属不符',
+                                    description: '会话归属不符',
+                                  },
+                                ]
+                              : []),
                           ],
                         },
                       });
@@ -666,8 +688,17 @@ suite(
                       workspaces: true,
                     },
                   );
-                  await assertTeamSidebar(page, fixture, () =>
-                    writeFile(join(host.root, 'fixture-plugin/release-b'), ''),
+                  await assertTeamSidebar(
+                    page,
+                    fixture,
+                    () =>
+                      writeFile(
+                        join(host.root, 'fixture-plugin/release-b'),
+                        '',
+                      ),
+                    () => {
+                      mismatchedRow = true;
+                    },
                   );
                   expect(selects).toEqual([]);
                   expect(teamStatuses).toEqual([]);
