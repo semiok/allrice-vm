@@ -38,6 +38,7 @@ type Trace = {
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
   setTeamGrant(enabled: boolean): void;
+  rotateTeamGrant(): void;
   inspect(): {
     rootKnown: boolean;
     nativeSession: boolean;
@@ -202,10 +203,15 @@ async function accountBrowserBundle() {
             bootstrap, bootstrap.accountId, { root: '', bundles: [] }
           );
           let granted = true;
+          let grantEpoch = bootstrap.accountId;
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
             setTeamGrant(enabled) {
               granted = enabled;
+              window.dispatchEvent(new Event('focus'));
+            },
+            rotateTeamGrant() {
+              grantEpoch = crypto.randomUUID();
               window.dispatchEvent(new Event('focus'));
             },
           };
@@ -222,7 +228,7 @@ async function accountBrowserBundle() {
             },
             antCollab: board ? async () => {
               if (!granted) throw Error('Team plugin revoked');
-              return { enabled: true, revision: 1, grantEpoch: bootstrap.accountId };
+              return { enabled: true, revision: 1, grantEpoch };
             } : undefined,
             loginSessionId: undefined,
             sidebar: { openEmployeeSettings() {} },
@@ -914,6 +920,20 @@ async function assertTeamRestored(
   await trigger.click();
   await menu.getByRole('heading', { name: /^成员/ }).waitFor();
   await closeMenu();
+  await reply.waitFor();
+
+  // A revoke/regrant pair can be observed only as a new grant epoch.
+  reads.removeColleague = true;
+  before = reads.sources.length;
+  await page.evaluate(() => window.__delegationNavigation.rotateTeamGrant());
+  await expect
+    .poll(() => reads.sources.slice(before))
+    .toEqual([first.threadId]);
+  await status(unavailable);
+  expect(await tab.count()).toBe(0);
+  await expect.poll(retainCount).toBe(0);
+  reads.removeColleague = false;
+  await show('数据分析');
   await reply.waitFor();
 
   await setGrant(false);

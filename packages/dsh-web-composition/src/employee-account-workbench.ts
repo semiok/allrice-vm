@@ -793,22 +793,42 @@ export function bindEmployeeAccountWorkbench(
       };
       const employeeName = (id: string) =>
         employeeFor(id)?.currentVersion.manifest.name;
-      const teamDock = port.antCollab
-        ? bindEmployeeAntCollab(native, port.antCollab, {
-            subscribe,
-            getSnapshot() {
-              const root = activeRoot();
-              const id = nativeSelection.selected();
-              if (!root || !id) return null;
-              if (id === root.target.nativeSessionId) return selected;
-              const child = native.sessions.binding(id)?.session.getSnapshot()
-                .subagent?.address;
-              return child?.parentSessionId === root.target.nativeSessionId &&
-                child.childSessionId === id
-                ? selected
-                : null;
+      const antCollab = port.antCollab;
+      const teamDock = antCollab
+        ? bindEmployeeAntCollab(
+            native,
+            async (root, wanted, signal, beforeDispatch) => {
+              const source = getSelected();
+              const result = await antCollab(
+                root,
+                wanted,
+                signal,
+                beforeDispatch,
+              );
+              if (
+                source?.root.target === root &&
+                !signal.aborted &&
+                getSelected() === source
+              )
+                teamSidebar?.observeGrant(source, result.grantEpoch);
+              return result;
             },
-          })
+            {
+              subscribe,
+              getSnapshot() {
+                const root = activeRoot();
+                const id = nativeSelection.selected();
+                if (!root || !id) return null;
+                if (id === root.target.nativeSessionId) return selected;
+                const child = native.sessions.binding(id)?.session.getSnapshot()
+                  .subagent?.address;
+                return child?.parentSessionId === root.target.nativeSessionId &&
+                  child.childSessionId === id
+                  ? selected
+                  : null;
+              },
+            },
+          )
         : undefined;
       if (teamDock && port.readDelegationTeam) {
         const isTeamSession = (threadId: string) =>

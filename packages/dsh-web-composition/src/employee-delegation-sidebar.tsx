@@ -159,6 +159,7 @@ export function bindEmployeeDelegationSidebar(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
   const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
+  const grantEpochs = new WeakMap<EmployeeAccountActiveRoot, string>();
   const histories = new WeakMap<ConversationTab, TeamHistory>();
   const attachments = 'conversation.input.attachments';
   const attachmentEntry = () =>
@@ -451,16 +452,20 @@ export function bindEmployeeDelegationSidebar(
     return target;
   }
 
+  function withdrawTeam(source: EmployeeAccountActiveRoot) {
+    const state = teams.get(source);
+    if (!state) return;
+    teams.delete(source);
+    state.stop.abort();
+    for (const target of state.tabs.values())
+      if (target && target !== 'read-failed') target.stop.abort();
+    publish();
+  }
+
   ctx.effect(() => {
     const withdraw = () => {
       const current = currentRoot();
-      const state = current && teams.get(current);
-      if (!current || !state || hasTeam(current)) return;
-      teams.delete(current);
-      state.stop.abort();
-      for (const target of state.tabs.values())
-        if (target && target !== 'read-failed') target.stop.abort();
-      publish();
+      if (current && !hasTeam(current)) withdrawTeam(current);
     };
     const offDock = dock.subscribe(withdraw);
     const offDirectory = port.subscribeDirectory(withdraw);
@@ -701,6 +706,11 @@ export function bindEmployeeDelegationSidebar(
 
   return {
     readTeam,
+    observeGrant(source: EmployeeAccountActiveRoot, epoch: string) {
+      const previous = grantEpochs.get(source);
+      grantEpochs.set(source, epoch);
+      if (previous !== undefined && previous !== epoch) withdrawTeam(source);
+    },
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
       for (const target of teams.get(source)?.tabs.values() ?? []) {
         if (
