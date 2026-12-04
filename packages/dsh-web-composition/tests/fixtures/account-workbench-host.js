@@ -244,10 +244,15 @@ export function apply(
           '产品策划',
         );
         await workspace.attachSession(teamLeadSession);
+        const reference = await ctx.sessionController.create({
+          workspaceId: workspace.id,
+          agentPreset: 'standard',
+        });
         teamLead = {
           employee: 'a',
           nativeWorkspaceId: workspace.id,
           nativeSessionId: teamLeadSession,
+          referenceNativeSessionId: reference.sessionId,
         };
         for (const root of roots.slice(1)) {
           const text =
