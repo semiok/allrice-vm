@@ -113,7 +113,7 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
           .at(-1)
           ?.content.some(
             (part) =>
-              part.type === 'text' && part.text.includes('把这一项委派给同事'),
+              part.type === 'text' && part.text === '把这一项委派给同事',
           )
       ) {
         if (!request.tools.some(({ name }) => name === toolName))
@@ -229,37 +229,6 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
           nativeSessionId: teamLeadSession,
         };
         for (const root of roots.slice(1)) {
-          if (root.employee === 'b') {
-            const signal = AbortSignal.timeout(5000);
-            const follow = ctx.sessionController
-              .follow(
-                {
-                  address: { kind: 'session', sessionId: root.nativeSessionId },
-                },
-                signal,
-              )
-              [Symbol.asyncIterator]();
-            try {
-              await follow.next();
-              await ctx.sessionController.prompt(
-                {
-                  sessionId: root.nativeSessionId,
-                  requestId: randomUUID(),
-                  mode: 'queue',
-                  content: [{ type: 'text', text: '把这一项委派给同事' }],
-                },
-                signal,
-              );
-              for (;;) {
-                const { value, done } = await follow.next();
-                if (done) throw Error('Fixture delegation did not finish');
-                if (value.type === 'event' && value.event.type === 'turn/end')
-                  break;
-              }
-            } finally {
-              await follow.return();
-            }
-          }
           const text =
             root.employee === 'b' ? '请核对报告里的数字。' : '请整理实验记录。';
           const result = await ctx.sessionController.prompt(

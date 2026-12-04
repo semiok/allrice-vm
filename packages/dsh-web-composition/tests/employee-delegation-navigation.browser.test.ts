@@ -13,6 +13,7 @@ import { processSession } from './native-history.mjs';
 const delegationId = '55555555-5555-4555-8555-555555555555';
 const secondDelegationId = '66666666-6666-4666-8666-666666666666';
 const resultText = '同事已交付独立复核结果';
+const settledReceiptText = '同事已受理这项委派。';
 const noWaiters = { sessions: 0, workspaces: 0, directory: 0 };
 const waiting = { sessions: 1, workspaces: 1, directory: 1 };
 const ready = { sessions: false, workspaces: false };
@@ -375,7 +376,7 @@ async function assertTeamSidebar(
     await show();
     await otherTask().click();
     await pane
-      .getByText('A6-c-start A6-c-complete', { exact: true })
+      .getByText(settledReceiptText, { exact: true })
       .waitFor()
       .catch(async (cause: unknown) => {
         await capture('first-peer-failure-' + mode);
@@ -389,13 +390,13 @@ async function assertTeamSidebar(
           { cause },
         );
       });
-    await tab('实验助理').waitFor();
-    await tab('数据分析').click();
-    await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await revealDelegationReceipt(pane);
     expect(
       await pane.getByRole('button', { name: '打开同事的会话' }).count(),
     ).toBe(0);
+    await tab('实验助理').waitFor();
+    await tab('数据分析').click();
+    await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await capture('member-sidebar-1440-' + mode);
     await closeTab('实验助理');
     await closeTab('数据分析');
@@ -407,7 +408,7 @@ async function assertTeamSidebar(
   await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await show();
   await otherTask().click();
-  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
   expect(await retained(colleague.nativeSessionId)).toBeGreaterThan(0);
@@ -435,7 +436,7 @@ async function assertTeamSidebar(
     await pane.getByText('A6-b-start A6-b-complete', { exact: true }).count(),
   ).toBe(0);
   await tab('实验助理').click();
-  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await confirmMain();
   for (const name of ['实验助理', '数据分析']) await closeTab(name);
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
@@ -459,7 +460,7 @@ async function assertTeamSidebar(
       .isDisabled(),
   ).toBe(true);
   await otherTask().click();
-  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await revokePlugin();
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
   await trigger.waitFor({ state: 'hidden' });
@@ -589,7 +590,9 @@ suite(
             ] as const) {
               const roster = mode === 'teamSidebar';
               const fixture = accountFixture(
-                roster ? [teamLead, ...roots.slice(1)] : roots,
+                roster
+                  ? [teamLead, roots[1]!, { ...roots[0]!, employee: 'c' }]
+                  : roots,
                 roster,
               );
               const page = await browser.newPage({
