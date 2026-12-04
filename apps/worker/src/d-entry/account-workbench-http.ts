@@ -1165,6 +1165,7 @@ export function createDEntryAccountWorkbenchHandlers(
             throw denied();
           checking.throwIfAborted();
           await browserPresence.assertEligible(initial, checking);
+          checking.throwIfAborted();
         })();
         // At most one expired physical read may coexist with a new proof.
         unfinishedPresenceReads.add(proof);
