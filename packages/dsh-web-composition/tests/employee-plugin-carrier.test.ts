@@ -18,7 +18,7 @@ import { EmployeePluginUnavailableError } from '../src/employee-plugin-carrier-a
 import { readEmployeePluginGrant } from '../src/employee-plugin-carrier-http';
 
 type RenderPanel = () => ReactElement<{
-  snapshot(): { panel?: EmployeePluginPanel } | undefined;
+  children: ReactElement<EmployeePluginPanel>;
 }> | null;
 
 function observable<T>(initial: T) {
@@ -130,7 +130,7 @@ function fixture() {
   };
   const unregister = register();
   const current = () => panelInfo.getSnapshot().activePanelId;
-  const panel = () => slots.get(current()!)!()!.props.snapshot()?.panel;
+  const panel = () => slots.get(current()!)?.()?.props.children.props;
   return {
     moduleId,
     owner,
@@ -149,6 +149,7 @@ function fixture() {
     ready: () => !!panel(),
     carrier,
     selectPanel,
+    subscribeLayout: panelInfo.subscribe,
     beginNavigation: native.layout.beginNavigation,
   };
 }
@@ -190,21 +191,43 @@ it('refuses a delayed open after the original grant is replaced', async () => {
   expect(f.current()).toBeNull();
 });
 
-it('shows the shell while grant and live observation are pending', async () => {
+it('keeps the originating surface until grant and live observation are ready', async () => {
   const f = fixture();
+  const source = 'schedules' as MainPanelId;
+  f.selectPanel(source);
+  const caller = new AbortController();
+  f.subscribeLayout(() => {
+    if (f.current() !== source) caller.abort();
+  });
   const permission = Promise.withResolvers<EmployeePluginGrant>();
   const ready = Promise.withResolvers<void>();
   f.authorize.mockReturnValueOnce(permission.promise);
   f.observe.mockReturnValueOnce(ready.promise);
-  const opened = f.carrier.open(f.moduleId);
-  expect(f.current()).toBe('allrice.employee-plugin.plugin-a');
+  const opened = f.carrier.open(f.moduleId, undefined, caller.signal);
+  expect(f.current()).toBe(source);
   expect(f.ready()).toBe(false);
   permission.resolve(f.grant);
   await vi.waitFor(() => expect(f.observe).toHaveBeenCalledOnce());
+  expect(f.current()).toBe(source);
+  expect(caller.signal.aborted).toBe(false);
   expect(f.ready()).toBe(false);
   ready.resolve();
   await opened;
   expect(f.ready()).toBe(true);
+  expect(caller.signal.aborted).toBe(true);
+  expect(f.panel().signal.aborted).toBe(false);
+});
+
+it('preserves the existing native panel when a new module grant is denied', async () => {
+  const f = fixture();
+  const source = 'schedules' as MainPanelId;
+  f.selectPanel(source);
+  const changed = vi.fn();
+  f.subscribeLayout(changed);
+  f.authorize.mockResolvedValueOnce(null);
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+  expect(changed).not.toHaveBeenCalled();
+  expect(f.current()).toBe(source);
 });
 
 it('withdraws the shell synchronously and ignores a late authorization', async () => {
@@ -215,7 +238,7 @@ it('withdraws the shell synchronously and ignores a late authorization', async (
   const opened = f.carrier.open(f.moduleId, undefined, caller.signal);
   const failed = expect(opened).rejects.toThrow('unavailable');
   await vi.waitFor(() => expect(f.observe).toHaveBeenCalledOnce());
-  expect(f.current()).not.toBeNull();
+  expect(f.current()).toBeNull();
   expect(f.ready()).toBe(false);
   caller.abort();
   expect(f.current()).toBeNull();

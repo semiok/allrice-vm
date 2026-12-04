@@ -8,7 +8,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(hasInitialRoot = true) {
+function fixture(hasInitialRoot = true, hasNextRoot = true) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -84,13 +84,20 @@ function fixture(hasInitialRoot = true) {
           updatedAt: '2026-12-04T00:00:00Z',
         })),
       },
-      roots: hasInitialRoot ? [first, next] : [next],
+      roots: [
+        ...(hasInitialRoot ? [first] : []),
+        ...(hasNextRoot ? [next] : []),
+      ],
     },
   };
   const pending: {
     threadId: string;
     signal: AbortSignal;
-    acknowledge(threadId?: string, revision?: number): void;
+    acknowledge(
+      threadId?: string,
+      revision?: number,
+      roots?: AccountBootstrap['directory']['roots'],
+    ): void;
   }[] = [];
   const reads: string[] = [];
   const readSignals: AbortSignal[] = [];
@@ -108,6 +115,29 @@ function fixture(hasInitialRoot = true) {
     grantEpoch: crypto.randomUUID(),
   };
   let latestDirectory = bootstrap.directory;
+  const directoryAt = (
+    revision: number,
+    roots = bootstrap.directory.roots,
+  ): AccountBootstrap['directory'] => ({
+    ...bootstrap.directory,
+    revision,
+    roots,
+    workspace: {
+      ...bootstrap.directory.workspace,
+      sessions: [
+        ...bootstrap.directory.workspace.sessions,
+        ...roots
+          .filter(
+            ({ threadId }) =>
+              threadId !== first.threadId && threadId !== next.threadId,
+          )
+          .map(({ threadId }) => ({
+            ...bootstrap.directory.workspace.sessions[1]!,
+            id: threadId,
+          })),
+      ],
+    },
+  });
   vi.stubGlobal(
     'location',
     new URL('https://example.test/chatflow/4.0/account'),
@@ -132,7 +162,7 @@ function fixture(hasInitialRoot = true) {
     const body = JSON.parse(String(init.body));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
     if (path.endsWith('/select')) {
-      const threadId = body.selection.threadId as string;
+      const threadId = (body.selection.threadId ?? body.operationId) as string;
       return new Promise<Response>((resolve) => {
         pending.push({
           threadId,
@@ -140,11 +170,12 @@ function fixture(hasInitialRoot = true) {
           acknowledge(
             confirmed = threadId,
             revision = bootstrap.directory.revision,
+            roots = bootstrap.directory.roots,
           ) {
             resolve(
               Response.json({
                 threadId: confirmed,
-                directory: { ...bootstrap.directory, revision },
+                directory: directoryAt(revision, roots),
               }),
             );
           },
@@ -226,7 +257,7 @@ function fixture(hasInitialRoot = true) {
         { create: true, signal },
       ),
     async publishDirectory(roots: AccountBootstrap['directory']['roots']) {
-      latestDirectory = { ...bootstrap.directory, revision: 2, roots };
+      latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
       workbench.sidebar.management!.onSessionChanged({
         id: next.threadId,
         ownerId: viewerId,
@@ -609,6 +640,27 @@ describe('account workbench browser focus', () => {
     expect(history.pushState).toHaveBeenCalledOnce();
   });
 
+  it('does not credit an unseen root with an acknowledgement from before withdrawal', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const opened = open(next, navigation.signal, false);
+    const denied = expect(opened).rejects.toThrow('Session unavailable');
+    await publishDirectory([first, next]);
+    const granted = workbench
+      .getDirectory()
+      ?.roots.find(({ target }) => target.threadId === next.threadId);
+    await publishDirectory([first]);
+    expect(granted?.signal.aborted).toBe(true);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
+    await denied;
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    navigation.abort();
+  });
+
   it('retires the document read lifetime with the account transport', () => {
     const { workbench, cancel } = fixture();
     const authorization = workbench.queryReadAuthority!();
@@ -626,18 +678,19 @@ describe('account workbench browser focus', () => {
         fixture();
       const navigation = new AbortController();
       const opened = create(navigation.signal);
+      const created = { ...next, threadId: pending[0]!.threadId };
       const result =
         authority === 'preserved'
-          ? expect(opened).resolves.toBe(next.threadId)
+          ? expect(opened).resolves.toBe(created.threadId)
           : expect(opened).rejects.toThrow('Session unavailable');
       const roots =
         authority === 'preserved'
-          ? [next]
+          ? [created]
           : authority === 'withdrawn'
             ? [first]
-            : [{ ...next, nativeSessionId: 'replacement-native-session' }];
+            : [{ ...created, nativeSessionId: 'replacement-native-session' }];
       await publishDirectory(roots);
-      pending[0]!.acknowledge(next.threadId);
+      pending[0]!.acknowledge(created.threadId, 1, [first, created]);
       await result;
       expect(directoryRoots()).toEqual(roots);
       navigation.abort();

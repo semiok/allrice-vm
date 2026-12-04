@@ -164,7 +164,11 @@ function recordClick(row: ReturnType<Page['locator']>, panel?: string) {
 function nextPaint(page: Page, selector: string) {
   return page.evaluate(
     (selector) =>
-      new Promise<{ visible: boolean; ms: number }>((resolve) =>
+      new Promise<{
+        visible: boolean;
+        feedbackMs: number | null;
+        sampledMs: number;
+      }>((resolve) =>
         requestAnimationFrame(() =>
           requestAnimationFrame(() => {
             const element = document.querySelector(selector);
@@ -529,6 +533,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             expect(sample.selection.highlighted).toBe(true);
             expect(sample.focusedEmployeeSelects).toBe(0);
             expect(shell.visible).toBe(true);
+            await detail
+              .locator(pendingPlugin)
+              .getByRole('button', { name: '取消', exact: true })
+              .click({ trial: true, timeout: 3_000 });
             expect(
               await page.locator('[data-employee-brand-media]').count(),
             ).toBe(0);
@@ -536,6 +544,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             grant.resolve();
           }
           await page.locator(pendingPlugin).waitFor({ state: 'detached' });
+          await detail
+            .getByText('暂时无法打开品牌自媒体，请重试。', { exact: true })
+            .waitFor();
           expect(
             await page.evaluate(() => window.__f0.selection().thread),
           ).toBe(first.root.threadId);

@@ -7,6 +7,7 @@ import { createElement, type ReactNode } from 'react';
 import {
   createWorkbenchQueryDocument,
   WorkbenchQueryProvider,
+  type WorkbenchQueryDocument,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -151,6 +152,27 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+const documentQueries = new WeakMap<
+  EmployeeAccountWorkbenchPort,
+  WorkbenchQueryDocument
+>();
+
+function documentQueriesFor(port: EmployeeAccountWorkbenchPort) {
+  let queries = documentQueries.get(port);
+  if (!queries) {
+    queries = createWorkbenchQueryDocument(
+      {
+        documentGeneration: crypto.randomUUID(),
+        organizationId: port.principal.organizationId,
+        personId: port.principal.personId,
+      },
+      port.signal,
+    );
+    documentQueries.set(port, queries);
+  }
+  return queries;
+}
+
 export function bindEmployeeAccountWorkbench(
   ctx: Context,
   port: EmployeeAccountWorkbenchPort,
@@ -224,14 +246,7 @@ export function bindEmployeeAccountWorkbench(
       };
       const directoryReadAuthority = port.queryReadAuthority?.bind(port);
       const queryDocument = directoryReadAuthority
-        ? createWorkbenchQueryDocument(
-            {
-              documentGeneration: crypto.randomUUID(),
-              organizationId: port.principal.organizationId,
-              personId: port.principal.personId,
-            },
-            active,
-          )
+        ? documentQueriesFor(port)
         : undefined;
       const scopedReads = new WeakMap<
         AbortSignal,

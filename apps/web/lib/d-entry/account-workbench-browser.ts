@@ -243,64 +243,95 @@ export function createAccountWorkbenchBrowser(
     options,
   ) => {
     if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
-    const expected = knownRoot(selection);
+    const operationId = options.create ? crypto.randomUUID() : undefined;
+    const threadId = selection.threadId ?? operationId;
     const order = ++selectOrder;
+    const admitted = businessReads.signal;
     const assertCurrent = () => {
       signal.throwIfAborted();
       options.signal.throwIfAborted();
+      admitted.throwIfAborted();
       if (order !== selectOrder)
         throw new DOMException('Selection superseded', 'AbortError');
     };
-    const reply = await request(
-      'select',
-      {
-        selection,
-        ...(options.create && { operationId: crypto.randomUUID() }),
-      },
-      options.signal,
-    );
-    if (!reply.ok) throw Error('Session unavailable');
-    const receipt = accountSelectReceiptSchema.parse(await reply.json());
+    const firstGrant = new Map<string, AccountWorkbenchRoot>();
+    const withdrawn = new Set<string>();
+    function remember() {
+      // Roots first disclosed by the feed still get continuity checks. A
+      // subsequently re-admitted native address has a different lifetime.
+      for (const [id, root] of firstGrant) {
+        if (!withdrawn.has(id) && knownRoot(root.target) !== root)
+          withdrawn.add(id);
+      }
+      const ids = threadId
+        ? [threadId]
+        : directory
+            .getDirectory()
+            ?.roots.filter(
+              ({ target }) =>
+                target.employeeInstanceId === selection.employeeInstanceId,
+            )
+            .map(({ target }) => target.threadId);
+      for (const id of ids ?? []) {
+        if (firstGrant.has(id)) continue;
+        const root = knownRoot({ ...selection, threadId: id });
+        if (root) firstGrant.set(id, root);
+      }
+    }
     assertCurrent();
-    const roots = receipt.directory.roots.filter(
-      (root) => root.threadId === receipt.threadId,
-    );
-    const [confirmed] = roots;
-    const { workspace } = receipt.directory;
-    if (
-      (selection.threadId && receipt.threadId !== selection.threadId) ||
-      roots.length !== 1 ||
-      !confirmed ||
-      workspace.organizationId !== organizationId ||
-      workspace.viewerId !== viewerId ||
-      workspace.workspaceId !== workspaceId ||
-      receipt.directory.revision < bootstrap.directory.revision ||
-      confirmed.organizationId !== organizationId ||
-      confirmed.personId !== viewerId ||
-      confirmed.vmId !== bootstrap.vmId ||
-      !sameSelection(confirmed, { ...selection, threadId: receipt.threadId })
-    )
-      throw Error('Session unavailable');
-    const prior = knownRoot(confirmed);
-    if (
-      (expected && (expected.signal.aborted || prior !== expected)) ||
-      (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
-    )
-      throw Error('Session unavailable');
-    // A newer catalog projection may overtake the Host acknowledgement.
-    // Publish only the newest catalog, then check the exact live root.
-    directory.publish(receipt.directory);
-    assertCurrent();
-    const current = knownRoot(confirmed);
-    if (
-      !current ||
-      current.signal.aborted ||
-      (expected && current !== expected) ||
-      !sameAccountWorkbenchRoot(current.target, confirmed)
-    )
-      throw Error('Session unavailable');
-    hostRoot = current;
-    return receipt.threadId;
+    remember();
+    const off = directory.subscribeDirectory(remember);
+    try {
+      const reply = await request(
+        'select',
+        { selection, ...(operationId && { operationId }) },
+        AbortSignal.any([options.signal, admitted]),
+      );
+      if (!reply.ok) throw Error('Session unavailable');
+      const receipt = accountSelectReceiptSchema.parse(await reply.json());
+      assertCurrent();
+      const roots = receipt.directory.roots.filter(
+        (root) => root.threadId === receipt.threadId,
+      );
+      const [confirmed] = roots;
+      const { workspace } = receipt.directory;
+      if (
+        (threadId && receipt.threadId !== threadId) ||
+        roots.length !== 1 ||
+        !confirmed ||
+        workspace.organizationId !== organizationId ||
+        workspace.viewerId !== viewerId ||
+        workspace.workspaceId !== workspaceId ||
+        receipt.directory.revision < bootstrap.directory.revision ||
+        confirmed.organizationId !== organizationId ||
+        confirmed.personId !== viewerId ||
+        confirmed.vmId !== bootstrap.vmId ||
+        !sameSelection(confirmed, { ...selection, threadId: receipt.threadId })
+      )
+        throw Error('Session unavailable');
+      const prior = firstGrant.get(receipt.threadId);
+      if (
+        withdrawn.has(receipt.threadId) ||
+        (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
+      )
+        throw Error('Session unavailable');
+      // Ignore an overtaken catalog snapshot, while accepting the completed
+      // selection when the newest catalog still confirms the same live root.
+      directory.publish(receipt.directory);
+      assertCurrent();
+      const current = knownRoot(confirmed);
+      if (
+        !current ||
+        withdrawn.has(receipt.threadId) ||
+        firstGrant.get(receipt.threadId) !== current ||
+        !sameAccountWorkbenchRoot(current.target, confirmed)
+      )
+        throw Error('Session unavailable');
+      hostRoot = current;
+      return receipt.threadId;
+    } finally {
+      off();
+    }
   };
   function onSelectionStarted(caller: AbortSignal) {
     const navigation = AbortSignal.any([signal, caller]);
