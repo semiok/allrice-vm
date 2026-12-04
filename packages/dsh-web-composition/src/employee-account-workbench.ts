@@ -94,7 +94,9 @@ export interface EmployeeAccountWorkbenchPort {
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
     wanted:
-      { enabled: boolean; revision: number; grantEpoch: string } | undefined,
+      | { enabled: boolean; revision: number; grantEpoch: string }
+      | { readbackGrantEpoch: string }
+      | undefined,
     signal: AbortSignal,
     /** Stop waiting to send without cancelling a write already on the wire. */
     beforeDispatch?: AbortSignal,

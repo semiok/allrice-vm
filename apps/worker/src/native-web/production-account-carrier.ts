@@ -1748,28 +1748,32 @@ export function createProductionAccountCarrier(
                 DEntryPageRpcRequestSchema.shape.payload.parse(payload);
               const root = selection;
 
-              const { sessionId, state } = z
+              const { sessionId, state, readbackGrantEpoch } = z
                 .strictObject({
                   sessionId: z.string().min(1).max(256),
                   state: accountAntCollabStateSchema.optional(),
+                  readbackGrantEpoch: z.uuid().optional(),
                 })
                 .parse(args);
+              const foreground = !state && !readbackGrantEpoch;
               if (
-                (!state && sessionId !== root.nativeSessionId) ||
+                (foreground && sessionId !== root.nativeSessionId) ||
+                (state && readbackGrantEpoch) ||
                 (antEndpoint.data === 'allrice-ant-collab/set') !==
                   Boolean(state)
               )
                 throw denied();
-              // Team preference writes use the exact root, account Host and
-              // grant epoch validated by the native control before and after
-              // the Guest mutation. The foreground view owns the read only.
+              // A preference write or its stored receipt uses the already
+              // authorized root and epoch. Only the foreground read can
+              // confirm an active view and restore its tools.
               const result = await native.antCollab(
                 context,
                 sessionId,
                 state,
                 signal,
+                readbackGrantEpoch,
               );
-              if (!state && selection !== root) throw denied();
+              if (foreground && selection !== root) throw denied();
               return encodeResult(rpcId, result, []);
             }
             if (method === 'session/selectModel') {

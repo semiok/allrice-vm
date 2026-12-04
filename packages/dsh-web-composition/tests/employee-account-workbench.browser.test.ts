@@ -2891,6 +2891,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         }
                       | undefined,
                     signal: AbortSignal,
+                    readbackGrantEpoch?: string,
                   ) {
                     signal.throwIfAborted();
                     if (!state && holdTeamRenewal)
@@ -2908,7 +2909,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         employeeInstanceId: root.employeeInstanceId,
                       }),
                     );
-                    if (state && state.grantEpoch !== epoch)
+                    const expected = state?.grantEpoch ?? readbackGrantEpoch;
+                    if (expected && expected !== epoch)
                       throw new DataAccessError('authorization_denied');
                     if (!epoch) throw Error('Team Task is unavailable');
                     const employeeId = root.employeeInstanceId;
@@ -8752,8 +8754,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await freshGrant.entered;
               await composerTeamState(true).waitFor();
               expect(await nativeTeam.count()).toBe(0);
-              freshGrant.release();
-              await nativeTeam.waitFor();
+              const reversed = page.waitForResponse((response) =>
+                isSecondEmployeeSave(response.request()),
+              );
+              await clickComposerFirstFrame(false);
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await editor(roots[0]!).waitFor();
+              expect(await (await reversed).json()).toMatchObject({
+                result: { ok: true, value: { enabled: false, revision: 2 } },
+              });
             } finally {
               await freshGrant.dispose();
             }
@@ -8763,6 +8772,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.unroute(accountRpcUrl, holdB);
           }
 
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await editor(roots[1]!).waitFor();
+          await composerTeamState(false).waitFor();
+          await clickComposerAndWaitForSave(true);
+          const beforeLoss = antPreferences.get(pendingB.employeeInstanceId)!;
           const lostReceipt = await holdTeamRpc(
             isSecondEmployeeSave,
             'lose-reply',
@@ -8772,25 +8786,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const saved = await lostReceipt.entered;
             expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
               enabled: false,
-              revision: 2,
+              revision: beforeLoss.revision + 1,
             });
+            await clickComposerFirstFrame(true);
             await clickSidebarSession(/产品策划.*个工作/, threadId);
             await editor(roots[0]!).waitFor();
-            const failed = page.waitForEvent('requestfailed', {
-              predicate: (request) => request === saved,
-            });
+            const [failed, readback, finalSave] = [
+              page.waitForEvent('requestfailed', {
+                predicate: (request) => request === saved,
+              }),
+              page.waitForResponse((response) => {
+                const request = response.request();
+                return (
+                  isSecondEmployeeRead(request) &&
+                  Boolean(
+                    JSON.parse(request.postDataJSON().envelope).payload.args
+                      .readbackGrantEpoch,
+                  )
+                );
+              }),
+              page.waitForResponse((response) =>
+                isSecondEmployeeSave(response.request()),
+              ),
+            ] as const;
             lostReceipt.release();
             await failed;
+            expect(await (await readback).json()).toMatchObject({
+              result: {
+                ok: true,
+                value: { enabled: false, revision: beforeLoss.revision + 1 },
+              },
+            });
+            expect(await (await finalSave).json()).toMatchObject({
+              result: {
+                ok: true,
+                value: { enabled: true, revision: beforeLoss.revision + 2 },
+              },
+            });
+            expect(await editor(roots[0]!).isVisible()).toBe(true);
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
-            await composerTeamState(false).waitFor();
+            await composerTeamState(true).waitFor();
             await nativeTeam.waitFor();
             expect(
               await page
                 .getByText('暂时无法确认团队任务已关闭，请重试。')
                 .count(),
             ).toBe(0);
-            await clickComposerAndWaitForSave(true);
           } finally {
             await lostReceipt.dispose();
           }
@@ -9508,7 +9550,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             (url) => url.searchParams.get('openError') === 'denied',
           );
           await createdEditor.waitFor({ state: 'hidden' });
-          expect(calls).not.toContainEqual(
+          expect(
+            calls.filter(({ phase }) => phase !== 'team-retired-read'),
+          ).not.toContainEqual(
             expect.objectContaining({
               method: 'allrice-ant-collab/read',
               status: 404,

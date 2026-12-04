@@ -204,24 +204,19 @@ export function bindEmployeeAntCollab(
         state = response;
         const intent = selectedIntent();
         if (intent) {
-          const attempted = intent.unconfirmed;
           if (intent.preference.grantEpoch !== response.grantEpoch) {
             clearComposerIntent(intent);
-          } else if (
-            attempted !== undefined &&
-            intent.enabled === attempted &&
-            response.enabled !== attempted
-          ) {
-            failComposerIntent(intent);
-          } else if (
-            attempted === undefined &&
-            intent.preference.enabled === intent.enabled
-          ) {
-            // This write already has a receipt. The new view owns the read.
-            clearComposerIntent(intent);
           } else {
-            intent.preference = response;
-            intent.unconfirmed = undefined;
+            if (intent.preference.revision > response.revision)
+              state = intent.preference;
+            if (
+              !intent.writing &&
+              intent.unconfirmed === undefined &&
+              intent.preference.enabled === intent.enabled
+            ) {
+              // Retire a finished intent once this view has its own grant.
+              clearComposerIntent(intent);
+            }
           }
         }
         composerPreview = undefined;
@@ -277,8 +272,6 @@ export function bindEmployeeAntCollab(
       if (!signal.aborted) {
         busy = false;
         publish();
-        const intent = selectedIntent();
-        if (intent) void writeComposerIntent(intent);
         if (preferenceInvalidated) void renewGrant();
       }
     }
@@ -364,10 +357,11 @@ export function bindEmployeeAntCollab(
   }
   // Local changes already invalidate synchronously. Renew a visible grant
   // for changes made on another device, without another WebSocket.
-  const renewTimer = window.setInterval(
-    () => void renewGrant(),
-    teamGrantRefreshMs,
-  );
+  const renewTimer = window.setInterval(() => {
+    for (const intent of composerIntents.values())
+      if (intent.unconfirmed !== undefined) void writeComposerIntent(intent);
+    void renewGrant();
+  }, teamGrantRefreshMs);
   window.addEventListener('focus', onForeground);
   document.addEventListener('visibilitychange', onForeground);
 
@@ -486,65 +480,47 @@ export function bindEmployeeAntCollab(
     const target = intent.root.target;
     const id = target.employeeInstanceId;
     const { signal } = intent;
-    if (
-      intent.writing ||
-      intent.unconfirmed !== undefined ||
-      signal.aborted ||
-      (selectedEmployee() === id && busy)
-    )
-      return;
+    if (intent.writing || signal.aborted) return;
     let reload = false;
     intent.writing = true;
     try {
-      // Each employee keeps the authorized root and revision from the click.
-      // Each reply supplies the revision for the next coalesced intent.
-      while (!signal.aborted && intent.preference.enabled !== intent.enabled) {
-        const wanted = { ...intent.preference, enabled: intent.enabled };
+      while (
+        !signal.aborted &&
+        (intent.unconfirmed !== undefined ||
+          intent.preference.enabled !== intent.enabled)
+      ) {
+        const previous = intent.preference;
+        const unresolved = intent.unconfirmed;
+        const attempted = unresolved ?? intent.enabled;
+        // Recover the durable revision against the original authorized root.
+        // A receipt read does not restore tools or authorize a selected view.
+        const wanted =
+          unresolved === undefined
+            ? { ...previous, enabled: attempted }
+            : { readbackGrantEpoch: previous.grantEpoch };
         const request = AbortSignal.any([
           signal,
           AbortSignal.timeout(teamGrantResponseMs),
         ]);
         let denied = false;
         const reply = await readOrWrite(target, wanted, request).catch(
-          async (error: unknown) => {
-            if (signal.aborted) return;
+          (error: unknown) => {
             denied = teamTaskDenied(error);
-            const view = current;
-            // Recover an uncertain receipt from a currently admitted root of
-            // this employee. Reads still follow the foreground selection.
-            if (denied || !view || !read || selectedEmployee() !== id) return;
-            const viewSignal = AbortSignal.any([
-              signal,
-              view.signal,
-              read.signal,
-            ]);
-            const recovered = await readOrWrite(
-              view.root.target,
-              undefined,
-              AbortSignal.any([
-                viewSignal,
-                AbortSignal.timeout(teamGrantResponseMs),
-              ]),
-            ).catch((error: unknown) => {
-              if (!viewSignal.aborted) denied = teamTaskDenied(error);
-              return undefined;
-            });
-            if (!viewSignal.aborted) return recovered;
+            return undefined;
           },
         );
         if (signal.aborted) return;
-        if (denied || (reply && reply.grantEpoch !== wanted.grantEpoch)) {
+        if (denied || (reply && reply.grantEpoch !== previous.grantEpoch)) {
           forgetEmployee(id);
           reload = true;
           return;
         }
         if (!reply) {
-          // Keep the provisional value through navigation. Read it back from
-          // this employee's foreground root before confirming or rolling back.
-          intent.unconfirmed = wanted.enabled;
-          reload = true;
-          return;
+          if (unresolved !== undefined) return;
+          intent.unconfirmed = attempted;
+          continue;
         }
+        intent.unconfirmed = undefined;
         intent.preference = reply;
         const verified = {
           installed: true,
@@ -554,15 +530,13 @@ export function bindEmployeeAntCollab(
         employeeViews.set(id, verified);
         if (selectedEmployee() === id) {
           if (granted && state?.grantEpoch === reply.grantEpoch) {
-            state = reply;
+            if (state.revision <= reply.revision) state = reply;
             composerPreview = undefined;
+            if (current) remember(current);
           } else composerPreview = verified;
         }
         preferenceEvents?.postMessage(id);
-        if (
-          reply.enabled !== wanted.enabled &&
-          intent.enabled === wanted.enabled
-        ) {
+        if (reply.enabled !== attempted && intent.enabled === attempted) {
           failComposerIntent(intent);
         }
       }
@@ -571,7 +545,7 @@ export function bindEmployeeAntCollab(
       intent.writing = false;
       if (selectedEmployee() === id) {
         if (reload) reloadEntitlement(employeeViews.get(id));
-        else if (!granted && !busy) void load();
+        else if (!granted && !busy && !retryEntitlement) void load();
         else {
           publish();
           if (preferenceInvalidated) void renewGrant();

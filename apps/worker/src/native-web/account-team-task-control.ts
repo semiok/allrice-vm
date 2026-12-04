@@ -23,6 +23,9 @@ import {
 } from './startup-diagnostic.js';
 
 type AccountTeamTaskState = z.infer<typeof accountAntCollabStateSchema>;
+const storedPreference = accountAntCollabStateSchema
+  .pick({ enabled: true, revision: true })
+  .strip();
 
 export async function runAccountTeamTaskControl(input: {
   host: DEntryAccountHostKey;
@@ -31,17 +34,29 @@ export async function runAccountTeamTaskControl(input: {
   rootSessionId: string;
   state: AccountTeamTaskState | undefined;
   signal: AbortSignal;
+  readbackGrantEpoch?: string;
   assertCurrent(): Promise<void>;
   invoke(
-    command: 'read-ant-collab' | 'set-ant-collab',
+    command:
+      'read-ant-collab' | 'set-ant-collab' | 'read-ant-collab-preference',
     args: {
       id: string;
       grantEpoch: string;
+      storedOnly?: true;
       state?: Omit<AccountTeamTaskState, 'grantEpoch'>;
     },
   ): Promise<unknown>;
 }) {
-  const { host, store, context, rootSessionId, state, signal } = input;
+  const {
+    host,
+    store,
+    context,
+    rootSessionId,
+    state,
+    signal,
+    readbackGrantEpoch,
+  } = input;
+  const expectedGrant = state?.grantEpoch ?? readbackGrantEpoch;
   const denied = () => new DataAccessError('authorization_denied');
   const verify = () =>
     withDEntryBusinessAuthority(
@@ -59,7 +74,10 @@ export async function runAccountTeamTaskControl(input: {
       async ({ origin }, tx) => {
         if (!state) await assertDEntryCutoverAdmission(tx, 'account');
         if (origin.session.parentNativeSessionId !== null) throw denied();
-        if (state && (await isAccountBrandMediaAiRoot(tx, origin.session)))
+        if (
+          expectedGrant &&
+          (await isAccountBrandMediaAiRoot(tx, origin.session))
+        )
           throw denied();
         await assertDEntryA2WriteOpen(tx, origin.session);
         const grant = await readTeamTaskPluginGrant(
@@ -80,26 +98,32 @@ export async function runAccountTeamTaskControl(input: {
   try {
     await input.assertCurrent();
     const { epoch, employee } = await verify();
-    if (state && state.grantEpoch !== epoch) throw denied();
+    if (expectedGrant && expectedGrant !== epoch) throw denied();
+    const command = state
+      ? 'set-ant-collab'
+      : readbackGrantEpoch
+        ? 'read-ant-collab-preference'
+        : 'read-ant-collab';
     const invoke = () =>
-      input.invoke(state ? 'set-ant-collab' : 'read-ant-collab', {
+      input.invoke(command, {
         id: rootSessionId,
         grantEpoch: epoch,
+        ...(readbackGrantEpoch && { storedOnly: true }),
         ...(state && {
           state: { enabled: state.enabled, revision: state.revision },
         }),
       });
     phase = 'guest-control';
-    const reply = state
+    const reply = expectedGrant
       ? await withTeamTaskEmployeeMutation(employee, signal, invoke)
       : await invoke();
     phase = 'authority-after';
     if ((await verify()).epoch !== epoch) throw denied();
     await input.assertCurrent();
-    return accountAntCollabStateSchema.parse({
-      ...(reply as object),
-      grantEpoch: epoch,
-    });
+    const result = readbackGrantEpoch
+      ? storedPreference.parse(reply)
+      : (reply as object);
+    return accountAntCollabStateSchema.parse({ ...result, grantEpoch: epoch });
   } catch (error) {
     if (!state) {
       const elapsedMs = Math.round(performance.now() - began);

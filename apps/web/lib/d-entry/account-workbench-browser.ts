@@ -623,12 +623,17 @@ export function createAccountWorkbenchBrowser(
     onSelectionStarted,
     onSelectionFocused: focusSelection,
     isHostSelectionCurrent,
-    async antCollab(root, state, caller, beforeDispatch) {
-      const active = state
+    async antCollab(root, wanted, caller, beforeDispatch) {
+      const state = wanted && 'enabled' in wanted ? wanted : undefined;
+      const readbackGrantEpoch =
+        wanted && 'readbackGrantEpoch' in wanted
+          ? wanted.readbackGrantEpoch
+          : undefined;
+      const active = wanted
         ? caller
         : AbortSignal.any([caller, teamReads.signal]);
       // The selected root still owns grant reads and guide admission.
-      if (!state || beforeDispatch) {
+      if (!wanted || beforeDispatch) {
         const admission = beforeDispatch
           ? AbortSignal.any([active, beforeDispatch])
           : active;
@@ -651,8 +656,8 @@ export function createAccountWorkbenchBrowser(
         )
           throw Error('Session unavailable');
       }
-      // The composer's confirmed employee/root remains in the authenticated
-      // directory while another view is selected.
+      // The composer's write and receipt readback use the original admitted
+      // root while another view is selected.
       const rootOwner = knownRoot(root);
       if (!rootOwner || !sameAccountWorkbenchRoot(root, rootOwner.target))
         throw new DOMException('Team employee unavailable', 'NotAllowedError');
@@ -673,6 +678,7 @@ export function createAccountWorkbenchBrowser(
               args: {
                 sessionId: root.nativeSessionId,
                 ...(state && { state }),
+                ...(readbackGrantEpoch && { readbackGrantEpoch }),
               },
             },
           }),
