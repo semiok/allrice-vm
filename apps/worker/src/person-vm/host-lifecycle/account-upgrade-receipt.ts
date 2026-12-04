@@ -6,11 +6,13 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  PostgresPersonVmStore,
   sameVmBinding,
   type PersonDisk,
   type PersonVmBinding,
   type PersonVmDiskPort,
   type PersonVmLeaseFencePort,
+  type PersonVmLeaseOwner,
 } from '@allrice/person-vm';
 
 const detachAction = 'stop.account-upgrade-detach';
@@ -19,7 +21,13 @@ const stop = new AsyncLocalStorage<{
   requestId: string;
   owner?: string;
 }>();
+const recovery = new AsyncLocalStorage<{ previous?: PersonVmLeaseOwner }>();
 type Sql = ReturnType<typeof getDatabase>;
+type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
+
+export function isAccountUpgradeStop() {
+  return stop.getStore() !== undefined;
+}
 
 export async function trackAccountUpgradeStop<T>(
   binding: PersonVmBinding,
@@ -125,6 +133,43 @@ export function createAccountUpgradeLeaseFence(
       if (!row) throw new PersonVmError('LEASE_CONFLICT');
       await verifyDetached({ vmId: owner.vmId, tier: row.disk_tier }, signal);
       signal.throwIfAborted();
+      const scope = recovery.getStore();
+      if (scope) scope.previous = owner;
     },
   };
+}
+
+/** Continue a cross-process V1 recovery using the authority of its newly
+ * claimed lease. Another interruption after detach has its own receipt. */
+export class AccountUpgradeVmStore extends PostgresPersonVmStore {
+  override recover<T>(
+    personId: string,
+    options: Parameters<PostgresPersonVmStore['recover']>[1],
+    work: (lease: VmLease) => Promise<T>,
+  ) {
+    const scope: { previous?: PersonVmLeaseOwner } = {};
+    return recovery.run(scope, () =>
+      super.recover(personId, options, async (lease) => {
+        const previous = scope.previous;
+        if (!previous) return work(lease);
+        const row = lease.row;
+        const owner = lease.ownerToken;
+        if (
+          !owner ||
+          !row?.instanceId ||
+          row.personId !== previous.personId ||
+          row.vmId !== previous.vmId ||
+          row.leaseEpoch !== previous.leaseEpoch
+        )
+          throw new PersonVmError('LEASE_LOST');
+        const binding = { ...row, instanceId: row.instanceId };
+        const attempt = await lease.idleStopReceipt?.(binding);
+        if (!attempt) throw new PersonVmError('ACTIVITY_UNKNOWN');
+        return trackAccountUpgradeStop(binding, attempt.requestId, () => {
+          rememberAccountUpgradeLease(binding, owner);
+          return work(lease);
+        });
+      }),
+    );
+  }
 }

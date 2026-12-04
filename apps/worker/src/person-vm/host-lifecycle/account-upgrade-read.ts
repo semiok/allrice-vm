@@ -1,0 +1,102 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
+import {
+  createDedicatedDatabase,
+  createDEntryAccountHostStore,
+  type DEntryAccountHostStore,
+  type getDatabase,
+} from '@allrice/database';
+import { PostgresPersonVmStore, type PersonVmStore } from '@allrice/person-vm';
+
+type Sql = ReturnType<typeof getDatabase>;
+const activityRead = new AsyncLocalStorage<{
+  signal: AbortSignal;
+  pending: Promise<unknown>[];
+}>();
+
+export async function sampleAccountUpgrade<T>(
+  signal: AbortSignal,
+  run: () => Promise<T>,
+) {
+  const pending: Promise<unknown>[] = [];
+  try {
+    return await activityRead.run({ signal, pending }, run);
+  } finally {
+    await Promise.allSettled(pending);
+  }
+}
+
+export async function readAccountUpgrade<T>(
+  database: Sql,
+  signal: AbortSignal,
+  read: (sql: Sql) => Promise<T>,
+  max = 1,
+) {
+  const active = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+  active.throwIfAborted();
+  const sql = createDedicatedDatabase(database, {
+    max,
+    lockTimeoutMs: 500,
+    statementTimeoutMs: 1500,
+  });
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= sql.end({ timeout: 0 }));
+  const abort = addAbortListener(active, () => void close().catch(() => {}));
+  try {
+    const result = await read(sql);
+    active.throwIfAborted();
+    return result;
+  } finally {
+    abort[Symbol.dispose]();
+    await close();
+  }
+}
+
+/** Native frozen-state rechecks use these same readers. Ordinary Account
+ * operations keep their existing SQL path and pools. */
+export function createAccountUpgradeReaders(
+  database: Sql,
+  vm: Pick<PersonVmStore, 'read'>,
+  account: DEntryAccountHostStore,
+) {
+  function read<T>(
+    ordinary: () => Promise<T>,
+    sample: (sql: Sql) => Promise<T>,
+  ) {
+    const scope = activityRead.getStore();
+    if (!scope) return ordinary();
+    const pending = readAccountUpgrade(database, scope.signal, sample);
+    scope.pending.push(pending);
+    return pending;
+  }
+  return {
+    vm: {
+      read(personId: string) {
+        return read(
+          () => vm.read(personId),
+          (sql) => new PostgresPersonVmStore(() => sql).read(personId),
+        );
+      },
+    },
+    account: {
+      ...account,
+      read(personId: string) {
+        return read(
+          () => account.read(personId),
+          (sql) => createDEntryAccountHostStore(sql).read(personId),
+        );
+      },
+    },
+  };
+}
+
+/** A declined probe also joins its siblings before releasing the VM lease. */
+export async function joinAccountUpgradeReads<T extends readonly unknown[]>(
+  reads: T,
+) {
+  try {
+    return await Promise.all(reads);
+  } finally {
+    await Promise.allSettled(reads);
+  }
+}

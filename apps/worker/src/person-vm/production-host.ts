@@ -89,8 +89,19 @@ import { renderEmployeeInstructions } from '../native-web/employee-instructions.
 import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
 import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
-import { stopAccountForUpgrade } from './host-lifecycle/account-upgrade-drain.js';
-import { createAccountUpgradeLeaseFence } from './host-lifecycle/account-upgrade-receipt.js';
+import {
+  stopAccountForUpgrade,
+  withAccountUpgradeAuthority,
+} from './host-lifecycle/account-upgrade-drain.js';
+import {
+  createAccountUpgradeReaders,
+  readAccountUpgrade,
+} from './host-lifecycle/account-upgrade-read.js';
+import {
+  AccountUpgradeVmStore,
+  createAccountUpgradeLeaseFence,
+  isAccountUpgradeStop,
+} from './host-lifecycle/account-upgrade-receipt.js';
 import type {
   ProductionAccountControlService,
   ProductionAccountModelOwner,
@@ -842,7 +853,13 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () => createDedicatedDatabase(trustedDatabase);
+      const openSql = () =>
+        createDedicatedDatabase(
+          trustedDatabase,
+          isAccountUpgradeStop()
+            ? { max: 1, lockTimeoutMs: 500, statementTimeoutMs: 1500 }
+            : undefined,
+        );
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -863,7 +880,10 @@ export function createProductionPersonVmHost(input: {
       // supported guest size plus overhead through confirmed physical release.
       const diskRoot = providers.configuration.disk.root;
       const accountDisk = providers.disk;
-      const store = new PostgresPersonVmStore(
+      const Store = input.account
+        ? AccountUpgradeVmStore
+        : PostgresPersonVmStore;
+      const store = new Store(
         openSql,
         input.account &&
           createAccountUpgradeLeaseFence(
@@ -1126,14 +1146,18 @@ export function createProductionPersonVmHost(input: {
         );
       }
       if (input.account) {
-        const accountStore = createDEntryAccountHostStore(
+        const accountReaders = createAccountUpgradeReaders(
           trustedDatabase,
-          undefined,
-          { requireCutover: true, idleMs: providers.platform.idleMs },
+          store,
+          createDEntryAccountHostStore(trustedDatabase, undefined, {
+            requireCutover: true,
+            idleMs: providers.platform.idleMs,
+          }),
         );
+        const accountStore = accountReaders.account;
         accountControl = createProductionStageAAccountControl({
           native: providers.native,
-          vmStore: store,
+          vmStore: accountReaders.vm,
           store: accountStore,
           configuration: {
             ...providers.configuration.web,
@@ -1148,6 +1172,7 @@ export function createProductionPersonVmHost(input: {
         accountWorkbench = createProductionAccountWorkbench({
           providers,
           vm: vmOptions,
+          upgradeVmReader: accountReaders.vm,
           store: accountStore,
           control: accountControl.control,
           waitForStartupMemory: input.account.waitForStartupMemory,
@@ -1929,7 +1954,16 @@ export function createProductionPersonVmHost(input: {
           active.throwIfAborted();
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
-            await requireCurrentPlatformAdmin(context, trustedDatabase, false);
+            if (accountWorkbench)
+              await readAccountUpgrade(trustedDatabase, current, (sql) =>
+                requireCurrentPlatformAdmin(context, sql, false),
+              );
+            else
+              await requireCurrentPlatformAdmin(
+                context,
+                trustedDatabase,
+                false,
+              );
             current.throwIfAborted();
           };
           await authorize(active);
@@ -1999,17 +2033,14 @@ export function createProductionPersonVmHost(input: {
                     vm,
                     binding,
                     signal: deadline,
+                    withBrowserFence: accountWorkbench.withUpgradeBrowserFence,
                     authorize,
                     withDispatchAuthority: (checking, dispatch) =>
-                      withOwnedPersonVmAuthorityTransaction(
+                      withAccountUpgradeAuthority(
                         trustedDatabase,
-                        'isolation level read committed',
+                        context,
                         checking,
-                        async (tx, locked) => {
-                          await tx`set local statement_timeout = '2000ms'`;
-                          await requireCurrentPlatformAdmin(context, tx);
-                          await dispatch(locked);
-                        },
+                        dispatch,
                       ),
                     assertNoCommittedWake,
                   });

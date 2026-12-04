@@ -20,11 +20,9 @@ import {
   PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
   type PersonVmService,
+  type PersonVmStore,
 } from '@allrice/person-vm';
-import {
-  installDEntryAccountWorkbench,
-  type DEntryAccountDocument,
-} from '../d-entry/account-workbench-http.js';
+import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import {
   createStageAAccountWorkbenchOwner,
@@ -55,6 +53,7 @@ export function createProductionAccountWorkbench(input: {
     'native' | 'disk' | 'resolveLaunchProfile' | 'memoryGuestPlan'
   >;
   vm: Omit<VmOptions, 'native' | 'disk'>;
+  upgradeVmReader: Pick<PersonVmStore, 'read'>;
   store: DEntryAccountHostStore;
   control: StageAAccountControlPort;
   openCarrier: OpenAccountNativeCarrier;
@@ -119,7 +118,7 @@ export function createProductionAccountWorkbench(input: {
       native,
       disk: withAccountUpgradeDetachReceipt(disk, getDatabase),
       upgradeActivity: createAccountUpgradeActivity({
-        vmStore: input.vm.store,
+        vmStore: input.upgradeVmReader,
         accountStore: input.store,
         native: input.control,
         assertBrowserQuiet: idle.assertBrowserQuiet,
@@ -369,15 +368,12 @@ export function createProductionAccountWorkbench(input: {
       );
     },
   });
-  const connectedDocuments = new WeakMap<
-    DEntryAccountDocument,
-    DEntryAccountDocument
-  >();
   let uninstall: (() => void) | undefined;
   let closing: Promise<void> | undefined;
   return {
     runtime,
     stoppingIdle: idle.stopping,
+    withUpgradeBrowserFence: idle.withUpgradeBrowserFence,
     publish() {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
@@ -386,25 +382,7 @@ export function createProductionAccountWorkbench(input: {
         ...workbench,
         async lookup(id) {
           const document = await workbench.lookup(id);
-          if (!document) return undefined;
-          const existing = connectedDocuments.get(document);
-          if (existing) return existing;
-          let disconnect: (() => void) | undefined;
-          const carrier: DEntryAccountDocument = {
-            ...document,
-            setConnected(connected) {
-              document.setConnected?.(connected);
-              if (connected)
-                disconnect ??= idle.connectBrowserCarrier(document);
-              else {
-                disconnect?.();
-                disconnect = undefined;
-              }
-            },
-          };
-          // The HTTP authority compares object identity when renewing a socket.
-          connectedDocuments.set(document, carrier);
-          return carrier;
+          return document && idle.bindBrowserCarrier(document);
         },
       });
     },

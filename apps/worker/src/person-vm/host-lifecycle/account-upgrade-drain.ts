@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { addAbortListener } from 'node:events';
 import {
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
-  createDedicatedDatabase,
+  assertDEntryCutoverAdmission,
   createDEntryTaskQueue,
   getDatabase,
   hasUnfinishedDEntryA2Writes,
   hasUnfinishedDEntryHostToolOperations,
+  requireCurrentPlatformAdmin,
   runDEntryCutoverWrite,
+  withOwnedPersonVmAuthorityTransaction,
   type DEntryAccountHostStore,
 } from '@allrice/database';
 import {
@@ -21,6 +23,11 @@ import {
   type PersonVmStore,
 } from '@allrice/person-vm';
 import type { StageAAccountControlPort } from '../../native-web/account-runtime.js';
+import {
+  joinAccountUpgradeReads,
+  readAccountUpgrade,
+  sampleAccountUpgrade,
+} from './account-upgrade-read.js';
 import {
   trackAccountUpgradeStop,
   rememberAccountUpgradeLease,
@@ -33,43 +40,29 @@ async function readActivity(
   owner: string,
   signal: AbortSignal,
 ) {
-  const active = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
-  active.throwIfAborted();
-  const sql = createDedicatedDatabase(getDatabase(), {
-    max: 3,
-    lockTimeoutMs: 500,
-    statementTimeoutMs: 1500,
-  });
-  let ending: Promise<void> | undefined;
-  const end = () => (ending ??= sql.end({ timeout: 0 }));
-  const abort = addAbortListener(active, () => void end().catch(() => {}));
-  const probes = [
-    createDEntryTaskQueue(sql).readHostActivity(host, owner),
-    sql.begin('read only', async (tx) => {
-      if (await hasUnfinishedDEntryA2Writes(host, tx)) return true;
-      const [pending] =
-        await tx`select 1 from allrice_d_entry_account_execution_fences
+  await readAccountUpgrade(
+    getDatabase(),
+    signal,
+    async (sql) => {
+      const [tasks, unfinished, tools] = await joinAccountUpgradeReads([
+        createDEntryTaskQueue(sql).readHostActivity(host, owner),
+        sql.begin('read only', async (tx) => {
+          if (await hasUnfinishedDEntryA2Writes(host, tx)) return true;
+          const [pending] =
+            await tx`select 1 from allrice_d_entry_account_execution_fences
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and stage<>'finished' and superseded_by is null
           and (generation=${host.generation} or recovery is distinct from 'finished') limit 1`;
-      return Boolean(pending);
-    }),
-    hasUnfinishedDEntryHostToolOperations(host, sql),
-  ] as const;
-  try {
-    const [tasks, unfinished, tools] = await Promise.all(probes);
-    active.throwIfAborted();
-    if (!tasks || tasks.uncertain) throw unknown();
-    if (tasks.active || tasks.queued || unfinished || tools)
-      throw new PersonVmError('VM_ACTIVE');
-  } finally {
-    abort[Symbol.dispose]();
-    try {
-      await end();
-    } finally {
-      await Promise.allSettled(probes);
-    }
-  }
+          return Boolean(pending);
+        }),
+        hasUnfinishedDEntryHostToolOperations(host, sql),
+      ] as const);
+      if (!tasks || tasks.uncertain) throw unknown();
+      if (tasks.active || tasks.queued || unfinished || tools)
+        throw new PersonVmError('VM_ACTIVE');
+    },
+    3,
+  );
 }
 
 /** Adapt the exact Account Host observation to the existing physical upgrade
@@ -89,71 +82,74 @@ export function createAccountUpgradeActivity(input: {
   }
 
   return {
-    async observe(binding, signal) {
-      const [physical, record] = await Promise.all([
-        input.vmStore.read(binding.personId),
-        input.accountStore.read(binding.personId),
-      ]);
-      signal.throwIfAborted();
-      const readNative = input.native.readIdleSample;
-      if (
-        !readNative ||
-        !physical?.instanceId ||
-        !physical.leaseOwner ||
-        physical.phase !== 'running' ||
-        !physical.nativeCreated ||
-        !physical.diskRetained ||
-        !sameDEntryAccountVm(binding, {
-          ...physical,
-          instanceId: physical.instanceId,
-        }) ||
-        record?.phase !== 'running' ||
-        !record.jobId ||
-        !sameDEntryAccountVm(binding, record.key)
-      )
-        throw unknown();
-      const { key: host } = record;
-      input.assertBrowserQuiet(host);
+    observe(binding, signal) {
+      return sampleAccountUpgrade(signal, async () => {
+        const [physical, record] = await joinAccountUpgradeReads([
+          input.vmStore.read(binding.personId),
+          input.accountStore.read(binding.personId),
+        ] as const);
+        signal.throwIfAborted();
+        const readNative = input.native.readIdleSample;
+        if (
+          !readNative ||
+          !physical?.instanceId ||
+          !physical.leaseOwner ||
+          physical.phase !== 'running' ||
+          !physical.nativeCreated ||
+          !physical.diskRetained ||
+          !sameDEntryAccountVm(binding, {
+            ...physical,
+            instanceId: physical.instanceId,
+          }) ||
+          record?.phase !== 'running' ||
+          !record.jobId ||
+          !sameDEntryAccountVm(binding, record.key)
+        )
+          throw unknown();
+        const { key: host } = record;
+        input.assertBrowserQuiet(host);
 
-      const owner = physical.leaseOwner;
-      await readActivity(host, owner, signal);
+        const owner = physical.leaseOwner;
+        await readActivity(host, owner, signal);
 
-      // The native control reads the exact job's sessions, PTYs, team work and
-      // schedule catalog using its read-only physical-lease authority.
-      const census = await readNative(host, signal, { owner });
-      if (!census.quiet) throw unknown();
-      // Native reads activity before the catalog. A once schedule may leave
-      // that catalog inactive just after delivering into a native session.
-      // Read activity again after proving the catalog has no enabled entry.
-      const sample = await readNative(host, signal, { owner });
-      signal.throwIfAborted();
-      if (!sample.quiet || sample.revision !== census.revision) throw unknown();
-      assertCurrent(host, sample.revision);
-      rememberAccountUpgradeLease(binding, owner);
-      const at = new Date().toISOString();
-      return {
-        activity: {
-          binding,
-          state: 'known',
-          observedAt: at,
-          activeTurns: 0,
-          activeJobs: 0,
-          activeSubtasks: 0,
-          pendingApprovals: 0,
-        },
-        coverage: {
-          state: 'sampled',
-          cursor: {
-            sourceId: host.generation,
-            revision: String(sample.revision),
+        // The native control reads the exact job's sessions, PTYs, team work and
+        // schedule catalog using its read-only physical-lease authority.
+        const census = await readNative(host, signal, { owner });
+        if (!census.quiet) throw unknown();
+        // Native reads activity before the catalog. A once schedule may leave
+        // that catalog inactive just after delivering into a native session.
+        // Read activity again after proving the catalog has no enabled entry.
+        const sample = await readNative(host, signal, { owner });
+        signal.throwIfAborted();
+        if (!sample.quiet || sample.revision !== census.revision)
+          throw unknown();
+        assertCurrent(host, sample.revision);
+        rememberAccountUpgradeLease(binding, owner);
+        const at = new Date().toISOString();
+        return {
+          activity: {
+            binding,
+            state: 'known',
+            observedAt: at,
+            activeTurns: 0,
+            activeJobs: 0,
+            activeSubtasks: 0,
+            pendingApprovals: 0,
           },
-          from: at,
-          through: at,
-          idleSince: at,
-        },
-        activeScheduleDeliveries: 0,
-        scheduleFingerprints: [],
-      };
+          coverage: {
+            state: 'sampled',
+            cursor: {
+              sourceId: host.generation,
+              revision: String(sample.revision),
+            },
+            from: at,
+            through: at,
+            idleSince: at,
+          },
+          activeScheduleDeliveries: 0,
+          scheduleFingerprints: [],
+        };
+      });
     },
     assertSampleCurrent(binding, cursor, signal) {
       signal.throwIfAborted();
@@ -165,10 +161,34 @@ export function createAccountUpgradeActivity(input: {
   };
 }
 
+export function withAccountUpgradeAuthority(
+  database: ReturnType<typeof getDatabase>,
+  context: RequestContext,
+  signal: AbortSignal,
+  dispatch: (active: AbortSignal) => Promise<void>,
+) {
+  return withOwnedPersonVmAuthorityTransaction(
+    database,
+    'isolation level read committed',
+    signal,
+    async (tx, active) => {
+      await tx`set local statement_timeout = '2000ms'`;
+      await assertDEntryCutoverAdmission(tx, 'account');
+      await requireCurrentPlatformAdmin(context, tx);
+      active.throwIfAborted();
+      await dispatch(active);
+    },
+  );
+}
+
 export function stopAccountForUpgrade(input: {
   vm: Pick<PersonVmService, 'stopRunningForUpgrade'>;
   binding: PersonVmBinding;
   signal: AbortSignal;
+  withBrowserFence(
+    binding: PersonVmBinding,
+    work: () => Promise<void>,
+  ): Promise<void>;
   authorize(signal: AbortSignal): Promise<void>;
   withDispatchAuthority(
     signal: AbortSignal,
@@ -177,35 +197,38 @@ export function stopAccountForUpgrade(input: {
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
 }) {
   const requestId = randomUUID();
-  return trackAccountUpgradeStop(input.binding, requestId, () =>
-    runDEntryCutoverWrite('account', input.signal, (assertRelease) =>
-      input.vm.stopRunningForUpgrade(
-        input.binding,
-        requestId,
-        input.signal,
-        async (active) => {
-          await input.authorize(active);
-          await assertRelease(active);
-        },
-        async (request, signal) => {
-          await request.assertStopCurrent(signal);
-          return {
-            // The final Account Host sample must prove there are no enabled
-            // schedules. A committed legacy wake still belongs to its owner.
-            nextWakeAt: null,
-            scheduleFingerprints: [],
-            async dispatch(physical, stop) {
-              const checking = AbortSignal.any([physical, signal]);
-              await input.assertNoCommittedWake(checking);
-              await input.withDispatchAuthority(checking, async (locked) => {
-                await request.assertStopCurrent(locked);
-                // The caller can cancel until dispatch. After that, the physical
-                // stop owns the join, egress retirement and disk detach receipt.
-                await stop(physical);
-              });
-            },
-          };
-        },
+  return input.withBrowserFence(input.binding, () =>
+    trackAccountUpgradeStop(input.binding, requestId, () =>
+      runDEntryCutoverWrite('account', input.signal, (assertRelease) =>
+        input.vm.stopRunningForUpgrade(
+          input.binding,
+          requestId,
+          input.signal,
+          async (active) => {
+            await input.authorize(active);
+            await assertRelease(active);
+          },
+          async (request, signal) => {
+            await request.assertStopCurrent(signal);
+            return {
+              // The final Account Host sample must prove there are no enabled
+              // schedules. A committed legacy wake still belongs to its owner.
+              nextWakeAt: null,
+              scheduleFingerprints: [],
+              async dispatch(physical, stop) {
+                const checking = AbortSignal.any([physical, signal]);
+                await input.assertNoCommittedWake(checking);
+                await request.assertStopCurrent(checking);
+                await input.withDispatchAuthority(checking, async (locked) => {
+                  locked.throwIfAborted();
+                  // The caller can cancel until dispatch. After that, the physical
+                  // stop owns the join, egress retirement and disk detach receipt.
+                  await stop(physical);
+                });
+              },
+            };
+          },
+        ),
       ),
     ),
   );

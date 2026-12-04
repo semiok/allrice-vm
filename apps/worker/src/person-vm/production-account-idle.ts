@@ -20,6 +20,7 @@ import {
 } from '@allrice/person-vm';
 import type { DEntryAccountHostProcessPort } from '../native-web/account-host-supervisor.js';
 import type { StageAAccountControlPort } from '../native-web/account-runtime.js';
+import type { DEntryAccountDocument } from '../d-entry/account-workbench-http.js';
 
 const unavailable = () => new PersonVmError('ACTIVITY_UNKNOWN');
 const quietQueue = (activity: { active: number; queued: number } | null) =>
@@ -74,6 +75,14 @@ export function createProductionAccountIdle(input: {
   const pending = new Set<PendingBrowserCheck>();
   type BrowserCarrier = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
   const browserCarriers = new Set<BrowserCarrier>();
+  const upgradeBrowserFences = new Map<
+    string,
+    { vmId: string; connected: boolean }
+  >();
+  const boundDocuments = new WeakMap<
+    DEntryAccountDocument,
+    DEntryAccountDocument
+  >();
   let taskQueue: ReturnType<typeof createDEntryTaskQueue> | undefined;
 
   function observeBrowserPresence(
@@ -120,15 +129,22 @@ export function createProductionAccountIdle(input: {
     return present;
   }
 
-  function assertBrowserQuiet(host: DEntryAccountHostKey) {
+  function assertNoBrowserCarrier(binding: BrowserCarrier) {
+    const fence = upgradeBrowserFences.get(binding.personId);
     if (
-      hasBrowserPresence(host) ||
+      (fence?.vmId === binding.vmId && fence.connected) ||
       [...browserCarriers].some(
         (connected) =>
-          connected.personId === host.personId && connected.vmId === host.vmId,
+          connected.personId === binding.personId &&
+          connected.vmId === binding.vmId,
       )
     )
       throw new PersonVmError('VM_ACTIVE');
+  }
+
+  function assertBrowserQuiet(host: DEntryAccountHostKey) {
+    assertNoBrowserCarrier(host);
+    if (hasBrowserPresence(host)) throw new PersonVmError('VM_ACTIVE');
     if (
       [...pending].some(
         ({ host: checkingHost, checking }) =>
@@ -143,7 +159,47 @@ export function createProductionAccountIdle(input: {
   function connectBrowserCarrier({ personId, vmId }: BrowserCarrier) {
     const connection = { personId, vmId };
     browserCarriers.add(connection);
+    const fence = upgradeBrowserFences.get(personId);
+    if (fence?.vmId === vmId) fence.connected = true;
     return () => browserCarriers.delete(connection);
+  }
+
+  function bindBrowserCarrier(document: DEntryAccountDocument) {
+    const existing = boundDocuments.get(document);
+    if (existing) return existing;
+    let disconnect: (() => void) | undefined;
+    const carrier: DEntryAccountDocument = {
+      ...document,
+      setConnected(connected) {
+        document.setConnected?.(connected);
+        if (connected) disconnect ??= connectBrowserCarrier(document);
+        else {
+          disconnect?.();
+          disconnect = undefined;
+        }
+      },
+    };
+    // The HTTP authority compares object identity when renewing a socket.
+    boundDocuments.set(document, carrier);
+    return carrier;
+  }
+
+  async function withUpgradeBrowserFence<T>(
+    binding: BrowserCarrier,
+    work: () => Promise<T>,
+  ) {
+    assertNoBrowserCarrier(binding);
+    if (upgradeBrowserFences.has(binding.personId))
+      throw new PersonVmError('LEASE_CONFLICT');
+    upgradeBrowserFences.set(binding.personId, {
+      vmId: binding.vmId,
+      connected: false,
+    });
+    try {
+      return await work();
+    } finally {
+      upgradeBrowserFences.delete(binding.personId);
+    }
   }
 
   function trackBrowserPresence(
@@ -422,6 +478,8 @@ export function createProductionAccountIdle(input: {
     trackBrowserPresence,
     assertBrowserQuiet,
     connectBrowserCarrier,
+    bindBrowserCarrier,
+    withUpgradeBrowserFence,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };
