@@ -525,7 +525,7 @@ export function bindEmployeeDetailPlugins(
     const canShowTeam =
       ownsTeam &&
       teamState?.root === teamRoot &&
-      (teamState.granted || teamState.busy);
+      (teamState.granted || teamState.busy || teamState.retryable);
     useEffect(() => {
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
@@ -817,7 +817,7 @@ export function bindEmployeeDetailPlugins(
                 label="团队任务"
                 onChange={(enabled) => void setTeamEnabled(enabled)}
               />
-              <p>只影响当前对话，随时可以在这里或输入框下方关闭。</p>
+              <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
               <p>{teamExample}</p>
               {error && <p role="alert">{error}</p>}
             </div>

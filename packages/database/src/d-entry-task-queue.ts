@@ -77,7 +77,7 @@ import {
   getEmployeeInstance,
 } from './employees/employee-instances.ts';
 import {
-  lockTeamTaskSession,
+  lockTeamTaskEmployee,
   readTeamTaskPluginGrant,
   TeamTaskPluginConflict,
 } from './team-task-plugin.ts';
@@ -1869,7 +1869,7 @@ export function createDEntryTaskQueue(
         async (tx, binding) => {
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '1500ms'`;
-          if (!(await lockTeamTaskSession(tx, host, binding.nativeSessionId)))
+          if (!(await lockTeamTaskEmployee(tx, binding)))
             throw new TeamTaskPluginConflict();
           // Check the Guest preference before taking the Host row fence.
           if (

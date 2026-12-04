@@ -38,7 +38,7 @@ import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js'
 import { createStageAAccountGuest } from './account-guest-runtime.js';
 import {
   createAccountAntCollab,
-  openAccountAntCollabPreferences,
+  createAccountAntCollabPreferenceStore,
 } from './account-ant-collab.js';
 import type { AntCollabPreference } from './account-ant-collab.js';
 import {
@@ -1206,10 +1206,10 @@ export async function readAccountAntCollabStatus(
   // This authenticated Worker command already fences the exact root
   // and grant before dispatch and again before delivering the status.
   // A second reverse session lookup would re-enter physical admission.
-  await ant.restore(args.id, signal);
+  await ant.restore(args.id, signal, epoch);
   signal.throwIfAborted();
   if (!available()) throw Error('ANT_COLLAB_UNAVAILABLE');
-  return ant.read(args.id, epoch);
+  return ant.read(args.id, epoch, true);
 }
 
 export async function apply(ctx: Context, config: Configuration) {
@@ -1437,19 +1437,10 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const openPreferences = () => openAccountAntCollabPreferences(ctx, z);
-  let preferences = await openPreferences().catch(() => {
+  const preferences = createAccountAntCollabPreferenceStore(ctx, z);
+  await preferences.ensureAvailable().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
-    return undefined;
   });
-  // Reopening the shared file-backed domain and writes must not overlap.
-  const confirmed = new Map(preferences?.table('sessions').entries());
-  let stores = Promise.resolve();
-  function updatePreferences(write: () => Promise<void>) {
-    const result = stores.then(write);
-    stores = result.catch(() => {});
-    return result;
-  }
   let readAntOrigin: NativeHumanOrigin | undefined;
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
   let readAntBusy:
@@ -1468,31 +1459,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const ant = createAccountAntCollab(
     ctx,
     { createScope, delegationTool },
-    {
-      get: (id) => (preferences ? confirmed.get(id) : undefined),
-      compareAndSet: (id, expected, state) =>
-        updatePreferences(async () => {
-          if ((confirmed.get(id)?.revision ?? 0) !== expected)
-            throw Error('ANT_COLLAB_REVISION_CHANGED');
-          if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
-          await preferences.table('sessions').put(id, state);
-          confirmed.set(id, state);
-        }),
-      reconcile: (id) =>
-        updatePreferences(async () => {
-          await preferences?.close();
-          preferences = undefined;
-          preferences = await openPreferences();
-          const sessions = preferences.table('sessions');
-          const stored = sessions.get(id);
-          if (stored) {
-            await sessions.put(id, stored);
-            confirmed.set(id, stored);
-          } else {
-            confirmed.delete(id);
-          }
-        }),
-    },
+    preferences,
     {
       signal: closing.signal,
       readGrant: (id, signal, forExecution) =>
@@ -1513,7 +1480,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.effect(() => async () => {
     closing.abort();
     await ant.close();
-    await preferences?.close();
+    await preferences.close();
   });
   const vocational = createAccountVocationalTools(
     ctx,
@@ -1662,14 +1629,8 @@ export async function apply(ctx: Context, config: Configuration) {
       args: { id: string; grantEpoch: string },
       signal: AbortSignal,
     ) =>
-      readAccountAntCollabStatus(
-        args,
-        signal,
-        ant,
-        () => Boolean(preferences),
-        z,
-      ),
-    'read-ant-collab-preference': (
+      readAccountAntCollabStatus(args, signal, ant, preferences.available, z),
+    'read-ant-collab-preference': async (
       args: { id: string; grantEpoch: string; storedOnly?: boolean },
       signal: AbortSignal,
     ) => {
@@ -1681,11 +1642,11 @@ export async function apply(ctx: Context, config: Configuration) {
         })
         .parse(args);
       signal.throwIfAborted();
-      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
-      // The Worker already holds the authorization transaction. This local
-      // read must not call back into its PostgreSQL pool or restore a tool.
-      // A team return can resume on a cold Host before any tool is mounted.
-      return ant.read(id, grantEpoch, storedOnly);
+      // The Worker holds the authorization transaction. This command may
+      // recover local storage for a cold return, without reentering PG.
+      if (storedOnly) return ant.readReturnPreference(id, grantEpoch, signal);
+      if (!preferences.available()) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return ant.read(id, grantEpoch);
     },
     'set-ant-collab': async (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
@@ -1693,11 +1654,7 @@ export async function apply(ctx: Context, config: Configuration) {
     ) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
       const target = await readSession(args.id, signal);
-      if (
-        !preferences ||
-        !target ||
-        target.binding.parentNativeSessionId !== null
-      )
+      if (!target || target.binding.parentNativeSessionId !== null)
         throw Error('ANT_COLLAB_UNAVAILABLE');
       const state = z
         .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })

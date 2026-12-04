@@ -506,7 +506,7 @@ export async function setupNativeWebFixture(
        import { join } from 'node:path';
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
-       import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
+       import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
@@ -516,7 +516,7 @@ export async function setupNativeWebFixture(
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets', 'sessionProjections'] : []),
-         ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'workspaceRegistry'] : []),
+         ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
@@ -593,7 +593,8 @@ export async function setupNativeWebFixture(
                  },
                }));
              }
-             const preferences = new Map();
+             const preferences = createAccountAntCollabPreferenceStore(ctx, z);
+             await preferences.ensureAvailable();
              const enrolled = new Map();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
@@ -616,20 +617,15 @@ export async function setupNativeWebFixture(
                    }
                  },
                }),
-             }, {
-               get: id => preferences.get(id),
-               async reconcile() {},
-               async compareAndSet(id, expected, value) {
-                 if ((preferences.get(id)?.revision ?? 0) !== expected)
-                   throw Error('Fixture Team preference changed');
-                 preferences.set(id, value);
-               },
-             }, {
+             }, preferences, {
                signal: lifetime.signal,
                readGrant: (id, signal, forExecution) =>
                  readAccountGuestTeamGrant(config, lifetime.signal, id, signal, z, forExecution),
              });
-             ctx.effect(() => () => antCollab.close());
+             ctx.effect(() => async () => {
+               await antCollab.close();
+               await preferences.close();
+             });
              const sessions = createNativeEmployeeSessionPort(ctx, accountEmployeePresetTools(config.plugins));
              ctx.connection.fetch.register({
                path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
@@ -642,11 +638,13 @@ export async function setupNativeWebFixture(
                  const signal = request.signal;
                  if (body.command === 'read-ant-collab')
                    return Response.json({ value: await readAccountAntCollabStatus(
-                     body.args, signal, antCollab, () => true, z) });
+                     body.args, signal, antCollab, preferences.available, z) });
                  if (body.command === 'set-ant-collab')
                    return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
                  if (body.command === 'read-ant-collab-preference')
-                   return Response.json({ value: antCollab.read(id, grantEpoch, body.args.storedOnly === true) });
+                   return Response.json({ value: body.args.storedOnly === true
+                     ? await antCollab.readReturnPreference(id, grantEpoch, signal)
+                     : antCollab.read(id, grantEpoch) });
                  if (body.command === 'read-inbox')
                    return Response.json({
                      value: await readAccountNativeInbox(ctx, body.args, signal),

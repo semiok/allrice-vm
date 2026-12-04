@@ -80,19 +80,19 @@ export async function readTeamTaskPluginGrant(
     : null;
 }
 
-/** Serialize native opt-in mutations against the first model body write.
- * The Guest still owns the preference and the exact model recipient. */
-export async function lockTeamTaskSession(
+/** Fence changes to an employee's opt-in against model dispatch and delegation
+ * in every one of that employee's conversations. */
+export async function lockTeamTaskEmployee(
   tx: TransactionSql | Sql,
-  account: Account,
-  nativeRoot: string,
+  employee: Employee,
   mutate = false,
 ) {
   const key = JSON.stringify([
-    'team-task-session',
-    account.organizationId,
-    account.personId,
-    nativeRoot,
+    'team-task-employee',
+    employee.organizationId,
+    employee.personId,
+    employee.workspaceId,
+    employee.employeeInstanceId,
   ]);
   if (mutate) {
     await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
@@ -103,9 +103,8 @@ export async function lockTeamTaskSession(
   return row?.held === true;
 }
 
-export function withTeamTaskSessionMutation<T>(
-  account: Account,
-  nativeRoot: string,
+export function withTeamTaskEmployeeMutation<T>(
+  employee: Employee,
   signal: AbortSignal,
   invoke: () => Promise<T>,
 ) {
@@ -115,7 +114,7 @@ export function withTeamTaskSessionMutation<T>(
     getDatabase(),
     async (tx) => {
       await tx`set local lock_timeout = '3500ms'`;
-      await lockTeamTaskSession(tx, account, nativeRoot, true);
+      await lockTeamTaskEmployee(tx, employee, true);
       signal.throwIfAborted();
       return invoke();
     },
