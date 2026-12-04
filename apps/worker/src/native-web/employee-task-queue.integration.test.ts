@@ -1,8 +1,8 @@
 import {
   changeTeamTaskPlugin,
-  lockTeamTaskSession,
+  lockTeamTaskEmployee,
   readTeamTaskPluginGrant,
-  withTeamTaskSessionMutation,
+  withTeamTaskEmployeeMutation,
 } from '@allrice/database/team-task-plugin';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -4170,7 +4170,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     where organization_id=${host.organizationId} and scope_kind='instance'
       and workspace_id=${c.root.workspaceId} and subject_id=${c.root.employeeInstanceId}`;
     await db.begin(async (tx) => {
-      await lockTeamTaskSession(tx, host, f.a.nativeSessionId, true);
+      await lockTeamTaskEmployee(tx, f.a, true);
       await expect(recheck(1)).rejects.toBeInstanceOf(NativePromptReprepare);
     });
     await recheck(1);
@@ -4645,14 +4645,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal,
         readPreference,
         async (_issuer, requireGrant) => {
-          await withTeamTaskSessionMutation(
-            f.initial,
-            f.a.nativeSessionId,
-            signal,
-            async () => {
-              preference = { enabled: false, revision: 2 };
-            },
-          );
+          await withTeamTaskEmployeeMutation(f.a, signal, async () => {
+            preference = { enabled: false, revision: 2 };
+          });
           return queue.enqueueDelegation(
             f.initial,
             b,
@@ -5829,19 +5824,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
     const toggleLocked = deferred();
     const allowToggleClose = deferred();
-    const toggle = withTeamTaskSessionMutation(
-      f.initial,
-      f.a.nativeSessionId,
-      signal,
-      async () => {
-        toggleLocked.resolve();
-        await allowToggleClose.promise;
-        guest.readNativeAttemptFor.mockResolvedValue({
-          ...activeRelay,
-          recipient: 'f'.repeat(43),
-        });
-      },
-    );
+    const toggle = withTeamTaskEmployeeMutation(f.a, signal, async () => {
+      toggleLocked.resolve();
+      await allowToggleClose.promise;
+      guest.readNativeAttemptFor.mockResolvedValue({
+        ...activeRelay,
+        recipient: 'f'.repeat(43),
+      });
+    });
     await Promise.race([toggleLocked.promise, toggle]);
     try {
       await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
@@ -5855,7 +5845,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       isolated.db.begin((tx) => teamWake.assertAdmission(signal, tx)),
     ).resolves.toBeUndefined();
-    // Session switch is closed but the installed employee grant still exists.
+    // The employee opted out while the installed grant still exists.
     expect(
       await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
     ).toBe(teamGrantEpoch);
@@ -7323,10 +7313,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (teamGrantEpoch) {
             const firstWire = vi.fn(async () => {
               const key = JSON.stringify([
-                'team-task-session',
+                'team-task-employee',
                 f.a.organizationId,
                 f.a.personId,
-                f.a.nativeSessionId,
+                f.a.workspaceId,
+                f.a.employeeInstanceId,
               ]);
               const [probe] = await isolated.db<{ acquired: boolean }[]>`
                 select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`;

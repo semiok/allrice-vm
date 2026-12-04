@@ -12,7 +12,7 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import {
-  lockTeamTaskSession,
+  lockTeamTaskEmployee,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
 import { z } from 'zod';
@@ -56,9 +56,16 @@ const teamReturnReport = z.union([
 
 export function teamReturnPreferenceMatches(raw: unknown, revision: number) {
   const state = z
-    .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+    .strictObject({
+      enabled: z.boolean(),
+      revision: z.int().nonnegative(),
+      legacyRevision: z.int().nonnegative().optional(),
+    })
     .parse(raw);
-  return state.enabled && state.revision === revision;
+  return (
+    (state.enabled && state.revision === revision) ||
+    state.legacyRevision === revision
+  );
 }
 
 /** Check the original preference under the caller's existing Host fence.
@@ -80,7 +87,7 @@ export async function assertAccountTeamReturn(
   );
   await tx`set local lock_timeout = '500ms'`;
   await tx`set local statement_timeout = '1500ms'`;
-  if (!(await lockTeamTaskSession(tx, binding, binding.nativeSessionId)))
+  if (!(await lockTeamTaskEmployee(tx, binding)))
     throw new NativePromptReprepare();
   await assertDEntryA2WriteOpen(tx, binding);
   if (

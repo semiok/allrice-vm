@@ -216,6 +216,10 @@ declare global {
     };
     __a6SlowSelection?: {
       events: SlowSelectionEvent[];
+      firstComposerPaint: Record<
+        string,
+        { checked: string | null; disabled: boolean }
+      >;
       restore(): void;
     };
     __a6SelectionRpc?: ReturnType<
@@ -2633,12 +2637,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       }),
                     );
                     if (!epoch) throw Error('Team Task is unavailable');
-                    const stored = antPreferences.get(id);
-                    const current = {
-                      enabled:
-                        stored?.enabled === true && antEpochs.get(id) === epoch,
-                      revision: stored?.revision ?? 0,
-                    };
+                    const employeeId = root.employeeInstanceId;
+                    const stored =
+                      antEpochs.get(employeeId) === epoch
+                        ? antPreferences.get(employeeId)
+                        : undefined;
+                    const current = stored ?? { enabled: false, revision: 0 };
                     if (!state) {
                       if (failTeamRead)
                         throw Error('Team preference read failed');
@@ -2655,8 +2659,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       enabled: state.enabled,
                       revision: state.revision + 1,
                     };
-                    antPreferences.set(id, next);
-                    antEpochs.set(id, epoch);
+                    antPreferences.set(employeeId, next);
+                    antEpochs.set(employeeId, epoch);
                     return { ...next, grantEpoch: epoch };
                   },
                   async listWorkspaceDirectory(
@@ -3828,7 +3832,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           const composerTeam = page.getByRole('switch', {
-            name: '当前对话的团队任务',
+            name: '当前员工的团队任务',
             exact: true,
           });
           async function openTeamGuide(employee = '产品策划') {
@@ -4279,7 +4283,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '团队任务',
               exact: true,
             });
-            await newSessionTeam.getByText(/开启当前会话的团队任务/).waitFor();
+            await newSessionTeam.getByText(/开启当前员工的团队任务/).waitFor();
             await newSessionTeam
               .getByRole('button', { name: '用这个示例' })
               .click();
@@ -4479,7 +4483,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 path: join(pluginEvidence, 'team-composer-on.png'),
                 animations: 'disabled',
               });
-            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+            expect(antPreferences.get(employeeInstanceId)).toEqual({
               enabled: true,
               revision: 1,
             });
@@ -4579,9 +4583,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .getByText('暂时无法确认团队任务已关闭，请重试。')
               .waitFor();
-            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
-              true,
-            );
+            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(true);
             failTeamWrite = false;
             phase = 'first';
             await composerTeam.click();
@@ -4595,7 +4597,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             await closeTeamGuide();
-            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+            expect(antPreferences.get(employeeInstanceId)).toEqual({
               enabled: false,
               revision: 2,
             });
@@ -4631,9 +4633,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'false',
               );
               await composerTeamState(false).waitFor();
-              expect(
-                antPreferences.get(roots[0]!.nativeSessionId)?.revision,
-              ).toBe(2);
+              expect(antPreferences.get(employeeInstanceId)?.revision).toBe(2);
               await page.keyboard.press('Escape');
               await teamGuide.waitFor({ state: 'hidden' });
               await closeDetails('产品策划');
@@ -4701,9 +4701,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await appsCard.waitFor({ state: 'hidden' });
             expect(await composerTeam.count()).toBe(0);
             expect(await nativeTeam.count()).toBe(0);
-            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
-              true,
-            );
+            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(true);
 
             await openTeamCatalog();
             await teamCard.getByRole('button', { name: '启用到员工…' }).click();
@@ -7190,14 +7188,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await toggleTeamFromGuide('数据分析');
           await composerTeamState(true).waitFor();
           await nativeTeam.waitFor();
-          const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
-          antPreferences.set(pendingB.nativeSessionId, {
+          const beforeClose = antPreferences.get(pendingB.employeeInstanceId)!;
+          antPreferences.set(pendingB.employeeInstanceId, {
             enabled: false,
             revision: beforeClose.revision + 1,
           });
           await composerTeamState(false).waitFor();
           await nativeTeam.waitFor();
-          antPreferences.set(pendingB.nativeSessionId, {
+          antPreferences.set(pendingB.employeeInstanceId, {
             enabled: true,
             revision: beforeClose.revision + 2,
           });
@@ -7257,12 +7255,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '开启并填入示例' })
                 .click();
               expect(await enableCommitted.promise).toBe(200);
-              const stored = antPreferences.get(pendingB.nativeSessionId)!;
+              const stored = antPreferences.get(pendingB.employeeInstanceId)!;
               expect(stored.enabled).toBe(true);
               // An independent client invalidates the result after the
               // successful write but before Chromium receives its reply.
               if (invalidate === 'disable-mode') {
-                antPreferences.set(pendingB.nativeSessionId, {
+                antPreferences.set(pendingB.employeeInstanceId, {
                   enabled: false,
                   revision: stored.revision + 1,
                 });
@@ -7390,9 +7388,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await clickSidebarSession(/产品策划.*个工作/, threadId);
           await editor(roots[0]!).waitFor();
           await guide.locator('[data-guide-pages="2"]').waitFor();
-          await page.evaluate(() => history.back());
-          await editor(roots[1]!).waitFor();
-          await composerTeam.and(page.locator(':enabled')).waitFor();
+          await composerTeamState(false).click();
+          await composerTeamState(true).waitFor();
+          const oldReadStarted = Promise.withResolvers<void>();
+          const releaseOldRead = Promise.withResolvers<void>();
+          const accountRpcUrl = origin + '/api/v1/d-entry/account/rpc';
+          const holdOldTeamRead = async (route: Route) => {
+            if (route.request().method() !== 'POST') return route.fallback();
+            const { endpoint, envelope } = route.request().postDataJSON();
+            if (
+              endpoint !== 'allrice-ant-collab/read' ||
+              JSON.parse(envelope).payload.args.sessionId !==
+                roots[0]!.nativeSessionId
+            )
+              return route.fallback();
+            oldReadStarted.resolve();
+            await releaseOldRead.promise;
+            await route.fallback().catch(() => {});
+          };
+          await page.route(accountRpcUrl, holdOldTeamRead);
+          try {
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await oldReadStarted.promise;
+            await page.evaluate(() => history.back());
+            await editor(roots[1]!).waitFor();
+            await composerTeamState(false).waitFor();
+          } finally {
+            releaseOldRead.resolve();
+            await page.unroute(accountRpcUrl, holdOldTeamRead);
+          }
           const selections: {
             selection: { threadId?: string };
             operationId?: string;
@@ -7429,9 +7453,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 events.push({ kind: 'commit', threadId: receipt.threadId });
                 return receipt;
               });
+            const firstComposerPaint: NonNullable<
+              Window['__a6SlowSelection']
+            >['firstComposerPaint'] = {};
+            function paint() {
+              for (const editor of document.querySelectorAll(
+                '[data-conversation-session] [data-composer-input][contenteditable="true"]',
+              )) {
+                if (!editor.checkVisibility({ visibilityProperty: true }))
+                  continue;
+                const pane = editor.closest('[data-conversation-session]')!;
+                const id = pane.getAttribute('data-conversation-session')!;
+                if (firstComposerPaint[id]) continue;
+                const toggle = pane.querySelector(
+                  '[role="switch"][aria-label="当前员工的团队任务"]',
+                );
+                firstComposerPaint[id] = {
+                  checked: toggle?.getAttribute('aria-checked') ?? null,
+                  disabled: toggle?.matches(':disabled') ?? false,
+                };
+              }
+              frame = requestAnimationFrame(paint);
+            }
+            let frame = requestAnimationFrame(paint);
             window.__a6SlowSelection = {
               events,
+              firstComposerPaint,
               restore() {
+                cancelAnimationFrame(frame);
                 window.fetch = original;
                 delete window.__a6SlowSelection;
               },
@@ -7480,6 +7529,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const newDirectory = holdGuideDirectory(employeeInstanceId);
           const previousBottom = await composerBottom(page);
           const newSessionFrames = await recordComposerFrames(page);
+          const releaseTeamRead = Promise.withResolvers<void>();
+          holdTeamRenewal = releaseTeamRead.promise;
           let created: (typeof explicitCreates)[number];
           try {
             await page
@@ -7503,6 +7554,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            // With the actual selected-root RPC held, the new composer must
+            // still render the employee's ON state in its first editable view.
+            await composerTeam
+              .and(page.locator('[aria-checked="true"]:disabled'))
+              .waitFor();
+            expect(
+              await page.evaluate(
+                (id) => window.__a6SlowSelection!.firstComposerPaint[id],
+                created.nativeSessionId,
+              ),
+            ).toEqual({ checked: 'true', disabled: true });
+            expect(await nativeTeam.count()).toBe(0);
+            if (pluginEvidence)
+              await page.screenshot({
+                path: join(pluginEvidence, 'team-employee-new-first-paint.png'),
+                animations: 'disabled',
+              });
+            holdTeamRenewal = undefined;
+            releaseTeamRead.resolve();
             await newDirectory.requested;
             await guide.locator('[data-guide-pages="2"]').waitFor();
             expect(
@@ -7535,6 +7605,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           } finally {
             focusDispatched.resolve();
+            holdTeamRenewal = undefined;
+            releaseTeamRead.resolve();
             newDirectory.release();
             await page.unroute(selectUrl, holdCreation);
           }
@@ -7565,6 +7637,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
+          await composerTeamState(true).click();
+          await composerTeamState(false).waitFor();
           expect(selections).toEqual([
             expect.objectContaining({ operationId: expect.any(String) }),
           ]);
@@ -7760,6 +7834,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ]);
             await editor(roots[0]!).waitFor();
             await page.waitForURL(earlierUrl.href);
+            await composerTeamState(false).waitFor();
+            if (pluginEvidence)
+              await page.screenshot({
+                path: join(pluginEvidence, 'team-employee-original-off.png'),
+                animations: 'disabled',
+              });
             expect(await createdEditor.isVisible()).toBe(false);
             expect(hostSelection).toHaveBeenLastCalledWith(
               expect.objectContaining({

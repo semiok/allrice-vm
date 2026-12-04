@@ -72,7 +72,10 @@ function applicationPluginClient(
 
   function watch(
     scope: VocationalSkillScope,
-    invalidate: (affectsEmployee: boolean) => void,
+    invalidate: (
+      affectsEmployee: boolean,
+      employees?: readonly string[],
+    ) => void,
     watchWorkspace = false,
   ) {
     const topic = changeEvent(scope);
@@ -84,13 +87,15 @@ function applicationPluginClient(
         'workspaceId' in affected &&
         typeof affected.workspaceId === 'string' &&
         'employees' in affected &&
-        Array.isArray(affected.employees)
+        Array.isArray(affected.employees) &&
+        affected.employees.every((id) => typeof id === 'string')
       ) {
         if (affected.workspaceId !== scope.workspaceId) return;
         const affectsEmployee = affected.employees.includes(
           scope.employeeInstanceId,
         );
-        if (affectsEmployee || watchWorkspace) invalidate(affectsEmployee);
+        if (affectsEmployee || watchWorkspace)
+          invalidate(affectsEmployee, affected.employees);
         return;
       }
       invalidate(true);
