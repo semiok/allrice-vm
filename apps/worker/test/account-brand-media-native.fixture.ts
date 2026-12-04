@@ -300,16 +300,21 @@ export async function openBrandMediaNativeFixture(input: {
         stream,
         verifyWireInput(text, tools) {
           const material = turn?.ai?.wireMaterials;
-          if (turn?.rounds !== 0) return;
-          expect(tools).toEqual([
-            expect.objectContaining({
-              type: 'function',
-              name: brandMediaAiTool,
-            }),
-          ]);
+          const first = turn?.rounds === 0;
+          expect(tools ?? []).toEqual(
+            first
+              ? [
+                  expect.objectContaining({
+                    type: 'function',
+                    name: brandMediaAiTool,
+                  }),
+                ]
+              : [],
+          );
           if (!material) return;
-          for (const expected of material.include)
-            expect(text).toContain(expected);
+          if (first)
+            for (const expected of material.include)
+              expect(text).toContain(expected);
           for (const excluded of material.exclude)
             expect(text).not.toContain(excluded);
         },

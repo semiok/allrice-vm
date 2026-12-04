@@ -5795,7 +5795,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   ? [enterprise.text]
                   : [],
               exclude:
-                input.operation === 'draft' && input.references?.length === 0
+                input.operation === 'image' ||
+                (input.operation === 'draft' && input.references?.length === 0)
                   ? [enterprise.text, unselected.text]
                   : [unselected.text],
             },
@@ -6146,7 +6147,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       expect(imageProvider.provider).not.toHaveBeenCalled();
       await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
-      const image = await submit(imageInput, { image: true });
+      // A record written before publication kinds were introduced still
+      // contributes its access rules when making a picture from the brief.
+      await db`update allrice_knowledge_sources set publication_kind=null where id=${enterprise.pin.sourceId}`;
+      const image = await submit(imageInput, { image: true }).finally(
+        async () => {
+          await db`update allrice_knowledge_sources set publication_kind='upload' where id=${enterprise.pin.sourceId}`;
+        },
+      );
       expect(image.receipt.state).toBe('succeeded');
       expect((await article()).images).toHaveLength(1);
       expect(

@@ -215,7 +215,13 @@ export async function assertBrandMediaAiTicket(
     )
       throw deny();
     if (ticket.sources)
-      await resolveWritingSources(tx, context, scope, ticket.sources);
+      await resolveWritingSources(
+        tx,
+        context,
+        scope,
+        ticket.sources,
+        ticket.input.operation !== 'image',
+      );
     if ('articleId' in ticket.input)
       await assertBrandMediaAiArticle(tx, context, ticket);
   }
@@ -264,6 +270,7 @@ async function resolveWritingSources(
   context: RequestContext,
   scope: BrandMediaScope,
   sources: NonNullable<BrandMediaAiTicket['sources']>,
+  usesWritingMaterial: boolean,
 ) {
   const readFile = async (
     file: Parameters<typeof assertBrandContentFile>[3],
@@ -304,7 +311,7 @@ async function resolveWritingSources(
     return { reference };
   }
   const references = await Promise.all(
-    sources.references.map((pin) => readPin(pin, true)),
+    sources.references.map((pin) => readPin(pin, usesWritingMaterial)),
   );
   for (const pin of sources.topicReferences ?? []) await readPin(pin, false);
   return { body, references };
@@ -322,6 +329,7 @@ async function writingMaterial(
     context,
     scope,
     sources,
+    true,
   ).catch((error: unknown) => {
     if (error instanceof ReferenceRuntimeError)
       throw new BrandMediaError('source_unavailable');
@@ -653,7 +661,7 @@ async function projectReadable(
   const { sources } = BrandMediaAiTicketSchema.parse(row.data);
   try {
     if (sources) {
-      await resolveWritingSources(tx, context, scope, sources);
+      await resolveWritingSources(tx, context, scope, sources, false);
       return result;
     }
   } catch (error) {

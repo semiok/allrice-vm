@@ -234,7 +234,7 @@ export async function openBrandMediaModelFixture(input: {
         expect(body.model).toBe(model.model);
         if (!Array.isArray(body.input) || !body.input.length)
           throw Error('Missing input at the test model endpoint');
-        input.verifyWireInput(JSON.stringify(body.input), body.tools);
+        input.verifyWireInput(json.toString('utf8'), body.tools);
         const event = JSON.stringify({
           type: 'response.completed',
           response: {
