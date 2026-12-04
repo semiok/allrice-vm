@@ -1,141 +1,300 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { connect, type Socket } from 'node:net';
-import { Pool, buildConnector, errors, type Dispatcher } from 'undici';
+import { Client, buildConnector, errors, type Dispatcher } from 'undici';
 import {
   MODEL_STREAMS_PER_PERSON,
   ModelGatewayError,
   type GatewayProvider,
+  type ModelDispatchAuthority,
 } from './contract.ts';
+import { observeOwnedModelDispatch } from './native-close.ts';
 
 const idleTimeoutMs = 35_000;
 
-/** Dedicated pool for the exact host. Track the underlying TCP socket
- * from creation, including before Undici has established a TLS context. */
+type Connection = { socket: Socket; closed: Promise<void> };
+type Lane = {
+  client?: Client;
+  connection?: Connection;
+  signal?: AbortSignal;
+  settled?: Promise<void>;
+};
+
+function destroyConnection(lane: Lane) {
+  const connection = lane.connection;
+  connection?.socket.destroy();
+  return connection?.closed ?? Promise.resolve();
+}
+
+/** One client per lane. Reserve that lane before native Fetch so Undici never
+ * queues a second request in another request's diagnostics context. */
 export function createOwnedModelTransport(
   ownerId: string,
   connections: number = MODEL_STREAMS_PER_PERSON,
 ) {
-  const sockets = new Map<Socket, Promise<void>>();
+  if (!Number.isSafeInteger(connections) || connections < 1)
+    throw new errors.InvalidArgumentError('Invalid upstream connection limit');
+  const lanes = Array.from({ length: connections }, (): Lane => ({}));
+  const idle = [...lanes];
+  const waiters = new Set<(lane: Lane) => void>();
+  const stop = new AbortController();
   const establishTls = buildConnector({ allowH2: false, timeout: 0 });
   let closing: Promise<void> | undefined;
-  const options: Pool.Options = {
-    allowH2: false,
-    connections,
-    // One in-flight request per socket. First-write and cancel proofs are
-    // socket-scoped, so pipelining another turn would mix their lifetimes.
-    pipelining: 1,
-    keepAliveTimeout: idleTimeoutMs,
-    keepAliveMaxTimeout: idleTimeoutMs,
-    connect(options, callback) {
-      if (closing) {
-        callback(new ModelGatewayError('ADMISSION_CLOSED'), null);
-        return;
-      }
-      const secure = options.protocol === 'https:';
-      const socket = connect({
-        host: options.hostname,
-        port: Number(options.port || (secure ? 443 : 80)),
-        localAddress: options.localAddress ?? undefined,
-      });
-      let pending: typeof callback | undefined = callback;
-      let connectFailure: Error | undefined;
-      const timer = setTimeout(
-        () => fail(new errors.ConnectTimeoutError()),
-        10_000,
-      ).unref();
-      function settle(...result: Parameters<typeof callback>) {
-        clearTimeout(timer);
-        const complete = pending;
-        pending = undefined;
-        if (complete) complete(...result);
-        else result[1]?.destroy();
-      }
-      function fail(error: Error) {
-        if (!pending) return;
-        connectFailure ??= error;
-        // Before sendHeaders, the attempt has no native close observer.
-        // Report a connector failure only after joining this owned TCP socket.
-        socket.destroy();
-      }
-      socket.on('error', fail);
-      sockets.set(
-        socket,
-        new Promise<void>((resolve) => {
-          socket.once('close', () => {
-            sockets.delete(socket);
-            resolve();
-            settle(
-              connectFailure ?? new ModelGatewayError('ADMISSION_CLOSED'),
-              null,
-            );
-          });
-        }),
-      );
-      socket.once('connect', () => {
-        if (closing) {
-          socket.destroy();
-          return;
-        }
-        if (!secure) {
-          socket.setNoDelay(true).setKeepAlive(true, 60_000);
-          settle(null, socket);
-          return;
-        }
-        // Node may replace the TCP handle during address fallback. Wrap only
-        // the winning connection, with Undici's original TLS validation/cache.
-        try {
-          establishTls(
-            { ...options, httpSocket: socket },
-            (error, secureSocket) => {
-              if (error) fail(error);
-              else if (connectFailure || closing) secureSocket.destroy();
-              else settle(null, secureSocket);
-            },
-          );
-        } catch (error) {
-          fail(error instanceof Error ? error : new Error('TLS setup failed'));
-        }
-      });
-    },
-  };
   let origin: string | undefined;
-  let pool: Pool | undefined;
-  const dispatcher: Pick<Dispatcher, 'dispatch'> = {
-    dispatch(request, handler) {
-      if (closing) throw new ModelGatewayError('ADMISSION_CLOSED');
-      if (!request.origin)
-        throw new errors.InvalidArgumentError('Missing upstream origin');
-      const target = new URL(request.origin).origin;
-      if (pool && origin !== target) throw new errors.MaxOriginsReachedError();
-      // Keep the pool through zero-connection periods. Agent removes the
-      // origin on its last disconnect, including while replacement work queues.
-      origin = target;
-      pool ??= new Pool(target, options);
-      return pool.dispatch(request, handler);
-    },
-  };
   let evidence: string | undefined;
+
+  async function acquire(signal: AbortSignal): Promise<Lane> {
+    signal.throwIfAborted();
+    if (closing) throw new ModelGatewayError('ADMISSION_CLOSED');
+    const lane = idle.pop();
+    if (lane) return lane;
+    return new Promise<Lane>((resolve, reject) => {
+      const ready = (value: Lane) => {
+        waiters.delete(ready);
+        subscription[Symbol.dispose]();
+        resolve(value);
+      };
+      const subscription = addAbortListener(signal, () => {
+        waiters.delete(ready);
+        reject(signal.reason);
+      });
+      waiters.add(ready);
+    });
+  }
+
+  function release(lane: Lane) {
+    if (closing) return;
+    const next = waiters.values().next().value;
+    if (next) next(lane);
+    else idle.push(lane);
+  }
+
+  function createClient(target: string, lane: Lane) {
+    return new Client(target, {
+      allowH2: false,
+      pipelining: 1,
+      keepAliveTimeout: idleTimeoutMs,
+      keepAliveMaxTimeout: idleTimeoutMs,
+      connect(options, callback) {
+        const signal = lane.signal;
+        const start = () => {
+          if (closing || !signal || signal.aborted || lane.signal !== signal) {
+            callback(new ModelGatewayError('ADMISSION_CLOSED'), null);
+            return;
+          }
+          const secure = options.protocol === 'https:';
+          const socket = connect({
+            host: options.hostname,
+            port: Number(options.port || (secure ? 443 : 80)),
+            localAddress: options.localAddress ?? undefined,
+          });
+          let pending: typeof callback | undefined = callback;
+          let failure: Error | undefined;
+          const timer = setTimeout(
+            () => fail(new errors.ConnectTimeoutError()),
+            10_000,
+          ).unref();
+          function settle(...result: Parameters<typeof callback>) {
+            clearTimeout(timer);
+            const complete = pending;
+            pending = undefined;
+            if (complete) complete(...result);
+            else result[1]?.destroy();
+          }
+          function fail(error: Error) {
+            if (!pending) return;
+            failure ??= error;
+            socket.destroy();
+          }
+          socket.on('error', fail);
+          lane.connection = {
+            socket,
+            closed: new Promise<void>((resolve) => {
+              socket.once('close', () => {
+                lane.connection = undefined;
+                try {
+                  settle(
+                    failure ?? new ModelGatewayError('ADMISSION_CLOSED'),
+                    null,
+                  );
+                } finally {
+                  resolve();
+                }
+              });
+            }),
+          };
+          socket.once('connect', () => {
+            if (signal.aborted) {
+              socket.destroy();
+              return;
+            }
+            if (!secure) {
+              socket.setNoDelay(true).setKeepAlive(true, 60_000);
+              settle(null, socket);
+              return;
+            }
+            // Address fallback can replace the TCP handle. Wrap only the
+            // winning connection and keep Undici's TLS validation and tickets.
+            try {
+              establishTls(
+                { ...options, httpSocket: socket },
+                (error, secureSocket) => {
+                  if (error) fail(error);
+                  else if (failure || signal.aborted) secureSocket.destroy();
+                  else settle(null, secureSocket);
+                },
+              );
+            } catch (error) {
+              fail(
+                error instanceof Error ? error : new Error('TLS setup failed'),
+              );
+            }
+          });
+        };
+        // A closing TLS wrapper can notify Undici before its raw TCP closes.
+        const previous = lane.connection;
+        if (previous) void previous.closed.then(start);
+        else start();
+      },
+    });
+  }
+
   const fetchOwned: NonNullable<GatewayProvider['fetchOwned']> = (
     fetch,
     request,
     init,
+    authority,
   ) => {
+    observeOwnedModelDispatch();
     if (closing) throw new ModelGatewayError('ADMISSION_CLOSED');
-    const owned = { ...init, dispatcher };
-    return fetch(request, owned);
+    const signal = AbortSignal.any([
+      init.signal ?? request.signal,
+      stop.signal,
+    ]);
+    return fetchInLane(fetch, request, init, signal, authority);
   };
+
+  async function fetchInLane(
+    fetch: typeof globalThis.fetch,
+    request: Request,
+    init: RequestInit,
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | undefined,
+  ) {
+    const lane = await acquire(signal);
+    lane.signal = signal;
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    observeOwnedModelDispatch(settled);
+    lane.settled = settled;
+    let submitted = false;
+    let finished = false;
+    const abort = addAbortListener(signal, () => {
+      if (!finished) void destroyConnection(lane);
+    });
+    function finish(failed: boolean) {
+      if (finished) return;
+      finished = true;
+      const joined =
+        failed || signal.aborted ? destroyConnection(lane) : Promise.resolve();
+      void joined.then(() => {
+        abort[Symbol.dispose]();
+        lane.signal = undefined;
+        lane.settled = undefined;
+        release(lane);
+        resolveSettled();
+      });
+    }
+    const dispatcher: Pick<Dispatcher, 'dispatch'> = {
+      dispatch(options, handler) {
+        signal.throwIfAborted();
+        if (finished || closing)
+          throw new ModelGatewayError('ADMISSION_CLOSED');
+        // Deny Fetch-internal redirects, upgrades and retries of a POST.
+        if (submitted || options.upgrade || options.method === 'CONNECT')
+          throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+        if (!options.origin)
+          throw new errors.InvalidArgumentError('Missing upstream origin');
+        const target = new URL(options.origin).origin;
+        if (origin && origin !== target)
+          throw new errors.MaxOriginsReachedError();
+        authority?.assertCurrent();
+        origin = target;
+        lane.client ??= createClient(target, lane);
+        submitted = true;
+        try {
+          return lane.client.dispatch(
+            { ...options, idempotent: false },
+            {
+              onConnect(cancel) {
+                try {
+                  authority?.assertCurrent();
+                } catch (error) {
+                  cancel(
+                    error instanceof Error
+                      ? error
+                      : new ModelGatewayError('AUTHORIZATION_DENIED'),
+                  );
+                  return;
+                }
+                handler.onConnect?.(cancel);
+              },
+              onResponseStarted: handler.onResponseStarted?.bind(handler),
+              onHeaders: handler.onHeaders?.bind(handler),
+              onData: handler.onData?.bind(handler),
+              onBodySent: handler.onBodySent?.bind(handler),
+              onComplete(trailers) {
+                try {
+                  handler.onComplete?.(trailers);
+                } finally {
+                  finish(false);
+                }
+              },
+              onError(error) {
+                try {
+                  handler.onError?.(error);
+                } finally {
+                  finish(true);
+                }
+              },
+            },
+          );
+        } catch (error) {
+          finish(true);
+          throw error;
+        }
+      },
+    };
+    try {
+      signal.throwIfAborted();
+      const owned = { ...init, signal, dispatcher };
+      const response = await fetch(request, owned);
+      if (!submitted) finish(false);
+      return response;
+    } catch (error) {
+      if (!submitted) finish(false);
+      else if (!finished) void destroyConnection(lane);
+      // Fetch can reject before a TLS handshake has produced a native HTTP
+      // socket. A refused or aborted fetch returns only after its lane joins.
+      await settled;
+      throw error;
+    }
+  }
+
   return {
     fetchOwned,
     close() {
       return (closing ??= Promise.resolve().then(async () => {
-        const joined = [...sockets].map(([socket, closed]) => {
-          socket.destroy();
-          return closed;
-        });
-        // Destroying the dispatcher first can reject queued Fetch calls
-        // before their preheaders TCP sockets actually close.
-        await Promise.all(joined);
-        await pool?.destroy();
+        stop.abort(new ModelGatewayError('ADMISSION_CLOSED'));
+        await Promise.all(
+          lanes.map(async (lane) => {
+            await destroyConnection(lane);
+            await lane.client?.destroy();
+            await lane.settled;
+          }),
+        );
         evidence = `undici-owner-stopped:${ownerId}:${randomUUID()}`;
       }));
     },

@@ -10,9 +10,19 @@ import { setTimeout } from 'node:timers/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
-import { closeServer, deferred, listen } from './gateway.fixture.ts';
+import {
+  closeServer,
+  deferred,
+  FixtureStore,
+  listen,
+  modelBinding,
+} from './gateway.fixture.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
-import { runWithOwnedNativeFetch } from './transport.ts';
+import {
+  createMeteredTransport,
+  installScopedFetch,
+  runWithOwnedNativeFetch,
+} from './transport.ts';
 
 const fixture = vi.hoisted(() => ({
   lookup: undefined as Net.LookupFunction | undefined,
@@ -375,6 +385,250 @@ function streamPost(
   };
   return owner.fetchOwned(fetch, new Request(origin + path, init), {});
 }
+
+function meteredPost(
+  owner: ReturnType<typeof createOwnedModelTransport>,
+  endpoint: string,
+  withContextCurrent?: Parameters<
+    typeof createMeteredTransport
+  >[0]['withContextCurrent'],
+) {
+  const store = new FixtureStore();
+  const borrowing = deferred();
+  const meter = createMeteredTransport({
+    binding: modelBinding(),
+    callId: endpoint,
+    ownerId: 'fixture',
+    store,
+    signal: AbortSignal.timeout(4_000),
+    withContextCurrent,
+    async assertCurrent() {},
+    async activate() {},
+    provider: {
+      classify: () => ({ kind: 'model', protocol: 'openai-chat-completions' }),
+      async *stream() {},
+      requireTransportProof: true,
+      fetchOwned(...args) {
+        const sending = owner.fetchOwned(...args);
+        borrowing.resolve();
+        return sending;
+      },
+    },
+  });
+  return {
+    store,
+    borrowing: borrowing.promise,
+    post: (signal?: AbortSignal) =>
+      meter.run(() =>
+        fetch(endpoint, {
+          method: 'POST',
+          body: '{}',
+          headers: { 'content-type': 'application/json' },
+          signal,
+        }),
+      ),
+    drain: meter.drain,
+  };
+}
+
+it('keeps the first-write observer of a queued POST and settles a canceled waiter without dispatch', async () => {
+  const finishFirst = deferred();
+  const requests: { path: string; socket: Net.Socket }[] = [];
+  const server = createServer((request, response) => {
+    request.resume();
+    request.once('end', () => {
+      requests.push({ path: request.url!, socket: request.socket });
+      if (request.url === '/held') {
+        response.write('open');
+        void finishFirst.promise.then(() => response.end(' finished'));
+      } else response.end('completed');
+    });
+  });
+  const origin = await listen(server);
+  const owner = createOwnedModelTransport('model-queue', 1);
+  const release = installScopedFetch();
+  const held = meteredPost(owner, origin + '/held');
+  const canceled = meteredPost(owner, origin + '/canceled');
+  const write = vi.fn();
+  const guarded = meteredPost(
+    owner,
+    origin + '/guarded',
+    async (signal, _authority, dispatch) => {
+      signal.throwIfAborted();
+      await dispatch(undefined, write);
+    },
+  );
+  const stop = new AbortController();
+  try {
+    const first = await held.post();
+    const second = canceled.post(stop.signal);
+    void second.catch(() => {});
+    await canceled.borrowing;
+    const third = guarded.post();
+    void third.catch(() => {});
+    await guarded.borrowing;
+    stop.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    expect([...canceled.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+    ]);
+    expect(
+      [...canceled.store.slots.values()].map((slots) => slots.size),
+    ).toEqual([0]);
+    expect(requests.map(({ path }) => path)).toEqual(['/held']);
+    expect(write).not.toHaveBeenCalled();
+    finishFirst.resolve();
+    await expect(first.text()).resolves.toBe('open finished');
+    await expect((await third).text()).resolves.toBe('completed');
+    expect(write).toHaveBeenCalled();
+    expect([...guarded.store.rows.values()]).toMatchObject([
+      { dispatchObserved: true, outcome: 'closed', httpStatus: 200 },
+    ]);
+    expect(requests.map(({ path }) => path)).toEqual(['/held', '/guarded']);
+    expect(requests[1]!.socket).toBe(requests[0]!.socket);
+  } finally {
+    finishFirst.resolve();
+    stop.abort();
+    try {
+      await owner.close();
+      await Promise.all([held.drain(), canceled.drain(), guarded.drain()]);
+    } finally {
+      release();
+      await closeServer(server);
+    }
+  }
+});
+
+async function tlsHandshakeFixture(onHello: (index: number) => void) {
+  const peers: Net.Socket[] = [];
+  const server = createTcpServer((socket) => {
+    const index = peers.push(socket);
+    socket.on('error', () => {});
+    socket.once('data', () => onHello(index));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string')
+    throw Error('fixture_listener_missing');
+  return {
+    endpoint: `https://127.0.0.1:${address.port}`,
+    peers,
+    async close() {
+      for (const socket of peers) socket.destroy();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    },
+  };
+}
+
+it.each([false, true])(
+  'joins the pre-TLS TCP before releasing a canceled metered slot (guarded=%s)',
+  async (guarded) => {
+    const hello = deferred();
+    const peerClosed = deferred();
+    const server = await tlsHandshakeFixture(() => hello.resolve());
+    const owner = createOwnedModelTransport('model-tls-cancel', 1);
+    const release = installScopedFetch();
+    const stop = new AbortController();
+    const guard = vi.fn(async () => {
+      throw new Error('No HTTP request should reach the first-write guard');
+    });
+    const call = meteredPost(
+      owner,
+      server.endpoint,
+      guarded ? guard : undefined,
+    );
+    let closed = false;
+    fixture.onConnect = (socket) =>
+      socket.once('close', () => {
+        closed = true;
+      });
+    const finishAttempt = call.store.finishAttempt.bind(call.store);
+    vi.spyOn(call.store, 'finishAttempt').mockImplementation(
+      async (receipt) => {
+        expect(closed).toBe(true);
+        await finishAttempt(receipt);
+      },
+    );
+    try {
+      const request = call.post(stop.signal);
+      void request.catch(() => {});
+      await Promise.race([hello.promise, request]);
+      server.peers[0]!.once('close', () => peerClosed.resolve());
+      stop.abort();
+      await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      await peerClosed.promise;
+      expect(guard).not.toHaveBeenCalled();
+      expect(await owner.confirmClosed()).toBe(false);
+      expect([...call.store.rows.values()]).toMatchObject([
+        { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+      ]);
+      expect([...call.store.slots.values()].map((slots) => slots.size)).toEqual(
+        [0],
+      );
+    } finally {
+      fixture.onConnect = undefined;
+      stop.abort();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        release();
+        await server.close();
+      }
+    }
+  },
+);
+
+it('retains the physical socket cap through handshake failure with queued fetches', async () => {
+  const firstHello = deferred();
+  const secondHello = deferred();
+  const server = await tlsHandshakeFixture((index) =>
+    (index === 1 ? firstHello : secondHello).resolve(),
+  );
+  const { endpoint, peers } = server;
+  const owner = createOwnedModelTransport('tls-budget', 1);
+  const sockets = new Set<Net.Socket>();
+  let peak = 0;
+  fixture.onConnect = (socket) => {
+    sockets.add(socket);
+    peak = Math.max(peak, sockets.size);
+    socket.once('close', () => sockets.delete(socket));
+  };
+  const stop = new AbortController();
+  try {
+    const first = streamPost(owner, endpoint, '/first');
+    void first.catch(() => {});
+    await firstHello.promise;
+    const second = streamPost(owner, endpoint, '/second', stop.signal);
+    void second.catch(() => {});
+    peers[0]!.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+    await expect(first).rejects.toMatchObject({
+      cause: { code: 'ERR_SSL_WRONG_VERSION_NUMBER' },
+    });
+    await secondHello.promise;
+    const third = streamPost(owner, endpoint, '/third', stop.signal);
+    void third.catch(() => {});
+    expect(await Promise.race([third, setTimeout(30, 'queued')])).toBe(
+      'queued',
+    );
+    expect(peers).toHaveLength(2);
+    expect(peak).toBe(1);
+    stop.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sockets.size).toBe(0);
+  } finally {
+    fixture.onConnect = undefined;
+    stop.abort();
+    try {
+      await owner.close();
+    } finally {
+      await server.close();
+    }
+  }
+});
 
 it.each(['headers', 'stream'] as const)(
   'aborts the reused POST during %s and leaves the next connection usable',

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   createOwnedModelTransport,
   ModelGatewayError,
+  observeOwnedModelDispatch,
   type GatewayProvider,
   type ModelDispatchAuthority,
 } from '@allrice/model-gateway';
@@ -84,13 +85,14 @@ export function createCodexUpstreamTransport(
     { model: FetchOwned; auth?: FetchOwned }
   >();
   const fetchOwned: FetchOwned = (fetch, request, init, authority) => {
+    observeOwnedModelDispatch();
     if (!authority) throw new ModelGatewayError('AUTHORIZATION_DENIED');
     const scoped = proofs.get(authority);
     if (!scoped) throw new ModelGatewayError('AUTHORIZATION_DENIED');
     authority.assertCurrent();
     const send = request.url === oauthEndpoint ? scoped.auth : scoped.model;
     if (!send) throw new ModelGatewayError('AUTH_TRANSACTION_REQUIRED');
-    return send(fetch, request, init);
+    return send(fetch, request, init, authority);
   };
   let closing: Promise<void> | undefined;
   return {

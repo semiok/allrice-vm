@@ -621,9 +621,12 @@ it('reuses the real Codex SSE connection across turns and replaces it when the s
       ),
     );
   } finally {
-    await Promise.allSettled([gateway.close(), host.close()]).finally(() =>
-      upstream.close(),
-    );
+    const closed = await Promise.allSettled([gateway.close(), host.close()]);
+    await upstream.close();
+    expect(closed.map(({ status }) => status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+    ]);
   }
 }, 15_000);
 

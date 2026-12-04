@@ -4,8 +4,15 @@ import { expect, it } from 'vitest';
 import {
   closeServer,
   deferred,
+  FixtureStore,
   listen,
+  modelBinding,
 } from '../../../../../packages/model-gateway/src/gateway.fixture.js';
+import {
+  createMeteredTransport,
+  installScopedFetch,
+  withGatewayAuthTransaction,
+} from '../../../../../packages/model-gateway/src/transport.js';
 import { createCodexUpstreamTransport } from './codex-transport.js';
 
 it('closes model sockets independently while the OAuth response and durable writer finish', async () => {
@@ -85,7 +92,89 @@ it('closes model sockets independently while the OAuth response and durable writ
   } finally {
     releaseAuthResponse.resolve();
     releaseSave.resolve();
-    await Promise.allSettled([owner.close(), refresh]);
-    await closeServer(server);
+    try {
+      await Promise.all([owner.close(), refresh]);
+    } finally {
+      await closeServer(server);
+    }
   }
 }, 10_000);
+
+it('refuses an OAuth attempt bound to the retired credential writer before any dispatch', async () => {
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests++;
+    response.end('rotated');
+  });
+  const endpoint = (await listen(server)) + '/oauth';
+  const owner = createCodexUpstreamTransport('codex-writer-epoch', endpoint);
+  const previous = owner.openEpoch();
+  let selected = previous;
+  const store = new FixtureStore();
+  const starting = deferred();
+  const continueStart = deferred();
+  store.beforeStart = async () => {
+    starting.resolve();
+    await continueStart.promise;
+  };
+  const restoreFetch = installScopedFetch();
+  const meter = createMeteredTransport({
+    binding: modelBinding(),
+    callId: 'fixture-refresh',
+    ownerId: 'codex-writer-epoch',
+    store,
+    signal: AbortSignal.timeout(3_000),
+    async activate() {},
+    async assertCurrent() {},
+    provider: {
+      classify: () => ({ kind: 'auth-refresh', protocol: 'opaque' }),
+      async *stream() {},
+      async assertDispatchCurrent() {
+        return selected.bind({ assertCurrent() {} });
+      },
+      fetchOwned: owner.fetchOwned,
+      requireTransportProof: true,
+    },
+  });
+  try {
+    const pending = previous.authenticate(() =>
+      meter.run(() =>
+        withGatewayAuthTransaction(() =>
+          fetch(endpoint, {
+            method: 'POST',
+            body: '{}',
+            signal: AbortSignal.timeout(3_000),
+          }),
+        ),
+      ),
+    );
+    void pending.catch(() => {});
+    await Promise.race([starting.promise, pending]);
+    const retiring = previous.close();
+    void retiring.catch(() => {});
+    selected = owner.openEpoch();
+    continueStart.resolve();
+    await expect(pending).rejects.toMatchObject({
+      code: 'AUTH_TRANSACTION_REQUIRED',
+    });
+    await retiring;
+    expect(requests).toBe(0);
+    expect([...store.rows.values()]).toMatchObject([
+      {
+        kind: 'auth-refresh',
+        dispatchObserved: false,
+        outcome: 'failed',
+        httpStatus: null,
+      },
+    ]);
+  } finally {
+    continueStart.resolve();
+    try {
+      await owner.close();
+      await meter.drain();
+    } finally {
+      restoreFetch();
+      await closeServer(server);
+    }
+  }
+});

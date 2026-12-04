@@ -15,6 +15,7 @@ type RequestClose = {
 };
 type Observation = {
   requests: Map<object, RequestClose>;
+  owned?: { settled?: Promise<void> };
   onHeaders(socket: Socket): void;
   onBody(): void;
   onBodySent(): void;
@@ -26,6 +27,15 @@ const headers = channel('undici:client:sendHeaders');
 const bodyChunk = channel('undici:request:bodyChunkSent');
 const bodySent = channel('undici:request:bodySent');
 const trailers = channel('undici:request:trailers');
+
+/** Opt this attempt into exact wire accounting before local admission. The
+ * owned dispatcher joins a refused or aborted fetch before it can reject. */
+export function observeOwnedModelDispatch(settled?: Promise<void>): void {
+  const observation = dispatches.getStore();
+  if (!observation) return;
+  const owned = (observation.owned ??= {});
+  if (settled) owned.settled = settled;
+}
 
 /** Public Undici diagnostics, pinned by Node 22.23.2. Read only request object
  * identity and socket lifecycle; never inspect/log headers, credentials or body.
@@ -209,10 +219,13 @@ export function observeNativeClose(
     bodyCompleted,
     async abortRequestWrites() {
       for (const entry of observation.requests.values()) {
-        if (!entry.socket) continue;
-        entry.socket.destroy();
+        const { socket } = entry;
+        // EOF may already have returned this socket to the owned pool.
+        if (!socket || entry.complete) continue;
+        socket.destroy();
         await entry.closed;
       }
+      await observation.owned?.settled;
       restoreSocket();
     },
     get wroteBody() {
@@ -220,6 +233,15 @@ export function observeNativeClose(
     },
     get attachedSocket() {
       return attachedSocket;
+    },
+    get owned() {
+      return observation.owned !== undefined;
+    },
+    get mayHaveDispatched() {
+      return (
+        wroteBody ||
+        (assertFirstWrite ? firstWriteMayHaveFlushed : attachedSocket)
+      );
     },
     get rejectedBeforeFlush() {
       return (
@@ -241,6 +263,7 @@ export function observeNativeClose(
         if (!entry.socket?.destroyed) return false;
         await entry.settled;
       }
+      await observation.owned?.settled;
       return true;
     },
     /** A null Web body may be available at headers before the actual HTTP
