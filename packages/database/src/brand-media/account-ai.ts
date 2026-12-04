@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { stageDEntryTaskWake } from '../d-entry-task-queue/wakeups.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
@@ -864,8 +865,16 @@ export function cancelBrandMediaAiRun(
     const run = project(row);
     if (run.state !== 'queued' && run.state !== 'running') return run;
     if (run.canCancel === false) throw new BrandMediaError('generation_busy');
-    await tx`update allrice_d_entry_task_queue set state='cancelled',updated_at=clock_timestamp()
-      where id=${id} and state='queued'`;
+    const [cancelled] = await tx<
+      { person_id: string }[]
+    >`update allrice_d_entry_task_queue set state='cancelled',updated_at=clock_timestamp()
+      where id=${id} and state='queued' returning person_id`;
+    if (cancelled)
+      await stageDEntryTaskWake(tx, {
+        personId: cancelled.person_id,
+        kind: 'settled',
+        taskId: id,
+      });
     access.signal.throwIfAborted();
     await writeReceipt(tx, scope, id, { state: 'cancelled' });
     const [updated] = await tx<TaskRow[]>`${query} and q.id=${id}`;

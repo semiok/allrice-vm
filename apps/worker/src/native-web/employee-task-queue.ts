@@ -439,12 +439,7 @@ export function createEmployeeTaskDispatcher(input: {
     if (!(await queue.noteNoAcceptance(host, ticket, proof, signal))) {
       // A missing CAS can mean rollback, another generation, or a
       // temporarily frozen writer. Only discard after a current read.
-      const same = (await queue.readActiveAttempts(host, signal)).find(
-        (row) =>
-          row.id === ticket.id &&
-          row.claimId === ticket.claimId &&
-          row.attempt?.attemptId === ticket.attempt?.attemptId,
-      );
+      const [same] = await queue.readActiveAttempts(host, signal, ticket);
       if (same && !same.noAcceptance && !same.attempt?.messageId) return false;
     }
     unoffered.delete(ticket.id);
@@ -807,17 +802,22 @@ export function createEmployeeTaskDispatcher(input: {
   }
 
   return {
-    async dispatchOne(signal: AbortSignal) {
+    async dispatchOne(
+      signal: AbortSignal,
+      deferUntil?: (deadline: number) => void,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
       for (const { ticket, proof } of unoffered.values())
         if (!(await persistUnoffered(ticket, proof))) return false;
-      const unaccepted = await queue.readUnacceptedDispatch(host);
-      if (unaccepted?.noAcceptance)
-        return settleUnacceptedDispatch(unaccepted, unaccepted.noAcceptance);
-      const next = await queue.reserve(host);
-      if (!next) return false;
-      return dispatch(next, active);
+      const started = performance.now();
+      const scan = await queue.prepareDispatch(host);
+      if (!scan) return false;
+      if (scan.kind === 'unaccepted')
+        return settleUnacceptedDispatch(scan.task, scan.task.noAcceptance!);
+      if (scan.kind === 'reserved') return dispatch(scan.task, active);
+      if (scan.retryAfterMs !== null) deferUntil?.(started + scan.retryAfterMs);
+      return false;
     },
     async flushDelegationEvidence(signal: AbortSignal) {
       for (const { ticket, proof } of unoffered.values())
@@ -915,6 +915,7 @@ export function createEmployeeTaskDispatcher(input: {
         await Promise.allSettled(observations);
         throw error;
       }
+      return observedAttempts.length > 0 || unoffered.size > 0;
     },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);

@@ -20,7 +20,11 @@ export function createQueueTransactions(
   async function hostTransaction<T>(
     host: DEntryTaskHost,
     fn: (writer: DEntryTaskHostWriter, limit: number) => Promise<T>,
-    options?: { assertCommit?: () => void; reportLeaseBusy?: true },
+    options?: {
+      assertCommit?: () => void;
+      reportLeaseBusy?: true;
+      shouldTouch?: (result: NonNullable<T>) => boolean;
+    },
   ) {
     if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
     try {
@@ -30,7 +34,8 @@ export function createQueueTransactions(
           const limit = await lockQuota(writer.tx, host.personId);
           if (limit === null) return null;
           const result = await fn(writer, limit);
-          if (result) writer.touch();
+          if (result && (options?.shouldTouch?.(result) ?? true))
+            writer.touch();
           return result;
         },
         options?.assertCommit,

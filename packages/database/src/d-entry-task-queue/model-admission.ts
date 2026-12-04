@@ -22,6 +22,8 @@ import type {
 } from './types.ts';
 
 /** Exact account inbox acceptance and execution fence in the caller transaction. */
+import { stageDEntryTaskWake } from './wakeups.ts';
+
 export async function readLockedDEntryTaskModelAdmission(
   tx: Sql | TransactionSql,
   host: DEntryTaskHost,
@@ -193,6 +195,11 @@ export function createModelAdmissionMethods(
           armed,
         );
         await advance(writer, armed, row, null, acceptance);
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'observe',
+          taskId: row.id,
+        });
         signal.throwIfAborted();
         writer.touch();
       });

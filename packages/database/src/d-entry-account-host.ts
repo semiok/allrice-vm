@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
 import {
   PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
@@ -563,7 +564,7 @@ async function recordJoinedGoalHost(
   receiptId: string,
 ) {
   const { generation, vmId, instanceId, leaseEpoch } = key;
-  await tx`update allrice_d_entry_task_queue
+  const [retired] = await tx`update allrice_d_entry_task_queue
     set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
       updated_at=clock_timestamp()
     where person_id=${key.personId} and organization_id=${key.organizationId}
@@ -571,7 +572,10 @@ async function recordJoinedGoalHost(
       and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
       and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
       and (not (input ? 'retired') or
-        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})`;
+        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})
+    returning id`;
+  if (retired)
+    await stageDEntryTaskWake(tx, { personId: key.personId, kind: 'goal' });
 }
 
 export function createDEntryAccountHostStore(

@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
@@ -14,6 +15,7 @@ import {
   DEntryAccountHostFenceError,
   getDatabase,
   readDEntryTeamReturns,
+  subscribeDEntryTaskWakeups,
   type createDEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
@@ -31,6 +33,42 @@ import {
   createEmployeeTaskDispatcher,
 } from './employee-task-queue.js';
 import { waitForPromptFact } from './prompt-observation.js';
+
+const idleReconciliationMs = 5_000;
+const nativeReconciliationMs = 1_000;
+const receiptReconciliationMs = 2_000;
+
+function createTaskWake() {
+  let revision = 0;
+  let notify: (() => void) | undefined;
+  return {
+    snapshot: () => revision,
+    pulse() {
+      revision += 1;
+      notify?.();
+    },
+    async wait(previous: number, ms: number, signal: AbortSignal) {
+      signal.throwIfAborted();
+      if (previous !== revision || ms <= 0) return;
+      await new Promise<void>((resolve, reject) => {
+        const finish = () => {
+          clearTimeout(timer);
+          abort[Symbol.dispose]();
+          notify = undefined;
+        };
+        notify = () => {
+          finish();
+          resolve();
+        };
+        const timer = setTimeout(notify, ms).unref();
+        const abort = addAbortListener(signal, () => {
+          finish();
+          reject(signal.reason);
+        });
+      });
+    },
+  };
+}
 
 const denied = () => new DataAccessError('authorization_denied');
 const prompt = z.object({
@@ -137,18 +175,61 @@ export function createAccountTaskRuntime(input: {
       });
     },
   });
+  const dispatchWake = createTaskWake();
+  const goalWake = createTaskWake();
+  const teamWake = createTaskWake();
+  type Wake = ReturnType<typeof createTaskWake>;
+  const receipts = new Map<string, Set<Wake>>();
+  function pulseReceipts(ticket?: string) {
+    if (ticket) {
+      for (const wake of receipts.get(ticket) ?? []) wake.pulse();
+    } else {
+      for (const waiters of receipts.values())
+        for (const wake of waiters) wake.pulse();
+    }
+  }
+  const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
+    receive({ kind, taskId }) {
+      if (kind === 'goal') goalWake.pulse();
+      else dispatchWake.pulse();
+      if (kind === 'settled') teamWake.pulse();
+      if (kind === 'receipt' || kind === 'settled') pulseReceipts(taskId);
+    },
+    rescan() {
+      dispatchWake.pulse();
+      goalWake.pulse();
+      teamWake.pulse();
+      pulseReceipts();
+    },
+  });
+  const releaseFeed = addAbortListener(lifetime, () => {
+    void detachFeed().catch(() => {}); // Explicit close joins this promise.
+  });
   const done = (async () => {
     let connectionBackoff = 200;
     let databaseUnavailable = false;
     try {
       while (!lifetime.aborted) {
         try {
+          // Snapshot before the read so a commit concurrent with an empty
+          // scan cannot be lost between the database and the wait.
+          const revision = dispatchWake.snapshot();
+          let deadline = Infinity;
           if (
             !(await dispatcher.recoverOne(lifetime)) &&
-            !(await dispatcher.dispatchOne(lifetime))
+            !(await dispatcher.dispatchOne(lifetime, (next) => {
+              deadline = next;
+            }))
           ) {
-            await dispatcher.observeRunning(lifetime);
-            await delay(200, undefined, { signal: lifetime, ref: false });
+            const observing = await dispatcher.observeRunning(lifetime);
+            await dispatchWake.wait(
+              revision,
+              Math.min(
+                observing ? nativeReconciliationMs : idleReconciliationMs,
+                deadline - performance.now(),
+              ),
+              lifetime,
+            );
           }
           connectionBackoff = 200;
           databaseUnavailable = false;
@@ -199,6 +280,7 @@ export function createAccountTaskRuntime(input: {
   const goalObservation = (async () => {
     if (!observeGoalWork) return;
     while (!lifetime.aborted) {
+      const revision = goalWake.snapshot();
       try {
         await observeGoalWork(lifetime);
       } catch (error) {
@@ -209,11 +291,11 @@ export function createAccountTaskRuntime(input: {
           throw error;
       }
       if (!lifetime.aborted)
-        await delay(1_000, undefined, { signal: lifetime, ref: false }).catch(
-          (error: unknown) => {
+        await goalWake
+          .wait(revision, nativeReconciliationMs, lifetime)
+          .catch((error: unknown) => {
             if (!lifetime.aborted) throw error;
-          },
-        );
+          });
     }
   })();
   void goalObservation.catch((error: unknown) => closing.abort(error));
@@ -233,6 +315,7 @@ export function createAccountTaskRuntime(input: {
     }
     try {
       while (!lifetime.aborted) {
+        const revision = teamWake.snapshot();
         const ready = await getDatabase()
           .begin('read only', async (tx) => {
             await tx`set local statement_timeout = '1500ms'`;
@@ -266,7 +349,7 @@ export function createAccountTaskRuntime(input: {
             pending(error, delivery.runId);
           }
         }
-        await delay(1_000, undefined, { signal: lifetime, ref: false });
+        await teamWake.wait(revision, nativeReconciliationMs, lifetime);
       }
     } catch (error) {
       if (!lifetime.aborted) throw error;
@@ -304,11 +387,17 @@ export function createAccountTaskRuntime(input: {
     },
     async close(signal = AbortSignal.timeout(10_000)) {
       closing.abort();
+      releaseFeed[Symbol.dispose]();
       // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal, team] = await waitForPromptFact(
-          Promise.allSettled([joined, goalObservation, teamObservation]),
+        const [, goal, team, feed] = await waitForPromptFact(
+          Promise.allSettled([
+            joined,
+            goalObservation,
+            teamObservation,
+            detachFeed(),
+          ]),
           signal,
         );
         signal.throwIfAborted();
@@ -318,6 +407,7 @@ export function createAccountTaskRuntime(input: {
         );
         if (goal.status === 'rejected') throw goal.reason;
         if (team.status === 'rejected') throw team.reason;
+        if (feed.status === 'rejected') throw feed.reason;
       } catch (cause) {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
       }
@@ -382,35 +472,47 @@ export function createAccountTaskRuntime(input: {
         submitted,
         active,
       );
-      // A detached HTTP wait does not cancel the durable ticket. Keep the
-      // native ack accurate when quota admission is still pending.
-      for (;;) {
-        active.throwIfAborted();
-        const receipt = await queue.readPromptAcceptance(
-          context,
-          target,
-          task.id,
-        );
-        if (receipt.nativeAccepted)
-          return Response.json({
-            type: 'server-response',
-            rpcId: message.rpcId,
-            result: { ok: true, value: { accepted: true } },
-          });
-        if (['uncertain', 'failed', 'cancelled'].includes(receipt.state))
-          return Response.json({
-            type: 'server-response',
-            rpcId: message.rpcId,
-            result: {
-              ok: false,
-              error: {
-                code: 'gateway/unavailable',
-                message: 'ENTRY_ACTION_UNAVAILABLE',
-                details: {},
+      // A detached HTTP wait leaves the durable ticket for the owner. An
+      // early commit is covered by the first read, later commits by the feed.
+      const wake = createTaskWake();
+      const waiters = receipts.get(task.id) ?? new Set<Wake>();
+      receipts.set(task.id, waiters);
+      waiters.add(wake);
+      try {
+        for (;;) {
+          active.throwIfAborted();
+          const revision = wake.snapshot();
+          const receipt = await queue.readPromptAcceptance(
+            context,
+            target,
+            task.id,
+            submitted.requestId,
+          );
+          active.throwIfAborted();
+          if (receipt.nativeAccepted)
+            return Response.json({
+              type: 'server-response',
+              rpcId: message.rpcId,
+              result: { ok: true, value: { accepted: true } },
+            });
+          if (['uncertain', 'failed', 'cancelled'].includes(receipt.state))
+            return Response.json({
+              type: 'server-response',
+              rpcId: message.rpcId,
+              result: {
+                ok: false,
+                error: {
+                  code: 'gateway/unavailable',
+                  message: 'ENTRY_ACTION_UNAVAILABLE',
+                  details: {},
+                },
               },
-            },
-          });
-        await delay(200, undefined, { signal: active, ref: false });
+            });
+          await wake.wait(revision, receiptReconciliationMs, active);
+        }
+      } finally {
+        waiters.delete(wake);
+        if (waiters.size === 0) receipts.delete(task.id);
       }
     },
   };

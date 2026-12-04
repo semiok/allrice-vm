@@ -32,10 +32,13 @@ import type {
   DEntryTaskClaim,
   DEntryTaskHost,
   DEntryTaskHostAuthority,
+  DEntryTaskHostWriter,
   DEntryTaskNativeAcceptance,
   DEntryTaskNoAcceptance,
   Row,
 } from './types.ts';
+
+import { stageDEntryTaskWake } from './wakeups.ts';
 
 export function createExecutionMethods(
   { transaction, hostTransaction }: QueueTransactions,
@@ -124,58 +127,126 @@ export function createExecutionMethods(
         options.notAcceptedReceiptId,
         options.acceptance,
       );
+      const acknowledged =
+        options.acceptance && previous.native_message_id === null;
+      const becameUncertain =
+        to === 'uncertain' && previous.state !== 'uncertain';
+      if (release || acknowledged || becameUncertain)
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: release ? 'settled' : 'receipt',
+          taskId: row.id,
+        });
       return row;
     });
   }
 
+  async function reserve(
+    host: DEntryTaskHost,
+    { tx }: DEntryTaskHostWriter,
+    limit: number,
+  ) {
+    // Under A3's exact current VM fence, an old VM identifier cannot
+    // write on this account. Retire only work that never reached intake.
+    const retired =
+      await tx`update allrice_d_entry_task_queue set state=${queueTransitions.retireReplacedVm.to},
+      claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
+      updated_at=clock_timestamp()
+      where person_id=${host.personId} and organization_id=${host.organizationId}
+        and vm_id<>${host.vmId} and source<>'goal'
+        and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)} returning id`;
+    if (retired.length)
+      await stageDEntryTaskWake(tx, {
+        personId: host.personId,
+        kind: 'settled',
+      });
+    const [count] = await tx<
+      { used: number }[]
+    >`select count(*)::integer as used
+      from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
+        and ${countsAgainstQuota(tx, host)}`;
+    const newClaim = randomUUID();
+    if (count && count.used < limit) {
+      const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
+        state=${queueTransitions.reserve.to}, claim_id=${newClaim}, claim_instance_id=${host.instanceId},
+        claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
+        updated_at=clock_timestamp()
+        where id=(
+          select q.id from allrice_d_entry_task_queue q
+          where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+            and q.vm_id=${host.vmId} and q.source<>'goal'
+            and q.state=${sqlState(tx, queueTransitions.reserve.from[0])} and q.eligible_at<=clock_timestamp()
+            and not exists (select 1 from allrice_d_entry_task_queue incoming
+              where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
+                and (incoming.state in ${tx(active)}
+                  or (incoming.state='queued' and incoming.position<q.position
+                    and (incoming.source<>'goal' or incoming.native_message_id is not null
+                      or incoming.checkpoint is not null))))
+          order by q.dispatch_position limit 1
+        ) returning *`;
+      if (next) return claim(next);
+    }
+    // The old ticket can no longer arm after this CAS. No native call can
+    // have started while the exclusive row is still reserved.
+    const [reserved] = await tx<Row[]>`update allrice_d_entry_task_queue
+      set claim_id=${newClaim},updated_at=clock_timestamp()
+      where id=(select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and source<>'goal'
+          and claim_generation=${host.generation} and state=${sqlState(tx, queueTransitions.refreshReservation.from[0])}
+        order by position limit 1) returning *`;
+    return reserved ? claim(reserved) : null;
+  }
+
+  async function dispatchEvidence(tx: TransactionSql, host: DEntryTaskHost) {
+    const [result] = await tx<
+      { unaccepted: Row | null; retry_after_ms: number | null }[]
+    >`
+      select (
+        select row_to_json(q) from allrice_d_entry_task_queue q
+        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+          and q.vm_id=${host.vmId} and q.claim_generation=${host.generation}
+          and q.source<>'goal' and q.state in ('dispatching','recovering','uncertain')
+          and q.native_operation='dispatch' and q.no_acceptance_retryable is not null
+        order by q.dispatch_position limit 1
+      ) as unaccepted, (
+        select ceil(extract(epoch from (min(q.eligible_at)-statement_timestamp()))*1000)::float8
+        from allrice_d_entry_task_queue q
+        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+          and q.vm_id=${host.vmId} and q.source<>'goal' and q.state='queued'
+          and q.eligible_at>statement_timestamp()
+      ) as retry_after_ms`;
+    return {
+      unaccepted: result?.unaccepted ? claim(result.unaccepted) : null,
+      retryAfterMs: result?.retry_after_ms ?? null,
+    };
+  }
+
   return {
     reserve(host: DEntryTaskHost) {
-      return hostTransaction(host, async ({ tx }, limit) => {
-        // Under A3's exact current VM fence, an old VM identifier cannot
-        // write on this account. Retire only work that never reached intake.
-        await tx`update allrice_d_entry_task_queue set state=${queueTransitions.retireReplacedVm.to},
-          claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
-          updated_at=clock_timestamp()
-          where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id<>${host.vmId} and source<>'goal'
-            and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)}`;
-        const [count] = await tx<
-          { used: number }[]
-        >`select count(*)::integer as used
-          from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
-            and ${countsAgainstQuota(tx, host)}`;
-        const newClaim = randomUUID();
-        if (count && count.used < limit) {
-          const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
-            state=${queueTransitions.reserve.to}, claim_id=${newClaim}, claim_instance_id=${host.instanceId},
-            claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
-            updated_at=clock_timestamp()
-            where id=(
-              select q.id from allrice_d_entry_task_queue q
-              where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-                and q.vm_id=${host.vmId} and q.source<>'goal'
-                and q.state=${sqlState(tx, queueTransitions.reserve.from[0])} and q.eligible_at<=clock_timestamp()
-                and not exists (select 1 from allrice_d_entry_task_queue incoming
-                  where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
-                    and (incoming.state in ${tx(active)}
-                      or (incoming.state='queued' and incoming.position<q.position
-                        and (incoming.source<>'goal' or incoming.native_message_id is not null
-                          or incoming.checkpoint is not null))))
-              order by q.dispatch_position limit 1
-            ) returning *`;
-          if (next) return claim(next);
-        }
-        // The old ticket can no longer arm after this CAS. No native call can
-        // have started while the exclusive row is still reserved.
-        const [reserved] = await tx<Row[]>`update allrice_d_entry_task_queue
-          set claim_id=${newClaim},updated_at=clock_timestamp()
-          where id=(select id from allrice_d_entry_task_queue
-            where person_id=${host.personId} and organization_id=${host.organizationId}
-              and vm_id=${host.vmId} and source<>'goal'
-              and claim_generation=${host.generation} and state=${sqlState(tx, queueTransitions.refreshReservation.from[0])}
-            order by position limit 1) returning *`;
-        return reserved ? claim(reserved) : null;
-      });
+      return hostTransaction(host, (writer, limit) =>
+        reserve(host, writer, limit),
+      );
+    },
+
+    /** Read positive no-intake evidence and reserve under one A3/quota
+     * transaction. A delayed retry uses the same scan as the evidence. */
+    prepareDispatch(host: DEntryTaskHost) {
+      return hostTransaction(
+        host,
+        async (writer, limit) => {
+          const { unaccepted, retryAfterMs } = await dispatchEvidence(
+            writer.tx,
+            host,
+          );
+          if (unaccepted)
+            return { kind: 'unaccepted', task: unaccepted } as const;
+          const task = await reserve(host, writer, limit);
+          if (task) return { kind: 'reserved', task } as const;
+          return { kind: 'idle', retryAfterMs } as const;
+        },
+        { shouldTouch: (result) => result.kind !== 'idle' },
+      );
     },
 
     /** Record positive no-intake evidence without changing any authority,
@@ -213,6 +284,12 @@ export function createExecutionMethods(
             and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
+            if (result)
+              await stageDEntryTaskWake(tx, {
+                personId: host.personId,
+                kind: 'observe',
+                taskId: ticket.id,
+              });
             return Boolean(result);
           },
           signal,
@@ -228,14 +305,10 @@ export function createExecutionMethods(
     },
 
     readUnacceptedDispatch(host: DEntryTaskHost) {
-      return hostTransaction(host, async ({ tx }) => {
-        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
-          where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
-            and no_acceptance_retryable is not null order by dispatch_position limit 1`;
-        return row ? claim(row) : null;
-      });
+      return hostTransaction(
+        host,
+        async ({ tx }) => (await dispatchEvidence(tx, host)).unaccepted,
+      );
     },
 
     async arm(
@@ -381,6 +454,11 @@ export function createExecutionMethods(
         if (row.state === queueTransitions.releaseReservation.from[0]) {
           await tx`update allrice_d_entry_task_queue set state=${queueTransitions.releaseReservation.to}, claim_id=null,
             claim_instance_id=null, claim_epoch=null, claim_generation=null, updated_at=clock_timestamp() where id=${row.id}`;
+          await stageDEntryTaskWake(tx, {
+            personId: host.personId,
+            kind: 'ready',
+            taskId: row.id,
+          });
           return { kind: 'requeued', id: row.id } as const;
         }
         const [adopted] = await tx<Row[]>`update allrice_d_entry_task_queue
@@ -388,6 +466,11 @@ export function createExecutionMethods(
             claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
         if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
         await advance(writer, row, adopted);
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'observe',
+          taskId: adopted.id,
+        });
         return { kind: 'reconcile', task: claim(adopted) } as const;
       });
     },
@@ -397,6 +480,7 @@ export function createExecutionMethods(
     async readActiveAttempts(
       host: DEntryTaskHost,
       evidenceSignal?: AbortSignal,
+      ticket?: DEntryTaskClaim,
     ) {
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       async function read(tx: TransactionSql) {
@@ -404,6 +488,12 @@ export function createExecutionMethods(
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
             and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
+            ${
+              ticket
+                ? tx`and id=${ticket.id} and claim_id=${ticket.claimId}
+              and native_attempt_id=${ticket.attempt?.attemptId ?? null}`
+                : tx``
+            }
           order by position`;
         return rows.map(claim);
       }

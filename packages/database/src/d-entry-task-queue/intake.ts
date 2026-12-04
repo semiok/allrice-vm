@@ -27,6 +27,8 @@ import type { DEntryTaskHost, Row, Source } from './types.ts';
 
 /** Schedule callers provide the A5 transactional check of the exact occurrence.
  * No browser claims, guessed login sessions or native side effects in this callback. */
+import { stageDEntryTaskWake } from './wakeups.ts';
+
 export type AuthorizeQueuedSchedule = (
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
@@ -202,7 +204,14 @@ export function createIntakeMethods(
           ${source},${input.requestId},${login},${tx.json(input.input)},${queueTransitions.enqueue.to})
         on conflict (person_id,organization_id,source,request_id) do nothing
         returning id,state`;
-      if (inserted) return inserted;
+      if (inserted) {
+        await stageDEntryTaskWake(tx, {
+          personId: binding.personId,
+          kind: 'ready',
+          taskId: inserted.id,
+        });
+        return inserted;
+      }
       const [prior] = await tx<{ id: string; state: DEntryTaskQueueState }[]>`
         select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
           and organization_id=${binding.organizationId} and source=${source} and request_id=${input.requestId}
@@ -230,8 +239,12 @@ export function createIntakeMethods(
         const [created] =
           await tx`insert into allrice_d_entry_task_quotas(person_id,active_limit)
           values (${id},${limit}) on conflict (person_id) do nothing returning person_id`;
-        if (created) return;
+        if (created) {
+          await stageDEntryTaskWake(tx, { personId: id, kind: 'ready' });
+          return;
+        }
         const previous = await lockQuota(tx, id);
+        if (previous === limit) return;
         if (previous !== null && previous > limit) {
           const [alreadyArmed] = await tx<
             { count: number }[]
@@ -247,6 +260,7 @@ export function createIntakeMethods(
               and source<>'goal' and state=${sqlState(tx, queueTransitions.releaseReservation.from[0])} order by position offset ${keep})`;
         }
         await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
+        await stageDEntryTaskWake(tx, { personId: id, kind: 'ready' });
       });
     },
 
@@ -460,10 +474,17 @@ export function createIntakeMethods(
           await assertDEntryCutoverAdmission(tx, 'account');
         }
         signal.throwIfAborted();
-        await tx`update allrice_d_entry_task_queue
+        const [dismissed] = await tx`update allrice_d_entry_task_queue
           set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')`;
+            and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')
+            and input->>'teamReturnDismissed' is distinct from 'true' returning id`;
+        if (dismissed)
+          await stageDEntryTaskWake(tx, {
+            personId: host.personId,
+            kind: 'settled',
+            taskId: runId,
+          });
         const { assertDEntryAccountHostWriter } =
           await import('../d-entry-account-host.ts');
         await assertDEntryAccountHostWriter(tx, host, false, true);
@@ -477,6 +498,7 @@ export function createIntakeMethods(
       context: RequestContext,
       address: DEntryEmployeeSessionAddress,
       id: string,
+      requestId?: string,
     ) {
       if (
         !context.sessionId ||
@@ -493,12 +515,22 @@ export function createIntakeMethods(
           await assertDEntryCutoverAdmission(tx, 'account');
         }
         const [row] = await tx<
-          Pick<Row, 'workspace_id' | 'state' | 'native_message_id'>[]
+          Pick<
+            Row,
+            | 'workspace_id'
+            | 'state'
+            | 'native_attempt_id'
+            | 'native_receipt_id'
+            | 'native_message_id'
+            | 'native_cursor'
+          >[]
         >`
-          select q.workspace_id,q.state,q.native_message_id from allrice_d_entry_task_queue q
+          select q.workspace_id,q.state,q.native_attempt_id,q.native_receipt_id,q.native_message_id,q.native_cursor
+          from allrice_d_entry_task_queue q
           where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
             and q.native_session_id=${address.nativeSessionId}
-            and q.login_session_id=${context.sessionId} and ${visible(tx, context)}`;
+            and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
+            ${requestId === undefined ? tx`` : tx`and q.request_id=${requestId}`}`;
         if (
           !row ||
           !(
@@ -512,7 +544,11 @@ export function createIntakeMethods(
           return deny();
         return {
           state: row.state,
-          nativeAccepted: row.native_message_id !== null,
+          nativeAccepted:
+            row.native_attempt_id !== null &&
+            row.native_receipt_id !== null &&
+            row.native_message_id !== null &&
+            row.native_cursor !== null,
         };
       });
     },
@@ -643,6 +679,11 @@ export function createIntakeMethods(
           await tx`update allrice_d_entry_task_queue set state=${queueTransitions.cancel.to}, updated_at=clock_timestamp()
           where id=${taskId} and source<>'goal' and state=${sqlState(tx, queueTransitions.cancel.from[0])} returning id`;
         if (!cancelled) throw new DataAccessError('not_found');
+        await stageDEntryTaskWake(tx, {
+          personId: context.actor.id,
+          kind: 'settled',
+          taskId,
+        });
         return 'cancelled' as const;
       });
     },

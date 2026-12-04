@@ -56,6 +56,8 @@ import type {
   Row,
 } from './types.ts';
 
+import { stageDEntryTaskWake } from './wakeups.ts';
+
 async function lockGoal(tx: TransactionSql, scope: DEntryGoalScope) {
   const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
     where ${exactGoalScope(tx, scope)} and ${exactGoalClaim(tx, scope)}
@@ -65,12 +67,13 @@ async function lockGoal(tx: TransactionSql, scope: DEntryGoalScope) {
 
 async function writeGoalEvidence(
   tx: TransactionSql,
-  id: string,
+  row: Row,
   evidence: GoalEvidence,
 ) {
   await tx`update allrice_d_entry_task_queue
     set input=jsonb_set(input, '{goal}', ${tx.json(evidence)}), updated_at=clock_timestamp()
-    where id=${id}`;
+    where id=${row.id}`;
+  await stageDEntryTaskWake(tx, { personId: row.person_id, kind: 'goal' });
 }
 
 async function currentGoal(
@@ -193,6 +196,12 @@ async function settleGoalEvidence(
     native_receipt_id=${receiptId}, native_message_id=${messageId}, native_cursor=${cursor},
     updated_at=clock_timestamp()
     where id=${scope.executionId}`;
+  if (release)
+    await stageDEntryTaskWake(tx, {
+      personId: host.personId,
+      kind: 'settled',
+      taskId: row.id,
+    });
   return release ? 'settled' : 'pending';
 }
 
@@ -297,6 +306,10 @@ export function createGoalMethods(
         );
         signal.throwIfAborted();
         writer.touch();
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'goal',
+        });
         return activation;
       });
     },
@@ -379,7 +392,7 @@ export function createGoalMethods(
             if (evidence.mutation)
               return isDeepStrictEqual(evidence.mutation, receipt);
             if (evidence.close) return false;
-            await writeGoalEvidence(tx, row.id, {
+            await writeGoalEvidence(tx, row, {
               ...evidence,
               mutation: receipt,
             });
@@ -426,7 +439,7 @@ export function createGoalMethods(
             rounds: [...evidence.rounds, receipt],
           };
           if (evidence.rounds.length) {
-            await writeGoalEvidence(tx, row.id, updated);
+            await writeGoalEvidence(tx, row, updated);
             return true;
           }
           const [accepted] = await tx<Row[]>`
@@ -437,6 +450,10 @@ export function createGoalMethods(
           where id=${row.id} and state=${sqlState(tx, queueTransitions.firstGoalRound.from[0])} returning *`;
           if (!accepted) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
           await advance(writer, row, accepted, null, receipt);
+          await stageDEntryTaskWake(tx, {
+            personId: host.personId,
+            kind: 'goal',
+          });
           return true;
         }),
       );
@@ -462,7 +479,7 @@ export function createGoalMethods(
           if (!current) return false;
           signal.throwIfAborted();
           if (!current.recorded) {
-            await writeGoalEvidence(tx, current.row.id, {
+            await writeGoalEvidence(tx, current.row, {
               ...current.evidence,
               modelAttempts: [
                 ...current.evidence.modelAttempts,
@@ -540,6 +557,10 @@ export function createGoalMethods(
           where id=${row.id} and state in ${tx(queueTransitions.fenceGoal.from)} returning *`;
             if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
             await advance(writer, row, fenced);
+            await stageDEntryTaskWake(tx, {
+              personId: host.personId,
+              kind: 'goal',
+            });
             intentSignal?.throwIfAborted();
             return true;
           },
