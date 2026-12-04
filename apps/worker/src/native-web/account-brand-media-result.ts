@@ -162,6 +162,7 @@ export async function deliverAccountBrandMedia(
   );
   if (!claim) return { state: 'uncertain' };
   if (claim.kind === 'existing') return { state: claim.state };
+  const { id: operationId } = claim;
   let settleMeter: typeof claim.meter | undefined = claim.meter;
   let dispatchObserved: boolean | null = false;
   type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;
@@ -172,7 +173,7 @@ export async function deliverAccountBrandMedia(
     // even if access was withdrawn before results could be attached.
     await db`update allrice_image_operations set usage=${receipt.usage ? db.json(receipt.usage) : null},
       provider_request_id=${receipt.requestId}
-      where id=${claim!.id} and run_id=${runId} and organization_id=${scope.organizationId}
+      where id=${operationId} and run_id=${runId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and status='running'`;
   }
 
@@ -189,7 +190,7 @@ export async function deliverAccountBrandMedia(
           current(tx, async () => {
             const [reserved] =
               await tx`update allrice_image_operations set error_code=null
-              where id=${claim.id} and run_id=${runId} and status='running'
+              where id=${operationId} and run_id=${runId} and status='running'
                 and error_code=${brandMediaImageBeforeSend} returning id`;
             if (!reserved) throw new DataAccessError('authorization_denied');
           }),
@@ -267,8 +268,8 @@ export async function deliverAccountBrandMedia(
         await assertBrandMediaImageArticle(tx, context, ticket);
         await tx`update allrice_image_operations set status='succeeded',completed_at=now(),
         result=${tx.json({ modelContent: JSON.stringify(file), summary: '已生成配图' })}
-        where id=${claim.id} and run_id=${runId} and status='running'`;
-        return settleBrandMediaAi(tx, ticket, runId, output, file, claim.id);
+        where id=${operationId} and run_id=${runId} and status='running'`;
+        return settleBrandMediaAi(tx, ticket, runId, output, file, operationId);
       }),
     );
     return { state: receipt.state };
@@ -306,7 +307,7 @@ export async function deliverAccountBrandMedia(
     if (receipt) await recordProvider(receipt);
     await db`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
       completed_at=now(),error_code=${known ? code : 'IMAGE_RESULT_UNKNOWN'}
-      where id=${claim.id} and run_id=${runId} and status='running'`;
+      where id=${operationId} and run_id=${runId} and status='running'`;
     if (!known)
       await db.begin((tx) => recordBrandMediaAiUnknown(tx, ticket, runId));
     throw error;
