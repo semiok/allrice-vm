@@ -637,11 +637,7 @@ export function createEmployeeTaskDispatcher(input: {
           await settleUnacceptedDispatch(armed, proof);
         }
       } catch (settlementError) {
-        if (
-          unoffered.has(armed.id) ||
-          accountTaskDatabaseUnavailable(settlementError)
-        )
-          throw settlementError;
+        if (unoffered.has(armed.id)) throw settlementError;
         throw new AggregateError(
           [error, settlementError],
           'D_ENTRY_TASK_SETTLEMENT_FAILED',
