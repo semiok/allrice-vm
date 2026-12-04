@@ -110,6 +110,20 @@ export function retryableAccountQueueConnection(error: unknown): boolean {
   );
 }
 
+function retryableAccountObservation(error: unknown): boolean {
+  if (
+    error instanceof AggregateError &&
+    error.message === 'D_ENTRY_TASK_OBSERVATION_FAILED'
+  )
+    return error.errors.every(retryableAccountObservation);
+  return (
+    error instanceof DEntryAccountHostFenceError ||
+    retryableAccountQueueConnection(error) ||
+    accountTaskDatabaseUnavailable(error) ||
+    ['55P03', '57014'].includes(databaseErrorCode(error) ?? '')
+  );
+}
+
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
  * evidence and inbox operations. A5 uses the same writer for Run attribution. */
 export function createAccountTaskRuntime(input: {
@@ -335,13 +349,7 @@ export function createAccountTaskRuntime(input: {
                   (observing ? nativeReconciliationMs : idleReconciliationMs),
               );
           } catch (error) {
-            if (
-              !(error instanceof DEntryAccountHostFenceError) &&
-              !retryableAccountQueueConnection(error) &&
-              !accountTaskDatabaseUnavailable(error) &&
-              !['55P03', '57014'].includes(databaseErrorCode(error) ?? '')
-            )
-              throw error;
+            if (!retryableAccountObservation(error)) throw error;
             fullObservationAt = Math.min(
               fullObservationAt,
               performance.now() + nativeReconciliationMs,

@@ -402,10 +402,14 @@ export function createEmployeeTaskDispatcher(input: {
       if (signal.aborted) throw error;
       // A temporary read error cannot revoke the recovery decision already
       // fenced by A3. A later observation must still be able to use it.
+      const attempt = task.attempt;
       if (
-        task.source !== 'schedule' &&
         task.state === 'recovering' &&
-        task.attempt?.generation !== host.generation
+        attempt?.generation !== host.generation &&
+        (task.source === 'delegation' ||
+          (task.source === 'prompt' &&
+            attempt?.messageId &&
+            attempt.cursor !== null))
       )
         return null;
       // A failed read proves no native outcome. Keep the attempt active so
@@ -806,13 +810,9 @@ export function createEmployeeTaskDispatcher(input: {
     observed: DEntryTaskRecoveryObservation,
     active: AbortSignal,
   ) {
-    if (observed.kind === 'team-return-pending') {
-      await reconcile(task, active, observed);
-      return;
-    }
     if (
-      task.state === 'recovering' &&
-      (observed.kind === 'checkpoint' || observed.kind === 'unknown')
+      task.state === 'recovering' ||
+      observed.kind === 'team-return-pending'
     ) {
       await reconcile(task, active, observed);
       return;
@@ -955,13 +955,15 @@ export function createEmployeeTaskDispatcher(input: {
         };
         await (commit ? commit(apply) : apply());
       });
-      try {
-        await Promise.all(observations);
-      } catch (error) {
-        // Join sibling reads and settlements before reporting a failed loop.
-        await Promise.allSettled(observations);
-        throw error;
-      }
+      // Join every read and settlement. One transient read must not hide
+      // an independent native receipt violation in the same batch.
+      const outcomes = await Promise.allSettled(observations);
+      const failures = outcomes.flatMap((outcome) =>
+        outcome.status === 'rejected' ? [outcome.reason as unknown] : [],
+      );
+      if (failures.length === 1) throw failures[0];
+      if (failures.length)
+        throw new AggregateError(failures, 'D_ENTRY_TASK_OBSERVATION_FAILED');
       return observedAttempts.length > 0 || unoffered.size > 0;
     },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
