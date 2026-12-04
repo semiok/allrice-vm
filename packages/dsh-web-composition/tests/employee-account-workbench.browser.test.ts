@@ -4534,6 +4534,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.method() === 'POST' &&
             request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
             inFirstRoot(request);
+          const isTeamReceiptRead = (request: PlaywrightRequest) =>
+            isTeamRead(request) &&
+            Boolean(
+              JSON.parse(request.postDataJSON().envelope).payload.args
+                .readbackGrantEpoch,
+            );
           const pendingTeamReads = new Set<PlaywrightRequest>();
           const trackTeamRead = (request: PlaywrightRequest) => {
             if (isTeamRead(request)) pendingTeamReads.add(request);
@@ -5411,7 +5417,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0), {
                   timeout: 7000,
                 });
-                recovery = await holdTeamRpc(isTeamRead, 503);
+                recovery = await holdTeamRpc(isTeamReceiptRead, 503);
                 alternating.release();
                 const recoveryRequest = await recovery.entered;
                 await clickComposerFirstFrame(true);
@@ -5421,7 +5427,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   response: Awaited<ReturnType<Page['waitForResponse']>>,
                 ) => {
                   if (
-                    isTeamRead(response.request()) &&
+                    isTeamReceiptRead(response.request()) &&
                     response.status() === 200
                   )
                     timeline.push('readback');
@@ -5439,7 +5445,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ),
                     page.waitForResponse(
                       (response) =>
-                        isTeamRead(response.request()) &&
+                        isTeamReceiptRead(response.request()) &&
                         response.status() === 200,
                     ),
                     page.waitForResponse((response) => {
