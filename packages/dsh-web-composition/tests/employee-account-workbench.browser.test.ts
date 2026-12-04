@@ -25,6 +25,7 @@ import {
   IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
+import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
@@ -54,11 +55,13 @@ import {
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
+  readLockedPersonVmEmployeeInstructions,
   readPlatformModelSettings,
   withDEntryAccountModelPoolDispatch,
   subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import {
   createRuntimeFixtureDatabase,
@@ -2365,12 +2368,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeVersionId: version.id,
             };
             // The isolated rc.2 fixture has already created the native IDs.
-            const claim = await db.begin((tx) =>
-              claimDEntryEmployeeSessionRoot(tx, target, {
+            const claim = await db.begin(async (tx) => {
+              const profile = await readLockedPersonVmEmployeeInstructions(tx, {
+                employeeInstanceId,
+                employeeVersionId: version.id,
+              });
+              return claimDEntryEmployeeSessionRoot(tx, target, {
                 ...preset,
-                instructions: 'Synthetic browser employee',
-              }),
-            );
+                instructions: renderEmployeeInstructions(profile),
+              });
+            });
             expect(claim).toBeTruthy();
             await db.begin((tx) =>
               pinDEntryEmployeeSession(tx, {
@@ -5692,6 +5699,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
           ).toBe(true);
+          await preparePersonNativeWebRoster(context, db);
           const aiRunner = (brandAi = await openBrandMediaAiBrowserRunner({
             host: hostKey,
             store: accountStore,

@@ -17,10 +17,12 @@ import {
   openDEntryAccountThread,
   pinDEntryEmployeeSession,
   prepareBrandMediaAiInput,
+  readLockedPersonVmEmployeeInstructions,
   recordDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
   type DEntryTaskQueue,
 } from '@allrice/database';
+import { renderEmployeeInstructions } from '../src/native-web/employee-instructions.js';
 
 export const brandMediaFixturePng =
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWNgYPgPRmAKABf2A/38FIMyAAAAAElFTkSuQmCC';
@@ -69,9 +71,10 @@ export async function enqueueBrandMediaFixture(input: {
   const nativeSessionId = randomUUID();
   const brief = await db.begin(async (tx) => {
     const brief = await prepareBrandMediaAiInput(tx, context, ticket, signal);
+    const profile = await readLockedPersonVmEmployeeInstructions(tx, identity);
     await claimDEntryEmployeeSessionRoot(tx, target, {
       ...preset,
-      instructions: 'Fixture employee',
+      instructions: renderEmployeeInstructions(profile),
     });
     await pinDEntryEmployeeSession(tx, {
       ...target,
