@@ -612,6 +612,62 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 30_000);
 
+    it('commits a new session with only its creation request when the receipt arrives first', async () => {
+      const { page, bootstrap, first, next, calls, interceptSelect } =
+        await open();
+      try {
+        interceptSelect(async (route) => {
+          const { operationId, selection } = route.request().postDataJSON();
+          expect(operationId).toEqual(expect.any(String));
+          expect(selection).toEqual({
+            workspaceId: next.root.workspaceId,
+            employeeInstanceId: next.root.employeeInstanceId,
+          });
+          await route.fulfill({
+            json: {
+              threadId: operationId,
+              directory: {
+                ...bootstrap.directory,
+                revision: 2,
+                workspace: {
+                  ...bootstrap.directory.workspace,
+                  sessions: [
+                    first.session,
+                    { ...next.session, id: operationId },
+                  ],
+                },
+                roots: [first.root, { ...next.root, threadId: operationId }],
+              },
+            },
+          });
+        });
+        await page
+          .getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          })
+          .click();
+        await page.waitForFunction(
+          (nativeId) => window.__f0.selection().native === nativeId,
+          next.root.nativeSessionId,
+        );
+        const selected = await page.evaluate(() => window.__f0.selection());
+        expect(selected.thread).toEqual(expect.any(String));
+        expect(selected.thread).not.toBe(first.root.threadId);
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          selected.thread,
+        );
+        expect(calls).toEqual([
+          {
+            workspaceId: next.root.workspaceId,
+            employeeInstanceId: next.root.employeeInstanceId,
+          },
+        ]);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
     it('keeps an acknowledged root exact while waiting for the native lists', async () => {
       const { page, bootstrap, first, next, interceptSelect } = await open();
       const acknowledged = {

@@ -73,6 +73,7 @@ import {
 import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
+  accountSelectReceiptSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import {
@@ -200,7 +201,7 @@ browserCookie.get = () => accountCookie.getStore();
 
 type SlowSelectionEvent =
   | { kind: 'focus' }
-  | { kind: 'select-response'; status: number }
+  | { kind: 'select-response' | 'recheck-response'; status: number }
   | { kind: 'commit'; threadId: string }
   | { kind: 'read'; nativeSessionId: string }
   | { kind: 'read-response'; status: number };
@@ -9035,17 +9036,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.url() === selectUrl &&
             typeof request.postDataJSON()?.operationId === 'string';
           const focusDispatched = Promise.withResolvers<void>();
-          const creationPersisted = Promise.withResolvers<void>();
+          const creationPersisted = Promise.withResolvers<number>();
+          const rechecked = Promise.withResolvers<number>();
+          const releaseRecheck = Promise.withResolvers<void>();
           void creationPersisted.promise.catch(() => {});
+          void rechecked.promise.catch(() => {});
           const holdCreation = async (route: Route) => {
-            if (!isCreation(route.request())) return route.fallback();
+            const request = route.request();
+            if (!isCreation(request)) {
+              const created = explicitCreates[0];
+              if (
+                !created ||
+                request.postDataJSON()?.selection?.threadId !== created.threadId
+              )
+                return route.fallback();
+              try {
+                const reply = await route.fetch();
+                rechecked.resolve(reply.status());
+                await releaseRecheck.promise;
+                await route.fulfill({ response: reply });
+              } catch (error) {
+                rechecked.reject(error);
+                await route.abort().catch(() => {});
+              }
+              return;
+            }
             try {
               const reply = await route.fetch();
               if (!reply.ok())
                 throw Error(
                   `Fixture new-session selection failed ${reply.status()} ${await reply.text()}`,
                 );
-              creationPersisted.resolve();
+              const { directory: receipt } = accountSelectReceiptSchema.parse(
+                await reply.json(),
+              );
+              creationPersisted.resolve(receipt.revision);
               // Keep Chromium on the old root across at least one renewal.
               await Promise.all([delay(2_200), focusDispatched.promise]);
               await route.fulfill({ response: reply });
@@ -9104,15 +9129,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             };
             window.fetch = async (input, init) => {
-              if (
-                input === selectPath &&
-                typeof init?.body === 'string' &&
-                typeof JSON.parse(init.body).operationId === 'string'
-              ) {
-                selecting = true;
-                const reply = await original(input, init);
-                events.push({ kind: 'select-response', status: reply.status });
-                return reply;
+              if (input === selectPath && typeof init?.body === 'string') {
+                const creating =
+                  typeof JSON.parse(init.body).operationId === 'string';
+                selecting ||= creating;
+                if (selecting) {
+                  const reply = await original(input, init);
+                  events.push({
+                    kind: creating ? 'select-response' : 'recheck-response',
+                    status: reply.status,
+                  });
+                  return reply;
+                }
               }
               if (
                 selecting &&
@@ -9146,6 +9174,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.evaluate(recordGuidePaints);
           const newDirectory = holdGuideDirectory(employeeInstanceId);
           const previousBottom = await composerBottom(page);
+          const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
           const releaseTeamRead = Promise.withResolvers<void>();
           let created: (typeof explicitCreates)[number];
@@ -9153,7 +9182,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .getByRole('button', { name: /和 产品策划 开新会话/ })
               .click();
-            await waitForAccountFixture(
+            const receiptRevision = await waitForAccountFixture(
               'new-session creation',
               creationPersisted.promise,
             );
@@ -9169,14 +9198,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // receipt is still held, then require exactly one root recheck.
             if (!publishFixtureDirectory)
               throw Error('Missing account mux publisher');
-            directory.revision++;
-            await publishFixtureDirectory(browserDirectory());
+            expect(directory.revision).toBeGreaterThanOrEqual(receiptRevision);
+            const snapshot = browserDirectory();
+            const projectedTitle = '已投影的新会话';
+            await publishFixtureDirectory({
+              ...snapshot,
+              revision: ++directory.revision,
+              workspace: {
+                ...snapshot.workspace,
+                sessions: snapshot.workspace.sessions.map((session) =>
+                  session.id === created.threadId
+                    ? { ...session, title: projectedTitle }
+                    : session,
+                ),
+              },
+            });
             await page.waitForFunction(
-              (id) =>
+              ({ id, title }) =>
                 window.__ALLRICE_ACCOUNT_WORKBENCH__
                   ?.getDirectory()
-                  ?.roots.some(({ target }) => target.threadId === id),
-              created.threadId,
+                  ?.workspace.sessions.some(
+                    (session) => session.id === id && session.title === title,
+                  ),
+              { id: created.threadId, title: projectedTitle },
             );
             await page.evaluate(() => {
               window.dispatchEvent(new Event('focus'));
@@ -9188,6 +9232,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await reply.json()).toMatchObject({
               threadId: created.threadId,
             });
+            expect(
+              await waitForAccountFixture(
+                'new-session recheck',
+                rechecked.promise,
+              ),
+            ).toBe(200);
+            expect(page.url()).toBe(previousUrl);
+            expect(await editor(roots[1]!).isVisible()).toBe(true);
+            expect(await editor(created).count()).toBe(0);
+            expect(
+              await page.evaluate(
+                () => window.__a6Observed?.selections.at(-1)?.threadId,
+              ),
+            ).toBe(roots[1]!.threadId);
+            releaseRecheck.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
@@ -9243,6 +9302,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           } finally {
             focusDispatched.resolve();
+            releaseRecheck.resolve();
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             newDirectory.release();
@@ -9266,6 +9326,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(selectionEvents).toEqual([
             { kind: 'focus' },
             { kind: 'select-response', status: 200 },
+            { kind: 'recheck-response', status: 200 },
             { kind: 'commit', threadId: created.threadId },
             { kind: 'read', nativeSessionId: created.nativeSessionId },
             { kind: 'read-response', status: 200 },
