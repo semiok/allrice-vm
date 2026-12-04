@@ -6,36 +6,6 @@
   flex-direction: column;
 }
 
-/* The blank native seat contains both the guide and the original composer.
-   Expand that seat only while the guide is mounted. */
-:global([data-conversation-content][data-content-phase='hero'])
-  > :global([data-conversation-scroll]):has(
-    > :global([data-composer-seat]) .shell
-  ) {
-  justify-content: flex-start;
-  overflow: hidden;
-  scrollbar-gutter: auto;
-}
-
-:global([data-composer-seat]):has(.shell) {
-  flex: 1;
-  min-block-size: 0;
-}
-
-:global([data-composer-seat])
-  :has(> :global([data-slot='conversation.input.dock']) > .shell) {
-  flex: 1;
-  min-block-size: 0;
-  inline-size: 100%;
-  padding-block-end: var(--ar-space-4);
-}
-
-:global([data-composer-seat])
-  :has(> :global([data-slot='conversation.input.dock']) > .shell)
-  > :has(.hiddenMark) {
-  display: none;
-}
-
 .column {
   box-sizing: border-box;
   inline-size: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
@@ -55,10 +25,20 @@
 }
 
 .scroll {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-block-size: 0;
   overflow-y: auto;
   scrollbar-width: thin;
+}
+
+.scroll > .column {
+  flex: none;
+}
+
+.home {
+  margin-block-start: auto;
 }
 
 .header + .scroll .column {
