@@ -3,7 +3,6 @@ import { addAbortListener } from 'node:events';
 import { connect, type Socket } from 'node:net';
 import { Client, buildConnector, errors, type Dispatcher } from 'undici';
 import {
-  MODEL_STREAMS_PER_PERSON,
   ModelGatewayError,
   type GatewayProvider,
   type ModelDispatchAuthority,
@@ -11,8 +10,11 @@ import {
 import { observeOwnedModelDispatch } from './native-close.ts';
 
 const idleTimeoutMs = 35_000;
+// This owner is shared by everyone on the route. The per-person limit is
+// enforced separately by the gateway ledger, so one person cannot fill it.
+const modelConnectionsPerRoute = 64;
 
-type Connection = { socket: Socket; closed: Promise<void> };
+type Connection = { socket: Socket; secure?: Socket; closed: Promise<void> };
 type Lane = {
   client?: Client;
   connection?: Connection;
@@ -30,7 +32,7 @@ function destroyConnection(lane: Lane) {
  * queues a second request in another request's diagnostics context. */
 export function createOwnedModelTransport(
   ownerId: string,
-  connections: number = MODEL_STREAMS_PER_PERSON,
+  connections: number = modelConnectionsPerRoute,
 ) {
   if (!Number.isSafeInteger(connections) || connections < 1)
     throw new errors.InvalidArgumentError('Invalid upstream connection limit');
@@ -107,7 +109,7 @@ export function createOwnedModelTransport(
             socket.destroy();
           }
           socket.on('error', fail);
-          lane.connection = {
+          const connection: Connection = {
             socket,
             closed: new Promise<void>((resolve) => {
               socket.once('close', () => {
@@ -123,6 +125,7 @@ export function createOwnedModelTransport(
               });
             }),
           };
+          lane.connection = connection;
           socket.once('connect', () => {
             if (signal.aborted) {
               socket.destroy();
@@ -141,7 +144,10 @@ export function createOwnedModelTransport(
                 (error, secureSocket) => {
                   if (error) fail(error);
                   else if (failure || signal.aborted) secureSocket.destroy();
-                  else settle(null, secureSocket);
+                  else {
+                    connection.secure = secureSocket;
+                    settle(null, secureSocket);
+                  }
                 },
               );
             } catch (error) {
@@ -184,9 +190,12 @@ export function createOwnedModelTransport(
     const lane = await acquire(signal);
     lane.signal = signal;
     let resolveSettled!: () => void;
-    const settled = new Promise<void>((resolve) => {
+    let rejectSettled!: (error: unknown) => void;
+    const settled = new Promise<void>((resolve, reject) => {
       resolveSettled = resolve;
+      rejectSettled = reject;
     });
+    void settled.catch(() => {});
     observeOwnedModelDispatch(settled);
     lane.settled = settled;
     let submitted = false;
@@ -197,15 +206,31 @@ export function createOwnedModelTransport(
     function finish(failed: boolean) {
       if (finished) return;
       finished = true;
-      const joined =
-        failed || signal.aborted ? destroyConnection(lane) : Promise.resolve();
-      void joined.then(() => {
-        abort[Symbol.dispose]();
-        lane.signal = undefined;
-        lane.settled = undefined;
-        release(lane);
-        resolveSettled();
-      });
+      const connection = lane.connection;
+      if (failed) connection?.socket.destroy();
+      void Promise.resolve()
+        .then(async () => {
+          // Undici calls onComplete before retiring a socket whose upload was
+          // cut short by a response. Join that socket before returning the lane.
+          if (
+            failed ||
+            signal.aborted ||
+            connection?.secure?.destroyed ||
+            connection?.socket.destroyed
+          )
+            await destroyConnection(lane);
+          // A failed Client may retain parser/queue state (e.g. TLS alt-name
+          // rejection). A later request starts with a clean Client in this lane.
+          if (failed) {
+            await lane.client?.destroy();
+            lane.client = undefined;
+          }
+          lane.signal = undefined;
+          lane.settled = undefined;
+          release(lane);
+        })
+        .finally(() => abort[Symbol.dispose]())
+        .then(resolveSettled, rejectSettled);
     }
     const dispatcher: Pick<Dispatcher, 'dispatch'> = {
       dispatch(options, handler) {

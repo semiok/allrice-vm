@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -200,7 +201,7 @@ it('completes validated TLS after the first of two candidate addresses fails', a
   const certPath = join(dir, 'fixture-cert.pem');
   const trusted = getCACertificates();
   const owner = createOwnedModelTransport('multi-address-fixture');
-  const wrongName = createOwnedModelTransport('invalid-name-fixture');
+  const wrongName = createOwnedModelTransport('invalid-name-fixture', 1);
   const failures: string[] = [];
   let server: ReturnType<typeof createHttpsServer> | undefined;
   try {
@@ -261,6 +262,40 @@ it('completes validated TLS after the first of two candidate addresses fails', a
     ).rejects.toMatchObject({
       cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
     });
+    await promisify(execFile)('openssl', [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:P-256',
+      '-nodes',
+      '-subj',
+      '/CN=other.localhost',
+      '-addext',
+      'subjectAltName=DNS:other.localhost',
+      '-days',
+      '1',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+    ]);
+    const [correctedKey, correctedCertificate] = await Promise.all([
+      readFile(keyPath, 'utf8'),
+      readFile(certPath, 'utf8'),
+    ]);
+    server.setSecureContext({ key: correctedKey, cert: correctedCertificate });
+    setDefaultCACertificates([...trusted, cert, correctedCertificate]);
+    await expect(
+      (
+        await wrongName.fetchOwned(
+          fetch,
+          new Request(endpoint, { signal: AbortSignal.timeout(1_000) }),
+          {},
+        )
+      ).text(),
+    ).resolves.toBe('TLS ready');
   } finally {
     fixture.lookup = undefined;
     fixture.onConnect = undefined;
@@ -389,9 +424,10 @@ function streamPost(
 function meteredPost(
   owner: ReturnType<typeof createOwnedModelTransport>,
   endpoint: string,
-  withContextCurrent?: Parameters<
-    typeof createMeteredTransport
-  >[0]['withContextCurrent'],
+  checkpoints: Pick<
+    Parameters<typeof createMeteredTransport>[0],
+    'withContextCurrent' | 'canDispatchModel'
+  > = {},
 ) {
   const store = new FixtureStore();
   const borrowing = deferred();
@@ -401,7 +437,7 @@ function meteredPost(
     ownerId: 'fixture',
     store,
     signal: AbortSignal.timeout(4_000),
-    withContextCurrent,
+    ...checkpoints,
     async assertCurrent() {},
     async activate() {},
     provider: {
@@ -431,6 +467,126 @@ function meteredPost(
   };
 }
 
+it('holds full-upload authority until TCP closes when the upstream returns 413 on the first chunk', async () => {
+  const bytes: string[] = [];
+  const server = createServer((request, response) => {
+    request.once('data', (part: Buffer) => {
+      bytes.push(part.toString());
+      response.writeHead(413, { 'content-length': 0 });
+      response.end();
+    });
+  });
+  const endpoint = new URL(await listen(server));
+  let clientClosed = false;
+  fixture.onConnect = (socket) =>
+    socket.once('close', () => {
+      clientClosed = true;
+    });
+  const entered = vi.fn();
+  try {
+    const result = await runWithOwnedNativeFetch(
+      endpoint,
+      64,
+      AbortSignal.timeout(3_000),
+      () =>
+        fetch(endpoint, {
+          method: 'POST',
+          duplex: 'half',
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              // Keep the upload incomplete after the first chunk.
+              controller.enqueue(Buffer.from('first'));
+            },
+          }),
+        } as RequestInit & { duplex: 'half' }),
+      async (active, write) => {
+        entered();
+        try {
+          await write(active);
+        } finally {
+          expect(clientClosed).toBe(true);
+        }
+      },
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'UNSUPPORTED_UPSTREAM' },
+    });
+    expect(entered).toHaveBeenCalledTimes(1);
+    expect(bytes).toEqual(['first']);
+  } finally {
+    fixture.onConnect = undefined;
+    await closeServer(server);
+  }
+});
+
+it.each(['cancel at sendHeaders', 'idle socket reset'] as const)(
+  'records a known zero-byte failure and recovers on the next POST (%s)',
+  async (fault) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url!);
+      request.resume();
+      request.once('end', () => response.end('complete'));
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-zero-write', 1);
+    const restore = installScopedFetch();
+    const call = meteredPost(owner, origin + '/refused');
+    const stop = new AbortController();
+    let first: Net.Socket | undefined;
+    fixture.onConnect = (socket) => {
+      first ??= socket;
+    };
+    const failAt = channel(
+      fault === 'idle socket reset'
+        ? 'undici:request:create'
+        : 'undici:client:sendHeaders',
+    );
+    const injected = vi.fn(() => {
+      if (fault === 'idle socket reset') {
+        first!.destroy(
+          Object.assign(new Error('idle peer reset'), { code: 'ECONNRESET' }),
+        );
+      } else {
+        stop.abort();
+      }
+    });
+    try {
+      await (await streamPost(owner, origin, '/warm')).text();
+      failAt.subscribe(injected);
+      try {
+        await expect(call.post(stop.signal)).rejects.toThrow();
+      } finally {
+        failAt.unsubscribe(injected);
+      }
+      expect(injected).toHaveBeenCalledTimes(1);
+      expect(requests).toEqual(['/warm']);
+      expect([...call.store.rows.values()]).toMatchObject([
+        {
+          dispatchObserved: false,
+          outcome: fault === 'idle socket reset' ? 'failed' : 'canceled',
+          httpStatus: null,
+        },
+      ]);
+      await expect(
+        (await streamPost(owner, origin, '/replacement')).text(),
+      ).resolves.toBe('complete');
+      expect(requests).toEqual(['/warm', '/replacement']);
+    } finally {
+      fixture.onConnect = undefined;
+      stop.abort();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        restore();
+        await closeServer(server);
+      }
+    }
+  },
+);
+
 it('keeps the first-write observer of a queued POST and settles a canceled waiter without dispatch', async () => {
   const finishFirst = deferred();
   const requests: { path: string; socket: Net.Socket }[] = [];
@@ -450,14 +606,12 @@ it('keeps the first-write observer of a queued POST and settles a canceled waite
   const held = meteredPost(owner, origin + '/held');
   const canceled = meteredPost(owner, origin + '/canceled');
   const write = vi.fn();
-  const guarded = meteredPost(
-    owner,
-    origin + '/guarded',
-    async (signal, _authority, dispatch) => {
+  const guarded = meteredPost(owner, origin + '/guarded', {
+    async withContextCurrent(signal, _authority, dispatch) {
       signal.throwIfAborted();
       await dispatch(undefined, write);
     },
-  );
+  });
   const stop = new AbortController();
   try {
     const first = await held.post();
@@ -534,11 +688,9 @@ it.each([false, true])(
     const guard = vi.fn(async () => {
       throw new Error('No HTTP request should reach the first-write guard');
     });
-    const call = meteredPost(
-      owner,
-      server.endpoint,
-      guarded ? guard : undefined,
-    );
+    const call = meteredPost(owner, server.endpoint, {
+      withContextCurrent: guarded ? guard : undefined,
+    });
     let closed = false;
     fixture.onConnect = (socket) =>
       socket.once('close', () => {
@@ -580,6 +732,70 @@ it.each([false, true])(
     }
   },
 );
+
+it('cancels a proven zero-byte reconnect before the connector is ready', async () => {
+  const received = vi.fn();
+  const server = createServer((_request, response) => {
+    received();
+    response.end('unexpected');
+  });
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('model-reconnect', 1);
+  const release = installScopedFetch();
+  const stop = new AbortController();
+  const reconnect = deferred();
+  let connections = 0;
+  let connectionsClosed = 0;
+  let current = true;
+  fixture.onConnect = (socket) => {
+    socket.once('close', () => connectionsClosed++);
+    if (++connections !== 2) return;
+    const emit = socket.emit;
+    socket.emit = function (event: string | symbol, ...args: unknown[]) {
+      if (event !== 'connect')
+        return Reflect.apply(emit, this, [event, ...args]);
+      // TCP has connected. Hold the connector callback before HTTP can write.
+      reconnect.resolve();
+      return true;
+    };
+  };
+  const call = meteredPost(owner, endpoint, {
+    canDispatchModel: () => current,
+    async withContextCurrent(_signal, _authority, dispatch) {
+      let checks = 0;
+      await dispatch(undefined, () => {
+        if (++checks === 2) current = false;
+      });
+    },
+  });
+  const finish = call.store.finishAttempt.bind(call.store);
+  vi.spyOn(call.store, 'finishAttempt').mockImplementation(async (receipt) => {
+    expect(connectionsClosed).toBe(2);
+    await finish(receipt);
+  });
+  try {
+    const pending = call.post(stop.signal);
+    void pending.catch(() => {});
+    await Promise.race([reconnect.promise, pending]);
+    stop.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received).not.toHaveBeenCalled();
+    expect(connections).toBe(2);
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+    ]);
+  } finally {
+    fixture.onConnect = undefined;
+    stop.abort();
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      release();
+      await closeServer(server);
+    }
+  }
+});
 
 it('retains the physical socket cap through handshake failure with queued fetches', async () => {
   const firstHello = deferred();

@@ -1244,11 +1244,15 @@ describe.sequential(
     });
 
     it('第九路排队，另一人仍可执行；结束第1路才让第9路实际派发', async () => {
-      const f = await setup({ hold: true });
+      const upstream = await upstreamFixture({ hold: true });
+      cleanup.push(upstream.close);
+      const provider = await memoryProvider(upstream.url);
+      const f = await gatewayFixture({ provider });
+      cleanup.push(f.close);
       const requests = Array.from({ length: 9 }, () => f.collect());
       await f.store.queued.promise;
-      await f.upstream.whenCount(8);
-      expect(f.upstream.requests).toHaveLength(8);
+      await upstream.whenCount(8);
+      expect(upstream.requests).toHaveLength(8);
       const signal = new AbortController().signal;
       const lease = {
         binding: f.binding.vm,
@@ -1262,17 +1266,17 @@ describe.sequential(
       f.admission.entryReleased = true;
       f.admission.release();
       const other = await gatewayFixture({
-        provider: f.native.provider,
+        provider,
         store: f.store,
         binding: modelBinding(),
       });
       cleanup.push(() => other.close());
       const otherRequest = other.collect();
-      await f.upstream.whenCount(9);
+      await upstream.whenCount(9);
       expect(f.store.slots.get(other.binding.vm.personId)?.size).toBe(1);
-      f.upstream.complete(0);
-      await f.upstream.whenCount(10);
-      for (let index = 1; index < 10; index++) f.upstream.complete(index);
+      upstream.complete(0);
+      await upstream.whenCount(10);
+      for (let index = 1; index < 10; index++) upstream.complete(index);
       await Promise.all([...requests, otherRequest]);
       expect(f.store.slots.get(f.binding.vm.personId)?.size).toBe(0);
       expect(f.store.slots.get(other.binding.vm.personId)?.size).toBe(0);

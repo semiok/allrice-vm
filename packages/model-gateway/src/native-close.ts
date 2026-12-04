@@ -140,11 +140,11 @@ export function observeNativeClose(
     requests: new Map(),
     onHeaders(socket) {
       attachedSocket = true;
-      if (assertFirstWrite) {
+      if (assertFirstWrite || observation.owned) {
         const { write, uncork } = socket;
         const check = () => {
           try {
-            assertFirstWrite();
+            assertFirstWrite?.();
           } catch (error) {
             writeRejected = true;
             socket.destroy(error instanceof Error ? error : undefined);
@@ -153,9 +153,13 @@ export function observeNativeClose(
         };
         // The pinned HTTP/1 request corks its headers and first payload.
         // Check both the actual socket write and the handoff on uncork.
+        const mayFlush = () => {
+          firstWriteMayHaveFlushed = true;
+          if (!assertFirstWrite) restoreSocket();
+        };
         const guardedWrite: Socket['write'] = (...args: unknown[]) => {
           check();
-          firstWriteMayHaveFlushed ||= socket.writableCorked === 0;
+          if (socket.writableCorked === 0) mayFlush();
           if (!requireCompleteBody) return Reflect.apply(write, socket, args);
           const previous =
             typeof args.at(-1) === 'function' ? args.pop() : undefined;
@@ -180,7 +184,7 @@ export function observeNativeClose(
         };
         const guardedUncork = () => {
           check();
-          firstWriteMayHaveFlushed ||= socket.writableCorked <= 1;
+          if (socket.writableCorked <= 1) mayFlush();
           uncork.call(socket);
         };
         socket.write = guardedWrite;
@@ -221,7 +225,7 @@ export function observeNativeClose(
       for (const entry of observation.requests.values()) {
         const { socket } = entry;
         // EOF may already have returned this socket to the owned pool.
-        if (!socket || entry.complete) continue;
+        if (!socket || (entry.complete && observation.owned?.settled)) continue;
         socket.destroy();
         await entry.closed;
       }
@@ -238,10 +242,7 @@ export function observeNativeClose(
       return observation.owned !== undefined;
     },
     get mayHaveDispatched() {
-      return (
-        wroteBody ||
-        (assertFirstWrite ? firstWriteMayHaveFlushed : attachedSocket)
-      );
+      return wroteBody || firstWriteMayHaveFlushed;
     },
     get rejectedBeforeFlush() {
       return (

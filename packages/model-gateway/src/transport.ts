@@ -167,7 +167,7 @@ export async function runWithOwnedNativeFetch<T>(
     write: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
-  const owner = createOwnedModelTransport(randomUUID());
+  const owner = createOwnedModelTransport(randomUUID(), 1);
   const release = installScopedFetch();
   let closed = false;
   let pending: Promise<Response> | undefined;
