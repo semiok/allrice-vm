@@ -85,6 +85,7 @@ function fixture(hasInitialRoot = true) {
     revision: 0,
     grantEpoch: crypto.randomUUID(),
   };
+  let latestDirectory = bootstrap.directory;
   vi.stubGlobal(
     'location',
     new URL('https://example.test/chatflow/4.0/account'),
@@ -101,6 +102,7 @@ function fixture(hasInitialRoot = true) {
   );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
+    if (path.endsWith('/status')) return Response.json(latestDirectory);
     if (path.endsWith('/select')) {
       const threadId = body.selection.threadId as string;
       return new Promise<Response>((resolve) => {
@@ -188,6 +190,31 @@ function fixture(hasInitialRoot = true) {
         cancelBeforeDispatch,
       ),
     start: (signal: AbortSignal) => workbench.onSelectionStarted!(signal),
+    create: (signal: AbortSignal) =>
+      workbench.openThread(
+        { workspaceId, employeeInstanceId },
+        { create: true, signal },
+      ),
+    async publishDirectory(roots: AccountBootstrap['directory']['roots']) {
+      latestDirectory = { ...bootstrap.directory, revision: 2, roots };
+      workbench.sidebar.management!.onSessionChanged({
+        id: next.threadId,
+        ownerId: viewerId,
+        title: 'New session',
+        employeeAssignmentId: employeeInstanceId,
+        employeeVersionId: crypto.randomUUID(),
+        visibility: 'private',
+        updatedAt: new Date().toISOString(),
+        archivedAt: null,
+      });
+      await vi.waitFor(() =>
+        expect(
+          workbench.getDirectory()?.roots.map(({ target }) => target),
+        ).toEqual(roots),
+      );
+    },
+    directoryRoots: () =>
+      workbench.getDirectory()?.roots.map(({ target }) => target),
     open: (target: typeof first, signal: AbortSignal, create = true) =>
       workbench.openThread(selection(target), { create, signal }),
     modelCatalog: (signal?: AbortSignal) =>
@@ -292,7 +319,10 @@ describe('account workbench browser focus', () => {
     } = fixture();
     const navigation = new AbortController();
     const opened = open(next, navigation.signal);
-    const stale = expect(read(first)).rejects.toThrow('Session unavailable');
+    await expect(read(first)).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'Session unavailable',
+    });
     const catalog = modelCatalog();
     expect(reads).toEqual([]);
     expect(modelReads).toEqual([]);
@@ -306,7 +336,6 @@ describe('account workbench browser focus', () => {
 
     commit(next);
     navigation.abort();
-    await stale;
     await expect(catalog).resolves.toMatchObject({ status: 200 });
     await read(next);
     expect(modelReads).toHaveLength(1);
@@ -468,6 +497,31 @@ describe('account workbench browser focus', () => {
     await expect(plugin).rejects.toThrow('Session unavailable');
     navigation.abort();
   });
+
+  it.each(['preserved', 'withdrawn', 'replaced'] as const)(
+    'checks the latest directory when a new session receipt was delayed: %s',
+    async (authority) => {
+      const { first, next, pending, create, publishDirectory, directoryRoots } =
+        fixture();
+      const navigation = new AbortController();
+      const opened = create(navigation.signal);
+      const result =
+        authority === 'preserved'
+          ? expect(opened).resolves.toBe(next.threadId)
+          : expect(opened).rejects.toThrow('Session unavailable');
+      const roots =
+        authority === 'preserved'
+          ? [next]
+          : authority === 'withdrawn'
+            ? [first]
+            : [{ ...next, nativeSessionId: 'replacement-native-session' }];
+      await publishDirectory(roots);
+      pending[0]!.acknowledge(next.threadId);
+      await result;
+      expect(directoryRoots()).toEqual(roots);
+      navigation.abort();
+    },
+  );
 
   it('restarts the request after the last navigation waiter cancels', async () => {
     const { next, pending, open } = fixture();

@@ -171,6 +171,42 @@ const sessionEvents = new Set([
   'api-session/activity',
   'api-session/error',
 ]);
+const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
+const nativeRemovalArgs = z.tuple([z.string().min(1)]);
+const scheduleChanged = { type: 'emit', event: 'schedule/changed', args: [] };
+const nativeSessionList = TYPERT_REMOTE.methods['session/list'].result.create();
+type NativeSessionRow = ReturnType<
+  typeof nativeSessionList.parse
+>['items'][number];
+type AccountRoot = DEntryAccountDirectory['roots'][number];
+
+function sameActivityParent(
+  prior: AccountRoot | undefined,
+  current: AccountRoot | undefined,
+) {
+  return (
+    current &&
+    prior?.nativeSessionId === current.nativeSessionId &&
+    prior.threadId === current.threadId &&
+    prior.employeeInstanceId === current.employeeInstanceId &&
+    prior.nativeWorkspaceId === current.nativeWorkspaceId
+  );
+}
+
+function subagentActivityRow(
+  item: NativeSessionRow,
+  parentSessionId: NonNullable<NativeSessionRow['parentSessionId']>,
+) {
+  return {
+    sessionId: item.sessionId,
+    parentSessionId,
+    origin: 'subagent' as const,
+    running: item.running,
+    agentAvailable: item.agentAvailable,
+    blank: item.blank,
+    updatedAt: item.updatedAt,
+  };
+}
 
 export function projectAccountJobRows(
   value: unknown,
@@ -402,6 +438,8 @@ export function projectAccountCatalog(
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame
         : undefined;
+    if (frame.event === 'schedule/changed')
+      return frame.args.length === 0 ? scheduleChanged : undefined;
     if (sessionEvents.has(frame.event))
       return hasSession(frame.args[0]) ? frame : undefined;
     return undefined;
@@ -451,6 +489,9 @@ export function createProductionAccountCarrier(
     const selectionObservers = new Set<
       (catalogChanged: boolean, catalogOnly?: boolean) => void
     >();
+    const scheduleObservers = new Set<() => void>();
+    let publishedRoots = new Map<string, AccountRoot>();
+    let publishedRevision = -1;
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
     // Keep Worker projections ahead of the native cursor across stream opens.
@@ -505,12 +546,14 @@ export function createProductionAccountCarrier(
       await awaitAccountAuthorityRead(signal, () =>
         native.assertCurrent(context, signal),
       );
-      const current = await readDEntryAccountDirectory(
-        context,
-        selection,
-        native.host.vmId,
-        signal,
-        { allowArchivedAnchor: true },
+      const current = await awaitAccountAuthorityRead(signal, () =>
+        readDEntryAccountDirectory(
+          context,
+          selection,
+          native.host.vmId,
+          signal,
+          { allowArchivedAnchor: true },
+        ),
       );
       await awaitAccountAuthorityRead(signal, () =>
         native.assertCurrent(context, signal),
@@ -559,13 +602,7 @@ export function createProductionAccountCarrier(
       return membersOf(team);
     }
 
-    async function authorize(
-      context: RequestContext,
-      resourceId: string,
-      signal: AbortSignal,
-      teamThreadId?: string,
-    ) {
-      const permitted = await directory(context, signal);
+    async function sessionOrigin(resourceId: string, signal: AbortSignal) {
       const found = (
         await readDEntryEmployeeSessionOrigin({
           organizationId: native.host.organizationId,
@@ -574,7 +611,19 @@ export function createProductionAccountCarrier(
           nativeSessionId: resourceId,
         })
       )?.binding;
+      signal.throwIfAborted();
       if (!found) throw denied();
+      return found;
+    }
+
+    async function authorize(
+      context: RequestContext,
+      resourceId: string,
+      signal: AbortSignal,
+      teamThreadId?: string,
+    ) {
+      const permitted = await directory(context, signal);
+      const found = await sessionOrigin(resourceId, signal);
       const source = selection;
       const hint = teamCatalog;
       if (found.workspaceId !== input.workspaceId || teamThreadId) {
@@ -617,6 +666,25 @@ export function createProductionAccountCarrier(
           teamIdentity: sourceProof.identity,
         };
       }
+      const root = await sessionRootInDirectory(permitted, found, signal);
+      const proof = await pin(context, root, signal);
+      return {
+        proof,
+        target: found,
+        nativeSessionId: found.nativeSessionId,
+        rootNativeSessionId: root.nativeSessionId,
+        parentNativeSessionId: found.parentNativeSessionId,
+        bindingRef: proof.rootOriginDigest,
+        teamSource: undefined,
+        teamIdentity: undefined,
+      };
+    }
+
+    async function sessionRootInDirectory(
+      permitted: Awaited<ReturnType<typeof directory>>,
+      found: Awaited<ReturnType<typeof sessionOrigin>>,
+      signal: AbortSignal,
+    ) {
       const root = permitted.roots.find(
         (root) =>
           root.employeeInstanceId === found.employeeInstanceId &&
@@ -632,16 +700,11 @@ export function createProductionAccountCarrier(
         if (seen.size >= 64 || seen.has(ancestor.nativeSessionId))
           throw denied();
         seen.add(ancestor.nativeSessionId);
-        const parent = (
-          await readDEntryEmployeeSessionOrigin({
-            organizationId: native.host.organizationId,
-            personId: native.host.personId,
-            vmId: native.host.vmId,
-            nativeSessionId: ancestor.parentNativeSessionId,
-          })
-        )?.binding;
+        const parent = await sessionOrigin(
+          ancestor.parentNativeSessionId,
+          signal,
+        );
         if (
-          !parent ||
           parent.threadId !== found.threadId ||
           parent.employeeInstanceId !== found.employeeInstanceId ||
           parent.workspaceId !== found.workspaceId ||
@@ -651,17 +714,205 @@ export function createProductionAccountCarrier(
         ancestor = parent;
       }
       if (ancestor.nativeSessionId !== root.nativeSessionId) throw denied();
-      const proof = await pin(context, root, signal);
+      signal.throwIfAborted();
+      return root;
+    }
+
+    async function directSubagentParent(
+      id: string,
+      current: Awaited<ReturnType<typeof directory>>,
+      signal: AbortSignal,
+    ) {
+      try {
+        const found = await sessionOrigin(id, signal);
+        const root = await sessionRootInDirectory(current, found, signal);
+        return found.parentNativeSessionId === root.nativeSessionId
+          ? found.parentNativeSessionId
+          : undefined;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          !(error instanceof DataAccessError) ||
+          (error.code !== 'authorization_denied' && error.code !== 'not_found')
+        )
+          throw error;
+      }
+    }
+
+    async function sidebarSessionList(
+      context: RequestContext,
+      value: unknown,
+      signal: AbortSignal,
+    ) {
+      const current = await directory(context, signal);
+      const { items } = nativeSessionList.parse(value);
+      const parents = new Map(
+        current.roots.map((root) => [root.nativeSessionId, root]),
+      );
+      const attached: ReturnType<typeof subagentActivityRow>[] = [];
+      let checkedChildren = false;
+      for (const item of items) {
+        if (
+          item.origin !== 'subagent' ||
+          !(item.running || item.agentAvailable) ||
+          !item.parentSessionId ||
+          !parents.has(item.parentSessionId)
+        )
+          continue;
+        checkedChildren = true;
+        const parent = await directSubagentParent(
+          item.sessionId,
+          current,
+          signal,
+        );
+        if (parent && parent === item.parentSessionId)
+          // Seed activity on reconnect without publishing child paths or logs.
+          attached.push(subagentActivityRow(item, item.parentSessionId));
+      }
+      // Resolving child origins may wait on other employees. Project the root
+      // rows and the child facts against the directory current after that work.
+      const latest = checkedChildren
+        ? await directory(context, signal)
+        : current;
+      const visible = new Map(
+        latest.roots.map((root) => [root.nativeSessionId, root]),
+      );
+      const children = attached.filter((row) =>
+        sameActivityParent(
+          parents.get(row.parentSessionId),
+          visible.get(row.parentSessionId),
+        ),
+      );
       return {
-        proof,
-        target: found,
-        nativeSessionId: found.nativeSessionId,
-        rootNativeSessionId: root.nativeSessionId,
-        parentNativeSessionId: found.parentNativeSessionId,
-        bindingRef: proof.rootOriginDigest,
-        teamSource: undefined,
-        teamIdentity: undefined,
+        parents: visible,
+        children,
+        value: {
+          items: [
+            ...items.filter((row) => visible.has(row.sessionId)),
+            ...children,
+          ],
+        },
       };
+    }
+
+    async function projectNativeStreamItem(
+      context: RequestContext,
+      endpoint: string,
+      item: Parameters<typeof projectAccountCatalog>[1],
+      signal: AbortSignal,
+    ): Promise<
+      | {
+          value: JsonValue;
+          childRoot?: AccountRoot;
+          before?: JsonValue;
+        }
+      | undefined
+    > {
+      const current = await directory(context, signal);
+      const value = projectAccountCatalog(endpoint, item, current, (id) =>
+        accountModelSelectionEnabled(native.adapter, id),
+      );
+      if (value !== undefined) return { value };
+      if (endpoint !== '$events') return;
+      async function visibleChildParent(id: string) {
+        const parent = await directSubagentParent(id, current, signal);
+        if (!parent) return;
+        return current.roots.find((root) => root.nativeSessionId === parent);
+      }
+      const frame = jsonObject.parse(item);
+      const event = frame.event;
+      if (
+        event === 'api-session/added' &&
+        Array.isArray(frame.args) &&
+        frame.args.length === 1
+      ) {
+        const summary = jsonObject.parse(frame.args[0]);
+        if (summary.origin !== 'subagent') return;
+        const [child] = nativeSessionList.parse({ items: [summary] }).items;
+        if (child?.origin !== 'subagent' || !child.parentSessionId) return;
+        const childRoot = await visibleChildParent(child.sessionId);
+        if (childRoot?.nativeSessionId === child.parentSessionId)
+          return {
+            childRoot,
+            value: {
+              type: 'emit',
+              event,
+              args: [subagentActivityRow(child, child.parentSessionId)],
+            },
+          };
+        return;
+      }
+      if (event !== 'api-session/status' && event !== 'api-session/removed')
+        return;
+      const status =
+        event === 'api-session/status'
+          ? nativeStatusArgs.safeParse(frame.args).data
+          : nativeRemovalArgs.safeParse(frame.args).data;
+      if (!status) return;
+      const childRoot = await visibleChildParent(status[0]);
+      if (!childRoot) return;
+      if (status[1] === true) {
+        // Native creation can emit before the Worker records the child.
+        // Start restores the list row once the read-only origin is visible.
+        return {
+          childRoot,
+          value: { type: 'emit', event, args: status },
+          before: {
+            type: 'emit',
+            event: 'api-session/added',
+            args: [
+              {
+                sessionId: status[0],
+                parentSessionId: childRoot.nativeSessionId,
+                origin: 'subagent',
+                running: true,
+                agentAvailable: true,
+                blank: false,
+                updatedAt: 0,
+              },
+            ],
+          },
+        };
+      }
+      return { childRoot, value: { type: 'emit', event, args: status } };
+    }
+
+    async function deliverSidebarChild(
+      root: AccountRoot,
+      loginId: string | undefined,
+      signal: AbortSignal,
+      current: (signal: AbortSignal) => Promise<RequestContext>,
+      send: (guard: () => void) => Promise<void>,
+    ) {
+      const withdrawn = denied();
+      let authority:
+        Awaited<ReturnType<typeof openAccountStreamAuthority>> | undefined;
+      try {
+        authority = await openAccountStreamAuthority(
+          root,
+          loginId,
+          signal,
+          async (active) => {
+            const latest = await directory(await current(active), active);
+            if (
+              !sameActivityParent(
+                root,
+                latest.roots.find(
+                  (item) => item.nativeSessionId === root.nativeSessionId,
+                ),
+              )
+            )
+              throw withdrawn;
+          },
+          undefined,
+          { workbenchDelivery: true },
+        );
+        await authority.deliver((guard) => send(guard), signal);
+      } catch (error) {
+        if (error !== withdrawn) throw error;
+      } finally {
+        await authority?.close();
+      }
     }
 
     async function modelCatalog(
@@ -1223,6 +1474,21 @@ export function createProductionAccountCarrier(
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
+      },
+      didPublishDirectory({ roots, revision }) {
+        if (revision <= publishedRevision) return;
+        publishedRevision = revision;
+        const previous = publishedRoots;
+        publishedRoots = new Map(
+          roots.map((root) => [root.nativeSessionId, root]),
+        );
+        const changed =
+          previous.size !== publishedRoots.size ||
+          roots.some(
+            (root) =>
+              !sameActivityParent(previous.get(root.nativeSessionId), root),
+          );
+        if (changed) for (const invalidate of scheduleObservers) invalidate();
       },
       async close() {
         closing.abort();
@@ -1879,12 +2145,12 @@ export function createProductionAccountCarrier(
                     );
                   if (catalogTarget)
                     await authorize(context, catalogTarget, active);
-                  const current =
+                  const sidebar =
                     method === 'session/list'
-                      ? await directory(context, active)
+                      ? await sidebarSessionList(context, result.value, active)
                       : undefined;
-                  const value = current
-                    ? projectAccountCatalog(method, result.value, current)
+                  const value = sidebar
+                    ? sidebar.value
                     : method === 'session/modelCatalog'
                       ? await modelCatalog(result.value, selectedRoot)
                       : result.value;
@@ -1907,7 +2173,7 @@ export function createProductionAccountCarrier(
                     );
                   const team = teamCatalog;
                   if (
-                    current &&
+                    sidebar &&
                     team?.signal === selectedFocus &&
                     team.crossWorkspace.size &&
                     !result.attachments.length
@@ -1926,22 +2192,36 @@ export function createProductionAccountCarrier(
                           assertLive: () => void,
                           peers?: ReadonlySet<string>,
                         ) => {
+                          const roots = ordinary.filter(({ threadId }) =>
+                            locked.has(threadId),
+                          );
+                          const retained = new Map(
+                            roots.map((root) => [root.nativeSessionId, root]),
+                          );
+                          const catalog = nativeSessionList.parse(
+                            projectAccountCatalog(
+                              'session/list',
+                              result.value,
+                              { roots },
+                              undefined,
+                              peers,
+                            ),
+                          );
+                          // Team peers and ordinary child activity have separate grants.
+                          // Retain child activity only for the same locked parent.
+                          const children = sidebar.children.filter(
+                            ({ parentSessionId }) =>
+                              sameActivityParent(
+                                sidebar.parents.get(parentSessionId),
+                                retained.get(parentSessionId),
+                              ),
+                          );
                           const body = JSON.stringify({
                             type: 'server-response',
                             rpcId,
                             result: {
                               ok: true,
-                              value: projectAccountCatalog(
-                                method,
-                                result.value,
-                                {
-                                  roots: ordinary.filter(({ threadId }) =>
-                                    locked.has(threadId),
-                                  ),
-                                },
-                                undefined,
-                                peers,
-                              ),
+                              value: { items: [...catalog.items, ...children] },
                             },
                           });
                           assertLive();
@@ -2453,6 +2733,32 @@ export function createProductionAccountCarrier(
                         },
                       });
                       let refresh = Promise.resolve();
+                      const queueRefresh = (run: () => Promise<void>) => {
+                        refresh = refresh
+                          .then(run)
+                          .catch(async (error: unknown) => {
+                            if (active.aborted) return;
+                            try {
+                              await send({
+                                type: 'error',
+                                streamId,
+                                error: pageRemoteFailure(error),
+                              });
+                            } finally {
+                              streamStop.abort(error);
+                            }
+                          });
+                        return refresh;
+                      };
+                      const notifySchedule = () =>
+                        queueRefresh(async () => {
+                          if (!active.aborted)
+                            await send({
+                              type: 'item',
+                              streamId,
+                              value: scheduleChanged,
+                            });
+                        });
                       const publishModels = async (
                         sessionId = selection.nativeSessionId,
                       ) => {
@@ -2490,24 +2796,8 @@ export function createProductionAccountCarrier(
                           });
                         }
                       };
-                      const notifyModel = (id = selection.nativeSessionId) => {
-                        refresh = refresh
-                          .then(() => publishModels(id))
-                          .catch(async (error: unknown) => {
-                            if (!active.aborted) {
-                              try {
-                                await send({
-                                  type: 'error',
-                                  streamId,
-                                  error: pageRemoteFailure(error),
-                                });
-                              } finally {
-                                streamStop.abort(error);
-                              }
-                            }
-                          });
-                        return refresh;
-                      };
+                      const notifyModel = (id = selection.nativeSessionId) =>
+                        queueRefresh(() => publishModels(id));
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
@@ -2606,20 +2896,7 @@ export function createProductionAccountCarrier(
                             }
                           }
                         };
-                        refresh = refresh
-                          .then(run)
-                          .catch(async (error: unknown) => {
-                            if (active.aborted) return;
-                            try {
-                              await send({
-                                type: 'error',
-                                streamId,
-                                error: pageRemoteFailure(error),
-                              });
-                            } finally {
-                              streamStop.abort(error);
-                            }
-                          });
+                        queueRefresh(run);
                       };
                       try {
                         for await (const item of stream) {
@@ -2670,17 +2947,43 @@ export function createProductionAccountCarrier(
                                   : undefined,
                               );
                             }, delivery);
-                          } else
-                            value = projectAccountCatalog(
+                          } else {
+                            const projected = await projectNativeStreamItem(
+                              current,
                               endpoint,
                               item.value,
-                              await directory(current, active),
-                              (id) =>
-                                accountModelSelectionEnabled(
-                                  native.adapter,
-                                  id,
-                                ),
+                              active,
                             );
+                            value = projected?.value;
+                            if (projected?.childRoot) {
+                              let seeded = false;
+                              await deliverSidebarChild(
+                                projected.childRoot,
+                                current.sessionId,
+                                delivery,
+                                (signal) =>
+                                  socket.current(signal, { observe: true }),
+                                async (guard) => {
+                                  if (projected.before && !seeded) {
+                                    await send(
+                                      {
+                                        type: 'item',
+                                        streamId,
+                                        value: projected.before,
+                                      },
+                                      guard,
+                                    );
+                                    seeded = true;
+                                  }
+                                  await send(
+                                    { type: 'item', streamId, value },
+                                    guard,
+                                  );
+                                },
+                              );
+                              continue;
+                            }
+                          }
                           active.throwIfAborted();
                           if (value !== undefined) {
                             let modelBaseline = false;
@@ -2756,6 +3059,8 @@ export function createProductionAccountCarrier(
                               modelObservers.set(modelOwner, observers);
                               await notifyModel();
                             }
+                            if (endpoint === '$events')
+                              scheduleObservers.add(notifySchedule);
                             if (
                               endpoint === '$events' ||
                               endpoint === 'workspace/follow'
@@ -2795,6 +3100,7 @@ export function createProductionAccountCarrier(
                           }
                         }
                       } finally {
+                        scheduleObservers.delete(notifySchedule);
                         selectionObservers.delete(notify);
                         localModelObservers.delete(notifyModel);
                         const observers = modelObservers.get(modelOwner);

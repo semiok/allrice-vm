@@ -25,6 +25,7 @@ import {
 } from './dsh-upstream/workspace/tree';
 import type {
   SessionListState,
+  SessionStatusSnapshot,
   WorkspaceView,
 } from './dsh-upstream/workspace/contracts';
 import { zh } from './dsh-upstream/workspace/locales';
@@ -194,14 +195,12 @@ export function employeeGroups(
     ),
     projectionsBySession: {},
   };
-  const statuses = new Map<
-    string,
-    { running: boolean; pendingInteraction?: { kind: string } }
-  >(
+  const statuses: SessionStatusSnapshot = new Map(
     sessions.map((session) => [
       session.id,
       {
         running: session.running ?? false,
+        completionUnread: session.completed === true,
         ...(session.pendingInteraction
           ? { pendingInteraction: { kind: session.pendingInteraction } }
           : {}),
@@ -218,6 +217,7 @@ export function employeeGroups(
   const activeGroup = activeSession
     ? sessionEmployeeKey(activeSession)
     : undefined;
+  const byId = new Map(sessions.map((session) => [session.id, session]));
   return deriveGroups(
     list,
     nativeGroups,
@@ -242,14 +242,15 @@ export function employeeGroups(
       return {
         ...session,
         runningSubagentCount:
-          summary && summary !== 'error'
+          byId.get(session.id)?.runningSubagentCount ??
+          (summary && summary !== 'error'
             ? summary.descendants.filter(
                 (child) =>
                   child.kind === 'child' &&
                   child.parentId === summary.rootId &&
                   child.running === true,
               ).length
-            : 0,
+            : 0),
       };
     }),
     sessionCount: Math.max(

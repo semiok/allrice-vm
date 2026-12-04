@@ -47,6 +47,7 @@ export async function createRuntimeFixtureDatabase(
   options: {
     // Fault-injection suites must never borrow a relation from CI's public DB.
     ownSchemaOnly?: true;
+    signal?: AbortSignal;
     throughMigration?:
       | '0096_assistant_pricing.sql'
       | '0100_tenant_scoped_resource_quotas.sql'
@@ -84,11 +85,18 @@ export async function createRuntimeFixtureDatabase(
   if (!value) throw Error('Dedicated ALLRICE_TEST_DATABASE_URL required');
   const url = new URL(value);
   assertRuntimeFixtureDatabase(url);
+  const { signal } = options;
+  signal?.throwIfAborted();
   const schema = `p25_${randomUUID().replaceAll('-', '')}`;
   let admin: ReturnType<typeof postgres> | undefined;
   let db: ReturnType<typeof postgres> | undefined;
   let storageRoot: string | undefined;
   let storageAttempted = false;
+  let databaseClosing: Promise<void> | undefined;
+  const closeDatabase = () => (databaseClosing ??= db?.end({ timeout: 5 }));
+  const cancelDatabase = () => {
+    void closeDatabase()?.catch(() => {});
+  };
   let disposal: Promise<RuntimeFixtureCleanupProof> | undefined;
   const dispose = () =>
     (disposal ??= (async () => {
@@ -100,8 +108,9 @@ export async function createRuntimeFixtureDatabase(
         databaseClosed: !db,
         adminClosed: !admin,
       };
+      signal?.removeEventListener('abort', cancelDatabase);
       try {
-        await db?.end({ timeout: 5 });
+        await closeDatabase();
         proof.databaseClosed = true;
       } catch {
         /* Unconfirmed, not closed. */
@@ -160,7 +169,26 @@ export async function createRuntimeFixtureDatabase(
         statement_timeout: 5000,
       },
     });
+    // Extensions belong to the test database, independent of any disposable
+    // fixture schema. On a fresh database, the first migration would otherwise
+    // install them in the fixture's search path and leave them there on timeout.
+    await admin.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(20260907, 1)`;
+      await tx`create extension if not exists vector with schema public`;
+      await tx`create extension if not exists pg_trgm with schema public`;
+      const misplaced = await tx<{ extname: string; schema: string }[]>`
+        select e.extname, n.nspname as schema
+        from pg_extension e join pg_namespace n on n.oid = e.extnamespace
+        where e.extname in ('vector', 'pg_trgm') and n.nspname <> 'public'
+        order by e.extname
+      `;
+      if (misplaced.length)
+        throw Error(
+          `Test extensions must be in public: ${misplaced.map(({ extname, schema }) => `${extname} in ${schema}`).join(', ')}`,
+        );
+    });
     await admin.unsafe(`create schema "${schema}"`);
+    signal?.throwIfAborted();
     // An incremental checkpoint must not borrow tables introduced by later
     // migrations from a fully migrated public schema (as CI db:setup has).
     const ownSchemaOnly = options.throughMigration || options.ownSchemaOnly;
@@ -172,6 +200,7 @@ export async function createRuntimeFixtureDatabase(
       connect_timeout: 5,
       connection: { application_name: schema },
     });
+    signal?.addEventListener('abort', cancelDatabase, { once: true });
     storageAttempted = true;
     storageRoot = await mkdtemp(join(tmpdir(), 'allrice-p25-artifacts-'));
     // macOS tmpdir is /var/..., a symlink to /private/var/...: code under test
@@ -195,6 +224,7 @@ export async function createRuntimeFixtureDatabase(
         await tx.unsafe(await readFile(new URL(file, migrations), 'utf8'));
       }
     });
+    signal?.throwIfAborted();
     return {
       db,
       storageRoot,

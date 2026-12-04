@@ -122,6 +122,7 @@ files:
     - packages/dsh-web-composition/tests/employee-delegation-navigation.browser.test.ts
     - packages/dsh-web-composition/tests/employee-plugin-carrier.browser.test.ts
     - packages/dsh-web-composition/tests/employee-sidebar.browser.test.ts
+    - packages/dsh-web-composition/tests/employee-sidebar-status.browser.test.ts
     - packages/dsh-web-composition/tests/settings-integration.browser.test.ts
     - packages/dsh-web-composition/tests/r3-panels-preintegration.browser.test.ts
     - packages/dsh-web-composition/tests/employee-panels.browser.test.ts

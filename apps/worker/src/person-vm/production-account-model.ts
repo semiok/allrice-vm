@@ -27,7 +27,7 @@ import {
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
 import {
-  lockTeamTaskSession,
+  lockTeamTaskEmployee,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
 import {
@@ -733,14 +733,7 @@ export function createProductionAccountModel(
           );
       if (grant !== wanted.teamGrantEpoch) return denied();
       if (tx) {
-        if (
-          !(await lockTeamTaskSession(
-            tx,
-            teamEmployee,
-            teamEmployee.nativeSessionId,
-          ))
-        )
-          return denied();
+        if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
         // The toggle holds the exclusive side through the native shutdown.
         // Revalidate the exact recipient after taking the shared side.
         const current = await readAttempt(

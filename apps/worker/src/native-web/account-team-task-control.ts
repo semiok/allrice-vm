@@ -13,7 +13,7 @@ import {
 } from '@allrice/database';
 import {
   readTeamTaskPluginGrant,
-  withTeamTaskSessionMutation,
+  withTeamTaskEmployeeMutation,
 } from '@allrice/database/team-task-plugin';
 import type { z } from 'zod';
 import {
@@ -65,7 +65,7 @@ export async function runAccountTeamTaskControl(input: {
           !!state,
         );
         if (!grant) throw denied();
-        return grant;
+        return { epoch: grant, employee: origin.session };
       },
       // The model holds a shared Host pin through its first provider write.
       // A status read needs the current carrier and grant on both sides of the
@@ -76,7 +76,7 @@ export async function runAccountTeamTaskControl(input: {
   let phase = 'authority-before';
   try {
     await input.assertCurrent();
-    const epoch = await verify();
+    const { epoch, employee } = await verify();
     if (state && state.grantEpoch !== epoch) throw denied();
     const invoke = () =>
       input.invoke(state ? 'set-ant-collab' : 'read-ant-collab', {
@@ -88,10 +88,10 @@ export async function runAccountTeamTaskControl(input: {
       });
     phase = 'guest-control';
     const reply = state
-      ? await withTeamTaskSessionMutation(host, rootSessionId, signal, invoke)
+      ? await withTeamTaskEmployeeMutation(employee, signal, invoke)
       : await invoke();
     phase = 'authority-after';
-    if ((await verify()) !== epoch) throw denied();
+    if ((await verify()).epoch !== epoch) throw denied();
     await input.assertCurrent();
     return accountAntCollabStateSchema.parse({
       ...(reply as object),

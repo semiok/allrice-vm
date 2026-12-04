@@ -1,7 +1,7 @@
 import {
   readTeamTaskPluginGrant,
   TeamTaskPluginConflict,
-  lockTeamTaskSession,
+  lockTeamTaskEmployee,
 } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
@@ -278,9 +278,9 @@ export function withAccountTeamDelegationAuthority<T>(
     tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
     binding: DEntryEmployeeSessionBinding,
   ) => {
-    // The same transaction that writes A4 holds the shared session fence.
+    // The same transaction that writes A4 holds the shared employee fence.
     // A lost database connection rolls back both the fence and the write.
-    if (!(await lockTeamTaskSession(tx, host, id)))
+    if (!(await lockTeamTaskEmployee(tx, binding)))
       throw new TeamTaskPluginConflict();
     await assertDEntryAccountHostWriter(tx, host, true);
     await assertDEntryA2WriteOpen(tx, binding);

@@ -10,6 +10,7 @@ import {
   DEntryA2WriteFrozenError,
   type authenticateSession,
 } from '@allrice/database';
+import * as database from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
@@ -83,6 +84,9 @@ async function fixture(t: {
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
   );
+  const readDirectory = vi.fn<DEntryAccountDocument['directory']>(
+    async () => directory,
+  );
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
@@ -92,7 +96,7 @@ async function fixture(t: {
     setConnected,
     retire,
     assertCurrent,
-    directory: async () => directory,
+    directory: readDirectory,
     select: async () => {
       throw Error('unexpected select');
     },
@@ -185,6 +189,8 @@ async function fixture(t: {
     original,
     scope,
     directory,
+    readDirectory,
+    vmId: document.vmId,
     revoke,
     rpc,
     authenticate,
@@ -1016,5 +1022,226 @@ it.each([
       'synthetic private resource bytes',
     );
     expect(release).toHaveBeenCalledOnce();
+  },
+);
+
+it('writes the final team catalog published by the account response guard', async () => {
+  const f = await fixture({ onTestFinished });
+  const rpcId = randomUUID();
+  const frame = (sessionIds: string[]) => ({
+    type: 'server-response',
+    rpcId,
+    result: {
+      ok: true,
+      value: { items: sessionIds.map((sessionId) => ({ sessionId })) },
+    },
+  });
+  const reply = Response.json(frame(['ordinary-root']));
+  const final = frame(['ordinary-root', 'authorized-teammate']);
+  const release = vi.fn();
+  accountResponseGuard.set(reply, {
+    async publish(write, signal) {
+      signal.throwIfAborted();
+      write(JSON.stringify(final));
+    },
+    release,
+  });
+  f.rpc.mockResolvedValueOnce(reply);
+  const response = await f.post('rpc', {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId,
+      method: 'session/list',
+      payload: { args: {} },
+    }),
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(final);
+  expect(f.readDirectory).not.toHaveBeenCalled();
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it('rechecks an independent catalog guard at the observed write', async () => {
+  const f = await fixture({ onTestFinished });
+  const root = {
+    organizationId: f.scope.organizationId,
+    workspaceId: f.scope.workspaceId,
+    personId: f.original.actor.id,
+    vmId: f.vmId,
+    threadId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeSessionId: 'retained-parent',
+    nativeWorkspaceId: 'retained-workspace',
+  };
+  f.readDirectory.mockResolvedValue({ ...f.directory, roots: [root] });
+  let authorized = true;
+  const throughCommit = vi.fn(async () => {
+    authorized = false;
+  });
+  const close = vi.fn(() => true);
+  const subscription = vi
+    .spyOn(database, 'subscribeDEntryScopedChanges')
+    .mockResolvedValue({ throughCommit, close });
+  onTestFinished(() => subscription.mockRestore());
+  const rpcId = randomUUID();
+  const reply = Response.json({
+    type: 'server-response',
+    rpcId,
+    result: {
+      ok: true,
+      value: {
+        items: [
+          {
+            sessionId: 'private-child',
+            parentSessionId: root.nativeSessionId,
+            origin: 'subagent',
+            running: true,
+            agentAvailable: true,
+            blank: false,
+            updatedAt: 1,
+          },
+        ],
+      },
+    },
+  });
+  const release = vi.fn();
+  accountResponseGuard.set(reply, {
+    async verify() {
+      if (!authorized) throw new DataAccessError('authorization_denied');
+    },
+    release,
+  });
+  f.rpc.mockResolvedValueOnce(reply);
+  const response = await f.post('rpc', {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId,
+      method: 'session/list',
+      payload: { args: {} },
+    }),
+  });
+  expect(throughCommit).toHaveBeenCalled();
+  expect(response.status).toBe(404);
+  expect(await response.text()).not.toContain('private-child');
+  expect(close).toHaveBeenCalledOnce();
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['with plain parent rows', true, false],
+  ['with child rows and parent projections', true, true],
+  ['with parent projections only', false, true],
+] as const)(
+  'withholds a withdrawn root and child metadata %s',
+  async (_shape, includeChildren, includeProjection) => {
+    const f = await fixture({ onTestFinished });
+    const makeRoot = (nativeSessionId: string) => ({
+      organizationId: f.scope.organizationId,
+      workspaceId: f.scope.workspaceId,
+      personId: f.original.actor.id,
+      vmId: f.vmId,
+      threadId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      nativeSessionId,
+      nativeWorkspaceId: 'native-workspace-' + nativeSessionId,
+    });
+    const a = makeRoot('employee-a');
+    const b = makeRoot('employee-b');
+    let visible = [a, b];
+    f.readDirectory
+      .mockRejectedValueOnce(
+        new DOMException('Temporary read timeout', 'TimeoutError'),
+      )
+      .mockImplementation(async () => ({
+        ...f.directory,
+        roots: visible,
+      }));
+    const observations = new Map<string, () => void>();
+    const throughCommit = vi.fn(async () => {
+      if (visible.includes(b)) {
+        visible = [a];
+        observations.get(b.threadId)?.();
+      }
+    });
+    const subscription = vi.spyOn(database, 'subscribeDEntryScopedChanges');
+    onTestFinished(() => subscription.mockRestore());
+    subscription.mockImplementation(
+      async (_identity, _login, _signal, changed, _lost, thread) => {
+        if (!thread) throw Error('A scoped root is required');
+        observations.set(thread, changed);
+        return { throughCommit, close: () => observations.delete(thread) };
+      },
+    );
+    const row = {
+      sessionId: a.nativeSessionId,
+      running: false,
+      agentAvailable: true,
+      blank: false,
+      updatedAt: 1,
+    };
+    const child = (parentSessionId: string) => ({
+      ...row,
+      origin: 'subagent',
+      sessionId: parentSessionId + '-child',
+      parentSessionId,
+      running: true,
+    });
+    const parent = (nativeSessionId: string) => ({
+      ...row,
+      sessionId: nativeSessionId,
+      ...(includeProjection && {
+        projections: {
+          kind: 'cached',
+          asOfSeq: 1,
+          values: {
+            subagentCatalog: [
+              {
+                id: child(nativeSessionId).sessionId,
+                createdAt: 1,
+                mode: 'one-shot',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    const aItems = [
+      parent(a.nativeSessionId),
+      ...(includeChildren ? [child(a.nativeSessionId)] : []),
+    ];
+    const bItems = [
+      parent(b.nativeSessionId),
+      ...(includeChildren ? [child(b.nativeSessionId)] : []),
+    ];
+    const rpcId = randomUUID();
+    const reply = {
+      type: 'server-response',
+      rpcId,
+      result: {
+        ok: true,
+        value: {
+          items: [...aItems, ...bItems],
+        },
+      },
+    };
+    f.rpc.mockResolvedValueOnce(Response.json(reply));
+    const response = await f.post('rpc', {
+      endpoint: 'session/list',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId,
+        method: 'session/list',
+        payload: { args: {} },
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ...reply,
+      result: { ok: true, value: { items: aItems } },
+    });
+    expect(throughCommit).toHaveBeenCalledTimes(2);
+    expect(observations.size).toBe(0);
   },
 );

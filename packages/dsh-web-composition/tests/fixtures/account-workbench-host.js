@@ -19,6 +19,7 @@ export const inject = [
   'workspaceRegistry',
   'skills',
   'tools',
+  'schedule',
 ];
 
 async function publish(file, value) {
@@ -28,7 +29,10 @@ async function publish(file, value) {
   await rename(pending, path);
 }
 
-export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
+export function apply(
+  ctx,
+  { thirdEmployee = false, sidebarSchedules = false, teamLeadSession } = {},
+) {
   ctx.skills.register({
     name: 'alphaear-stock',
     description:
@@ -182,6 +186,7 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
   ctx.effect(() => {
     void (async () => {
       const roots = [];
+      const schedules = {};
       for (const employee of thirdEmployee ? ['a', 'b', 'c'] : ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
@@ -208,6 +213,22 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
           sessionId: reference.sessionId,
           title: referenceTitle,
         });
+        if (sidebarSchedules && employee === 'a') {
+          for (const sessionId of [receipt.sessionId, reference.sessionId]) {
+            const task = await ctx.schedule.create(sessionId, {
+              title: '侧栏定时任务',
+              prompt: '生成验收摘要',
+              after_seconds: 86400,
+            });
+            schedules[sessionId] = task.id;
+          }
+        } else if (sidebarSchedules && employee === 'b') {
+          await ctx.schedule.create(receipt.sessionId, {
+            title: '后台定时投递',
+            prompt: '生成后台员工的工作摘要',
+            after_seconds: 1,
+          });
+        }
         roots.push({
           employee,
           nativeWorkspaceId: workspace.id,
@@ -243,7 +264,7 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
           if (!result.accepted) throw Error('Native colleague prompt denied');
         }
       }
-      await publish('account-workbench.json', { roots, teamLead });
+      await publish('account-workbench.json', { roots, schedules, teamLead });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
     );

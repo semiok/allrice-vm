@@ -44,7 +44,10 @@ import {
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
-import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
+import {
+  changeTeamTaskPlugin,
+  lockTeamTaskEmployee,
+} from '@allrice/database/team-task-plugin';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
@@ -2548,6 +2551,99 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
       });
       expect(blocked.result?.isError).toBe(true);
+      const sibling = await createChatSession(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          title: 'Team preference in a second conversation',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const nativeSibling = await fixture.owner.createRootFor(
+        context,
+        {},
+        signal,
+      );
+      if (!nativeSibling.ok) throw Error('Missing second native root');
+      const siblingId = nativeSibling.value.sessionId;
+      expect(
+        await fixtureControl(
+          'fixture-session-workspace',
+          { id: siblingId },
+          signal,
+        ),
+      ).toBe(nativeWorkspaceId);
+      const currentEmployee = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+      });
+      const currentPreset = {
+        employeeRevision: currentEmployee.employeeRevision,
+        employeeVersionId: currentEmployee.employeeVersionId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          currentEmployee.employeeRevision,
+          currentEmployee.employeeVersionId,
+        ),
+      };
+      const siblingRoot = await db.begin(async (tx) => {
+        const address = { ...exact, threadId: sibling.id };
+        await claimDEntryEmployeeSessionRoot(tx, address, {
+          ...currentPreset,
+          instructions: 'Second Team conversation fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...address,
+          nativeSessionId: siblingId,
+          parentNativeSessionId: null,
+          preset: currentPreset,
+        });
+      });
+      rootsBySession.set(siblingId, siblingRoot);
+      await expect(teamControl(undefined, siblingId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await changeTeamTaskPlugin(
+        context,
+        currentEmployee,
+        {
+          operation: 'configure',
+          revision: revokedTeam!.revision,
+          employeeChanges: [{ employeeId: employee.id, enabled: true }],
+        },
+        signal,
+        db,
+      );
+      const fresh = await teamControl();
+      expect(fresh).toMatchObject({ enabled: false, revision: 0 });
+      expect(await teamControl(undefined, siblingId)).toEqual(fresh);
+      const switchedOn = await teamControl({ ...fresh, enabled: true });
+      expect(await teamControl(undefined, siblingId)).toEqual(switchedOn);
+      await expect(
+        teamControl({ ...fresh, enabled: false }, siblingId),
+      ).rejects.toThrow();
+      const switchedOff = await teamControl(
+        { ...switchedOn, enabled: false },
+        siblingId,
+      );
+      expect(switchedOff).toMatchObject({ enabled: false, revision: 2 });
+      expect(await teamControl()).toEqual(switchedOff);
+      expect(
+        await teamControl(undefined, receiver.root.nativeSessionId),
+      ).toMatchObject({
+        enabled: true,
+        revision: 1,
+      });
+      await db.begin(async (tx) => {
+        await lockTeamTaskEmployee(tx, session, true);
+        expect(
+          await db.begin((read) => lockTeamTaskEmployee(read, siblingRoot)),
+        ).toBe(false);
+        expect(
+          await db.begin((read) => lockTeamTaskEmployee(read, receiver.root)),
+        ).toBe(true);
+      });
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();

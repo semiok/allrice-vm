@@ -66,13 +66,26 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         },
       ],
     };
-    const allowedRows = [root, peer, unrelated].map(({ nativeSessionId }) => ({
-      sessionId: nativeSessionId,
-    }));
+    const catalogRow = (sessionId: string) => ({
+      sessionId,
+      running: false,
+      agentAvailable: true,
+      blank: false,
+      updatedAt: 1,
+    });
+    const allowedRows = [root, peer, unrelated].map(({ nativeSessionId }) =>
+      catalogRow(nativeSessionId),
+    );
+    const child = {
+      ...catalogRow(root.nativeSessionId + '-child'),
+      origin: 'subagent' as const,
+      parentSessionId: root.nativeSessionId,
+      running: true,
+    };
     const invokePage = vi.fn(async (call: { endpoint: string }) => ({
       value:
         call.endpoint === 'session/list'
-          ? { items: allowedRows }
+          ? { items: [...allowedRows, child] }
           : { messages: [] },
       attachments: [],
     }));
@@ -168,10 +181,13 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       async ({ nativeSessionId }) =>
         ({
           binding: {
-            ...[root, peer, unrelated].find(
-              (candidate) => candidate.nativeSessionId === nativeSessionId,
-            ),
-            parentNativeSessionId: null,
+            ...(nativeSessionId === child.sessionId
+              ? { ...root, nativeSessionId }
+              : [root, peer, unrelated].find(
+                  (candidate) => candidate.nativeSessionId === nativeSessionId,
+                )),
+            parentNativeSessionId:
+              nativeSessionId === child.sessionId ? root.nativeSessionId : null,
             preset: { agentPreset: 'fixture' },
           },
         }) as Awaited<
@@ -272,7 +288,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       const initialCatalog = await catalog();
       expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
       expect(await publish(initialCatalog)).toMatchObject({
-        result: { value: { items: allowedRows.slice(0, 2) } },
+        result: { value: { items: [...allowedRows.slice(0, 2), child] } },
       });
       const pendingHistory = await teamHistory();
       const pendingCatalog = await catalog();
@@ -425,7 +441,9 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         code: 'authorization_denied',
       });
       expect(await publish(pendingCatalog)).toMatchObject({
-        result: { value: { items: allowedRows.slice(0, cross ? 1 : 2) } },
+        result: {
+          value: { items: [...allowedRows.slice(0, cross ? 1 : 2), child] },
+        },
       });
       if (cross) {
         lockDirectory.mockReturnValueOnce(new Set());
@@ -439,7 +457,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         const refreshed = await catalog();
         expect(accountResponseGuard.has(refreshed)).toBe(false);
         expect(await publish(refreshed)).toMatchObject({
-          result: { value: { items: allowedRows.slice(0, 1) } },
+          result: { value: { items: [...allowedRows.slice(0, 1), child] } },
         });
         expect(roster).not.toHaveBeenCalled();
       }
@@ -469,13 +487,79 @@ describe('account browser directory', () => {
       workspaceId: colleague.nativeWorkspaceId,
       sessionIds: [colleague.nativeSessionId],
     };
-    const session = { sessionId: colleague.nativeSessionId };
+    const session = {
+      sessionId: colleague.nativeSessionId,
+      agentAvailable: true,
+      blank: false,
+      running: false,
+      updatedAt: 1,
+    };
+    const childId = 'owned-direct-child';
+    const child = {
+      ...session,
+      sessionId: childId,
+      parentSessionId: root.nativeSessionId,
+      origin: 'subagent',
+      running: true,
+    };
+    const childWithPrivatePath = { ...child, cwd: '/private' };
+    const idleChild = { ...child, running: false };
+    const withdrawnChild = {
+      ...childWithPrivatePath,
+      sessionId: 'withdrawn-child',
+      parentSessionId: colleague.nativeSessionId,
+    };
+    const lateWithdrawalId = 'child-withdrawn-at-delivery';
+    const ownedStatus = {
+      type: 'emit',
+      event: 'api-session/status',
+      args: [childId, true],
+    };
+    const settledStatus = { ...ownedStatus, args: [childId, false] };
+    const foreignStatus = { ...ownedStatus, args: [foreignId, true] };
+    const added = {
+      type: 'emit',
+      event: 'api-session/added',
+      args: [childWithPrivatePath],
+    };
+    const staleAdded = { ...added, args: [withdrawnChild] };
+    const lateStatus = { ...ownedStatus, args: [lateWithdrawalId, true] };
+    const reminderChanged = {
+      type: 'emit',
+      event: 'schedule/changed',
+      args: [],
+    };
     const lifetime = new AbortController();
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => {
       finish = resolve;
     });
+    let childRegistered = false;
     const attached = new Set<string>();
+    async function* events(scopeId: string) {
+      yield {
+        scopeId,
+        value: { type: 'ready', clientId: 'client', host: { home: '/work' } },
+      };
+      yield { scopeId, value: staleAdded };
+      expect(roots).toEqual([root]);
+      roots = [root, colleague];
+      yield { scopeId, value: lateStatus };
+      expect(roots).toEqual([root]);
+      roots = [root, colleague];
+      yield { scopeId, value: added };
+      childRegistered = true;
+      for (const value of [
+        foreignStatus,
+        ownedStatus,
+        added,
+        settledStatus,
+        reminderChanged,
+      ])
+        yield { scopeId, value };
+      attached.add('$events');
+      await finished;
+    }
     async function* frame(scopeId: string, endpoint: string, value: object) {
       yield { scopeId, value };
       // The carrier registers the observer before pulling the next frame.
@@ -493,12 +577,7 @@ describe('account browser directory', () => {
           async run() {
             return {
               revoked: lifetime.signal,
-              stream: () =>
-                frame(scopeId, '$events', {
-                  type: 'ready',
-                  clientId: 'client',
-                  host: { home: '/work' },
-                }),
+              stream: () => events(scopeId),
               streamPage: () =>
                 frame(scopeId, 'workspace/follow', {
                   type: 'baseline',
@@ -509,7 +588,12 @@ describe('account browser directory', () => {
                   },
                 }),
               async invokePage() {
-                return { value: { items: [session] }, attachments: [] };
+                return {
+                  value: {
+                    items: [session, { ...idleChild, cwd: '/private' }],
+                  },
+                  attachments: [],
+                };
               },
             };
           },
@@ -523,39 +607,123 @@ describe('account browser directory', () => {
     vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
       injections: [],
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: [root, colleague],
-    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
-    vi.spyOn(
-      database,
-      'requireDEntryAccountSessionChangeRoot',
-    ).mockImplementation(
-      async (_context, target) =>
-        ({
-          rootNativeSessionId:
-            target.threadId === colleague.threadId
-              ? colleague.nativeSessionId
-              : root.nativeSessionId,
-          rootOriginDigest: 'fixture-origin',
-        }) as Awaited<
-          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
-        >,
+    let roots = [root, colleague];
+    let withdrawDuringChildProof = false;
+    const observations = new Map<string, () => void>();
+    vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+      async (_identity, _login, _signal, changed, _lost, threadId) => {
+        if (!threadId)
+          throw Error('Expected a root-scoped sidebar observation');
+        observations.set(threadId, changed);
+        return {
+          async throughCommit() {},
+          close() {
+            return observations.delete(threadId);
+          },
+        };
+      },
     );
+    const readDirectory = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockImplementation(
+        async () =>
+          ({ roots }) as Awaited<
+            ReturnType<typeof database.readDEntryAccountDirectory>
+          >,
+      );
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
+      async ({ nativeSessionId }) => {
+        if (
+          nativeSessionId === withdrawnChild.sessionId ||
+          nativeSessionId === lateWithdrawalId ||
+          nativeSessionId === colleague.nativeSessionId
+        ) {
+          const isChild = nativeSessionId !== colleague.nativeSessionId;
+          if (nativeSessionId === withdrawnChild.sessionId) roots = [root];
+          return {
+            binding: {
+              ...colleague,
+              nativeSessionId,
+              parentNativeSessionId: isChild ? colleague.nativeSessionId : null,
+              preset: { agentPreset: 'employee-v2' },
+            },
+          } as Awaited<
+            ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+          >;
+        }
+        if (
+          (nativeSessionId !== childId || !childRegistered) &&
+          nativeSessionId !== root.nativeSessionId
+        )
+          return null;
+        if (nativeSessionId === childId && withdrawDuringChildProof)
+          roots = [root];
+        return {
+          binding: {
+            ...root,
+            nativeSessionId,
+            parentNativeSessionId:
+              nativeSessionId === childId ? root.nativeSessionId : null,
+            preset: { agentPreset: 'employee-v1' },
+          },
+        } as Awaited<
+          ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+        >;
+      },
+    );
+    const pin = vi
+      .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+      .mockImplementation(
+        async (_context, target) =>
+          ({
+            rootNativeSessionId:
+              target.threadId === colleague.threadId
+                ? colleague.nativeSessionId
+                : root.nativeSessionId,
+            rootOriginDigest: 'fixture-origin',
+          }) as Awaited<
+            ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+          >,
+      );
     const open = createProductionAccountCarrier(async () => native);
     const input = {
       initial: root,
       workspaceId: root.workspaceId,
+      context: { sessionId: 'sidebar-login' },
       signal: lifetime.signal,
     } as Parameters<typeof open>[0];
     const received: unknown[] = [];
     const carrier = await open(input);
+    const publishDirectory = (revision: number, roots: (typeof root)[]) =>
+      carrier.didPublishDirectory?.({
+        revision,
+        roots,
+      } as Parameters<NonNullable<typeof carrier.didPublishDirectory>>[0]);
+    publishDirectory(1, [root]);
+    let pausedStart = false;
     const mux = carrier
       .mux({
         signal: lifetime.signal,
         current: async () => input.context,
         publish: vi.fn(),
-        send: async (value) => {
-          received.push(JSON.parse(value));
+        send: async (value, guard) => {
+          const frame = JSON.parse(value);
+          if (
+            !pausedStart &&
+            JSON.stringify(frame.value) === JSON.stringify(ownedStatus)
+          ) {
+            pausedStart = true;
+            observations.get(root.threadId)!();
+          }
+          if (value.includes(lateWithdrawalId)) {
+            // The login and A stay valid while B loses its grant at delivery.
+            roots = [root];
+            const change = observations.get(colleague.threadId);
+            expect(change).toBeDefined();
+            change!();
+          }
+          guard?.();
+          received.push(frame);
         },
         incoming: (async function* () {
           for (const endpoint of ['$events', 'workspace/follow']) {
@@ -574,6 +742,80 @@ describe('account browser directory', () => {
       });
     try {
       await expect.poll(() => attached.size).toBe(2);
+      // The two scopes are admitted once. Child activity on an open stream
+      // must not acquire the same PG row locks again on each update.
+      expect(pin).toHaveBeenCalledTimes(2);
+      expect(pausedStart).toBe(true);
+      const eventItem = (value: object) => ({
+        type: 'item',
+        streamId: '$events',
+        value,
+      });
+      expect(
+        received.filter((frame) => JSON.stringify(frame).includes(childId)),
+      ).toEqual([
+        eventItem({ ...added, args: [{ ...child, updatedAt: 0 }] }),
+        eventItem(ownedStatus),
+        eventItem({ ...added, args: [child] }),
+        eventItem(settledStatus),
+      ]);
+      expect(received).toContainEqual(eventItem(reminderChanged));
+      expect(received).not.toContainEqual(eventItem(foreignStatus));
+      expect(observations.size).toBe(0);
+      expect(
+        received.some((frame) =>
+          [withdrawnChild.sessionId, lateWithdrawalId].some((id) =>
+            JSON.stringify(frame).includes(id),
+          ),
+        ),
+      ).toBe(false);
+      const scheduleNotices = () =>
+        received.filter(
+          (frame) =>
+            JSON.stringify(frame) ===
+            JSON.stringify(eventItem(reminderChanged)),
+        ).length;
+      expect(scheduleNotices()).toBe(1);
+      // Restoring a second employee's root invalidates the already-mounted
+      // shared catalog even when the Host did not mutate any schedule.
+      publishDirectory(2, [root, colleague]);
+      await expect.poll(scheduleNotices).toBe(2);
+      publishDirectory(3, [colleague, root]);
+      publishDirectory(1, [root]);
+      const catalog = async () => {
+        const reply = await carrier.rpc(
+          input.context,
+          {
+            endpoint: 'session/list',
+            accountId: 'test-account',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: 'sidebar-catalog',
+              method: 'session/list',
+              payload: { args: {} },
+            }),
+          },
+          lifetime.signal,
+        );
+        expect(reply.status).toBe(200);
+        return (await reply.json()).result;
+      };
+      readDirectory.mockRejectedValueOnce(
+        new DOMException('Temporary account directory timeout', 'TimeoutError'),
+      );
+      expect(await catalog()).toEqual({
+        ok: true,
+        value: { items: [session, idleChild] },
+      });
+      // session/list takes one scope admission, independent of child count.
+      expect(pin).toHaveBeenCalledTimes(3);
+      expect(scheduleNotices()).toBe(2);
+      withdrawDuringChildProof = true;
+      expect(await catalog()).toEqual({
+        ok: true,
+        value: { items: [idleChild] },
+      });
+      roots = [root, colleague];
       carrier.setSelection?.(colleague);
       await expect
         .poll(() => received)
@@ -768,6 +1010,18 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+
+  it('forwards only the empty native schedule-change invalidation', () => {
+    const event = { type: 'emit', event: 'schedule/changed', args: [] };
+    expect(projectAccountCatalog('$events', event, allowed)).toEqual(event);
+    expect(
+      projectAccountCatalog(
+        '$events',
+        { ...event, args: [foreignId] },
+        allowed,
+      ),
+    ).toBeUndefined();
   });
 });
 

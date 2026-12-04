@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
+  type DEntryAccountDirectory,
   type DEntryAccountWorkbenchRoot,
   type DEntryAccountHostKey,
   type DEntryIdentity,
@@ -60,6 +61,7 @@ type NativeCarrier = Pick<
     revoked: AbortSignal;
     assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
     setSelection?(selection: DEntryAccountWorkbenchRoot): void;
+    didPublishDirectory?(directory: DEntryAccountDirectory): void;
     task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'>;
     close(): Promise<void>;
   }>;
@@ -770,7 +772,9 @@ export function createStageAAccountWorkbenchOwner(input: {
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              await request.publish(await directory(current, request.signal));
+              const snapshot = await directory(current, request.signal);
+              await request.publish(snapshot);
+              carrier.didPublishDirectory?.(snapshot);
             });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
@@ -782,10 +786,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             try {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
-              const current = await request.current(request.signal, {
-                observe: true,
-              });
-              await request.publish(await directory(current, request.signal));
+              await publishDirectory();
               await carrier.mux(request);
             } finally {
               await unsubscribe();
