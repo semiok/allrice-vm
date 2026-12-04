@@ -81,6 +81,7 @@ async function writeObservedSessionList(
   signal: AbortSignal,
   readDirectory: (signal: AbortSignal) => Promise<DEntryAccountDirectory>,
   write: (body: Buffer) => void,
+  verify?: () => Promise<void>,
 ) {
   const frame = serverResponseSchema.parse(JSON.parse(bytes.toString('utf8')));
   if (!frame.result.ok) return false;
@@ -97,7 +98,7 @@ async function writeObservedSessionList(
   );
   const candidates = roots.filter((root) => parents.has(root.nativeSessionId));
   let visible = new Set<string>();
-  function writeList(assertObserved?: () => void) {
+  async function writeList(assertObserved?: () => void) {
     const body = Buffer.from(
       JSON.stringify({
         ...frame,
@@ -115,11 +116,12 @@ async function writeObservedSessionList(
         },
       }),
     );
+    if (verify) await verify();
     assertObserved?.();
     write(body);
   }
   if (!candidates.length) {
-    writeList();
+    await writeList();
     return true;
   }
   const authority = await openAccountStreamAuthority(
@@ -148,10 +150,7 @@ async function writeObservedSessionList(
     { workbenchDelivery: true },
   );
   try {
-    await authority.deliver(
-      async (assertObserved) => writeList(assertObserved),
-      signal,
-    );
+    await authority.deliver(writeList, signal);
     return true;
   } finally {
     await authority.close();
@@ -901,9 +900,9 @@ export function createDEntryAccountWorkbenchHandlers(
           };
           if (guard && 'publish' in guard) await guard.publish(write, active);
           else {
-            await guard?.verify(active);
-            if (rpc.endpoint === 'session/list' && reply.ok) {
-              if (contentType !== 'application/json') throw unavailable();
+            const verify = guard && (() => guard.verify(active));
+            const catalog = rpc.endpoint === 'session/list' && reply.ok;
+            if (catalog && contentType === 'application/json') {
               const wroteList = await writeObservedSessionList(
                 bytes,
                 checked.sessionId,
@@ -913,9 +912,13 @@ export function createDEntryAccountWorkbenchHandlers(
                     await document.directory(await current(proof), proof),
                   ),
                 write,
+                verify,
               );
               if (wroteList) return true;
             }
+            await verify?.();
+            if (catalog && contentType !== 'application/json')
+              throw unavailable();
             write();
           }
         } catch (error) {

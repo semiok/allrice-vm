@@ -978,6 +978,71 @@ it('writes the final team catalog published by the account response guard', asyn
   expect(release).toHaveBeenCalledOnce();
 });
 
+it('rechecks an independent catalog guard at the observed write', async () => {
+  const f = await fixture({ onTestFinished });
+  const root = {
+    organizationId: f.scope.organizationId,
+    workspaceId: f.scope.workspaceId,
+    personId: f.original.actor.id,
+    vmId: f.vmId,
+    threadId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeSessionId: 'retained-parent',
+    nativeWorkspaceId: 'retained-workspace',
+  };
+  f.readDirectory.mockResolvedValue({ ...f.directory, roots: [root] });
+  let authorized = true;
+  const throughCommit = vi.fn(async () => {
+    authorized = false;
+  });
+  const subscription = vi
+    .spyOn(database, 'subscribeDEntryScopedChanges')
+    .mockResolvedValue({ throughCommit, close() {} });
+  onTestFinished(() => subscription.mockRestore());
+  const rpcId = randomUUID();
+  const reply = Response.json({
+    type: 'server-response',
+    rpcId,
+    result: {
+      ok: true,
+      value: {
+        items: [
+          {
+            sessionId: 'private-child',
+            parentSessionId: root.nativeSessionId,
+            origin: 'subagent',
+            running: true,
+            agentAvailable: true,
+            blank: false,
+            updatedAt: 1,
+          },
+        ],
+      },
+    },
+  });
+  const release = vi.fn();
+  accountResponseGuard.set(reply, {
+    async verify() {
+      if (!authorized) throw new DataAccessError('authorization_denied');
+    },
+    release,
+  });
+  f.rpc.mockResolvedValueOnce(reply);
+  const response = await f.post('rpc', {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId,
+      method: 'session/list',
+      payload: { args: {} },
+    }),
+  });
+  expect(throughCommit).toHaveBeenCalled();
+  expect(response.status).toBe(404);
+  expect(await response.text()).not.toContain('private-child');
+  expect(release).toHaveBeenCalledOnce();
+});
+
 it.each([
   ['with plain parent rows', true, false],
   ['with child rows and parent projections', true, true],
