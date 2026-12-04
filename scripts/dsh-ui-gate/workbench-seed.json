@@ -1521,9 +1521,6 @@
         "ui-control-size:e06a0931e2022c1d2c3d581a9c39f335611d7781a2dca9abca692236110acd66",
         "ui-type-role:d3a27b61d8b12c2172b1e5a0a67f0730ea404d7e623e2b2043cfa8c5a624ade3"
       ],
-      "apps/web/components/search-field.tsx": [
-        "ui-control-style:2ef94c7480e2fd3c1a63ad91cf302dbf03753602ec63c038e046363ed9911369"
-      ],
       "apps/web/components/select-field.module.css": [
         "ui-control-size:11f99ecfda0b589a17a3b3aba78781bac4406cd74aff72de49e72f8f9a1f9f71",
         "ui-control-size:1727df2075c5c9686c6b04b58a032b4191604ddbf22e647164f4e66537e5056f",
@@ -1532,8 +1529,14 @@
         "ui-type-role:99619ec71b3f8c95ad16daaf5d050280dbace0cc7157d4155837499f048a4327",
         "ui-type-role:d07fc9a2c6fe97ba4a13f6c5da1687e6aafea6d42fccdf0d817e1997dc259c04"
       ],
-      "apps/web/components/select-field.tsx": [
-        "ui-control-style:955e35aa8af8066e0bfb9429eb496e32f3c59830a00fdb9aaf736666ed858d8e"
+      "apps/web/lib/d-entry/account-workbench-status.css": [
+        "ui-shell-style:046bcdfe250cd821e1b1a975195c2335aeabb0640f7eeb1a9bc84b6bb1bbdc3a",
+        "ui-shell-style:33fadf838202c60503c4366af7915028bcadab13604ee422087eb621e8a9718d",
+        "ui-shell-style:56801feb012e015c252fbd4c29d289aca20171749950924c40fb6e90f17c2d8d",
+        "ui-shell-style:64f410dcec64e5e3822fb7d001afc48b573d3bc15bb95b91dd8af23dda7a6f89",
+        "ui-shell-style:bfe057007691e2d65b10509566a6ba8b3d4a1376c040dd3ad1fb854dd76b7675",
+        "ui-shell-style:d3875f3b15746650c8f3d2a673f342b8bbe75bebe38e77b41ce115490b0e979e",
+        "ui-shell-style:dadb4834d71fae55d5e6a4b4425d729d50c42c8b19b3c4ea9691aab42b11ffef"
       ],
       "packages/dsh-web-composition/src/child-pane.cjs": [
         "ui-type-role:845413f1e801b6c3613f7d1259feb17cbf420ce61c47bba29392def54cbad6c4"
@@ -1580,6 +1583,22 @@
         "ui-type-role:99b09ca7ecb9af0c62c795605b5d08dd3de9f88db883322f734822905fccd81e",
         "ui-type-role:9fe7f6311e0b5c29143b670756453a392496d6633b40b794187d53c622f7ec17",
         "ui-type-role:b7b00f8ff5b60cbc21b3cd5cefffd23824a75daaa7e6b0c12d5842c0de1af213"
+      ],
+      "packages/dsh-web-composition/src/employee-new-session-layout.css": [
+        "ui-shell-style:028da09380f7918925a505136176756e5faef452bf751421995db8df412d63c8",
+        "ui-shell-style:071c90d873c2a177f02ced28ce584d61dd73796d2a0e1e62f9a8ca5ca3e907fd",
+        "ui-shell-style:13b1eaf13417008cdef6ed75fdd7f7218402399a28722504ab971dcb76eec427",
+        "ui-shell-style:1bafa3e92f98edd598dc735b4555fed623e799e2a86d2caf3c69745319e533e0",
+        "ui-shell-style:1d6337b4ee68cb425474c20ae3c9d43f082527f45d1d3e24ab5819e7a46c13e7",
+        "ui-shell-style:1e5a395b53b12725f7c00cd620b2b8178350e0382b214e62f793cf39bc972e2d",
+        "ui-shell-style:1eb8f8be3d26e66f53cf2903178204eca97bc11d7b69acf8383d7a4fb2376a36",
+        "ui-shell-style:3b554d1e280ec102ebd7826f4e4baba23464c7f2c06287f0ffa8c36201917db0",
+        "ui-shell-style:57fd3a3511acf30fb0c8d1a577c9971fef7a5064a4209fe8cb7f7fc3b4149e87",
+        "ui-shell-style:9bd89baf279653f5a9cd635f57f0bcb646c0f77334255fa3e4a228d29d2dd1fb",
+        "ui-shell-style:b452239b084d17224d0e29795308bf51e3eb38af7ee078228c63a6e681a7c457",
+        "ui-shell-style:cd1f2514436732520685fd8328b7bdf3cff5453352459a52fd4c4e60fc9fdc89",
+        "ui-shell-style:f5ace1af0970ef7d7167829d71573793f8f3a98b2af38549163468fbf421cfe5",
+        "ui-shell-style:fda4d93b968f1b35be3f6dc4ff9953d6e0bbe8bb6ee798f56572013b30ab287f"
       ],
       "packages/dsh-web-composition/src/employee-panels.module.css": [
         "ui-token-override:05e205535ce1e936447d7476aa352bfd4a8702bfa0a489198d3638d6f6e3e7df",

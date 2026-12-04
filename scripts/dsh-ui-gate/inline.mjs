@@ -186,12 +186,34 @@ export function staticExpressions(source) {
       }
     }
   }
-  function hasKnownStyleKeys(input, seen = new Set()) {
+  function hasKnownStyleKeys(
+    input,
+    { allowStyleFreeRest = false } = {},
+    seen = new Set(),
+  ) {
     const candidates = [...values(input, new Set(), true)];
     return (
       candidates.length > 0 &&
       candidates.every((node) => {
         if (seen.has(node)) return false;
+        if (allowStyleFreeRest && ts.isIdentifier(node)) {
+          const declaration = declarationOf(node);
+          if (
+            declaration &&
+            ts.isBindingElement(declaration) &&
+            declaration.dotDotDotToken &&
+            ts.isObjectBindingPattern(declaration.parent)
+          ) {
+            const removed = new Set(
+              declaration.parent.elements
+                .filter((element) => !element.dotDotDotToken)
+                .map((element) =>
+                  nameOf(element.propertyName ?? element.name, source),
+                ),
+            );
+            if (removed.has('style') && removed.has('className')) return true;
+          }
+        }
         if (
           node.kind === ts.SyntaxKind.NullKeyword ||
           (ts.isIdentifier(node) && node.text === 'undefined')
@@ -201,7 +223,11 @@ export function staticExpressions(source) {
         const next = new Set([...seen, node]);
         return node.properties.every((property) => {
           if (ts.isSpreadAssignment(property))
-            return hasKnownStyleKeys(property.expression, next);
+            return hasKnownStyleKeys(
+              property.expression,
+              { allowStyleFreeRest },
+              next,
+            );
           if (
             !ts.isPropertyAssignment(property) &&
             !ts.isShorthandPropertyAssignment(property)

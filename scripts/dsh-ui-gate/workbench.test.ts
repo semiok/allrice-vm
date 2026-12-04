@@ -1,9 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   importsOf,
+  productionGraph,
   sourceFile,
   traceableSource,
   visitNodes,
@@ -48,6 +50,35 @@ function inspect(
 }
 
 describe('workbench style policy', () => {
+  it('scans both released Web kernels and resolves production TSX imports', () => {
+    const { roots, graph } = productionGraph(
+      fileURLToPath(new URL('../../', import.meta.url)),
+    );
+    expect(roots).toEqual(
+      expect.arrayContaining([
+        prefix + 'employee-product-entry.ts',
+        prefix + 'employee-account-entry.ts',
+      ]),
+    );
+    expect(
+      graph.resolveLocal(
+        prefix + 'employee-account-workbench.ts',
+        './employee-ant-collab.js',
+      ),
+    ).toBe(prefix + 'employee-ant-collab.tsx');
+  });
+
+  it('checks CSS keys on the expanded production graph and allows style-free rest props', () => {
+    const issues = inspect({
+      [entry]: `import { Button } from '@allrice/ui/workbench';
+        import s from './page.module.css';
+        export function Save({style, className, ...props}) {
+          return <Button {...props} className={s.undefinedClass}>保存</Button>;
+        }`,
+      [prefix + 'page.module.css']: '.action { margin-inline: 8px; }',
+    });
+    expect(issues.map(({ rule }) => rule)).toEqual(['css-member']);
+  });
   it('accepts the workbench API, semantic styles, and an unchanged upstream shell', () => {
     const native = prefix + 'native-shell.tsx';
     expect(

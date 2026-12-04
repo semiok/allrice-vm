@@ -75,7 +75,29 @@ export function productionGraph(root) {
   });
   if (!contributions.size)
     throw Error('Missing managed profile contribution entry points');
-  const roots = [
+  const webBuildFile = `${composition}/build-web-entry.mjs`;
+  const webBuild = sourceFile(
+    webBuildFile,
+    readFileSync(join(root, webBuildFile), 'utf8'),
+  );
+  const kernels = new Set();
+  visitNodes(webBuild, (node) => {
+    if (
+      !ts.isPropertyAssignment(node) ||
+      node.name.getText(webBuild) !== 'entryPoints' ||
+      !ts.isObjectLiteralExpression(node.initializer)
+    )
+      return;
+    for (const item of node.initializer.properties)
+      if (
+        ts.isPropertyAssignment(item) &&
+        ts.isStringLiteralLike(item.initializer) &&
+        item.initializer.text.startsWith('src/')
+      )
+        kernels.add(`${composition}/${item.initializer.text}`);
+  });
+  if (!kernels.size) throw Error('Missing managed Web entry points');
+  const legacyRoots = [
     ...readdirSync(join(root, routeRoot), { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && /^4\.\d+$/.test(entry.name))
       .flatMap((entry) => routes(`${routeRoot}/${entry.name}`)),
@@ -86,7 +108,8 @@ export function productionGraph(root) {
     `${web}/app/chatflow/layout.tsx`,
   ];
   return {
-    roots,
+    roots: [...new Set([...legacyRoots, ...kernels])],
+    legacyRoots,
     graph: {
       resolveLocal: createResolver(root, ['.ts', '.tsx']),
       isOwned: ownedSource(root),
@@ -99,14 +122,14 @@ export function productionGraph(root) {
 }
 
 export function productionRoots(root) {
-  const { roots, graph } = productionGraph(root);
+  const { roots, legacyRoots, graph } = productionGraph(root);
   const args = process.argv.slice(2);
   const flag = args.indexOf('--base');
   const base = flag < 0 ? undefined : args[flag + 1];
   if (flag >= 0 && !/^[a-f0-9]{40}$/.test(base ?? ''))
     throw Error('Expected an exact base commit');
   assertWorkbenchPolicy(root, roots, graph, productionGraph, base);
-  return [...roots, workbenchEntry];
+  return [...legacyRoots, workbenchEntry];
 }
 
 export function createResolver(root, jsxSourceForms = ['.ts']) {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { scanCss } from './css.mjs';
+import { scanControls } from './controls.mjs';
 import {
   literal,
   member,
@@ -476,6 +477,13 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
   for (const [file, entry] of sources) {
     if (!isOwned(file) || !governs(file)) continue;
     const { source, values } = entry;
+    scanControls(
+      source,
+      (specifier) => css.get(resolveLocal(file, specifier)),
+      (rule, identity, line, detail) =>
+        report(file, rule, identity, line, detail),
+      { cssOnly: true, tracker: syntaxOnly },
+    );
     const imports = importsOf(source);
     if (imports.has(publicUi)) markMigrated(file);
     const factoryAliases = new Set(factories);
@@ -578,7 +586,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
               ? [attrs]
               : [];
         for (const spread of propSpreads)
-          if (!values.hasKnownStyleKeys(spread))
+          if (!values.hasKnownStyleKeys(spread, { allowStyleFreeRest: true }))
             report(
               file,
               'ui-control-style',
