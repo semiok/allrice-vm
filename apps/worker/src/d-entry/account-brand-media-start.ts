@@ -1,6 +1,11 @@
-import type { BrandMediaAiTicket, RequestContext } from '@allrice/contracts';
+import {
+  brandMediaAiDraftLimit,
+  type BrandMediaAiTicket,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   BrandMediaAiAlreadyAdmitted,
+  BrandMediaError,
   assertBrandMediaAiTicket,
   assertDEntryAccountHostWriter,
   brandMediaAiPrompt,
@@ -16,6 +21,20 @@ import {
 } from '@allrice/database';
 import { LocalStorageAdapter } from '@allrice/storage';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
+import { readKnowledgeText } from '../knowledge.js';
+
+type AccountRuntime = ReturnType<typeof createStageAAccountPersonVm>;
+type BrandMediaHost = Pick<AccountRuntime, 'openWorkbenchRoot' | 'store'> & {
+  service: Pick<AccountRuntime['service'], 'resolve' | 'assertCurrentBinding'>;
+  runningControl(
+    ...args: Parameters<AccountRuntime['runningControl']>
+  ): Promise<
+    Pick<
+      Awaited<ReturnType<AccountRuntime['runningControl']>>,
+      'host' | 'revoked'
+    >
+  >;
+};
 
 export function accountBrandMediaStorage() {
   return new LocalStorageAdapter(
@@ -24,7 +43,7 @@ export function accountBrandMediaStorage() {
 }
 
 export async function startAccountBrandMedia(
-  runtime: ReturnType<typeof createStageAAccountPersonVm>,
+  runtime: BrandMediaHost,
   context: RequestContext,
   ticket: BrandMediaAiTicket,
   signal: AbortSignal,
@@ -38,6 +57,41 @@ export async function startAccountBrandMedia(
       : { prompt: await prepareBrandMediaAiInput(tx, context, ticket, signal) };
   });
   if (initial.existing) return initial.existing;
+  const { brief } = initial.prompt;
+  const material =
+    'material' in initial.prompt ? initial.prompt.material : undefined;
+  const frozen = { ...ticket, sources: material?.sources };
+  const storage = accountBrandMediaStorage();
+  let previousText: string | undefined;
+  if (material?.body) {
+    if (material.body.sizeBytes > 4 * brandMediaAiDraftLimit)
+      throw new BrandMediaError('source_too_long');
+    previousText = await readKnowledgeText(storage, material.body, true, {
+      preserveText: true,
+    });
+    if (previousText.length > brandMediaAiDraftLimit)
+      throw new BrandMediaError('source_too_long');
+  }
+  const references = [...(material?.excerpts ?? [])];
+  for (const file of material?.files ?? []) {
+    signal.throwIfAborted();
+    const textFile =
+      file.object.mediaType.startsWith('text/') ||
+      file.object.mediaType === 'application/json';
+    references.push({
+      label: file.fileName,
+      content:
+        textFile && file.object.sizeBytes <= 32_000
+          ? await readKnowledgeText(storage, file.object, true)
+          : '此资料版本已关联，当前生成无法读取其正文。',
+    });
+  }
+  const prompt = brandMediaAiPrompt(frozen, {
+    ...brief,
+    ...(previousText !== undefined && { previousText }),
+    ...(references.length > 0 && { references }),
+  });
+  signal.throwIfAborted();
   const { organizationId, personId, workspaceId, employeeInstanceId } =
     ticket.identity;
   const binding = await runtime.service.resolve(context, signal);
@@ -65,31 +119,6 @@ export async function startAccountBrandMedia(
     identity,
     active,
   );
-  const { brief } = initial.prompt;
-  const document =
-    'document' in initial.prompt ? initial.prompt.document : undefined;
-  let previousText: string | undefined;
-  if (document) {
-    const reader = (await accountBrandMediaStorage().get(document)).getReader();
-    try {
-      // Consume only the original bounded, immutable text deliverable.
-      const decoder = new TextDecoder();
-      previousText = '';
-      while (previousText.length < 50_000) {
-        active.throwIfAborted();
-        const { value, done } = await reader.read();
-        if (done) break;
-        previousText += decoder.decode(value, { stream: true });
-      }
-      previousText = previousText.slice(0, 50_000) + decoder.decode();
-    } finally {
-      await reader.cancel();
-    }
-  }
-  const prompt = brandMediaAiPrompt(ticket, {
-    ...brief,
-    ...(previousText && { previousText }),
-  });
   const queue = createDEntryTaskQueue(undefined, runtime.store, {
     requireCutover: true,
   });
@@ -105,11 +134,11 @@ export async function startAccountBrandMedia(
       },
       {
         requestId: ticket.input.requestId,
-        input: brandMediaAiQueueInput(ticket, root.nativeSessionId, prompt),
+        input: brandMediaAiQueueInput(frozen, root.nativeSessionId, prompt),
       },
       active,
       async (tx, source) => {
-        await guardBrandMediaAiEnqueue(tx, context, ticket, source, active);
+        await guardBrandMediaAiEnqueue(tx, context, frozen, source, active);
         await assertDEntryAccountHostWriter(tx, host, true);
       },
     );

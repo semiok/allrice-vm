@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import type {
   BrandMediaAiOutput,
   DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
   DEntryIdentity,
   RequestContext,
 } from '@allrice/contracts';
@@ -13,6 +14,8 @@ import { brandMediaAiTool } from '@allrice/contracts';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect } from 'vitest';
+import type { GatewayProvider } from '@allrice/model-gateway';
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { z } from 'zod';
 import {
   closeServer,
@@ -22,6 +25,7 @@ import {
 import { accountBrandMediaDescriptor } from '../src/native-web/account-guest-artifacts.js';
 import type { openBrandMediaControlFixture } from './account-brand-media-control.fixture.js';
 import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.js';
+import { openBrandMediaModelFixture } from './account-brand-media-model.fixture.js';
 import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { waitForPromptFact } from '../src/native-web/prompt-observation.js';
 
@@ -35,6 +39,7 @@ export async function openBrandMediaNativeFixture(input: {
   relay: Awaited<ReturnType<typeof openBrandMediaControlFixture>>;
   title: string;
   signal: AbortSignal;
+  meter?: { binding: DEntryEmployeeSessionBinding; runId: string };
 }) {
   const { identity, context, relay, signal, title } = input;
   const sessionId = SessionId(input.sessionId);
@@ -51,11 +56,22 @@ export async function openBrandMediaNativeFixture(input: {
     ai?: { text: string; output: BrandMediaAiOutput; expectedState: string };
   };
   let turn: Turn | undefined;
+  let metered:
+    Awaited<ReturnType<typeof openBrandMediaModelFixture>> | undefined;
   const server = createServer((request, response) => {
     const current = turn;
     void (async () => {
       if (request.url === '/v1/account-control') {
         await relay.handle(request, response);
+        return;
+      }
+      if (request.url === '/v1/reference') {
+        if (!current) throw Error('Native model has no current test turn');
+        current.firstModel.resolve();
+        await waitForPromptFact(current.advance.promise, signal);
+      }
+      if (metered) {
+        await metered.handle(request, response);
         return;
       }
       const chunks: Buffer[] = [];
@@ -68,11 +84,6 @@ export async function openBrandMediaNativeFixture(input: {
         response.end(JSON.stringify(value));
       }
       if (request.url?.startsWith('/v1/reference')) {
-        if (request.url === '/v1/reference') {
-          if (!current) throw Error('Native model has no current test turn');
-          current.firstModel.resolve();
-          await waitForPromptFact(current.advance.promise, signal);
-        }
         json({ reference: 'r'.repeat(43) });
         return;
       }
@@ -211,10 +222,10 @@ export async function openBrandMediaNativeFixture(input: {
         origin,
         capability: relay.capability,
         provider: 'openai-codex',
-        model: 'brand-media-fixture',
+        model: input.meter ? 'gpt-6.2-sol' : 'brand-media-fixture',
         modelInfo: {
           provider: 'openai-codex',
-          id: 'brand-media-fixture',
+          id: input.meter ? 'gpt-6.2-sol' : 'brand-media-fixture',
           name: 'BrandMedia fixture',
         },
       },
@@ -222,6 +233,48 @@ export async function openBrandMediaNativeFixture(input: {
     expect(
       await f.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
+    if (input.meter) {
+      const stream: GatewayProvider['stream'] = async function* (
+        _call,
+        request,
+      ) {
+        const current = turn;
+        const ai = current?.ai;
+        if (!current || !ai) throw Error('Missing BrandMedia test turn');
+        if (++current.rounds === 1) {
+          expect(request.tools?.map(({ name }) => name)).toEqual([
+            brandMediaAiTool,
+          ]);
+          expect(JSON.stringify(request.messages)).toContain(
+            JSON.stringify(ai.text).slice(1, -1),
+          );
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: ToolCallId(randomUUID()),
+            name: brandMediaAiTool,
+            argumentsDelta: JSON.stringify(ai.output),
+          };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+        expect(request.tools ?? []).toEqual([]);
+        expect(JSON.stringify(request.messages)).toContain(ai.expectedState);
+        current.result.resolve();
+        yield { type: 'text-delta', index: 0, text: 'Fixture reply.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      };
+      metered = await openBrandMediaModelFixture({
+        ...input.meter,
+        context,
+        host: input.host,
+        fixture: f,
+        cleanup,
+        origin,
+        signal,
+        stream,
+      });
+    }
     return {
       async prompt(
         requestId: string,
@@ -308,6 +361,7 @@ export async function openBrandMediaNativeFixture(input: {
         await expect(waitForPromptFact(ack.settled, signal)).resolves.toBe(
           'ended',
         );
+        await metered?.finish();
         turn = undefined;
         return { messageId: ack.messageId, cursor: ack.cursor };
       },

@@ -40,6 +40,7 @@ import {
 import {
   authenticateSession,
   BrandMediaError,
+  EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
 } from '@allrice/database';
@@ -661,25 +662,36 @@ export function createDEntryAccountWorkbenchHandlers(
           if (!response.destroyed)
             json(response, BrandMediaAiRunSchema.parse(run));
         } catch (cause) {
-          if (
-            !(cause instanceof BrandMediaError) ||
-            !['version_conflict', 'request_conflict', 'invalid_state'].includes(
-              cause.code,
-            )
-          )
+          if (!(
+            cause instanceof BrandMediaError ||
+            cause instanceof EmployeeModuleError
+          ))
             throw cause;
+          const revoked =
+            cause instanceof EmployeeModuleError &&
+            cause.code === 'module_unavailable';
+          const messages: Record<string, string> = {
+            generation_busy: '该选题或稿件还有一项生成未结清。',
+            source_too_long:
+              '稿件正文超出单次 AI 改稿上限。请拆分原稿后再生成。',
+            source_unavailable: '原稿或参考资料已不可用，请重新选择。',
+            source_changed: '原稿或参考资料已更新，请核对最新版本。',
+            module_unavailable: '当前员工的品牌自媒体授权已撤回。',
+          };
           if (!response.destroyed)
             json(
               response,
               {
                 error: {
-                  code: 'CONFLICT',
-                  message: '选题或稿件已有更新，请刷新后重试。',
+                  code: revoked ? 'AUTHORIZATION_DENIED' : 'CONFLICT',
+                  message:
+                    messages[cause.code] ??
+                    '选题或稿件已有更新，请刷新后重试。',
                   requestId: login.requestId,
                   retryable: false,
                 },
               },
-              409,
+              revoked ? 403 : 409,
             );
         }
         return true;

@@ -18,6 +18,7 @@ import {
   type RequestContext,
   type StorageObject,
   type StoragePort,
+  withPlatformImageTools,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
@@ -30,6 +31,10 @@ import { allocateWorkbenchFileName } from '../workbench-file-name.ts';
 import { DataAccessError } from '../data.ts';
 import { assertBrandContentFile } from '../brand-content/authority.ts';
 import { brandContentDigest } from '../brand-content/rules.ts';
+import {
+  readReferenceSelection,
+  retrieveReferenceKnowledgeInTransaction,
+} from '../reference-runtime.ts';
 import {
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
@@ -45,6 +50,8 @@ import {
 } from './repository.ts';
 import { BrandMediaError } from './errors.ts';
 import { accountBrandMediaRoot } from './account-root.ts';
+import { readPlatformModelSettings } from '../providers/platform-model-settings.ts';
+import { readDEntryAccountModelSelection } from '../d-entry-account-model-selection.ts';
 
 const deny = () => new DataAccessError('authorization_denied');
 export const brandMediaReceipt = BrandMediaAiRunSchema.pick({
@@ -126,6 +133,27 @@ async function requireCapabilities(
     )
   )
     throw deny();
+  if (ticket.input.operation === 'image') {
+    const platformSettings = await readPlatformModelSettings(tx);
+    const selected = await readDEntryAccountModelSelection(ticket.identity, tx);
+    if (
+      manifest.schemaVersion !== 2 ||
+      (selected &&
+        selected.connectionId !==
+          platformSettings.configuration.connectionId) ||
+      !withPlatformImageTools(
+        manifest.capabilityBindings.toolNames,
+        manifest.capabilities,
+        {
+          harness: 'dsh',
+          provider: 'openai-codex',
+          authMode: 'chatgpt_subscription',
+          platformSettings,
+        },
+      ).includes('image.generate')
+    )
+      throw deny();
+  }
 }
 
 export async function assertBrandMediaAiTicket(
@@ -159,6 +187,8 @@ export async function assertBrandMediaAiTicket(
     tx,
   );
   await requireCapabilities(tx, ticket);
+  if (runId && ticket.sources)
+    await resolveWritingSources(tx, context, scope, ticket.sources);
   if (
     runId &&
     (await readBrandMediaAiReceipt(tx, scope, runId))?.state === 'cancelled'
@@ -166,6 +196,77 @@ export async function assertBrandMediaAiTicket(
     throw deny();
   signal.throwIfAborted();
   return ticket;
+}
+
+async function resolveWritingSources(
+  tx: TransactionSql,
+  context: RequestContext,
+  scope: BrandMediaScope,
+  sources: NonNullable<BrandMediaAiTicket['sources']>,
+) {
+  const body = sources.body
+    ? (await assertBrandContentFile(tx, context, scope, sources.body)).object
+    : undefined;
+  const references = await Promise.all(
+    sources.references.map(async (pin) => {
+      if (pin.origin !== 'reference')
+        return {
+          file: await assertBrandContentFile(tx, context, scope, pin.file),
+        };
+      const reference = await readReferenceSelection(
+        context,
+        pin.revisionId,
+        tx,
+        true,
+      );
+      if (reference.selection.sourceId !== pin.sourceId)
+        throw new BrandMediaError('source_reference_invalid');
+      return { reference };
+    }),
+  );
+  return { body, references };
+}
+
+async function writingMaterial(
+  tx: TransactionSql,
+  context: RequestContext,
+  scope: BrandMediaScope,
+  sources: NonNullable<BrandMediaAiTicket['sources']>,
+  query: string,
+) {
+  const { body, references } = await resolveWritingSources(
+    tx,
+    context,
+    scope,
+    sources,
+  );
+  const selections = references.flatMap(({ reference }) =>
+    reference?.readCapabilities.text ? [reference.selection] : [],
+  );
+  const excerpts: { label: string; content: string }[] = [];
+  for (let start = 0; start < selections.length; start += 3) {
+    const matches = await retrieveReferenceKnowledgeInTransaction(
+      {
+        context,
+        selections: selections.slice(start, start + 3),
+        query,
+        mode: 'explicit',
+      },
+      tx,
+    );
+    excerpts.push(
+      ...matches.map(({ content, citation }) => ({
+        label: citation.label,
+        content,
+      })),
+    );
+  }
+  return {
+    sources,
+    body,
+    excerpts,
+    files: references.flatMap(({ file }) => (file ? [file] : [])),
+  };
 }
 
 async function readArticle(
@@ -222,12 +323,22 @@ export async function prepareBrandMediaAiInput(
       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
         and owner_id=${scope.ownerId} and instance_id=${scope.instanceId} and topic_id=${topic.id}`;
     if (used) throw new BrandMediaError('version_conflict');
+    const target =
+      'publicationPlatform' in topic ? topic.publicationPlatform : null;
     return {
       brief: {
         topic: topic.candidate,
         direction: topic.direction,
+        target,
         instructions: input.instructions,
       },
+      material: await writingMaterial(
+        tx,
+        context,
+        scope,
+        { body: null, references: topic.references },
+        topic.candidate.title + '\n' + input.instructions,
+      ),
     };
   }
   const article = await readArticle(tx, scope, input.articleId);
@@ -235,16 +346,19 @@ export async function prepareBrandMediaAiInput(
   if (article.publication.state === 'published')
     throw new BrandMediaError('invalid_state');
   if (input.operation === 'image') return { brief: { title: article.title } };
-  const document =
-    article.body &&
-    (await assertBrandContentFile(tx, context, scope, article.body));
   return {
     brief: {
       ...(await readBrandMediaWritingSource(tx, scope, article.id)),
       title: article.title,
       instructions: input.instructions,
     },
-    ...(document && { document: document.object }),
+    material: await writingMaterial(
+      tx,
+      context,
+      scope,
+      { body: article.body, references: article.references },
+      article.title + '\n' + input.instructions,
+    ),
   };
 }
 
@@ -266,6 +380,7 @@ type TaskRow = {
   state: string;
   data: unknown;
   response: unknown;
+  image_status: 'running' | 'unknown' | 'succeeded' | 'failed' | null;
 };
 
 function project(row: TaskRow): BrandMediaAiRun {
@@ -273,18 +388,30 @@ function project(row: TaskRow): BrandMediaAiRun {
   const response = row.response
     ? brandMediaReceipt.parse(row.response)
     : undefined;
+  const active = [
+    'queued',
+    'reserved',
+    'dispatching',
+    'running',
+    'recovering',
+  ].includes(row.state);
+  const imagePending =
+    row.image_status === 'running' || row.image_status === 'unknown';
   return BrandMediaAiRunSchema.parse({
     id: row.id,
     input,
     state:
-      row.state === 'queued' || row.state === 'reserved'
-        ? 'queued'
-        : ['dispatching', 'running', 'recovering'].includes(row.state)
-          ? 'running'
-          : row.state === 'succeeded'
-            ? 'failed'
-            : row.state,
+      imagePending && (!active || row.image_status === 'unknown')
+        ? 'uncertain'
+        : row.state === 'queued' || row.state === 'reserved'
+          ? 'queued'
+          : ['dispatching', 'running', 'recovering'].includes(row.state)
+            ? 'running'
+            : row.state === 'succeeded'
+              ? 'failed'
+              : row.state,
     ...response,
+    ...(imagePending && { canCancel: false }),
   });
 }
 
@@ -315,7 +442,7 @@ async function writeReceipt(
   return result;
 }
 
-function lockSettlement(tx: TransactionSql, id: string) {
+export function lockBrandMediaAiSettlement(tx: TransactionSql, id: string) {
   return tx`select pg_advisory_xact_lock(hashtextextended(${resultKey(id)},0))`;
 }
 
@@ -326,11 +453,15 @@ function rows(
   employeeRevision: number,
   employeeVersionId: string,
 ) {
-  return tx`select q.id, q.state, q.input->'brandMediaAi' as data, ledger.response
+  return tx`select q.id, q.state, q.input->'brandMediaAi' as data, ledger.response,
+      image.status as image_status
     from allrice_d_entry_task_queue q
     left join allrice_brand_content_requests ledger on ledger.organization_id=q.organization_id
       and ledger.workspace_id=q.workspace_id and ledger.owner_id=q.person_id
       and ledger.instance_id=q.employee_instance_id and ledger.request_id=('brand-media:ai-result:'||q.id::text)
+    left join allrice_image_operations image on image.run_id=q.id
+      and image.organization_id=q.organization_id and image.workspace_id=q.workspace_id
+      and image.owner_id=q.person_id and image.call_id='brand-media:ai-image'
     where ${scopeWhere(tx, scope)}
       and q.input->'brandMediaAi'->>'bindingRevision'=${String(revision)}
       and q.input#>>'{brandMediaAi,identity,employeeRevision}'=${String(employeeRevision)}
@@ -340,6 +471,7 @@ function rows(
 export function readBrandMediaAiRuns(
   context: RequestContext,
   access: DEntryBrandMediaAccess,
+  conflicts?: { articleId: string; before?: string },
 ) {
   return getDatabase().begin('isolation level repeatable read', async (tx) => {
     const { identity, bindingRevision } = access;
@@ -347,6 +479,26 @@ export function readBrandMediaAiRuns(
       identity: { ...identity, threadId: identity.threadId! },
     });
     await requireDEntryBrandMediaReadAccess(context, scope, access, tx);
+    if (conflicts) {
+      await readArticle(tx, scope, conflicts.articleId);
+      const history = await tx<
+        TaskRow[]
+      >`${rows(tx, scope, bindingRevision, identity.employeeRevision, identity.employeeVersionId)}
+        and ledger.response->>'articleId'=${conflicts.articleId}
+        and ledger.response->>'state'='conflict' and ledger.response ? 'draft'
+        ${
+          conflicts.before
+            ? tx`and q.position < (
+          select position from allrice_d_entry_task_queue prior where prior.id=${conflicts.before}
+            and prior.person_id=q.person_id and prior.organization_id=q.organization_id
+            and prior.workspace_id=q.workspace_id and prior.employee_instance_id=q.employee_instance_id
+        )`
+            : tx``
+        }
+        order by q.position desc limit 10`;
+      access.signal.throwIfAborted();
+      return history.map(project);
+    }
     const runs = await tx<
       TaskRow[]
     >`${rows(tx, scope, bindingRevision, identity.employeeRevision, identity.employeeVersionId)}
@@ -362,9 +514,10 @@ export async function findBrandMediaAiRun(
   ticket: BrandMediaAiTicket,
 ) {
   const { identity, bindingRevision, input } = ticket;
+  const scope = brandMediaAiScope(ticket);
   const candidates = await tx<TaskRow[]>`${rows(
     tx,
-    brandMediaAiScope(ticket),
+    scope,
     bindingRevision,
     identity.employeeRevision,
     identity.employeeVersionId,
@@ -374,13 +527,26 @@ export async function findBrandMediaAiRun(
         and ledger.response is null and q.input->>'brandMediaAiTarget'=${targetKey(input)}))
     order by (q.request_id=${input.requestId}) desc, q.position desc limit 1`;
   const run = candidates[0];
-  if (!run) return null;
+  if (!run) {
+    const [unsettled] = await tx`select 1 from allrice_d_entry_task_queue q
+      join allrice_image_operations image on image.run_id=q.id
+        and image.organization_id=q.organization_id and image.workspace_id=q.workspace_id
+        and image.owner_id=q.person_id and image.call_id='brand-media:ai-image'
+      where ${scopeWhere(tx, scope)} and q.input->>'brandMediaAiTarget'=${targetKey(input)}
+        and image.status in ('running','unknown') limit 1`;
+    if (unsettled) throw new BrandMediaError('generation_busy');
+    return null;
+  }
   const result = project(run);
   if (
-    result.input.requestId === input.requestId &&
-    brandContentDigest(result.input) !== brandContentDigest(input)
+    brandContentDigest({ ...result.input, requestId: input.requestId }) !==
+    brandContentDigest(input)
   )
-    throw new BrandMediaError('request_conflict');
+    throw new BrandMediaError(
+      result.input.requestId === input.requestId
+        ? 'request_conflict'
+        : 'generation_busy',
+    );
   return result;
 }
 
@@ -404,7 +570,13 @@ export async function guardBrandMediaAiEnqueue(
   const { input } = ticket;
   if (input.operation !== 'topics') {
     // Recheck the frozen version before creating the A4 ticket, after root setup.
-    await prepareBrandMediaAiInput(tx, context, ticket, signal);
+    const current = await prepareBrandMediaAiInput(tx, context, ticket, signal);
+    if (
+      current.material &&
+      brandContentDigest(current.material.sources) !==
+        brandContentDigest(ticket.sources ?? null)
+    )
+      throw new BrandMediaError('source_changed');
   }
   signal.throwIfAborted();
 }
@@ -443,7 +615,7 @@ export function cancelBrandMediaAiRun(
     const scope = brandMediaAiScope({
       identity: { ...identity, threadId: identity.threadId! },
     });
-    await lockSettlement(tx, id);
+    await lockBrandMediaAiSettlement(tx, id);
     const [row] = await tx<TaskRow[]>`${rows(
       tx,
       scope,
@@ -454,6 +626,7 @@ export function cancelBrandMediaAiRun(
     if (!row) throw new BrandMediaError('not_found');
     const run = project(row);
     if (run.state !== 'queued' && run.state !== 'running') return run;
+    if (run.canCancel === false) throw new BrandMediaError('generation_busy');
     await tx`update allrice_d_entry_task_queue set state='cancelled',updated_at=clock_timestamp()
       where id=${id} and state='queued'`;
     access.signal.throwIfAborted();
@@ -475,7 +648,7 @@ export async function settleBrandMediaAi(
   const output = BrandMediaAiOutputSchema.parse(raw);
   const { input } = ticket;
   const scope = brandMediaAiScope(ticket);
-  await lockSettlement(tx, runId);
+  await lockBrandMediaAiSettlement(tx, runId);
   const previous = await readBrandMediaAiReceipt(tx, scope, runId);
   if (previous) return previous;
   const common = {
@@ -530,7 +703,14 @@ export async function settleBrandMediaAi(
           topicId: input.topicId,
           expectedRevision: input.expectedRevision,
           references: topic.references,
-          requirements: input.instructions,
+          requirements: [
+            'publicationPlatform' in topic &&
+              '目标栏目：' + topic.publicationPlatform,
+            input.instructions,
+          ]
+            .filter(Boolean)
+            .join('\n')
+            .slice(0, 8000),
         });
         if (created.kind !== 'article')
           throw new BrandMediaError('source_reference_invalid');
@@ -560,6 +740,14 @@ export async function settleBrandMediaAi(
       )
     )
       throw cause;
+    if (input.operation === 'draft') {
+      const [existing] = await tx<
+        { id: string }[]
+      >`select id from allrice_brand_media_articles where
+        organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+        and owner_id=${scope.ownerId} and instance_id=${scope.instanceId} and topic_id=${input.topicId}`;
+      articleId = existing?.id;
+    }
     return writeReceipt(tx, scope, runId, {
       state: 'conflict',
       ...(articleId && { articleId }),
@@ -674,7 +862,7 @@ export async function recordBrandMediaAiUnknown(
   ticket: BrandMediaAiTicket,
   id: string,
 ) {
-  await lockSettlement(tx, id);
+  await lockBrandMediaAiSettlement(tx, id);
   const scope = brandMediaAiScope(ticket);
   return (
     (await readBrandMediaAiReceipt(tx, scope, id)) ??

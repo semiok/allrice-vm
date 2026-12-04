@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { UuidSchema as id } from './common.ts';
 import { DEntryIdentitySchema } from './d-entry.ts';
-import { BrandMediaCandidateSchema } from './brand-media.ts';
+import {
+  BrandMediaCandidateSchema,
+  BrandMediaFileSchema,
+  BrandMediaReferencesSchema,
+} from './brand-media.ts';
 
 const revision = z.number().int().positive();
 const instruction = z.string().trim().max(8000);
@@ -35,16 +39,22 @@ export const BrandMediaAiInputSchema = z.discriminatedUnion('operation', [
   }),
 ]);
 export type BrandMediaAiInput = z.infer<typeof BrandMediaAiInputSchema>;
+export const brandMediaAiDraftLimit = 50_000;
+const BrandMediaAiSourcesSchema = z.strictObject({
+  body: BrandMediaFileSchema.nullable(),
+  references: BrandMediaReferencesSchema,
+});
 export const BrandMediaAiTicketSchema = z.strictObject({
   identity: DEntryIdentitySchema.extend({ threadId: id }),
   bindingRevision: revision,
   input: BrandMediaAiInputSchema,
+  sources: BrandMediaAiSourcesSchema.optional(),
 });
 export type BrandMediaAiTicket = z.infer<typeof BrandMediaAiTicketSchema>;
 
 export const BrandMediaAiDraftSchema = z.strictObject({
   title: z.string().trim().min(1).max(240),
-  text: z.string().trim().min(1).max(50_000),
+  text: z.string().trim().min(1).max(brandMediaAiDraftLimit),
 });
 export const BrandMediaAiOutputSchema = z
   .strictObject({
@@ -70,6 +80,7 @@ export const BrandMediaAiRunSchema = z.strictObject({
   ]),
   articleId: id.optional(),
   draft: BrandMediaAiDraftSchema.optional(),
+  canCancel: z.boolean().optional(),
 });
 export type BrandMediaAiRun = z.infer<typeof BrandMediaAiRunSchema>;
 

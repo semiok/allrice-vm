@@ -5667,6 +5667,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     process.env.ALLRICE_STORAGE_ROOT = storageRoot;
     const { configuration: imageConfiguration } =
       await readPlatformModelSettings(db);
+    await db`update allrice_model_connections set status='ready' where id=${imageConfiguration.connectionId}`;
     const scope = {
       workspaceId: root.workspaceId,
       instanceId: root.employeeInstanceId,
@@ -5718,6 +5719,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return enqueueBrandMediaFixture({
         context,
         host,
+        store: f.hostStore,
         queue,
         ticket,
         signal,
@@ -5728,7 +5730,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       input: BrandMediaAiInput,
       output: BrandMediaAiOutput,
       before?: () => Promise<void>,
-      nativeTurn = false,
     ) {
       const prepared = await enqueue(input);
       const { binding, task } = prepared;
@@ -5742,33 +5743,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         relay.request('brand-media-ai', { ...args, output }),
       ).rejects.toThrow();
-      if (nativeTurn) {
-        const native = await openBrandMediaNativeFixture({
-          relay,
-          host,
-          identity: { ...identity, threadId: binding.threadId },
-          context,
-          sessionId: binding.nativeSessionId,
-          title: '',
-          signal,
-        });
-        try {
-          await native.prompt(
-            input.requestId,
-            true,
-            async (id, cursor) => {
-              Object.assign(args, { messageId: id, cursor });
-              await inbox.accept(id, cursor);
-            },
-            { text: prepared.text, output, expectedState: 'succeeded' },
-          );
-        } finally {
-          await native.close();
-        }
-      } else {
-        await inbox.accept(args.messageId, args.cursor);
-        await before?.();
-        await relay.request('brand-media-ai', { ...args, output });
+      const native = await openBrandMediaNativeFixture({
+        relay,
+        host,
+        identity: { ...identity, threadId: binding.threadId },
+        context,
+        sessionId: binding.nativeSessionId,
+        title: '',
+        signal,
+        meter: { binding, runId: task.id },
+      });
+      try {
+        await native.prompt(
+          input.requestId,
+          true,
+          async (id, cursor) => {
+            await inbox.accept(id, cursor, false);
+            await before?.();
+          },
+          {
+            text: prepared.text,
+            output,
+            expectedState: before ? 'conflict' : 'succeeded',
+          },
+        );
+      } finally {
+        await native.close();
       }
       const receipt = (await readBrandMediaAiRuns(context, access)).find(
         ({ id }) => id === task.id,
@@ -5789,8 +5789,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             { title: '冬日门店与老顾客', summary: '围绕冬季茶饮写一篇纪实。' },
           ],
         },
-        undefined,
-        true,
       );
       expect(topics.receipt.state).toBe('succeeded');
       expect(

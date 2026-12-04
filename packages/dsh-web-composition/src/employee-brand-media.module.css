@@ -402,6 +402,10 @@
   flex-basis: 100%;
   color: var(--dsw-alias-label-primary);
 }
+.ai-history {
+  margin-top: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
 .field {
   display: flex;
   flex-direction: column;
@@ -461,7 +465,10 @@
     min-height: 0;
   }
   .article-workspace.has-detail .article-list {
-    display: none;
+    max-height: 175px;
+    overflow-y: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--dsw-alias-border-l2);
   }
   .article-detail {
     padding: 12px;

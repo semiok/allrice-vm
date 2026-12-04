@@ -123,13 +123,14 @@ export async function openBrandMediaAiBrowserRunner(input: {
           identity: { ...ticket.identity, threadId: binding.threadId },
           sessionId: binding.nativeSessionId,
           title: '',
+          meter: { binding, runId: prepared.task.id },
         });
         try {
           await native.prompt(
             ticket.input.requestId,
             true,
             async (id, cursor) => {
-              await inbox.accept(id, cursor);
+              await inbox.accept(id, cursor, false);
               await gate.promise;
             },
             {

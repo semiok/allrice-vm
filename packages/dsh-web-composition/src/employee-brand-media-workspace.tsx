@@ -32,6 +32,7 @@ import {
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import { SelectField } from '../../../apps/web/components/select-field';
 import {
+  BrandMediaAiHistory,
   BrandMediaAiStatus,
   brandMediaAiActive,
   useBrandMediaAiRuns,
@@ -46,6 +47,7 @@ import {
 import {
   BrandMediaFiles,
   BrandMediaReadError,
+  saveBrandMediaFile,
   useBrandMediaAsset,
 } from './employee-brand-media-files';
 import {
@@ -332,11 +334,45 @@ function ArticleDetail({
   const [instructions, setInstructions] = useState('');
   const [copied, setCopied] = useState(false);
   const [rewriting, setRewriting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [fileError, setFileError] = useState('');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
   const writable = article.publication.state !== 'published';
+  async function copyBody() {
+    if (!article.body) return;
+    setCopied(false);
+    setFileError('');
+    try {
+      await client.fileInfo(article.body);
+      const text = await (
+        await client.downloadFile(article.body.objectId)
+      ).text();
+      panel.signal.throwIfAborted();
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      if (!panel.signal.aborted) setFileError('复制正文失败，请重试。');
+    }
+  }
+  async function downloadImages() {
+    setDownloading(true);
+    setFileError('');
+    try {
+      for (const { file } of article.images) {
+        const { fileName } = await client.fileInfo(file);
+        const data = await client.downloadFile(file.objectId);
+        panel.signal.throwIfAborted();
+        saveBrandMediaFile(data, fileName);
+      }
+    } catch {
+      if (!panel.signal.aborted) setFileError('部分配图未能下载，请重试。');
+    } finally {
+      setDownloading(false);
+    }
+  }
   return (
     <article className={css['article-detail']}>
       <div className={css['detail-actions']}>
@@ -352,17 +388,8 @@ function ArticleDetail({
         <small>版本 {article.revision}</small>
         <PublicationLinks publication={article.publication} />
         <span className={css['article-tools']}>
-          {body && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                void navigator.clipboard.writeText(body).then(
-                  () => setCopied(true),
-                  () => setCopied(false),
-                );
-              }}
-            >
+          {article.body && (
+            <Button size="sm" variant="outline" onClick={() => void copyBody()}>
               {copied ? '已复制' : '复制正文'}
             </Button>
           )}
@@ -390,8 +417,8 @@ function ArticleDetail({
       </div>
       <div className={`${css['section-bar']} ${css['file-header']}`}>
         <h2>配图 {article.images.length} 张</h2>
-        {writable && (
-          <span className={css.actions}>
+        <span className={css.actions}>
+          {writable && (
             <Button
               size="sm"
               variant="outline"
@@ -404,9 +431,20 @@ function ArticleDetail({
             >
               加配图
             </Button>
-          </span>
-        )}
+          )}
+          {article.images.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={downloading}
+              onClick={() => void downloadImages()}
+            >
+              下载全部
+            </Button>
+          )}
+        </span>
       </div>
+      {fileError && <BrandMediaReadError message={fileError} />}
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'image'))}
       <BrandMediaFiles article={article} client={client} panel={panel} />
       {writable && (
@@ -463,6 +501,9 @@ function ArticleDetail({
         </form>
       )}
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
+      {aiEnabled && (
+        <BrandMediaAiHistory articleId={article.id} client={client} />
+      )}
     </article>
   );
 }
@@ -1131,22 +1172,31 @@ export function EmployeeBrandMediaWorkspace({
           >
             <div className={css['article-list']}>
               <div className={`${css['section-bar']} ${css.channels}`}>
-                {filters.map((value) => (
-                  <Button
-                    ref={filter === value ? activeFilter : undefined}
-                    size="sm"
-                    variant={filter === value ? 'outline' : 'ghost'}
-                    aria-pressed={filter === value}
-                    key={value}
-                    onClick={() => {
-                      setFilter(value);
-                      setCursor(undefined);
-                      setSelected(undefined);
-                    }}
-                  >
-                    {value === 'all' ? '全部' : names[value]}
-                  </Button>
-                ))}
+                {filters.map((value) => {
+                  const counts = list?.view === 'articles' && list.counts;
+                  const count =
+                    counts &&
+                    (value === 'all'
+                      ? counts.draft + counts.scheduled + counts.published
+                      : counts[value]);
+                  return (
+                    <Button
+                      ref={filter === value ? activeFilter : undefined}
+                      size="sm"
+                      variant={filter === value ? 'outline' : 'ghost'}
+                      aria-pressed={filter === value}
+                      key={value}
+                      onClick={() => {
+                        setFilter(value);
+                        setCursor(undefined);
+                        setSelected(undefined);
+                      }}
+                    >
+                      {value === 'all' ? '全部' : names[value]}
+                      {typeof count === 'number' && ' ' + count}
+                    </Button>
+                  );
+                })}
               </div>
               {list?.view === 'articles' && (
                 <>

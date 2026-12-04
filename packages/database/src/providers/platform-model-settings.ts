@@ -20,6 +20,7 @@ export class PlatformModelSettingsConflict extends Error {
 /** Internal execution read. Callers must already own their Run/context. */
 export async function readPlatformModelSettings(
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  lock = false,
 ) {
   const [row] = await sql<
     {
@@ -27,7 +28,8 @@ export async function readPlatformModelSettings(
       configuration: unknown;
       updated_at: Date;
     }[]
-  >`select revision, configuration, updated_at from allrice_platform_model_settings where singleton`;
+  >`select revision, configuration, updated_at from allrice_platform_model_settings where singleton
+    ${lock ? sql`for share nowait` : sql``}`;
   if (!row) throw new DataAccessError('not_found');
   return PlatformModelSettingsSchema.parse({
     revision: row.revision,

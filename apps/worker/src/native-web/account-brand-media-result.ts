@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   resolveImageModel,
+  PlatformModelConfigurationSchema,
   type BrandMediaAiOutput,
   type BrandMediaAiTicket,
 } from '@allrice/contracts';
@@ -10,13 +11,16 @@ import {
   brandMediaAiThread,
   DataAccessError,
   getDatabase,
+  lockBrandMediaAiSettlement,
+  lockDEntryAccountModelSelection,
   prepareBrandMediaAiInput,
   publishBrandMediaAiFile,
   readBrandMediaAiReceipt,
-  requireEnabledCodexSubscription,
   readPlatformModelSettings,
   recordBrandMediaAiUnknown,
   settleBrandMediaAi,
+  withDEntryAccountFirstModelDispatch,
+  withDEntryAccountModelPoolDispatch,
 } from '@allrice/database';
 import {
   CodexImageGenerationFailedError,
@@ -24,6 +28,10 @@ import {
 } from '../codex-image-broker.js';
 import { accountBrandMediaStorage } from '../d-entry/account-brand-media-start.js';
 import { decodeGeneratedPng } from '../tool-broker/handlers/image.js';
+import {
+  openBrandMediaImageMeter,
+  readBrandMediaImageModel,
+} from './account-brand-media-image-meter.js';
 import type { RequestContext } from '@allrice/contracts';
 
 type Authority = <T>(
@@ -96,7 +104,18 @@ export async function deliverAccountBrandMedia(
       const { configuration, revision } = await readPlatformModelSettings(tx);
       if (!configuration.imagesEnabled)
         throw new DataAccessError('authorization_denied');
-      const subscriptionSlot = await requireEnabledCodexSubscription(tx);
+      const model = await readBrandMediaImageModel(
+        tx,
+        ticket,
+        runId,
+        configuration.connectionId,
+      );
+      const [subscription] = await tx<{ slot: 1 | 2; revision: string }[]>`
+        select slot,extract(epoch from updated_at)::text as revision
+        from allrice_codex_subscriptions where enabled`;
+      if (!subscription) throw new DataAccessError('authorization_denied');
+      await lockBrandMediaAiSettlement(tx, runId);
+      if (await readBrandMediaAiReceipt(tx, scope, runId)) return null;
       // At most one outbound effect for this native Run, including when a Guest
       // retries a tool call after the reply or Worker was lost.
       await tx`select pg_advisory_xact_lock(hashtextextended(${'image:' + runId},0))`;
@@ -109,16 +128,25 @@ export async function deliverAccountBrandMedia(
       (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status)
       values (${id},${scope.organizationId},${scope.workspaceId},${scope.ownerId},${runId},
         ${brandMediaAiThread(ticket)},'brand-media:ai-image',${'sha256:' + createHash('sha256').update(description).digest('hex')},
-        'generate',${configuration.workModel},${imageModel},'running')`;
+        'generate',${model.model},${imageModel},'running')`;
       return {
         id,
-        configuration: { ...configuration, imageModel },
+        configuration: PlatformModelConfigurationSchema.parse({
+          ...configuration,
+          workModel: model.model,
+          imageModel,
+        }),
         revision,
-        subscriptionSlot,
+        codex: { ...subscription, connectionId: configuration.connectionId },
+        model,
       };
     }),
   );
   if (!claim) return { state: 'uncertain' };
+  let settleMeter:
+    Awaited<ReturnType<typeof openBrandMediaImageMeter>> | undefined;
+  let dispatchObserved: boolean | null = false;
+  let providerCompleted = false;
 
   async function recordProvider(receipt: {
     usage: {
@@ -137,28 +165,63 @@ export async function deliverAccountBrandMedia(
   }
 
   try {
+    settleMeter = await openBrandMediaImageMeter(
+      claim.model,
+      claim.id,
+      claim.configuration.imageModel,
+      description,
+      signal,
+    );
     const result = await generateImage({
       configuration: claim.configuration,
       prompt: description,
-      subscriptionSlot: claim.subscriptionSlot,
+      subscriptionSlot: claim.codex.slot,
       signal,
       dispatchBrandMedia: (send) =>
         db.begin((tx) =>
           current(tx, async (context) => {
             await prepareBrandMediaAiInput(tx, context, ticket, signal);
+            await lockDEntryAccountModelSelection(tx, ticket.identity);
             if (
-              (await readPlatformModelSettings(tx)).revision !==
-                claim.revision ||
-              (await requireEnabledCodexSubscription(tx)) !==
-                claim.subscriptionSlot
+              (await readPlatformModelSettings(tx, true)).revision !==
+              claim.revision
             )
               throw new DataAccessError('authorization_denied');
-            signal.throwIfAborted();
-            await send();
+            await withDEntryAccountModelPoolDispatch(
+              ticket.identity,
+              {
+                ...claim.model.accountModelSelection!,
+                model: claim.model.model,
+              },
+              signal,
+              (locked) =>
+                withDEntryAccountFirstModelDispatch(
+                  context,
+                  { ...ticket.identity, codex: claim.codex },
+                  signal,
+                  async (assertLoginCurrent) => {
+                    assertLoginCurrent?.();
+                    dispatchObserved = null;
+                    await send();
+                    dispatchObserved = true;
+                  },
+                  locked,
+                ),
+              tx,
+            );
           }),
         ),
     });
+    providerCompleted = true;
     await recordProvider(result);
+    await settleMeter({
+      usage: result.usage,
+      dispatchObserved,
+      terminal: 'completed',
+      outcome: 'closed',
+      relayJoined: true,
+    });
+    settleMeter = undefined;
     const file = await write(
       decodeGeneratedPng(result.imageBase64).bytes,
       'png',
@@ -173,11 +236,28 @@ export async function deliverAccountBrandMedia(
     );
     return { state: receipt.state };
   } catch (error) {
-    if (error instanceof CodexImageGenerationFailedError)
-      await recordProvider(error.receipt);
+    const failure =
+      error instanceof CodexImageGenerationFailedError ? error.receipt : null;
+    if (failure) await recordProvider(failure);
     const code =
       error instanceof Error && 'code' in error ? String(error.code) : '';
-    const known = imageFailureCodes.has(code);
+    const joined =
+      failure !== null ||
+      imageFailureCodes.has(code) ||
+      code === 'IMAGE_RESULT_UNKNOWN' ||
+      code === 'IMAGE_CANCELED' ||
+      code === 'IMAGE_RESULT_INVALID';
+    const known =
+      !providerCompleted &&
+      (dispatchObserved === false || imageFailureCodes.has(code));
+    if (settleMeter && !providerCompleted)
+      await settleMeter({
+        usage: failure?.usage ?? null,
+        dispatchObserved,
+        terminal: failure ? 'failed' : null,
+        outcome: known && joined ? 'failed' : 'unknown',
+        relayJoined: joined,
+      });
     await db`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
       completed_at=now(),error_code=${known ? code : 'IMAGE_RESULT_UNKNOWN'}
       where id=${claim.id} and run_id=${runId} and status='running'`;

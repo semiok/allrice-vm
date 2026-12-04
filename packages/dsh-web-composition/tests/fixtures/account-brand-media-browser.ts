@@ -639,9 +639,8 @@ export async function exerciseAccountBrandMedia({
   const schedule = page.getByRole('dialog', { name: '修改排期' });
   const tomorrow = new Date(Date.now() + 86_400_000);
   tomorrow.setMinutes(tomorrow.getMinutes() - tomorrow.getTimezoneOffset());
-  await schedule
-    .getByLabel('发布时间')
-    .fill(tomorrow.toISOString().slice(0, 16));
+  const scheduledAt = tomorrow.toISOString().slice(0, 16);
+  await schedule.getByLabel('发布时间').fill(scheduledAt);
   await schedule.getByRole('button', { name: '保存排期' }).click();
   await schedule.waitFor({ state: 'hidden' });
   await finishAi(conflict.run.id);
@@ -650,6 +649,14 @@ export async function exerciseAccountBrandMedia({
   await workspace.getByText(/冬日活动已调整。/u).waitFor();
   await workspace.getByText(/天冷了，店里见。/u).waitFor();
   await workspace.getByRole('tab', { name: '排期表' }).click();
+  const [year, month] = scheduledAt.split('-');
+  const monthHeading = workspace.getByText(`${year} 年 ${Number(month)} 月`, {
+    exact: true,
+  });
+  await workspace.getByRole('button', { name: '返回本月' }).waitFor();
+  if (!(await monthHeading.isVisible()))
+    await workspace.getByRole('button', { name: '下个月' }).click();
+  await monthHeading.waitFor();
   await workspace.getByRole('button', { name: '这一年，谢谢你常来' }).waitFor();
   await capture('calendar-ai');
 

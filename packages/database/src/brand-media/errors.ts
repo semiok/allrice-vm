@@ -4,6 +4,8 @@ export class BrandMediaError extends Error {
       | 'not_found'
       | 'version_conflict'
       | 'request_conflict'
+      | 'generation_busy'
+      | 'source_too_long'
       | 'invalid_state'
       | 'source_unavailable'
       | 'source_changed'

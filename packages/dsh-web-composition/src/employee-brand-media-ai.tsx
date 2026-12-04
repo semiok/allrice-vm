@@ -183,7 +183,7 @@ export function BrandMediaAiStatus({
         )}
       </span>
       <span className={css.actions}>
-        {pending && (
+        {pending && run.canCancel !== false && (
           <Button size="sm" variant="outline" onClick={cancel}>
             取消生成
           </Button>
@@ -205,6 +205,65 @@ export function BrandMediaAiStatus({
           <strong>{run.draft.title}</strong>
           <p>{run.draft.text}</p>
         </details>
+      )}
+    </div>
+  );
+}
+
+export function BrandMediaAiHistory({
+  articleId,
+  client,
+}: {
+  articleId: string;
+  client: BrandMediaClient;
+}) {
+  const [history, setHistory] = useState<BrandMediaAiRun[]>();
+  const [next, setNext] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  async function load(before?: string) {
+    setBusy(true);
+    setError(false);
+    try {
+      const batch = await client.aiConflicts(articleId, before);
+      setHistory((existing) =>
+        before ? [...(existing ?? []), ...batch] : batch,
+      );
+      setNext(batch.length === 10 ? batch.at(-1)?.id : undefined);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className={css['ai-history']}>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={busy}
+        onClick={() => {
+          if (history) setHistory(undefined);
+          else void load();
+        }}
+      >
+        {history ? '收起冲突稿件' : '查看历史冲突稿'}
+      </Button>
+      {error && <p role="alert">无法读取历史冲突稿，请重试。</p>}
+      {history?.length === 0 && <p role="status">没有保留的冲突稿件。</p>}
+      {history?.map(
+        (run) =>
+          run.draft && (
+            <details className={css['generated-draft']} key={run.id}>
+              <summary>{run.draft.title}</summary>
+              <p>{run.draft.text}</p>
+            </details>
+          ),
+      )}
+      {history && next && (
+        <Button size="sm" disabled={busy} onClick={() => void load(next)}>
+          查看更早的冲突稿
+        </Button>
       )}
     </div>
   );

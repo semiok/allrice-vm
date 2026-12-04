@@ -847,6 +847,7 @@ export function createProductionAccountModel(
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
+        brandMediaAi ||
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
@@ -860,6 +861,7 @@ export function createProductionAccountModel(
       memoryPrompt:
         kind === 'assistant' &&
         source.kind === 'human' &&
+        !brandMediaAi &&
         !messages &&
         !rootRelay &&
         prompted &&

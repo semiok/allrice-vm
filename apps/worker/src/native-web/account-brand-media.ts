@@ -59,13 +59,14 @@ type AccountBrandMediaAuthority = {
     input: unknown,
     signal: AbortSignal,
   ): Promise<unknown>;
-  isAiRoot?(agent: Agent): boolean;
+  rootKind?(
+    agent: Agent,
+  ): 'ordinary' | 'brand-media' | 'unconfirmed' | undefined;
   pendingAi?(agent: Agent, signal: AbortSignal): Promise<boolean>;
   submit?(agent: Agent, output: unknown, signal: AbortSignal): Promise<unknown>;
 };
 
-/** Read-only native scope. Managed mutations still require an independently
- * admitted, exact product action to authorize their targets and effects. */
+/** Managed mutations require the independently admitted page action. */
 export function createAccountBrandMedia(
   ctx: Context,
   authority: AccountBrandMediaAuthority,
@@ -94,6 +95,8 @@ export function createAccountBrandMedia(
     Agent,
     { input: string; grant: string | null; usedBrandMedia: boolean }
   >();
+  const isAiRoot = (agent: Agent) =>
+    authority.rootKind?.(agent) === 'brand-media';
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
@@ -178,8 +181,7 @@ export function createAccountBrandMedia(
   }
 
   function mountWriter(agent: Agent) {
-    if (!writeTool || !authority.isAiRoot?.(agent) || writers.has(agent))
-      return false;
+    if (!writeTool || !isAiRoot(agent) || writers.has(agent)) return false;
     const tools = agent.ctx.get('tools');
     if (!tools || ctx.tools.get(writeTool.name, agent))
       throw accountBrandMediaUnavailable('tool-registration');
@@ -210,11 +212,16 @@ export function createAccountBrandMedia(
   }
 
   return {
+    permitsTool(agent: Agent, name: string) {
+      const kind = authority.rootKind?.(agent);
+      if (kind === 'unconfirmed') return false;
+      if (kind === 'brand-media') return name === writeTool?.name;
+      return name !== writeTool?.name;
+    },
     definition(agent: Agent, name: string) {
       if (!listening.has(agent)) return;
       if (name === writeTool?.name) return writers.get(agent);
-      if (name === readTool.name && !authority.isAiRoot?.(agent))
-        return mounted.get(agent);
+      if (name === readTool.name && !isAiRoot(agent)) return mounted.get(agent);
     },
     async observe(agent: Agent, signal?: AbortSignal) {
       if (signal) {
@@ -335,7 +342,9 @@ export function createAccountBrandMedia(
           permitted.set(request.signal, active);
       }
       const admitted = request.signal && permitted.get(request.signal);
-      const aiRoot = proof && authority.isAiRoot?.(proof.agent);
+      if (proof && authority.rootKind?.(proof.agent) === 'unconfirmed')
+        throw accountBrandMediaUnavailable('tool-current-grant');
+      const aiRoot = proof && isAiRoot(proof.agent);
       if (aiRoot) {
         const grant = request.signal && admitted;
         if (!grant || !writeTool || !authority.pendingAi)

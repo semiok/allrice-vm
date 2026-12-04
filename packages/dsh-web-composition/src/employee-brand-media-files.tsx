@@ -17,6 +17,15 @@ export type BrandMediaClient = ReturnType<
   typeof createEmployeeBrandMediaClient
 >;
 
+export function saveBrandMediaFile(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function BrandMediaPdfPreview({
   base64,
   name,
@@ -307,12 +316,7 @@ function BrandMediaFileRow({
         );
       }
       signal.throwIfAborted();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBrandMediaFile(blob, fileName);
     } catch (error) {
       if (!signal.aborted) {
         setOpen(false);

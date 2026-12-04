@@ -147,10 +147,23 @@ export async function employeeBrandMediaAi(
       write,
     );
     const { context, access } = await current();
-    if (!write)
-      return Response.json(await readBrandMediaAiRuns(context, access), {
-        headers: workbenchFileHeaders,
-      });
+    if (!write) {
+      const query = new URL(request.url).searchParams;
+      const articleId = query.get('articleId');
+      const before = query.get('before');
+      const conflicts = articleId
+        ? {
+            articleId: UuidSchema.parse(articleId),
+            ...(before && { before: UuidSchema.parse(before) }),
+          }
+        : undefined;
+      return Response.json(
+        await readBrandMediaAiRuns(context, access, conflicts),
+        {
+          headers: workbenchFileHeaders,
+        },
+      );
+    }
     if (!expectedLogin || expectedLogin !== context.sessionId)
       throw new DataAccessError('authorization_denied');
     const action = BrandMediaAiActionSchema.parse(await request.json());

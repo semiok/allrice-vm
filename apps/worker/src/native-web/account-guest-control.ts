@@ -918,11 +918,14 @@ export function createAccountGuestBrandMedia(
       .nullable(),
     aiRoot: z.literal(true).optional(),
   });
-  const aiRoots = new WeakSet<Agent>();
+  const rootKinds = new WeakMap<
+    Agent,
+    'ordinary' | 'brand-media' | 'unconfirmed'
+  >();
   const readReceipt = z.strictObject({ result: z.unknown() });
   async function ai(agent: Agent, signal: AbortSignal, output?: unknown) {
     const source = requestOrigin(agent.id);
-    if (!source || !aiRoots.has(agent))
+    if (!source || rootKinds.get(agent) !== 'brand-media')
       throw accountBrandMediaUnavailable('read-origin');
     const active = AbortSignal.any([signal, source.signal, lifetime]);
     const response = await postAccountGuestControl(
@@ -955,6 +958,7 @@ export function createAccountGuestBrandMedia(
             ? getOrigin()?.(agent.id, 'assembly')
             : requestOrigin(agent.id)?.signal;
         if (!claimed) return null;
+        if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed, lifetime]);
         const response = await postAccountGuestControl(
           config,
@@ -969,10 +973,10 @@ export function createAccountGuestBrandMedia(
         }
         const { grant, aiRoot } = grantReceipt.parse(await response.json());
         active.throwIfAborted();
-        if (aiRoot) aiRoots.add(agent);
+        rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
         return grant;
       },
-      isAiRoot: (agent) => aiRoots.has(agent),
+      rootKind: (agent) => rootKinds.get(agent),
       async pendingAi(agent, signal) {
         const status = z
           .strictObject({

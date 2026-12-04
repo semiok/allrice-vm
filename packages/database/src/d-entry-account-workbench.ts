@@ -247,14 +247,18 @@ export async function openDEntryAccountThread(
           employeeAssignmentId: employee.assignmentId,
           title: purpose === 'brand-media' ? '品牌自媒体' : '新建对话',
         },
-        { executionGeneration: '4.0', sessionId: operationId },
+        {
+          executionGeneration: '4.0',
+          sessionId: operationId,
+          accountPurpose: purpose,
+        },
         tx,
       ));
-    if (authorizeDelegation && !existing)
+    if (authorizeDelegation && !purpose && !existing)
       await tx`insert into allrice_audit_events
         (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
         values (${identity.organizationId},${identity.workspaceId},${identity.personId},
-          ${purpose === 'brand-media' ? 'session.brand_media.prepare' : 'session.delegation.prepare'},
+          'session.delegation.prepare',
           'chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
     signal.throwIfAborted();
     return { threadId: thread.id };
