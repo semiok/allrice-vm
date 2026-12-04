@@ -1400,10 +1400,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const verifyDetached =
       vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
     const f = await setup({ verifyDetached });
-    verifyDetached.mockImplementation(async () => {
-      if (f.h.mounts.has(f.host.vmId))
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
-    });
+    verifyDetached.mockImplementation(async () =>
+      f.h.mounts.has(f.host.vmId) ? 'mounted' : 'detached',
+    );
     const held = deferred();
     const release = deferred();
     let lock: Promise<unknown> | undefined;
@@ -1438,6 +1437,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       detach.mockRestore();
     }
     f.h.advance(f.h.options.leaseTtlMs + 1);
+    const beforeRetry = await f.store.read(f.host.personId);
+    verifyDetached.mockRejectedValueOnce(new PersonVmError('PROVIDER_FAILED'));
+    await expect(f.drain()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect((await f.store.read(f.host.personId))?.leaseOwner).toBe(
+      beforeRetry?.leaseOwner,
+    );
     const attach = f.h.disk.attach.bind(f.h.disk);
     const failReadback = vi
       .spyOn(f.h.disk, 'attach')
@@ -1689,9 +1694,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       const verifyDetached =
         vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
       const f = await setup({ verifyDetached });
-      verifyDetached.mockImplementation(async () =>
-        expect(f.h.mounts.has(f.host.vmId)).toBe(false),
-      );
+      verifyDetached.mockImplementation(async () => {
+        expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+        return 'detached';
+      });
       await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
       begin
         perform pg_terminate_backend(pg_backend_pid());
@@ -1799,6 +1805,24 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
               trackAccountUpgradeStop(f.binding, undefined, () =>
                 retry.recoverJoinedIdleStop(f.binding, vmSignal()),
               );
+            verifyDetached.mockImplementationOnce(async () => {
+              const [backend] = await f.db<{ pid: number }[]>`with key as (
+                select hashtextextended(${'person-vm:' + f.host.personId},0) as id
+              ) select pid from pg_locks cross join key
+                where locktype='advisory' and objsubid=1 and granted and mode='ExclusiveLock'
+                  and database=(select oid from pg_database where datname=current_database())
+                  and classid::bigint=((key.id >> 32) & 4294967295)
+                  and objid::bigint=(key.id & 4294967295)`;
+              if (!backend)
+                throw new Error('Recovery advisory lock is missing');
+              const [closed] = await f.db`select
+                pg_terminate_backend(${backend.pid}, 1000) as joined`;
+              expect(closed?.joined).toBe(true);
+              return 'detached';
+            });
+            await expect(replay()).rejects.toBeDefined();
+            expect(await assertInterrupted()).toBe(first);
+            expect(f.h.log).toHaveLength(events);
             const held = deferred();
             const release = deferred();
             const lock = f.db.begin(async (tx) => {
@@ -1850,7 +1874,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         released: 1,
         cancelled: 2,
         'cancelled-local': 2,
-        'handoff-sql-loss': 3,
+        'handoff-sql-loss': 4,
       };
       expect(verifyDetached).toHaveBeenCalledTimes(expectedFences[lane]);
       expect(verifyDetached).toHaveBeenLastCalledWith(

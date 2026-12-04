@@ -35,6 +35,7 @@ type Sql = ReturnType<typeof getDatabase>;
 type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
 type UpgradeLeaseConnection = {
   client: Sql;
+  signal: AbortSignal;
   opened: boolean;
   predecessorFailure?: unknown;
   detachedPredecessor?: {
@@ -138,9 +139,18 @@ export function withAccountUpgradeDetachReceipt(
   });
 }
 
+class AccountRecoveryDiskMounted extends PersonVmError {
+  constructor() {
+    super('CLEANUP_INCOMPLETE');
+  }
+}
+
 export function createAccountUpgradeLeaseFence(
   database: Sql,
-  verifyDetached: (disk: PersonDisk, active: AbortSignal) => Promise<unknown>,
+  verifyDetached: (
+    disk: PersonDisk,
+    active: AbortSignal,
+  ) => Promise<'detached' | 'mounted'>,
 ): PersonVmLeaseFencePort {
   return {
     async confirmSettled(owner, signal) {
@@ -169,8 +179,12 @@ export function createAccountUpgradeLeaseFence(
         },
       );
       if (!row?.instance_id) throw new PersonVmError('LEASE_CONFLICT');
-      await verifyDetached({ vmId: owner.vmId, tier: row.disk_tier }, signal);
+      const disk = await verifyDetached(
+        { vmId: owner.vmId, tier: row.disk_tier },
+        signal,
+      );
       signal.throwIfAborted();
+      if (disk === 'mounted') throw new AccountRecoveryDiskMounted();
       const claim = claimingLease.getStore();
       if (claim)
         claim.detachedPredecessor = {
@@ -269,8 +283,22 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     run: (work: (lease: VmLease) => Promise<T>) => Promise<T>,
     work: (lease: VmLease) => Promise<T>,
   ) {
-    const client = stop.exit(() => claimingLease.exit(this.openAccountSql));
+    const client = claimingLease.exit(this.openAccountSql);
     const connection = { options: { ...client.options } };
+    const disconnected = new AbortController();
+    const claim: UpgradeLeaseConnection = {
+      client,
+      signal: disconnected.signal,
+      opened: false,
+    };
+    const onclose = client.options.onclose;
+    client.options.onclose = (id) => {
+      if (!claim.opened) {
+        disconnected.abort(new PersonVmError('LEASE_LOST'));
+        void client.end({ timeout: 0 }).catch(() => {});
+      }
+      onclose?.(id);
+    };
     const setup = AbortSignal.timeout(sqlJoinMs);
     const abort = addAbortListener(
       setup,
@@ -283,9 +311,6 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
         pid, extract(epoch from backend_start)::text as started
         from pg_stat_activity where pid=pg_backend_pid()`;
       if (!backend) throw new PersonVmError('PROVIDER_FAILED');
-      await client`select set_config('lock_timeout', '500ms', false),
-        set_config('statement_timeout', '1500ms', false)`;
-      const claim: UpgradeLeaseConnection = { client, opened: false };
       const releaseName = 'allrice-drain:' + randomUUID();
       const joinRelease = async () => {
         try {
@@ -308,6 +333,7 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
         }
       };
       setup.throwIfAborted();
+      claim.signal.throwIfAborted();
       abort[Symbol.dispose]();
       return await claimingLease.run(claim, () =>
         run(async (lease) => {
@@ -407,7 +433,9 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
       const connection = claimingLease.getStore();
       if (!connection) throw new PersonVmError('LEASE_LOST');
       const { client } = connection;
-      options.signal.throwIfAborted();
+      const signal = AbortSignal.any([options.signal, connection.signal]);
+      const recovery = { ...options, signal };
+      signal.throwIfAborted();
       // The base store reenters this session lock and closes the one client
       // after settlement. Neither the proof nor the prior owner can change
       // via another VM lifecycle operation while we prepare the claim.
@@ -419,28 +447,31 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
           vm.lease_owner as "ownerToken",vm.lease_epoch as "leaseEpoch"
         from person_virtual_machines vm
         where vm.person_id=${personId}
-          and vm.lease_owner is not null and vm.lease_expires_at<=${options.now()}
+          and vm.lease_owner is not null
           and exists (select 1 from person_vm_audit a
             where a.vm_id=vm.vm_id and a.person_id=vm.person_id
               and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
               and a.request_id=vm.lease_owner and a.action=${detachAction}
               and a.result='succeeded')`;
-      if (prior && this.upgradeFence) {
+      if (prior) {
+        if (!this.upgradeFence) throw new PersonVmError('LEASE_CONFLICT');
         try {
           await this.upgradeFence.confirmSettled(
             { ...prior, leaseEpoch: Number(prior.leaseEpoch) },
-            options.signal,
+            signal,
           );
         } catch (cause) {
-          options.signal.throwIfAborted();
+          signal.throwIfAborted();
+          if (!(cause instanceof AccountRecoveryDiskMounted)) throw cause;
           connection.predecessorFailure = cause;
         }
       }
+      signal.throwIfAborted();
       const predecessor = connection.detachedPredecessor;
       // An earlier replay may already have mounted the disk. The store can
       // still use its own settlement proof, using its ordinary autocommit
       // claim. A different Worker must pass the verified detach fence.
-      if (!predecessor) return super.recover<T>(personId, options, joined);
+      if (!predecessor) return super.recover<T>(personId, recovery, joined);
 
       // Claim the new token and transfer the verified detached state in one
       // transaction. Lock the rows and tables up front, so a claim conflict
@@ -450,7 +481,8 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
       const [locked] = await client`select 1 from person_virtual_machines
         where person_id=${personId} and lease_owner=${predecessor.owner} for update`;
       if (!locked) throw new PersonVmError('LEASE_CONFLICT');
-      return super.recover<T>(personId, options, async (lease) => {
+      signal.throwIfAborted();
+      return super.recover<T>(personId, recovery, async (lease) => {
         try {
           const row = lease.row;
           const owner = lease.ownerToken;
