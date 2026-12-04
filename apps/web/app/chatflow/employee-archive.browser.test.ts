@@ -2284,6 +2284,21 @@ suite('U1 employee archive lifecycle', () => {
       ).toBe(229);
       expect(await menu.isVisible()).toBe(true);
       expect(await dialog.isVisible()).toBe(true);
+      await actions.evaluate((button) => {
+        // Capture-only composition reproduces the late closing key after
+        // Base UI's bubbling composition gate has yielded to the DSH guard.
+        button.dispatchEvent(new CompositionEvent('compositionstart'));
+        button.dispatchEvent(new CompositionEvent('compositionend'));
+        button.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
       await f.page.keyboard.press('Escape');
       await menu.waitFor({ state: 'hidden' });
       expect(await dialog.isVisible()).toBe(true);
