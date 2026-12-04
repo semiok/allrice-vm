@@ -2817,7 +2817,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           >();
           const antEpochs = new Map<string, string>();
           let failTeamRead = true;
-          let holdTeamRenewal: Promise<void> | undefined;
+          let holdTeamRenewal:
+            { until: Promise<void>; sessionId?: string } | undefined;
           let holdVocationalCatalog: Promise<void> | undefined;
           const guideBrandStreamPath = `/api/v1/d-entry/panels/${employeeInstanceId}/brand-media/workspace/events`;
           let guideBrandStreamStatus: 200 | 503 | undefined;
@@ -2894,8 +2895,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     readbackGrantEpoch?: string,
                   ) {
                     signal.throwIfAborted();
-                    if (!state && holdTeamRenewal)
-                      await whileFixtureOpen(holdTeamRenewal);
+                    if (
+                      !state &&
+                      !readbackGrantEpoch &&
+                      holdTeamRenewal &&
+                      (!holdTeamRenewal.sessionId ||
+                        holdTeamRenewal.sessionId === id)
+                    )
+                      await whileFixtureOpen(holdTeamRenewal.until);
                     signal.throwIfAborted();
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
@@ -3802,6 +3809,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             if (endpoint === 'session/create')
               details = Object.keys(request.payload.args.request);
+            if (endpoint === 'allrice-ant-collab/read' && status !== 200)
+              details = { sessionId: request.payload.args.sessionId };
             const call: (typeof calls)[number] = {
               phase: requestPhase,
               method: endpoint,
@@ -5093,7 +5102,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await appsCard.click();
             await guide.getByRole('button', { name: /^团队任务/ }).click();
             const renewal = Promise.withResolvers<void>();
-            holdTeamRenewal = renewal.promise;
+            holdTeamRenewal = { until: renewal.promise };
             try {
               const isPluginRead = (url: URL) =>
                 url.pathname.endsWith('/team-task-plugin');
@@ -8429,7 +8438,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const releaseEnable = Promise.withResolvers<void>();
             const releaseRenewal = Promise.withResolvers<void>();
             if (invalidate === 'revoke-grant')
-              holdTeamRenewal = releaseRenewal.promise;
+              holdTeamRenewal = { until: releaseRenewal.promise };
             const setEndpoint = 'allrice-ant-collab/set';
             const holdTeamEnable = async (route: Route) => {
               if (route.request().postDataJSON()?.endpoint !== setEndpoint)
@@ -9128,7 +9137,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const previousBottom = await composerBottom(page);
           const newSessionFrames = await recordComposerFrames(page);
           const releaseTeamRead = Promise.withResolvers<void>();
-          holdTeamRenewal = releaseTeamRead.promise;
           let created: (typeof explicitCreates)[number];
           try {
             await page
@@ -9140,6 +9148,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
+            holdTeamRenewal = {
+              until: releaseTeamRead.promise,
+              sessionId: created.nativeSessionId,
+            };
             expect(created.employeeInstanceId).toBe(employeeInstanceId);
             expect(created.threadId).not.toBe(threadId);
             await page.evaluate(() => {
