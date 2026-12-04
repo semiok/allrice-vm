@@ -1583,6 +1583,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         state?: Awaited<ReturnType<typeof runAccountTeamTaskControl>>,
         id: string = sessionId,
         readbackGrantEpoch?: string,
+        beforeNative?: () => Promise<void>,
       ) {
         const checking = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
         function exactRoot() {
@@ -1616,6 +1617,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   : 'read-ant-collab',
             );
             expect(args.storedOnly).toBe(readbackGrantEpoch ? true : undefined);
+            await beforeNative?.();
             const profile = toggleProfile;
             const started = performance.now();
             const value = await nativeTeamControl(command, args, checking);
@@ -2808,14 +2810,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         enabled: false,
         revision: beforePeer.revision + 1,
       });
-      for (const [id, preference] of [
-        [sessionId, lead],
-        [peerId, peer],
-      ] as const) {
-        expect(await teamControl(undefined, id, preference.grantEpoch)).toEqual(
-          preference,
-        );
-      }
+      const readback = await teamControl(
+        undefined,
+        sessionId,
+        lead.grantEpoch,
+        async () => {
+          // The model admission fence in a second root can join a readback.
+          expect(
+            await db.begin((tx) => lockTeamTaskEmployee(tx, siblingRoot)),
+          ).toBe(true);
+        },
+      );
+      expect(readback).toEqual(lead);
+      expect(await teamControl(undefined, peerId, peer.grantEpoch)).toEqual(
+        peer,
+      );
       await expect(
         teamControl(undefined, peerId, lead.grantEpoch),
       ).rejects.toMatchObject({ code: 'authorization_denied' });

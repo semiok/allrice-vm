@@ -15,6 +15,7 @@ import {
 import {
   readTeamTaskPluginGrant,
   withTeamTaskEmployeeMutation,
+  withTeamTaskEmployeeReadback,
 } from '@allrice/database/team-task-plugin';
 import type { z } from 'zod';
 import {
@@ -114,9 +115,11 @@ export async function runAccountTeamTaskControl(input: {
         }),
       });
     phase = 'guest-control';
-    const reply = expectedGrant
+    const reply = state
       ? await withTeamTaskEmployeeMutation(employee, signal, invoke)
-      : await invoke();
+      : readbackGrantEpoch
+        ? await withTeamTaskEmployeeReadback(employee, signal, invoke)
+        : await invoke();
     phase = 'authority-after';
     if ((await verify()).epoch !== epoch) throw denied();
     await input.assertCurrent();
