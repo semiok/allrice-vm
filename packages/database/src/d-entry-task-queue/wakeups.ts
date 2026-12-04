@@ -1,13 +1,16 @@
 import type { TransactionSql } from 'postgres';
 import { UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
-import { registerDatabaseCloseHook } from '../core/client.ts';
+import { getDatabase, registerDatabaseCloseHook } from '../core/client.ts';
 import { openPostgresNotifications } from '../core/notification-client.ts';
 
 const channel = 'allrice_d_entry_task_ready';
+const runChannel = 'allrice_run_events';
+const maxTerminalLookups = 512;
+const runEventSchema = z.object({ runId: UuidSchema });
 const wakeSchema = z.strictObject({
   personId: UuidSchema,
-  kind: z.enum(['ready', 'observe', 'receipt', 'settled', 'goal']),
+  kind: z.enum(['ready', 'observe', 'receipt', 'settled', 'goal', 'retry']),
   taskId: UuidSchema.optional(),
 });
 export type DEntryTaskWake = z.infer<typeof wakeSchema>;
@@ -26,15 +29,21 @@ export function openDEntryTaskWakeFeed(
   receive: (wake: DEntryTaskWake) => void,
   onListen: () => void,
   applicationName = 'allrice-d-entry-task-ready',
+  runCommitted?: (runId: string) => void,
 ) {
   return openPostgresNotifications(
     { connectionString: databaseUrl, application_name: applicationName },
-    [channel],
-    (_channel, payload) => {
+    runCommitted ? [channel, runChannel] : [channel],
+    (name, payload) => {
       let value: unknown;
       try {
         value = JSON.parse(payload);
       } catch {
+        return;
+      }
+      if (name === runChannel) {
+        const run = runEventSchema.safeParse(value);
+        if (run.success) runCommitted?.(run.data.runId);
         return;
       }
       const wake = wakeSchema.safeParse(value);
@@ -49,29 +58,90 @@ type Subscription = {
   rescan(): void;
 };
 
+/** The existing Run-event trigger fires at commit, including A5's append-only
+ * native terminal event. Resolve it to the precise 4.0 root and account; a
+ * child Run can unblock its root's A4 task after the root Run has ended. */
+function readTerminalRunWakes(
+  ids: readonly string[],
+  accounts: readonly string[],
+) {
+  return getDatabase().begin('read only', async (tx) => {
+    await tx`set local statement_timeout = '1500ms'`;
+    return tx<DEntryTaskWake[]>`
+      select distinct q.person_id as "personId", q.id as "taskId",
+        case when q.source='goal' then 'goal'
+          when q.state='failed' then 'settled' else 'observe' end as kind
+      from allrice_runs r
+      join allrice_d_entry_business_run_origins o on o.run_id=r.id
+      join allrice_d_entry_task_queue q on q.person_id=r.owner_id
+        and q.organization_id=r.organization_id and q.workspace_id=r.workspace_id
+        and q.vm_id::text=o.origin#>>'{employee,session,vmId}'
+        and q.thread_id::text=o.origin#>>'{employee,session,threadId}'
+        and q.native_session_id=o.origin#>>'{employee,rootNativeSessionId}'
+      where r.id in ${tx(ids)} and r.owner_id in ${tx(accounts)}
+        and r.state in ('succeeded','failed','canceled')
+        and (q.state in ('dispatching','running','recovering','uncertain')
+          or (q.id=r.id and q.state='failed' and q.source='prompt'))`;
+  });
+}
+
 function createFeed(url: string) {
   const accounts = new Map<string, Set<Subscription>>();
+  const runs = new Set<string>();
+  let scan: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closing: Promise<void> | undefined;
+
+  function deliver(wake: DEntryTaskWake) {
+    for (const listener of accounts.get(wake.personId) ?? [])
+      listener.receive(wake);
+  }
+
+  function scheduleRunScan() {
+    if (!runs.size || timer || scan || closing) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const ids = [...runs];
+      runs.clear();
+      const owners = [...accounts.keys()];
+      if (!owners.length) return;
+      scan = readTerminalRunWakes(ids, owners)
+        .then((wakes) => {
+          if (!closing) for (const wake of wakes) deliver(wake);
+        })
+        // A gap in this hint is covered by the existing durable sweep.
+        .catch(() => {})
+        .finally(() => {
+          scan = undefined;
+          scheduleRunScan();
+        });
+    }, 15).unref();
+  }
+
   const feed = openDEntryTaskWakeFeed(
     url,
-    (wake) => {
-      for (const listener of accounts.get(wake.personId) ?? [])
-        listener.receive(wake);
-    },
+    deliver,
     () => {
       // LISTEN is active before this scan, including after a connection gap.
       for (const listeners of accounts.values())
         for (const listener of listeners) listener.rescan();
     },
+    undefined,
+    (runId) => {
+      if (runs.size < maxTerminalLookups) runs.add(runId);
+      scheduleRunScan();
+    },
   );
-  let closing: Promise<void> | undefined;
   const unregister = registerDatabaseCloseHook(close);
 
   function close() {
     if (closing) return closing;
     feeds.delete(url);
     accounts.clear();
+    runs.clear();
+    clearTimeout(timer);
     unregister();
-    return (closing = feed.close());
+    return (closing = Promise.all([feed.close(), scan]).then(() => {}));
   }
 
   return { accounts, close };

@@ -92,7 +92,10 @@ export async function currentStopLease(
   return Boolean(row);
 }
 
-export function visible(tx: TransactionSql, context: RequestContext) {
+export function visible(
+  tx: TransactionSql,
+  context: Pick<RequestContext, 'actor' | 'organizationId' | 'workspaceId'>,
+) {
   return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
     and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
     and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})

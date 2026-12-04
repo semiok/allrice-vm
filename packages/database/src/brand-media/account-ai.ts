@@ -865,18 +865,16 @@ export function cancelBrandMediaAiRun(
     const run = project(row);
     if (run.state !== 'queued' && run.state !== 'running') return run;
     if (run.canCancel === false) throw new BrandMediaError('generation_busy');
-    const [cancelled] = await tx<
-      { person_id: string }[]
-    >`update allrice_d_entry_task_queue set state='cancelled',updated_at=clock_timestamp()
-      where id=${id} and state='queued' returning person_id`;
-    if (cancelled)
-      await stageDEntryTaskWake(tx, {
-        personId: cancelled.person_id,
-        kind: 'settled',
-        taskId: id,
-      });
+    const [cancelled] =
+      await tx`update allrice_d_entry_task_queue set state='cancelled',updated_at=clock_timestamp()
+      where id=${id} and state='queued' returning id`;
     access.signal.throwIfAborted();
     await writeReceipt(tx, scope, id, { state: 'cancelled' });
+    await stageDEntryTaskWake(tx, {
+      personId: scope.ownerId,
+      kind: cancelled ? 'settled' : 'observe',
+      taskId: id,
+    });
     const [updated] = await tx<TaskRow[]>`${query} and q.id=${id}`;
     return project(updated!);
   });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as database from '../core/client.ts';
 import { createDEntryTaskQueue } from '../d-entry-task-queue.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
@@ -125,6 +126,66 @@ suite('A4 PostgreSQL commit hints', () => {
     } finally {
       await listener.close();
       await Promise.allSettled(observations);
+    }
+  });
+
+  it('routes the existing A5 terminal event to the exact active root, including a child Run', async () => {
+    const { db } = isolated;
+    const { user, org, workspace, rootRunId } = await createRunAuthorityFixture(
+      db,
+      { configure: false },
+    );
+    const vm = randomUUID();
+    const root = randomUUID();
+    const thread = randomUUID();
+    const target = randomUUID();
+    const peer = randomUUID();
+    const instance = randomUUID();
+    const generation = randomUUID();
+    await db`insert into allrice_d_entry_business_run_origins(run_id,origin)
+      values (${rootRunId},${db.json({
+        employee: {
+          session: { vmId: vm, threadId: thread },
+          rootNativeSessionId: root,
+        },
+        source: { kind: 'child' },
+      })})`;
+    for (const [index, id, nativeRoot] of [
+      [1, target, root],
+      [2, peer, randomUUID()],
+    ] as const) {
+      await db`insert into allrice_d_entry_task_queue
+        (id,person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,
+         thread_id,vm_id,native_session_id,source,request_id,input,state,claim_id,claim_instance_id,
+         claim_epoch,claim_generation,native_attempt_id,native_instance_id,native_epoch,native_generation,
+         native_operation,native_receipt_id,native_message_id,native_cursor)
+        values (${id},${user},${index},${index},${org},${workspace},${randomUUID()},
+          ${thread},${vm},${nativeRoot},'schedule',${randomUUID()},'{}','running',${id},${instance},1,${generation},
+          ${id},${instance},1,${generation},'dispatch','receipt','native-message',1)`;
+    }
+    vi.stubEnv('DATABASE_URL', url);
+    const databaseStub = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const observer = { receive: vi.fn(), rescan: vi.fn() };
+    const close = subscribeDEntryTaskWakeups(user, observer);
+    try {
+      await vi.waitFor(() => expect(observer.rescan).toHaveBeenCalledOnce());
+      await db.begin(async (tx) => {
+        await tx`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${rootRunId}`;
+        await tx`insert into allrice_run_events(organization_id, workspace_id, run_id, sequence, event_type)
+          select ${org},${workspace},${rootRunId},coalesce(max(sequence),0)+1,'run.succeeded'
+          from allrice_run_events where run_id=${rootRunId}`;
+      });
+      await vi.waitFor(() =>
+        expect(observer.receive).toHaveBeenCalledExactlyOnceWith({
+          personId: user,
+          taskId: target,
+          kind: 'observe',
+        }),
+      );
+    } finally {
+      await close();
+      databaseStub.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 

@@ -564,7 +564,7 @@ async function recordJoinedGoalHost(
   receiptId: string,
 ) {
   const { generation, vmId, instanceId, leaseEpoch } = key;
-  const [retired] = await tx`update allrice_d_entry_task_queue
+  const retired = await tx<{ id: string }[]>`update allrice_d_entry_task_queue
     set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
       updated_at=clock_timestamp()
     where person_id=${key.personId} and organization_id=${key.organizationId}
@@ -574,8 +574,12 @@ async function recordJoinedGoalHost(
       and (not (input ? 'retired') or
         input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})
     returning id`;
-  if (retired)
-    await stageDEntryTaskWake(tx, { personId: key.personId, kind: 'goal' });
+  for (const { id } of retired)
+    await stageDEntryTaskWake(tx, {
+      personId: key.personId,
+      kind: 'goal',
+      taskId: id,
+    });
 }
 
 export function createDEntryAccountHostStore(

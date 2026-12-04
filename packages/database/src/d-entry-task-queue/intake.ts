@@ -514,19 +514,25 @@ export function createIntakeMethods(
             await import('../d-entry-account-cutover.ts');
           await assertDEntryCutoverAdmission(tx, 'account');
         }
+        // A resume clears the current attempt's receipt before invoking the
+        // Guest. A3 keeps the exact original message and cursor for that ticket.
         const [row] = await tx<
-          Pick<
-            Row,
-            | 'workspace_id'
-            | 'state'
-            | 'native_attempt_id'
-            | 'native_receipt_id'
-            | 'native_message_id'
-            | 'native_cursor'
-          >[]
+          {
+            workspace_id: string;
+            state: DEntryTaskQueueState;
+            native_accepted: boolean;
+          }[]
         >`
-          select q.workspace_id,q.state,q.native_attempt_id,q.native_receipt_id,q.native_message_id,q.native_cursor
-          from allrice_d_entry_task_queue q
+          select q.workspace_id,q.state,(
+            (q.native_attempt_id is not null and q.native_receipt_id is not null
+              and q.native_message_id is not null and q.native_cursor is not null)
+            or (q.native_operation='resume' and exists (
+              select 1 from allrice_d_entry_account_execution_fences f
+              where f.person_id=q.person_id and f.organization_id=q.organization_id
+                and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+                and f.execution_id=q.id and f.message_id is not null and f.cursor is not null
+            ))
+          ) is true as native_accepted from allrice_d_entry_task_queue q
           where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
             and q.native_session_id=${address.nativeSessionId}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
@@ -544,13 +550,32 @@ export function createIntakeMethods(
           return deny();
         return {
           state: row.state,
-          nativeAccepted:
-            row.native_attempt_id !== null &&
-            row.native_receipt_id !== null &&
-            row.native_message_id !== null &&
-            row.native_cursor !== null,
+          nativeAccepted: row.native_accepted,
         };
       });
+    },
+
+    /** One bounded account read for all pending HTTP waits after a lost
+     * hint. Returned tickets still require the full per-login receipt read. */
+    async readWaitingPromptIds(host: DEntryTaskHost, ids: readonly string[]) {
+      if (!ids.length) return new Set<string>();
+      const rows = await transaction(
+        async (tx) => tx<{ id: string }[]>`
+        select q.id from allrice_d_entry_task_queue q
+        join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
+        join allrice_users u on u.id=q.person_id and u.status='active'
+        join allrice_organizations o on o.id=q.organization_id and o.archived_at is null
+        where q.id in ${tx(ids)} and q.source='prompt' and q.vm_id=${host.vmId}
+          and q.state not in ('uncertain','failed','cancelled','succeeded')
+          and q.native_message_id is null and q.checkpoint is null
+          and login.revoked_at is null and login.expires_at>clock_timestamp()
+          and exists (select 1 from allrice_memberships m
+            where m.user_id=q.person_id and m.organization_id=q.organization_id
+              and m.active and m.role in ('admin','member')
+              and (m.workspace_id is null or m.workspace_id=q.workspace_id))
+          and ${visible(tx, { actor: { type: 'user', id: host.personId }, organizationId: host.organizationId, workspaceId: null })}`,
+      );
+      return new Set(rows.map(({ id }) => id));
     },
 
     enqueueSchedule(

@@ -134,7 +134,15 @@ export function createExecutionMethods(
       if (release || acknowledged || becameUncertain)
         await stageDEntryTaskWake(tx, {
           personId: host.personId,
-          kind: release ? 'settled' : 'receipt',
+          kind: release
+            ? 'settled'
+            : row.source === 'delegation' &&
+                row.native_operation === 'resume' &&
+                row.no_acceptance_retryable
+              ? 'retry'
+              : row.source === 'prompt'
+                ? 'receipt'
+                : 'observe',
           taskId: row.id,
         });
       return row;
@@ -155,10 +163,11 @@ export function createExecutionMethods(
       where person_id=${host.personId} and organization_id=${host.organizationId}
         and vm_id<>${host.vmId} and source<>'goal'
         and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)} returning id`;
-    if (retired.length)
+    for (const row of retired)
       await stageDEntryTaskWake(tx, {
         personId: host.personId,
         kind: 'settled',
+        taskId: row.id,
       });
     const [count] = await tx<
       { used: number }[]
@@ -171,7 +180,7 @@ export function createExecutionMethods(
         state=${queueTransitions.reserve.to}, claim_id=${newClaim}, claim_instance_id=${host.instanceId},
         claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
         updated_at=clock_timestamp()
-        where id=(
+        where state=${sqlState(tx, queueTransitions.reserve.from[0])} and id=(
           select q.id from allrice_d_entry_task_queue q
           where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
             and q.vm_id=${host.vmId} and q.source<>'goal'
@@ -287,7 +296,12 @@ export function createExecutionMethods(
             if (result)
               await stageDEntryTaskWake(tx, {
                 personId: host.personId,
-                kind: 'observe',
+                kind:
+                  ticket.source === 'delegation' &&
+                  ticket.attempt?.operation === 'resume' &&
+                  proof.retryable
+                    ? 'retry'
+                    : 'observe',
                 taskId: ticket.id,
               });
             return Boolean(result);
@@ -480,8 +494,10 @@ export function createExecutionMethods(
     async readActiveAttempts(
       host: DEntryTaskHost,
       evidenceSignal?: AbortSignal,
-      ticket?: DEntryTaskClaim,
+      filter?: { ticket: DEntryTaskClaim } | { ids: readonly string[] },
     ) {
+      const ticket = filter && 'ticket' in filter ? filter.ticket : undefined;
+      const wantedIds = filter && 'ids' in filter ? filter.ids : undefined;
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       async function read(tx: TransactionSql) {
         const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
@@ -494,6 +510,7 @@ export function createExecutionMethods(
               and native_attempt_id=${ticket.attempt?.attemptId ?? null}`
                 : tx``
             }
+            ${wantedIds ? tx`and id in ${tx(wantedIds)}` : tx``}
           order by position`;
         return rows.map(claim);
       }

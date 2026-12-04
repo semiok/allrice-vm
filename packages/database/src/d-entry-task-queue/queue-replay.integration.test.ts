@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   DEntryTaskQueueStateSchema,
   dEntryEmployeeAgentPresetId,
@@ -321,7 +321,87 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.terminal(host, armed, 'succeeded', 'new-terminal', exact),
     ).toBe(false);
+
+    const login = randomUUID();
+    await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${login},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    const context = { ...fixture.context, sessionId: login };
+    const requestId = randomUUID();
+    const queued = await live.enqueuePrompt(
+      context,
+      binding,
+      { requestId, input: {} },
+      AbortSignal.timeout(5_000),
+    );
+    const accepted = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    if (!accepted) throw Error('fixture_second_prompt_dispatch');
+    expect(accepted.id).toBe(queued.id);
+    expect(await live.accepted(host, accepted, exact)).toBe(true);
+    const [original] = await live.readActiveAttempts(host, undefined, {
+      ticket: accepted,
+    });
+    const retry = (await live.reconcileUncertain(host, queued.id, original))!;
+    const resume = await live.arm(host, retry, 'resume', {
+      checkpointId: 'resume-first-ack',
+      source: original!.attempt!,
+      evidenceId: 'resume-first-ack',
+    });
+    if (!resume) throw Error('fixture_resume_not_armed');
+    expect(resume.attempt?.messageId).toBeNull();
+    expect(
+      await live.readPromptAcceptance(context, binding, queued.id, requestId),
+    ).toEqual({ state: 'dispatching', nativeAccepted: true });
+    expect(await live.uncertain(host, resume)).toBe(true);
+    expect(
+      await live.readPromptAcceptance(context, binding, queued.id, requestId),
+    ).toEqual({ state: 'uncertain', nativeAccepted: true });
+    expect(
+      await live.terminal(host, resume, 'succeeded', 'resume-terminal', exact),
+    ).toBe(true);
   });
+
+  it('never claims an updated row after the independent queued-cancel writer commits', async () => {
+    const { db } = isolated;
+    const { ticket, current } = await persist('queued');
+    const otherDb = createDedicatedDatabase(db);
+    const live = createDEntryTaskQueue(
+      otherDb,
+      createDEntryAccountHostStore(otherDb),
+    );
+    let claiming: ReturnType<typeof live.prepareDispatch> | undefined;
+    try {
+      const [worker] = await otherDb<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      await db.begin(async (tx) => {
+        // BrandMedia takes this exact row lock without the account quota lock.
+        await tx`update allrice_d_entry_task_queue set state='cancelled' where id=${ticket.id}`;
+        claiming = live.prepareDispatch(host);
+        void claiming.catch(() => {});
+        await vi.waitFor(
+          async () => {
+            const [blocked] = await tx<
+              { held: boolean }[]
+            >`select cardinality(pg_blocking_pids(${worker!.pid})) > 0 as held`;
+            expect(blocked?.held).toBe(true);
+          },
+          { timeout: 5_000 },
+        );
+      });
+      expect(await claiming).toMatchObject({ kind: 'idle' });
+      expect(await current()).toMatchObject({
+        state: 'cancelled',
+        claim_id: null,
+      });
+    } finally {
+      await claiming?.catch(() => {});
+      await otherDb.end();
+    }
+  }, 15_000);
 
   it.each(DEntryTaskQueueStateSchema.options)(
     'replays a late terminal on a persisted %s row',

@@ -47,9 +47,9 @@ function createTaskWake() {
       revision += 1;
       notify?.();
     },
-    async wait(previous: number, ms: number, signal: AbortSignal) {
+    async wait(previous: number, ms: number | undefined, signal: AbortSignal) {
       signal.throwIfAborted();
-      if (previous !== revision || ms <= 0) return;
+      if (previous !== revision || (ms !== undefined && ms <= 0)) return;
       await new Promise<void>((resolve, reject) => {
         const finish = () => {
           clearTimeout(timer);
@@ -60,7 +60,8 @@ function createTaskWake() {
           finish();
           resolve();
         };
-        const timer = setTimeout(notify, ms).unref();
+        const timer =
+          ms === undefined ? undefined : setTimeout(notify, ms).unref();
         const abort = addAbortListener(signal, () => {
           finish();
           reject(signal.reason);
@@ -176,6 +177,22 @@ export function createAccountTaskRuntime(input: {
     },
   });
   const dispatchWake = createTaskWake();
+  const observationWake = createTaskWake();
+  const receiptWake = createTaskWake();
+  const observationTickets = new Set<string>();
+  let fullObservationAt = 0;
+  let writes = Promise.resolve();
+  function write<T>(operation: () => Promise<T>) {
+    const current = writes.then(() => {
+      lifetime.throwIfAborted();
+      return operation();
+    });
+    writes = current.then(
+      () => {},
+      () => {},
+    );
+    return current;
+  }
   const goalWake = createTaskWake();
   const teamWake = createTaskWake();
   type Wake = ReturnType<typeof createTaskWake>;
@@ -190,12 +207,30 @@ export function createAccountTaskRuntime(input: {
   }
   const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
     receive({ kind, taskId }) {
-      if (kind === 'goal') goalWake.pulse();
-      else dispatchWake.pulse();
+      if (kind === 'goal') {
+        goalWake.pulse();
+        return;
+      }
+      if (kind === 'retry') {
+        // A resume preflight failure can commit its own no-intake proof.
+        // Keep the native reconciliation cadence instead of immediately
+        // replaying the same failing preflight on its own notification.
+        fullObservationAt = Math.min(
+          fullObservationAt,
+          performance.now() + nativeReconciliationMs,
+        );
+        observationWake.pulse();
+      } else if (taskId && (kind === 'observe' || kind === 'receipt')) {
+        observationTickets.add(taskId);
+        observationWake.pulse();
+      }
+      dispatchWake.pulse();
       if (kind === 'settled') teamWake.pulse();
       if (kind === 'receipt' || kind === 'settled') pulseReceipts(taskId);
     },
     rescan() {
+      fullObservationAt = 0;
+      observationWake.pulse();
       dispatchWake.pulse();
       goalWake.pulse();
       teamWake.pulse();
@@ -205,7 +240,7 @@ export function createAccountTaskRuntime(input: {
   const releaseFeed = addAbortListener(lifetime, () => {
     void detachFeed().catch(() => {}); // Explicit close joins this promise.
   });
-  const done = (async () => {
+  const dispatchDone = (async () => {
     let connectionBackoff = 200;
     let databaseUnavailable = false;
     try {
@@ -215,22 +250,19 @@ export function createAccountTaskRuntime(input: {
           // scan cannot be lost between the database and the wait.
           const revision = dispatchWake.snapshot();
           let deadline = Infinity;
-          if (
-            !(await dispatcher.recoverOne(lifetime)) &&
-            !(await dispatcher.dispatchOne(lifetime, (next) => {
-              deadline = next;
-            }))
-          ) {
-            const observing = await dispatcher.observeRunning(lifetime);
+          const progressed = await write(
+            async () =>
+              (await dispatcher.recoverOne(lifetime)) ||
+              (await dispatcher.dispatchOne(lifetime, (next) => {
+                deadline = next;
+              })),
+          );
+          if (!progressed)
             await dispatchWake.wait(
               revision,
-              Math.min(
-                observing ? nativeReconciliationMs : idleReconciliationMs,
-                deadline - performance.now(),
-              ),
+              Math.min(idleReconciliationMs, deadline - performance.now()),
               lifetime,
             );
-          }
           connectionBackoff = 200;
           databaseUnavailable = false;
         } catch (error) {
@@ -274,7 +306,88 @@ export function createAccountTaskRuntime(input: {
       if (!lifetime.aborted) throw error;
     }
   })();
+
+  // Native reads do not hold the serialized writer. Their checked settlements
+  // rejoin the same dispatch order, including a native checkpoint resume.
+  const nativeObservation = (async () => {
+    try {
+      while (!lifetime.aborted) {
+        const revision = observationWake.snapshot();
+        const full = fullObservationAt <= performance.now();
+        const tickets = [...observationTickets];
+        observationTickets.clear();
+        if (full || tickets.length) {
+          if (full) fullObservationAt = Infinity;
+          try {
+            const observing = await dispatcher.observeRunning(
+              lifetime,
+              full ? undefined : tickets,
+              write,
+            );
+            if (full || observing)
+              fullObservationAt = Math.min(
+                fullObservationAt,
+                performance.now() +
+                  (observing ? nativeReconciliationMs : idleReconciliationMs),
+              );
+          } catch (error) {
+            if (
+              !(error instanceof DEntryAccountHostFenceError) &&
+              !retryableAccountQueueConnection(error) &&
+              !accountTaskDatabaseUnavailable(error)
+            )
+              throw error;
+            fullObservationAt = Math.min(
+              fullObservationAt,
+              performance.now() + nativeReconciliationMs,
+            );
+          }
+        }
+        await observationWake.wait(
+          revision,
+          fullObservationAt - performance.now(),
+          lifetime,
+        );
+      }
+    } catch (error) {
+      if (!lifetime.aborted) throw error;
+    }
+  })();
+  const done = Promise.all([dispatchDone, nativeObservation]).then(() => {});
   const joined = done.catch((error: unknown) => closing.abort(error));
+
+  const receiptObservation = (async () => {
+    try {
+      while (!lifetime.aborted) {
+        const pending = receipts.size > 0;
+        await receiptWake.wait(
+          receiptWake.snapshot(),
+          pending ? receiptReconciliationMs : undefined,
+          lifetime,
+        );
+        if (!pending || !receipts.size) continue;
+        const tickets = [...receipts.keys()];
+        try {
+          const stillWaiting = await queue.readWaitingPromptIds(
+            input.host,
+            tickets,
+          );
+          for (const ticket of tickets)
+            if (!stillWaiting.has(ticket)) pulseReceipts(ticket);
+        } catch (error) {
+          if (
+            !retryableAccountQueueConnection(error) &&
+            !accountTaskDatabaseUnavailable(error)
+          )
+            throw error;
+          // Keep waits attached to their original ticket through a PG outage.
+        }
+      }
+    } catch (error) {
+      if (!lifetime.aborted) throw error;
+    }
+  })();
+  void receiptObservation.catch((error: unknown) => closing.abort(error));
 
   const observeGoalWork = input.observeGoalWork;
   const goalObservation = (async () => {
@@ -366,7 +479,8 @@ export function createAccountTaskRuntime(input: {
     done,
     revoked: lifetime,
     business,
-    finish: dispatcher.finish,
+    finish: (...args: Parameters<typeof dispatcher.finish>) =>
+      write(() => dispatcher.finish(...args)),
     enqueueDelegation(
       sessionId: string,
       command: DEntryTaskEnqueue,
@@ -391,11 +505,13 @@ export function createAccountTaskRuntime(input: {
       // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal, team, feed] = await waitForPromptFact(
+        const [, goal, team, , receipt, feed] = await waitForPromptFact(
           Promise.allSettled([
             joined,
             goalObservation,
             teamObservation,
+            nativeObservation,
+            receiptObservation,
             detachFeed(),
           ]),
           signal,
@@ -407,6 +523,7 @@ export function createAccountTaskRuntime(input: {
         );
         if (goal.status === 'rejected') throw goal.reason;
         if (team.status === 'rejected') throw team.reason;
+        if (receipt.status === 'rejected') throw receipt.reason;
         if (feed.status === 'rejected') throw feed.reason;
       } catch (cause) {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
@@ -476,7 +593,9 @@ export function createAccountTaskRuntime(input: {
       // early commit is covered by the first read, later commits by the feed.
       const wake = createTaskWake();
       const waiters = receipts.get(task.id) ?? new Set<Wake>();
+      const firstWaiter = receipts.size === 0;
       receipts.set(task.id, waiters);
+      if (firstWaiter) receiptWake.pulse();
       waiters.add(wake);
       try {
         for (;;) {
@@ -508,11 +627,12 @@ export function createAccountTaskRuntime(input: {
                 },
               },
             });
-          await wake.wait(revision, receiptReconciliationMs, active);
+          await wake.wait(revision, undefined, active);
         }
       } finally {
         waiters.delete(wake);
         if (waiters.size === 0) receipts.delete(task.id);
+        if (receipts.size === 0) receiptWake.pulse();
       }
     },
   };

@@ -439,7 +439,7 @@ export function createEmployeeTaskDispatcher(input: {
     if (!(await queue.noteNoAcceptance(host, ticket, proof, signal))) {
       // A missing CAS can mean rollback, another generation, or a
       // temporarily frozen writer. Only discard after a current read.
-      const [same] = await queue.readActiveAttempts(host, signal, ticket);
+      const [same] = await queue.readActiveAttempts(host, signal, { ticket });
       if (same && !same.noAcceptance && !same.attempt?.messageId) return false;
     }
     unoffered.delete(ticket.id);
@@ -801,6 +801,47 @@ export function createEmployeeTaskDispatcher(input: {
     }
   }
 
+  async function applyObservation(
+    task: DEntryTaskClaim,
+    observed: DEntryTaskRecoveryObservation,
+    active: AbortSignal,
+  ) {
+    if (observed.kind === 'team-return-pending') {
+      await reconcile(task, active, observed);
+      return;
+    }
+    if (
+      task.source === 'delegation' &&
+      task.state === 'recovering' &&
+      (observed.kind === 'checkpoint' || observed.kind === 'unknown')
+    ) {
+      await reconcile(task, active, observed);
+      return;
+    }
+    if (observed.kind === 'delegation-receipt') {
+      await recoverDelegation(task, observed, active);
+      return;
+    }
+    if (
+      (task.state === 'uncertain' || task.state === 'dispatching') &&
+      observed.kind === 'accepted'
+    ) {
+      assertWitness(task, observed);
+      await queue.accepted(host, task, observed);
+      return;
+    }
+    if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
+    assertWitness(task, observed);
+    assertDEntryTaskNativeAcceptance(observed.acceptance);
+    await queue.terminal(
+      host,
+      task,
+      observed.kind,
+      observed.receiptId,
+      observed.acceptance,
+    );
+  }
+
   return {
     async dispatchOne(
       signal: AbortSignal,
@@ -840,10 +881,20 @@ export function createEmployeeTaskDispatcher(input: {
      * schedule admitted at model ingress. A missing read does not release
      * the account or Session slot. A native terminal may precede the A5
      * disposition, including after recovery; observe until both settle. */
-    async observeRunning(signal: AbortSignal) {
+    async observeRunning(
+      signal: AbortSignal,
+      wantedIds?: readonly string[],
+      commit?: (operation: () => Promise<void>) => Promise<void>,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
-      const observedAttempts = (await queue.readActiveAttempts(host)).filter(
+      const observedAttempts = (
+        await queue.readActiveAttempts(
+          host,
+          undefined,
+          wantedIds ? { ids: wantedIds } : undefined,
+        )
+      ).filter(
         (task) =>
           task.source !== 'goal' &&
           !unoffered.has(task.id) &&
@@ -857,56 +908,49 @@ export function createEmployeeTaskDispatcher(input: {
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
       const observations = observedAttempts.map(async (task) => {
-        if (
+        const retryResume =
           task.source === 'delegation' &&
           task.input.teamReturnToLead !== true &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&
-          task.checkpoint
-        ) {
-          const retry =
-            task.state === 'recovering'
-              ? task
-              : await queue.reconcileUncertain(host, task.id);
-          if (retry) await reconcile(retry, active);
-          return;
-        }
-        const observed = await observeInbox(task, active);
-        if (!observed) return;
-        if (observed.kind === 'team-return-pending') {
-          await reconcile(task, active, observed);
-          return;
-        }
+          task.checkpoint;
+        const observed = retryResume ? null : await observeInbox(task, active);
         if (
-          task.source === 'delegation' &&
-          task.state === 'recovering' &&
-          (observed.kind === 'checkpoint' || observed.kind === 'unknown')
-        ) {
-          await reconcile(task, active, observed);
+          !retryResume &&
+          (!observed ||
+            (observed.kind === 'unknown' &&
+              !(task.source === 'delegation' && task.state === 'recovering')))
+        )
           return;
-        }
-        if (observed.kind === 'delegation-receipt') {
-          await recoverDelegation(task, observed, active);
-          return;
-        }
-        if (
-          (task.state === 'uncertain' || task.state === 'dispatching') &&
-          observed.kind === 'accepted'
-        ) {
-          assertWitness(task, observed);
-          await queue.accepted(host, task, observed);
-          return;
-        }
-        if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
-        assertWitness(task, observed);
-        assertDEntryTaskNativeAcceptance(observed.acceptance);
-        await queue.terminal(
-          host,
-          task,
-          observed.kind,
-          observed.receiptId,
-          observed.acceptance,
-        );
+        const apply = async () => {
+          active.throwIfAborted();
+          if (commit) {
+            // The Guest read can overlap a dispatch on this Host. A late
+            // read does not apply again after its claim or evidence moved.
+            const [current] = await queue.readActiveAttempts(host, active, {
+              ticket: task,
+            });
+            if (
+              !current ||
+              current.state !== task.state ||
+              current.attempt?.messageId !== task.attempt?.messageId ||
+              current.noAcceptance?.receiptId !==
+                task.noAcceptance?.receiptId ||
+              current.noAcceptance?.retryable !== task.noAcceptance?.retryable
+            )
+              return;
+          }
+          if (retryResume) {
+            const retry =
+              task.state === 'recovering'
+                ? task
+                : await queue.reconcileUncertain(host, task.id);
+            if (retry) await reconcile(retry, active);
+          } else if (observed) {
+            await applyObservation(task, observed, active);
+          }
+        };
+        await (commit ? commit(apply) : apply());
       });
       try {
         await Promise.all(observations);
