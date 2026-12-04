@@ -278,6 +278,7 @@ type GalleryWindow = Window & {
     start(): void;
     mounted(value: boolean): void;
     complete(): Promise<string>;
+    afterWrite(): Promise<void>;
     revoke(): void;
     admit(): void;
   };
@@ -481,6 +482,10 @@ async function queryContract(page: Page) {
   );
   await expect.poll(() => probe.textContent()).toBe('first grant');
   await page.evaluate(() =>
+    (window as GalleryWindow).__workbenchQueryProbe.afterWrite(),
+  );
+  await expect.poll(() => probe.textContent()).toBe('after write receipt');
+  await page.evaluate(() =>
     (window as GalleryWindow).__workbenchQueryProbe.revoke(),
   );
   await expect.poll(() => probe.textContent()).toBe('revoked');
@@ -495,8 +500,14 @@ async function nativeDialogHandoff(page: Page) {
   await trigger.click();
   const native = page.getByRole('dialog', { name: '原生对话框' });
   await native.waitFor();
+  await expect
+    .poll(() => native.evaluate((el) => el.contains(document.activeElement)))
+    .toBe(true);
   await native.getByRole('button', { name: '关闭原生对话框' }).click();
   await native.waitFor({ state: 'hidden' });
+  await expect
+    .poll(() => trigger.evaluate((el) => el === document.activeElement))
+    .toBe(true);
 }
 
 async function dialogContract(

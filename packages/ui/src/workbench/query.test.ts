@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { onlineManager } from '@tanstack/react-query';
 import { createWorkbenchQueryDocument, workbenchQueryKey } from './query';
 
 const identity = {
@@ -238,6 +239,78 @@ describe('workbench query authority', () => {
       );
     } finally {
       document.dispose();
+    }
+  });
+
+  it('does not let a settled reader commit into the resource after a write receipt', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openScope(address, document.signal);
+      const pending = deferredRead();
+      const first = scope.fetch({
+        ...readFor('unused'),
+        read: () => pending.promise,
+      });
+      const rejected = expect(first).rejects.toBeInstanceOf(Error);
+      pending.resolve('old');
+      await Promise.resolve();
+      await Promise.resolve();
+      await scope.invalidate('draft-list');
+      await rejected;
+      const current = vi.fn(async () => 'new');
+      await expect(
+        scope.fetch({ ...readFor('unused'), read: current }),
+      ).resolves.toBe('new');
+      expect(current).toHaveBeenCalledOnce();
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('rejects a cancelled refresh instead of returning the previously cached value', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openScope(address, document.signal);
+      await scope.fetch(readFor('pre-write'));
+      const pending = deferredRead();
+      const refresh = scope.fetch({
+        resource: 'draft-list',
+        staleTime: 0,
+        read: () => pending.promise,
+      });
+      const rejected = expect(refresh).rejects.toBeInstanceOf(Error);
+      await scope.invalidate('draft-list');
+      pending.resolve('late');
+      await rejected;
+      await expect(scope.fetch(readFor('post-write'))).resolves.toBe(
+        'post-write',
+      );
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('lets the admitted transport own readiness without an attached observer', async () => {
+    const online = onlineManager.isOnline();
+    onlineManager.setOnline(false);
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openScope(address, document.signal);
+      await expect(scope.fetch(readFor('isolated transport'))).resolves.toBe(
+        'isolated transport',
+      );
+    } finally {
+      document.dispose();
+      onlineManager.setOnline(online);
     }
   });
 });

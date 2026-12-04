@@ -179,5 +179,31 @@ export function staticExpressions(source) {
       }
     }
   }
-  return { declarationOf, values, lookup, styles };
+  function hasKnownStyleKeys(input, seen = new Set()) {
+    const candidates = [...values(input)];
+    return (
+      candidates.length > 0 &&
+      candidates.every((node) => {
+        if (seen.has(node)) return false;
+        if (
+          node.kind === ts.SyntaxKind.NullKeyword ||
+          (ts.isIdentifier(node) && node.text === 'undefined')
+        )
+          return true;
+        if (!ts.isObjectLiteralExpression(node)) return false;
+        const next = new Set([...seen, node]);
+        return node.properties.every((property) => {
+          if (ts.isSpreadAssignment(property))
+            return hasKnownStyleKeys(property.expression, next);
+          if (
+            !ts.isPropertyAssignment(property) &&
+            !ts.isShorthandPropertyAssignment(property)
+          )
+            return false;
+          return property.name && nameOf(property.name, source) !== undefined;
+        });
+      })
+    );
+  }
+  return { declarationOf, values, lookup, styles, hasKnownStyleKeys };
 }

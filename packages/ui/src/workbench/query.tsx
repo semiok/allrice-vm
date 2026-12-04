@@ -115,7 +115,7 @@ const bindings = new WeakMap<
   WorkbenchQueryScope,
   {
     prefix: readonly KeyPart[];
-    reads: Map<string, AbortController>;
+    resources: Map<string, ReturnType<typeof createResource>>;
     subscribe(listener: () => void): () => void;
     active(): boolean;
     Provider(props: { children: ReactNode }): ReactNode;
@@ -128,27 +128,66 @@ function getBinding(scope: WorkbenchQueryScope) {
   return binding;
 }
 
-function optionsFor<T>(scope: WorkbenchQueryScope, request: WorkbenchRead<T>) {
-  const { prefix, reads } = getBinding(scope);
-  const queryKey = resourceKey(prefix, request.resource, request.params ?? []);
+function createResource(key: readonly KeyPart[], authority: AbortSignal) {
+  let version = 0;
+  let retirement = new AbortController();
+  const generation = () => ({
+    key: [...key, version] as const,
+    signal: AbortSignal.any([authority, retirement.signal]),
+  });
+  let current = generation();
+  const listeners = new Set<() => void>();
   return {
-    queryKey,
+    snapshot: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    invalidate(removeQuery: (key: readonly KeyPart[]) => void) {
+      const previous = current;
+      const retire = retirement;
+      version++;
+      retirement = new AbortController();
+      // Retire the cache key itself. A settled retryer can still commit its
+      // result after cancellation and must only have access to the old key.
+      current = generation();
+      retire.abort();
+      removeQuery(previous.key);
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+function resourceFor(
+  scope: WorkbenchQueryScope,
+  resource: string,
+  params: readonly KeyPart[],
+) {
+  const { prefix, resources } = getBinding(scope);
+  const key = resourceKey(prefix, resource, params);
+  const index = JSON.stringify(key);
+  let entry = resources.get(index);
+  if (!entry) {
+    entry = createResource(key, scope.signal);
+    resources.set(index, entry);
+  }
+  return entry;
+}
+
+function optionsFor<T>(
+  request: WorkbenchRead<T>,
+  generation: { key: readonly KeyPart[]; signal: AbortSignal },
+) {
+  return {
+    queryKey: generation.key,
     staleTime: request.staleTime,
     // Mounting and unmounting observers does not own the lifetime of a shared
     // read. The admitted scope and exact invalidation own its cancellation.
     async queryFn() {
-      scope.signal.throwIfAborted();
-      const key = JSON.stringify(queryKey);
-      const read = new AbortController();
-      reads.set(key, read);
-      const lifetime = AbortSignal.any([scope.signal, read.signal]);
-      try {
-        const value = await request.read(lifetime);
-        lifetime.throwIfAborted();
-        return value;
-      } finally {
-        if (reads.get(key) === read) reads.delete(key);
-      }
+      generation.signal.throwIfAborted();
+      const value = await request.read(generation.signal);
+      generation.signal.throwIfAborted();
+      return value;
     },
   };
 }
@@ -164,8 +203,16 @@ export function createWorkbenchQueryDocument(
   const controller = new AbortController();
   const signal = AbortSignal.any([authority, controller.signal]);
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: {
+      queries: {
+        retry: false,
+        networkMode: 'always',
+        refetchOnReconnect: true,
+      },
+    },
   });
+  // The reader owns transport readiness, even without a mounted observer.
+  client.mount();
   const scopes = new Map<
     string,
     {
@@ -183,6 +230,7 @@ export function createWorkbenchQueryDocument(
     () => {
       scopes.clear();
       client.clear();
+      client.unmount();
     },
     { once: true },
   );
@@ -208,34 +256,40 @@ export function createWorkbenchQueryDocument(
       const prefix = [...addressKey, ++admission] as const;
       const retire = new AbortController();
       const lifetime = AbortSignal.any([signal, authority, retire.signal]);
-      const reads = new Map<string, AbortController>();
+      const resources = new Map<string, ReturnType<typeof createResource>>();
       const scope: WorkbenchQueryScope = Object.freeze({
         signal: lifetime,
         async fetch<T>(read: WorkbenchRead<T>) {
           lifetime.throwIfAborted();
-          const data = await client.fetchQuery(optionsFor(scope, read));
-          lifetime.throwIfAborted();
+          const generation = resourceFor(
+            scope,
+            read.resource,
+            read.params ?? [],
+          ).snapshot();
+          const data = await client.fetchQuery(optionsFor(read, generation));
+          generation.signal.throwIfAborted();
           return data;
         },
-        prefetch<T>(read: WorkbenchRead<T>) {
+        async prefetch<T>(read: WorkbenchRead<T>) {
           lifetime.throwIfAborted();
-          return client.prefetchQuery(optionsFor(scope, read));
+          const generation = resourceFor(
+            scope,
+            read.resource,
+            read.params ?? [],
+          ).snapshot();
+          await client.prefetchQuery(optionsFor(read, generation));
+          generation.signal.throwIfAborted();
         },
         async invalidate(resource: string, ...params: KeyPart[]) {
           lifetime.throwIfAborted();
-          const queryKey = resourceKey(prefix, resource, params);
-          const filter = { queryKey, exact: true };
-          const prior = reads.get(JSON.stringify(queryKey));
-          const cancelled = client.cancelQueries(filter);
-          const refreshed = client.invalidateQueries(filter);
-          prior?.abort();
-          await Promise.all([cancelled, refreshed]);
-          lifetime.throwIfAborted();
+          resourceFor(scope, resource, params).invalidate((queryKey) =>
+            client.removeQueries({ queryKey, exact: true }),
+          );
         },
       });
       bindings.set(scope, {
         prefix,
-        reads,
+        resources,
         active: () => !lifetime.aborted,
         subscribe(listener) {
           lifetime.addEventListener('abort', listener);
@@ -260,7 +314,7 @@ export function createWorkbenchQueryDocument(
           if (scopes.get(family)?.active?.scope === scope)
             scopes.set(family, { revision });
           client.removeQueries({ queryKey: prefix });
-          reads.clear();
+          resources.clear();
         },
         { once: true },
       );
@@ -297,9 +351,15 @@ export function useWorkbenchQuery<T, Selected = T>(
 ) {
   const scope = useContext(ScopeContext);
   if (!scope) throw new Error('Workbench queries need an admitted scope');
+  const resource = resourceFor(scope, request.resource, request.params ?? []);
+  const generation = useSyncExternalStore(
+    resource.subscribe,
+    resource.snapshot,
+    resource.snapshot,
+  );
   const { data, error, status, fetchStatus, isPending, isFetching } = useQuery({
-    ...optionsFor(scope, request),
-    enabled: !scope.signal.aborted,
+    ...optionsFor(request, generation),
+    enabled: !generation.signal.aborted,
     select,
   });
   return { data, error, status, fetchStatus, isPending, isFetching };

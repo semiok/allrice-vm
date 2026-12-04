@@ -267,6 +267,7 @@
         "ui-control-owner:f321df48248dafc71aff4c271222195619e5ae4795129480ec7a8b2c6db4f6b9"
       ],
       "packages/dsh-web-composition/src/employee-brand-media-shelf.tsx": [
+        "ui-capability-card:80538d14c5eaf5b455b8f972c862b7caac75ce6c75df7185fb006f7c72b718f5",
         "ui-control-owner:9d805f285325e3106023fce36156939f1383e4cf46adee618f40cd9993afa2a4",
         "ui-control-owner:a60e06aab5ae759b48dce4f2b63c10b8781c4320d05167401067c087f591575e",
         "ui-control-owner:b0f58b98e405f3dee7edd4c9ce7f6ec196b869f63511e192bb472d1369506e46",
@@ -299,6 +300,7 @@
         "ui-dialog-size:abae1cdb1494277b11e85a562b133e81573a5f3b40c24b45c90a3c83e2fb8b41"
       ],
       "packages/dsh-web-composition/src/employee-team-task-plugin.tsx": [
+        "ui-capability-card:dcf2c28c8ef58585468767b9ecf1c2a550a124f60dd2c177c04f27108ebed59f",
         "ui-control-owner:519a263aacfcae7a1410935a0a1ca798a2d51c7c1db6e4029a5ff26d680afcf5",
         "ui-control-owner:89f1a331f0e864202bc000b3ca8f30947f8d69348dc6b7cc55de68e06931e5e9",
         "ui-control-owner:9fe30b695a825f632c3392223a5e20dadb6dd086ada211713e96058a9db39b43",
@@ -398,6 +400,8 @@
         "ui-dialog-size:e66253b1c7634f93c4b9b134e06beb35de5fd58d62fc74af016ca0db565eff09",
         "ui-dialog-size:ee4e764528f9c0e23b8fb4d3bb49aa8203eaca71219a6c8044a44cc9f62c86d5",
         "ui-dialog-size:f6f50eba2278e866058f476d48e9b8604818faea9579c1eb183c58c87e0c267f",
+        "ui-shell-style:7f294e61a0862dd5e240e2a5ab7900956737e46843c53aa72f2f00c8bdfedc21",
+        "ui-shell-style:d5eaabf394614877e437603bdbc277c50f352302a50bcec205e63780c154cbe6",
         "ui-token-override:7ef40949831bf9a9313e514d4c5262ec6a0ae0a5978faaf23b145cafca41330a",
         "ui-token-override:f0738b9ef3197c846dc6470d578f5849b98d3d59d3fa201acf764affb706ac2b",
         "ui-type-role:068007ae5626c02012d5906d93535f1e3ec8b6827a22a01f5f46b38b117531ff",
@@ -722,6 +726,7 @@
         "ui-control-owner:f9f38697d31cbd639f796edcd2b4228e9498bc33b7884b058730a696a7e07607"
       ],
       "packages/dsh-web-composition/src/employee-brand-media-files.tsx": [
+        "ui-capability-card:5f550b7578077e52c5f9b47f751215a80abf0602a439c1d81eccfb2d727caead",
         "ui-control-owner:3ed7b768bac3bac581342fddb0ba8888ba30d8aefccf2c12f76f1339f62ed0da",
         "ui-control-owner:4b7028ffbe92a021b576afc54374bc413a7b5870da1981ecaa09708dfa6b140b",
         "ui-control-owner:6f9ce1a5dac6320b3d81d0ad6bc7a62c63da2316589833d6736b3436c2529c75",
@@ -830,6 +835,7 @@
         "ui-control-owner:8af0db36539315add3f5dcc53d7fd7c02b3db57d9849aaaa4b44d1d54eb0b5f3",
         "ui-control-owner:a30994252dc35bf2f06fd19bc82734c73b788df07ca3d3361278ae27827ac928",
         "ui-control-owner:c4738920d153da683ba791315ad70923cb78ca387f78d6e14bdba4e6ba730ca3",
+        "ui-control-style:fee2aef7d759849b4a35d8c56ec777117f865a3ea106db17543af3d3e50b5803",
         "ui-dialog-size:a335ea7d67e6a27e6dd0b9f8e0abb6e3bad476e0818c9797df4b84b5e6fa4130",
         "ui-dialog-size:c2b33d7752143688ee980b0e036d5ccc2264138e3081fac5831fa1990bd91331",
         "ui-dialog-size:cd2fa69060bbee28507c1ff206e1c9a9fc4acd3d3e17f3132a76338b44521bef",
@@ -859,7 +865,9 @@
         "ui-dialog-size:4d98900393178909e709a4fe92ee5da23ed5f0d17acd5b2826852ec1090c5437",
         "ui-dialog-size:9cdffc0a94dcf5724d71047fb2dca6ab9856fc19f9c3ed8aea2efb6b62099064",
         "ui-dialog-size:f39d73b62080da50b352cf2f37c97610d9ae7ab4b24098b965280949d71aa542",
-        "ui-dialog-size:ff6d98209f0775fb569c1b30485d7226c595771a33f2b0b52b430a2b4cceab5b"
+        "ui-dialog-size:ff6d98209f0775fb569c1b30485d7226c595771a33f2b0b52b430a2b4cceab5b",
+        "ui-shell-style:62fe018cae8aca25db6c293f089796e841e71348e88b767cf5ca7b9b0bb424a7",
+        "ui-shell-style:ae9001cd5ce47a1fcc8a4d90fdf7fe5fccae70a044522d7b487cf890b66fd4ae"
       ],
       "apps/web/app/chatflow/4.0/page.tsx": [
         "ui-control-owner:ca4ce626c845a407ec190aa8649abf33040f7d1eaaac91871fd616e3f2da8bec",
@@ -936,6 +944,7 @@
         "ui-control-size:97e9e2b83589a824099849f36d00d03f6462d3ff9014c7c420d67fd407904ec8",
         "ui-control-size:a5dcf9ef9573d3826b9fbcb733e2d1b920850d072dde64adcab721398d56ea16",
         "ui-control-size:bf29c81d1253c78321ccf3df03dc4f1c2bc67a449365bc0eae7d48a2a8494e6a",
+        "ui-shell-style:6995fee3e8dbeb4a40b197e4c751158bd6b2f6e583af0220641cdfb65d766aa0",
         "ui-token-override:61d3ce09642ce457696d32a1d4413388b1dd9f967e1cbb9e5e72b7f43a31b8fe",
         "ui-token-override:65a712c9f31351fa757a3c2802e2f9f5d77ad8c0a6c4396bde08fddce73b8f1f",
         "ui-token-override:92781087f0c7cfdcbff5531bbab31617038d61d6107c43234a1e2c671efcd6c0",
@@ -1341,13 +1350,6 @@
         "ui-control-size:d16bc707a0abbbb074fa494c647aceb72a5cb73fc5ca0d10aabfeaabe7ca8d13",
         "ui-control-size:e19583d141c23ec9b9a95c09df6261e64f7206cbb2f0eecc83f5df30b21c1552",
         "ui-control-size:ee5552fb9be2b491dd1450abcfcde9cc8315a039252fce94f7d1c564e7d05c94",
-        "ui-shell-style:0786b44333c6ab5b161e2010090be74c4a48febe8cbcfc112e9f419c87880590",
-        "ui-shell-style:4c584f189bccf890fed9f0a817df0e1d26b03ea7d71f01321456239dc1ce6c62",
-        "ui-shell-style:62bde6668045f625a47c0e8b8d8e75c500a39a6f4372430887a400823f88ea2e",
-        "ui-shell-style:cd7f9d42daf4aafd12e714593232bbb85ea780d0db53f79e8c525abcd3110375",
-        "ui-shell-style:cdd5606ae1130558523510dd123c784071dbb64cd0fb7af2991a254da756c6f8",
-        "ui-shell-style:d00dd28990082fe36ff7a2855c717d39e14035096e3db3646212c366829fddad",
-        "ui-shell-style:eb5c8e11ed543c12e5cce6a8382a8df1c8d0983dd315a1149a97a9334d9263c9",
         "ui-token-override:04444ddb4de7af6134c2db139302b87310d0dff54fdd884c0e767f81d9a426f0",
         "ui-token-override:12f6fdd50f1aee48f31aca5d3102548342ff5019c461e101d4f1d785ebf45a6d",
         "ui-token-override:39d1a23bfa17aa13d6ddea6db5e5e94ac9125a7a313951e85524eb01edbbe807",

@@ -46,7 +46,7 @@ export function productionGraph(root) {
       (entry) => {
         const file = `${directory}/${entry.name}`;
         if (entry.isDirectory()) return routes(file);
-        return /^(?:page|layout|route|loading|error|not-found|template|default)\.tsx?$/.test(
+        return /^(?:page|layout|route|loading|error|not-found|template|default)\.[jt]sx?$/.test(
           entry.name,
         )
           ? [file]

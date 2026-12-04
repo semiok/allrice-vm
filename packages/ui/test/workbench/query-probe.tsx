@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { onlineManager } from '@tanstack/react-query';
 import {
   createWorkbenchQueryDocument,
   useWorkbenchQuery,
@@ -34,19 +35,23 @@ export function QueryProbe() {
   const [view, setView] = useState<View>();
   const [mounted, setMounted] = useState(true);
   useEffect(() => {
-    const document = createWorkbenchQueryDocument(
+    const owner = createWorkbenchQueryDocument(
       identity,
       new AbortController().signal,
     );
+    const online = onlineManager.isOnline();
     let authority: AbortController;
+    let scope: WorkbenchQueryScope;
     let settle: (value: string) => void;
+    let pending: Promise<string>;
     let waiting: Promise<string>;
     let active: AbortSignal;
     const actions = {
       start() {
+        onlineManager.setOnline(false);
         authority = new AbortController();
-        const scope = document.openScope(address, authority.signal);
-        const pending = new Promise<string>((resolve) => {
+        scope = owner.openScope(address, authority.signal);
+        pending = new Promise<string>((resolve) => {
           settle = resolve;
         });
         const request = {
@@ -67,12 +72,20 @@ export function QueryProbe() {
             'Shared read was cancelled while the scope was still authorized',
           );
         settle('first grant');
-        return waiting;
+        try {
+          return await waiting;
+        } finally {
+          onlineManager.setOnline(online);
+        }
+      },
+      afterWrite() {
+        pending = Promise.resolve('after write receipt');
+        return scope.invalidate('inventory');
       },
       revoke: () => authority.abort(),
       admit() {
         authority = new AbortController();
-        const scope = document.openScope(address, authority.signal);
+        scope = owner.openScope(address, authority.signal);
         setView({
           scope,
           request: {
@@ -85,7 +98,8 @@ export function QueryProbe() {
     };
     Object.assign(window, { __workbenchQueryProbe: actions });
     return () => {
-      document.dispose();
+      owner.dispose();
+      onlineManager.setOnline(online);
       Reflect.deleteProperty(window, '__workbenchQueryProbe');
     };
   }, []);

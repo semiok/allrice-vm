@@ -165,6 +165,71 @@ describe('workbench style policy', () => {
     ]);
   });
 
+  it('follows CSS compositions, public re-exports and extracted capability cards', () => {
+    const helper = 'apps/web/components/capability-shelf.tsx';
+    const issues = inspect({
+      [entry]: `import {Action} from './actions.ts';
+        import {Shelf} from '../../../apps/web/components/capability-shelf.tsx';
+        import s from './page.module.css';
+        function Row({item}) { return <li className={s.tile}>{item.name}</li>; }
+        export const Page = ({items, style}) => <>
+          <Action className={s.button} style={{...style}}>保存</Action>
+          {items.map(item => <Row item={item} />)}
+          <Shelf rows={items} />
+        </>;`,
+      [prefix + 'actions.ts']:
+        "export {Button as Action} from '@allrice/ui/workbench';",
+      [prefix + 'page.module.css']: `
+        .button { composes: large from './sizes.module.css'; }
+        .tile { border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg); background:var(--dsw-alias-bg-layer-1); }
+      `,
+      [prefix + 'sizes.module.css']: '.large { height:97px; }',
+      [helper]: `import s from './cards.module.css';
+        export const Shelf = ({rows}) => rows.map(row => <article className={s.card}>{row.name}</article>);`,
+      'apps/web/components/cards.module.css':
+        '.card { border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg); background:var(--dsw-alias-bg-layer-1); }',
+    });
+    expect(issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          file: entry,
+          rule: 'ui-control-style',
+          migrated: true,
+        }),
+        expect.objectContaining({
+          file: entry,
+          rule: 'ui-capability-card',
+          migrated: true,
+        }),
+        expect.objectContaining({ file: helper, rule: 'ui-capability-card' }),
+        expect.objectContaining({
+          file: prefix + 'sizes.module.css',
+          rule: 'ui-control-size',
+          migrated: true,
+        }),
+      ]),
+    );
+    expect(issues).toHaveLength(4);
+  });
+
+  it('requires local scope in each selector branch and leaves nested layout outside the dialog rule', () => {
+    const issues = inspect({
+      [entry]: `import {DialogContent} from '@allrice/ui/workbench';
+        import s from './page.module.css';
+        export const Popup = () => <DialogContent className={s.dialog} />;`,
+      [prefix + 'page.module.css']: `
+        .dialog { & > * { width: 24px; } }
+        :where(.tile, button) { background:var(--dsw-alias-bg-layer-2); }
+        button:not(.tile) { background:var(--dsw-alias-bg-layer-2); }
+        .tile :global(button) { background:var(--dsw-alias-bg-layer-2); }
+      `,
+    });
+    expect(issues.map(({ rule }) => rule)).toEqual([
+      'ui-shell-style',
+      'ui-shell-style',
+    ]);
+  });
+
   it('requires a separate allowance for duplicate findings and disallows moved debt', () => {
     expect(
       addedWorkbenchDebt(

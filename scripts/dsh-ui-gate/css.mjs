@@ -200,6 +200,7 @@ function* selectorSubjects(node, restore) {
     const boundary = children.findLastIndex(
       (child) => child.type === 'selector-combinator',
     );
+    if (boundary >= 0) yield '*';
     for (const child of children.slice(boundary + 1))
       yield* selectorSubjects(child, restore);
   } else if (
@@ -210,9 +211,32 @@ function* selectorSubjects(node, restore) {
     for (const child of node.nodes ?? [])
       yield* selectorSubjects(child, restore);
   } else if (node.type === 'selector-class') yield '.' + restore(node.value);
+  else if (node.type === 'selector-universal') yield '*';
   else if (node.type === 'selector-tag') yield restore(node.value);
   else if (node.type === 'selector-attribute')
     yield `[${node.attribute}${node.operator ?? ''}${node.value ?? ''}]`;
+}
+
+function isLocalSelector(node) {
+  if (node.type === 'selector-selector') {
+    let local = true;
+    for (const child of node.nodes ?? []) {
+      if (child.type === 'selector-pseudo' && !child.nodes?.length) {
+        if (child.value === ':global') local = false;
+        if (child.value === ':local') local = true;
+      }
+      if (local && (child.type === 'selector-class' || isLocalSelector(child)))
+        return true;
+    }
+    return false;
+  }
+  return (
+    (node.type === 'selector-root' ||
+      (node.type === 'selector-pseudo' &&
+        [':is', ':where', ':local'].includes(node.value))) &&
+    !!node.nodes?.length &&
+    node.nodes.every(isLocalSelector)
+  );
 }
 
 export function scanCss(css, report = () => {}, tracker) {
@@ -224,13 +248,14 @@ export function scanCss(css, report = () => {}, tracker) {
   const classes = new Set();
   const imports = [];
   const declarations = [];
-  function visit(node, scope, subjects) {
+  function visit(node, scope, subjects, localSelector) {
     if (node.type === 'css-rule' && node.selector?.type === 'selector-root') {
       const { tree: selector, restore } = decodeSelector(css, node);
       readClasses(selector, true, classes, restore);
       const selected = [...selectorSubjects(selector, restore)];
       if (selected.length > 0) subjects = selected;
       const raw = selectorText(css, node).trim().replace(/\s+/g, ' ');
+      localSelector ||= raw === ':export' || isLocalSelector(selector);
       if (raw === ':export') {
         for (const child of node.nodes ?? []) {
           if (child.type === 'css-decl') classes.add(child.prop);
@@ -266,6 +291,7 @@ export function scanCss(css, report = () => {}, tracker) {
         value,
         scope,
         subjects,
+        localSelector,
         line: node.source.start.line,
       });
       visuals.inspect(
@@ -285,9 +311,10 @@ export function scanCss(css, report = () => {}, tracker) {
         if (specifier) imports.push(specifier);
       }
     }
-    for (const child of node.nodes ?? []) visit(child, scope, subjects);
+    for (const child of node.nodes ?? [])
+      visit(child, scope, subjects, localSelector);
   }
-  visit(tree, [], []);
+  visit(tree, [], [], false);
   if (!tracker) visuals.finish();
   return { classes, imports, declarations, canonical: !!canonical };
 }

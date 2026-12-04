@@ -154,7 +154,7 @@ function neutralValue(value, tokenRule, definitions, seen = new Set()) {
 
 function cssRole(subjects, tracked, property) {
   return subjects
-    .map((subject) => {
+    .flatMap((subject) => {
       if (
         /^\[role=['"]?(?:alertdialog|dialog)\b|^\[data-slot=['"]?workbench-dialog-content\b/.test(
           subject,
@@ -167,17 +167,23 @@ function cssRole(subjects, tracked, property) {
         )
       )
         return 'control';
-      if (subject.startsWith('.')) return tracked?.get(subject.slice(1));
+      if (subject.startsWith('.'))
+        return [...(tracked?.get(subject.slice(1)) ?? [])];
       return roleOf(subject);
     })
     .find((role) => role && sizes[role].test(property));
 }
 
-function globalTarget(selector) {
-  return selector.split(/,(?![^()]*\))/).some((part) => {
-    const local = part.replace(/:global\([^)]*\)/g, '');
-    return part.trim() && part.trim() !== ':export' && !/\.[\w-]+/.test(local);
-  });
+function hasCardSurface(properties) {
+  return (
+    properties.has('border-radius') &&
+    ['border', 'border-width', 'box-shadow'].some((property) =>
+      properties.has(property),
+    ) &&
+    ['background', 'background-color'].some((property) =>
+      properties.has(property),
+    )
+  );
 }
 
 export function collectWorkbenchIssues(root, roots, scope, graph) {
@@ -217,6 +223,17 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
   }
   for (const file of roots) collect(file);
 
+  const capabilityFiles = new Set();
+  function markCapabilityDependencies(file) {
+    const entry = sources.get(file);
+    if (!entry || capabilityFiles.has(file)) return;
+    capabilityFiles.add(file);
+    for (const specifier of importsOf(entry.source))
+      markCapabilityDependencies(resolveLocal(file, specifier));
+  }
+  for (const file of sources.keys())
+    if (domainOf(file) === 'capabilities') markCapabilityDependencies(file);
+
   function report(file, rule, target, line, detail) {
     const fingerprint = createHash('sha256')
       .update(JSON.stringify([file, rule, target]))
@@ -228,7 +245,6 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       detail,
       line,
       fingerprint,
-      migrated: migrated.has(file),
     });
   }
 
@@ -322,7 +338,15 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     const id = object ?? node;
     if (!ts.isIdentifier(id)) return;
     const declaration = entry.values.declarationOf(id);
-    if (!declaration) return;
+    if (!declaration) {
+      if (
+        !object &&
+        (ts.isJsxOpeningElement(node.parent) ||
+          ts.isJsxSelfClosingElement(node.parent))
+      )
+        return { name: node.text, file, element: node.parent };
+      return;
+    }
     if (ts.isVariableDeclaration(declaration))
       return binding(
         file,
@@ -388,29 +412,51 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         )
         .map(({ property }) => property),
     );
-    return (
-      properties.has('border-radius') &&
-      ['border', 'border-width', 'box-shadow'].some((property) =>
-        properties.has(property),
-      ) &&
-      ['background', 'background-color'].some((property) =>
-        properties.has(property),
+    return hasCardSurface(properties);
+  }
+
+  function markRole(file, className, role) {
+    if (!file || !isOwned(file)) return;
+    if (!styledRoles.has(file)) styledRoles.set(file, new Map());
+    const classes = styledRoles.get(file);
+    if (!classes.has(className)) classes.set(className, new Set());
+    const roles = classes.get(className);
+    if (roles.has(role)) return;
+    roles.add(role);
+    for (const declaration of css.get(file)?.declarations ?? []) {
+      if (
+        !['composes', 'compose-with'].includes(declaration.property) ||
+        !declaration.subjects.includes('.' + className)
       )
-    );
+        continue;
+      const composed = declaration.value.match(
+        /^([\w\s-]+?)(?:\s+from\s+(['"])(.+)\2)?$/,
+      );
+      if (!composed || /\sfrom\s+global$/.test(composed[1])) continue;
+      const target = composed[3] ? resolveLocal(file, composed[3]) : file;
+      for (const name of composed[1].trim().split(/\s+/))
+        markRole(target, name, role);
+    }
+  }
+
+  function markMigrated(file) {
+    if (!file || migrated.has(file) || !isOwned(file)) return;
+    migrated.add(file);
+    const entry = sources.get(file);
+    const imports = entry
+      ? importsOf(entry.source)
+      : (css.get(file)?.imports ?? []);
+    for (const specifier of imports) {
+      const target = resolveLocal(file, specifier);
+      if (target?.endsWith('.module.css')) markMigrated(target);
+    }
   }
 
   for (const [file, entry] of sources) {
     if (!isOwned(file) || !governs(file)) continue;
     const { source, values } = entry;
     const imports = importsOf(source);
-    if (imports.has(publicUi)) {
-      migrated.add(file);
-      for (const specifier of imports) {
-        const target = resolveLocal(file, specifier);
-        if (target?.endsWith('.module.css') && isOwned(target))
-          migrated.add(target);
-      }
-    }
+    if (imports.has(publicUi)) markMigrated(file);
     const factoryAliases = new Set(factories);
     for (const statement of source.statements) {
       if (
@@ -482,6 +528,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       }
       if (!tag) return;
       const origin = binding(file, tag);
+      if (origin?.module === publicUi) markMigrated(file);
       const tagName = origin?.name ?? literal(tag) ?? tag.getText(source);
       const roleValue = attributeExpressions(attrs, 'role', values, source).map(
         literal,
@@ -501,10 +548,9 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         source,
       );
       if (role) {
-        forClasses(file, entry, classNames, (target, name) => {
-          if (!styledRoles.has(target)) styledRoles.set(target, new Map());
-          styledRoles.get(target).set(name, role);
-        });
+        forClasses(file, entry, classNames, (target, name) =>
+          markRole(target, name, role),
+        );
         if (
           origin?.module === nativeUi &&
           (domainOf(file) !== 'shared' || dialogs.has(tagName))
@@ -519,11 +565,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       }
       for (const style of styles) {
         const properties = [...values.styles(style, true)];
-        if (
-          !properties.length &&
-          role &&
-          !ts.isObjectLiteralExpression(unwrapped(style))
-        )
+        if (role && !values.hasKnownStyleKeys(style))
           report(
             file,
             'ui-control-style',
@@ -543,12 +585,41 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
           ]);
         }
       }
-      if (domainOf(file) === 'capabilities') {
-        let card = tagName === 'article';
-        if (['div', 'li', 'section'].includes(tagName) && isMappedRow(node))
-          forClasses(file, entry, classNames, (target, name) => {
-            card ||= isCardSurface(target, name);
-          });
+      if (capabilityFiles.has(file)) {
+        let card = tagName === 'article' && domainOf(file) === 'capabilities';
+        if (
+          ['div', 'li', 'section', 'article'].includes(tagName) &&
+          isMappedRow(node)
+        ) {
+          const owner = origin?.element ? sources.get(origin.file) : entry;
+          const rowAttrs = origin?.element?.attributes ?? attrs;
+          const rowClasses = attributeExpressions(
+            rowAttrs,
+            'className',
+            owner.values,
+            owner.source,
+          );
+          forClasses(
+            origin?.file ?? file,
+            owner,
+            rowClasses,
+            (target, name) => {
+              card ||= isCardSurface(target, name);
+            },
+          );
+          const rowStyles = attributeExpressions(
+            rowAttrs,
+            'style',
+            owner.values,
+            owner.source,
+          );
+          for (const style of rowStyles)
+            card ||= hasCardSurface(
+              new Set(
+                [...owner.values.styles(style, true)].map(({ name }) => name),
+              ),
+            );
+        }
         if (card)
           report(
             file,
@@ -589,15 +660,14 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       value,
       scope: selectors,
       subjects,
+      localSelector,
       line,
     } of declarations) {
       if (property.startsWith('--')) remember(property, value);
-      const selector = selectors
-        .filter((item) => !item.startsWith('@'))
-        .join(' ');
       if (
+        selectors.some((item) => !item.startsWith('@')) &&
         !selectors.some((item) => /^@(?:-\w+-)?keyframes\b/.test(item)) &&
-        globalTarget(selector)
+        !localSelector
       )
         report(
           file,
@@ -617,5 +687,8 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     }
   }
   for (const args of checks) inspect(...args);
-  return issues;
+  return issues.map((issue) => ({
+    ...issue,
+    migrated: migrated.has(issue.file),
+  }));
 }
