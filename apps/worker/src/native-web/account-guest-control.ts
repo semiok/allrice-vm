@@ -1022,34 +1022,90 @@ export function createAccountGuestBrandMedia(
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
       .nullable(),
+    aiRoot: z.literal(true).optional(),
   });
+  const rootKinds = new WeakMap<
+    Agent,
+    'ordinary' | 'brand-media' | 'unconfirmed'
+  >();
   const readReceipt = z.strictObject({ result: z.unknown() });
+  async function ai(agent: Agent, signal: AbortSignal, output?: unknown) {
+    const source = requestOrigin(agent.id);
+    if (!source || rootKinds.get(agent) !== 'brand-media')
+      throw accountBrandMediaUnavailable('read-origin');
+    const active = AbortSignal.any([signal, source.signal, lifetime]);
+    const response = await postAccountGuestControl(
+      config,
+      'brand-media-ai',
+      {
+        id: agent.id,
+        requestId: source.requestId,
+        messageId: source.messageId,
+        cursor: source.cursor,
+        ...(output === undefined ? {} : { output }),
+      },
+      active,
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw accountBrandMediaUnavailable('read-http', response.status);
+    }
+    const { result } = readReceipt.parse(await response.json());
+    active.throwIfAborted();
+    return result;
+  }
   return createAccountBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
       async grant(agent, signal, phase) {
+        if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
             ? getOrigin()?.(agent.id, 'assembly')
             : requestOrigin(agent.id)?.signal;
-        if (!claimed) return null;
-        const active = AbortSignal.any([signal, claimed, lifetime]);
-        const response = await postAccountGuestControl(
-          config,
-          'read-brand-media-grant',
-          { id: agent.id },
-          active,
-        );
-        if (!response.ok) {
-          await response.body?.cancel();
-          logAccountBrandMediaUnavailable('grant-http', response.status);
+        if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
+        const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
+        try {
+          const response = await postAccountGuestControl(
+            config,
+            'read-brand-media-grant',
+            { id: agent.id },
+            active,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            logAccountBrandMediaUnavailable('grant-http', response.status);
+            return null;
+          }
+          const { grant, aiRoot } = grantReceipt.parse(await response.json());
+          active.throwIfAborted();
+          rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
+          return claimed ? grant : null;
+        } catch (error) {
+          active.throwIfAborted();
+          if (!(error instanceof TypeError || error instanceof SyntaxError))
+            throw error;
+          logAccountBrandMediaUnavailable('grant-http');
           return null;
         }
-        const { grant } = grantReceipt.parse(await response.json());
-        active.throwIfAborted();
-        return grant;
       },
+      rootKind: (agent) =>
+        rootKinds.get(agent) ??
+        (agent.session.header.parentSession === undefined
+          ? 'unconfirmed'
+          : 'ordinary'),
+      async pendingAi(agent, signal) {
+        const status = z
+          .strictObject({
+            operation: z
+              .enum(['topics', 'draft', 'rewrite', 'image'])
+              .nullable(),
+          })
+          .parse(await ai(agent, signal));
+        return status.operation !== null;
+      },
+      submit: (agent, output, signal) => ai(agent, signal, output),
       async read(agent, grant, input, signal) {
         const source = requestOrigin(agent.id);
         if (!source) throw accountBrandMediaUnavailable('read-origin');
@@ -1818,6 +1874,29 @@ export async function apply(ctx: Context, config: Configuration) {
       await guest.sessions.selectBlankPreset(args.id, args.preset);
       signal.throwIfAborted();
       return null;
+    },
+    'cancel-brand-media': (
+      args: { binding: DEntryEmployeeSessionBinding; requestId: string },
+      signal: AbortSignal,
+    ) => {
+      const { binding } = args;
+      const agent = ctx.agents.get(binding.nativeSessionId as SessionId);
+      const origin = readBrandMediaOrigin?.(
+        binding.nativeSessionId,
+        'dispatch',
+      );
+      if (
+        !agent ||
+        agent.status !== 'running' ||
+        !origin ||
+        origin.rootSessionId !== binding.nativeSessionId ||
+        origin.requestId !== args.requestId
+      )
+        return false;
+      assertNativeEmployeeAgent(ctx, agent, binding);
+      signal.throwIfAborted();
+      agent.cancel({ kind: 'user' });
+      return true;
     },
     rename: async (
       args: { id: string; title: string },

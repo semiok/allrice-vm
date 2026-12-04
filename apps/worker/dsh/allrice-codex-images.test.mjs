@@ -78,10 +78,10 @@ describe('Codex image transport', () => {
     expect(request).toHaveBeenCalledTimes(1);
     await expect(
       generateCodexImage(models, params, async () => stream([failedImage])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.toMatchObject({ status: 'unknown', usage: null });
     await expect(
       generateCodexImage(models, params, async () => stream([completed])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.toMatchObject({ status: 'unknown', requestId: 'synthetic' });
   });
   it('accepts a later successful image in the same response after a failed attempt', async () => {
     const request = vi.fn(async () => stream([failedImage, output, completed]));
@@ -132,27 +132,37 @@ describe('Codex image transport', () => {
       expect(options.headers['chatgpt-account-id']).toBe('synthetic');
     },
   );
-  it.each([401, 403, 429, 400, 500])(
+  it.each([401, 403, 429, 400, 404, 500])(
     'does not retry HTTP %i or expose its body',
     async (status) => {
       const request = vi.fn(
-        async () => new Response('private-upstream-detail', { status }),
+        async () =>
+          new Response('private-upstream-detail', {
+            status,
+            headers: { 'x-request-id': 'fixture-refusal' },
+          }),
       );
-      await expect(generateCodexImage(models, params, request)).rejects.toThrow(
-        /^IMAGE_/,
-      );
+      const receipt = generateCodexImage(models, params, request);
+      await expect(receipt).resolves.toEqual({
+        status: status === 500 ? 'unknown' : 'failed',
+        httpStatus: status,
+        workModel: params.workModel,
+        imageModel: params.imageModel,
+        requestId: 'fixture-refusal',
+        usage: null,
+      });
       expect(request).toHaveBeenCalledTimes(1);
     },
   );
   it('never accepts a partial image or a failed completion', async () => {
     await expect(
       generateCodexImage(models, params, async () => stream([output])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.not.toHaveProperty('imageBase64');
     await expect(
       generateCodexImage(models, params, async () =>
         stream([output, { type: 'response.failed' }]),
       ),
-    ).rejects.toThrow('IMAGE_GENERATION_FAILED');
+    ).resolves.toMatchObject({ status: 'failed' });
   });
   it('rejects unavailable models and duplicate image results', async () => {
     const request = vi.fn();
@@ -168,6 +178,31 @@ describe('Codex image transport', () => {
       generateCodexImage(models, params, async () =>
         stream([output, output, completed]),
       ),
-    ).rejects.toThrow('IMAGE_RESULT_INVALID');
+    ).resolves.toMatchObject({
+      status: 'unknown',
+      usage: { inputTokens: 3, outputTokens: 2, cachedInputTokens: 1 },
+    });
+  });
+  it.each([
+    [
+      { input_tokens: 3 },
+      { inputTokens: 3, outputTokens: null, cachedInputTokens: null },
+    ],
+    [{ input_tokens: 3, output_tokens: 2, total_tokens: 9 }, null],
+    [{ input_tokens: 9, total_tokens: 3 }, null],
+    [
+      { total_tokens: 7 },
+      {
+        inputTokens: null,
+        outputTokens: null,
+        cachedInputTokens: null,
+        totalTokens: 7,
+      },
+    ],
+  ])('records known usage without guessing: %j', async (usage, expected) => {
+    const event = { type: 'response.completed', response: { usage } };
+    await expect(
+      generateCodexImage(models, params, async () => stream([output, event])),
+    ).resolves.toMatchObject({ usage: expected });
   });
 });

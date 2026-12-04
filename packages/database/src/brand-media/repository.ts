@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type postgres from 'postgres';
 import {
   BrandMediaArticleSchema,
@@ -9,6 +10,7 @@ import {
   type BrandMediaArticleSubmission,
   type BrandMediaReadInput,
   type BrandMediaTopic,
+  type BrandMediaWorkspaceTopic,
   type BrandMediaWorkspaceCommand,
   type BrandMediaWorkspaceMutationResult,
   type BrandMediaWorkspaceReadResult,
@@ -102,6 +104,21 @@ const createdAt = (tx: Tx) => tx`
   to_char(created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as created_at_iso`;
 const articleTimes = (tx: Tx) => tx`${createdAt(tx)},
   to_char(planned_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as planned_at_iso`;
+type RecordPredicate = ReturnType<typeof scopeWhere>;
+
+function sameReferencePins(
+  current: BrandMediaArticle['references'],
+  requested: BrandMediaArticle['references'],
+) {
+  if (current.length !== requested.length) return false;
+  const unmatched = [...requested];
+  for (const pin of current) {
+    const index = unmatched.findIndex((item) => isDeepStrictEqual(item, pin));
+    if (index === -1) return false;
+    unmatched.splice(index, 1);
+  }
+  return true;
+}
 export async function readTopic(
   tx: Tx,
   scope: BrandMediaScope,
@@ -115,16 +132,19 @@ export async function readTopic(
   if (!row) fail('not_found');
   return topicDto(row);
 }
-async function readArticle(
+export async function readArticle(
   tx: Tx,
   scope: BrandMediaScope,
   id: string,
-  lock: boolean,
+  lock: boolean | 'share',
+  predicate?: RecordPredicate,
 ) {
   const [row] = await tx<
     ArticleRow[]
   >`select *,${articleTimes(tx)} from allrice_brand_media_articles
-    where ${scopeWhere(tx, scope)} and id=${id} ${lock ? tx`for update` : tx``}`;
+    where ${scopeWhere(tx, scope)} and id=${id}
+      ${predicate ? tx`and (${predicate})` : tx``}
+      ${lock === 'share' ? tx`for share` : lock ? tx`for update` : tx``}`;
   if (!row) fail('not_found');
   return articleDto(row);
 }
@@ -137,25 +157,74 @@ export async function readBrandMediaWritingSource(
   const article = await readArticle(tx, scope, articleId, false);
   const topic = await readTopic(tx, scope, article.topicId, false);
   return {
-    candidate: topic.candidate,
-    direction: topic.direction,
-    requirements: article.requirements,
+    brief: {
+      candidate: topic.candidate,
+      direction: topic.direction,
+      requirements: article.requirements,
+    },
+    topicReferences: topic.references,
   };
 }
 const assertRevision = (actual: number, expected: number) => {
   if (actual !== expected) fail('version_conflict');
 };
 const pageSize = 100;
+type Cursor = { createdAt: string; id: string };
+async function visiblePage<
+  Row extends Pick<TopicRow, 'id' | 'created_at_iso'>,
+  Item extends Cursor,
+>(
+  load: (before: Cursor | undefined) => Promise<Row[]>,
+  parse: (row: Row) => Item,
+  initial: Cursor | undefined,
+  canRead: ((item: Item) => Promise<boolean>) | undefined,
+) {
+  const items: Item[] = [];
+  let before = initial;
+  for (;;) {
+    const rows = await load(before);
+    for (const row of rows) {
+      if (items.length === pageSize) {
+        const last = items[pageSize - 1]!;
+        return {
+          items,
+          nextCursor: { createdAt: last.createdAt, id: last.id },
+        };
+      }
+      const item = parse(row);
+      if (!canRead || (await canRead(item))) items.push(item);
+    }
+    const last = rows.at(-1);
+    if (!last || rows.length <= pageSize) return { items, nextCursor: null };
+    before = { createdAt: last.created_at_iso, id: last.id };
+  }
+}
+
 export async function readBrandMediaRecords(
   tx: Tx,
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
   includeManualTopics = false,
+  options: {
+    topicPredicate?: RecordPredicate;
+    articlePredicate?: RecordPredicate;
+    canReadTopic?: (topic: BrandMediaWorkspaceTopic) => Promise<boolean>;
+    canReadArticle?: (article: BrandMediaArticle) => Promise<boolean>;
+  } = {},
 ): Promise<BrandMediaWorkspaceReadResult> {
+  const allowedArticle = options.articlePredicate
+    ? tx`and (${options.articlePredicate})`
+    : tx``;
   if (input.view === 'article')
     return {
       view: 'article',
-      article: await readArticle(tx, scope, input.articleId, false),
+      article: await readArticle(
+        tx,
+        scope,
+        input.articleId,
+        false,
+        options.articlePredicate,
+      ),
     };
   if (input.view === 'calendar') {
     // PostgreSQL resolves both local midnights independently across DST. No
@@ -163,56 +232,64 @@ export async function readBrandMediaRecords(
     const rows = await tx<
       ArticleRow[]
     >`select *,${articleTimes(tx)} from allrice_brand_media_articles
-      where ${scopeWhere(tx, scope)} and state in ('scheduled','published')
+      where ${scopeWhere(tx, scope)} ${allowedArticle} and state in ('scheduled','published')
         and planned_at >= (${input.month + '-01'}::timestamp at time zone ${input.timezone})
         and planned_at < ((${input.month + '-01'}::timestamp + interval '1 month') at time zone ${input.timezone})
       order by planned_at,id`;
-    return { view: 'calendar', items: rows.map(articleDto) };
+    const items: BrandMediaArticle[] = [];
+    for (const row of rows) {
+      const article = articleDto(row);
+      if (!options.canReadArticle || (await options.canReadArticle(article)))
+        items.push(article);
+    }
+    return { view: 'calendar', items };
   }
   // Bind as text before the PG timestamp cast: postgres.js otherwise selects
   // its Date serializer for timestamptz parameters and truncates microseconds.
-  const cursor = input.cursor
-    ? tx`and (created_at,id)<(${input.cursor.createdAt}::text::timestamptz,${input.cursor.id}::uuid)`
-    : tx``;
+  const cursor = (before: Cursor | undefined) =>
+    before
+      ? tx`and (created_at,id)<(${before.createdAt}::text::timestamptz,${before.id}::uuid)`
+      : tx``;
   if (input.view === 'topics') {
-    const rows = await tx<
-      TopicRow[]
-    >`select *,${createdAt(tx)} from allrice_brand_media_topics
-      where ${scopeWhere(tx, scope)} ${cursor}
-        ${includeManualTopics ? tx`` : tx`and source_run_id is not null`}
-        and not exists(select 1 from allrice_brand_media_articles a where a.topic_id=allrice_brand_media_topics.id)
-      order by created_at desc,id desc limit ${pageSize + 1}`;
-    const items = rows.slice(0, pageSize).map(topicDto),
-      last = items.at(-1);
+    const page = await visiblePage(
+      (before) =>
+        tx<TopicRow[]>`select *,${createdAt(tx)} from allrice_brand_media_topics
+        where ${scopeWhere(tx, scope)} ${cursor(before)}
+          ${includeManualTopics ? tx`` : tx`and source_run_id is not null`}
+          ${options.topicPredicate ? tx`and (${options.topicPredicate})` : tx``}
+          and not exists(select 1 from allrice_brand_media_articles a where a.topic_id=allrice_brand_media_topics.id)
+        order by created_at desc,id desc limit ${pageSize + 1}`,
+      topicDto,
+      input.cursor,
+      options.canReadTopic,
+    );
     return {
       view: 'topics',
-      items,
-      nextCursor:
-        rows.length > pageSize && last
-          ? { createdAt: last.createdAt, id: last.id }
-          : null,
+      ...page,
     };
   }
-  const rows = await tx<
-    ArticleRow[]
-  >`select *,${articleTimes(tx)} from allrice_brand_media_articles
-    where ${scopeWhere(tx, scope)} ${cursor} ${input.state ? tx`and state=${input.state}` : tx``}
-    order by created_at desc,id desc limit ${pageSize + 1}`;
-  const items = rows.slice(0, pageSize).map(articleDto),
-    last = items.at(-1);
+  const page = await visiblePage(
+    (before) =>
+      tx<
+        ArticleRow[]
+      >`select *,${articleTimes(tx)} from allrice_brand_media_articles
+      where ${scopeWhere(tx, scope)} ${cursor(before)} ${allowedArticle}
+        ${input.state ? tx`and state=${input.state}` : tx``}
+      order by created_at desc,id desc limit ${pageSize + 1}`,
+    articleDto,
+    input.cursor,
+    options.canReadArticle,
+  );
   return {
     view: 'articles',
-    items,
-    nextCursor:
-      rows.length > pageSize && last
-        ? { createdAt: last.createdAt, id: last.id }
-        : null,
+    ...page,
   };
 }
 export async function applyBrandMediaUserCommand(
   tx: Tx,
   scope: BrandMediaScope,
   action: BrandMediaWorkspaceCommand,
+  keepUnchangedReferenceVersion = false,
 ): Promise<BrandMediaWorkspaceMutationResult> {
   if (action.operation === 'topic.add') {
     const id = randomUUID();
@@ -283,9 +360,14 @@ export async function applyBrandMediaUserCommand(
         fail('invalid_state');
       throw error;
     }
-  } else if (action.operation === 'article.references')
+  } else if (action.operation === 'article.references') {
+    if (
+      keepUnchangedReferenceVersion &&
+      sameReferencePins(article.references, action.references)
+    )
+      return { kind: 'article', article };
     references = action.references;
-  else if (action.operation === 'article.image.add')
+  } else if (action.operation === 'article.image.add')
     images = BrandMediaImagesSchema.parse([...images, action.image]);
   else {
     const matches = (image: BrandMediaArticle['images'][number]) =>

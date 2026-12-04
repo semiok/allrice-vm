@@ -30,15 +30,20 @@ const documentMediaTypes = [
 
 export class IncompleteReferenceText extends Error {}
 
-async function verifiedDocumentBytes(
+export async function verifiedDocumentBytes(
   storage: LocalStorageAdapter,
   object: ReferenceProcessingClaim['object'],
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
+  if (object.sizeBytes > maximumDocumentBytes)
+    throw new IncompleteReferenceText('文档超过现有安全解析上限。');
   const reader = (await storage.get(object)).getReader();
   const parts: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
+      signal?.throwIfAborted();
       const part = await reader.read();
       if (part.done) break;
       size += part.value.byteLength;

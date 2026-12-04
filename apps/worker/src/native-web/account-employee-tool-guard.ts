@@ -698,6 +698,8 @@ export function installAccountEmployeeToolGuard(
   }
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
+    if (options.brandMedia && !options.brandMedia.permitsTool(agent, name))
+      return null;
     if (requiresRootAgent(name) && options.delegationDepthOf(agent) > 0)
       return null;
     const definition = ctx.tools.get(name, agent);

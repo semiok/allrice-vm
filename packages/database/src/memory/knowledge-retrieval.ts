@@ -404,7 +404,7 @@ export async function writeKnowledgeDocument(
           embedding, locator, token_count, owner_id, visibility
         ) values (
           ${organizationId}, ${workspaceId},
-          ${stored.id}, ${ordinal}, ${chunk.content}, ${embedding}::vector,
+          ${stored.id}, ${ordinal}, ${chunk.content}, ${embedding}::public.vector,
           ${transaction.json({
             sourceRef: document.sourceRef,
             chunk: ordinal,

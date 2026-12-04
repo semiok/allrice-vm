@@ -55,6 +55,8 @@ export type ModelCallBinding = ModelRouteKey &
       scheduledOnly?: true;
       /** Host-attested native Goal input for this exact model attempt. */
       goal?: Readonly<{ messageId: string; receiptId: string }>;
+      /** Host-verified page action. Only its fixed inputs may leave AllRice. */
+      brandMediaAi?: true;
     }>;
     executionGeneration: string;
     gatewayRelease: string;
@@ -314,7 +316,11 @@ export interface ModelGatewayStore {
   attempts(callId: string): Promise<readonly ModelAttemptReceipt[]>;
   usage(personId: string, organizationId: string): Promise<RuntimeRunUsage>;
   /** Internal owner port; public caller goes through ModelGatewayPort.reconcileOwner. */
-  reconcileOwner(ownerId: string, evidenceRef: string): Promise<number>;
+  reconcileOwner(
+    ownerId: string,
+    evidenceRef: string,
+    attemptId?: string,
+  ): Promise<number>;
 }
 export interface UsageLedgerPort {
   summarize(

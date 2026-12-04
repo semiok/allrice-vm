@@ -33,6 +33,31 @@ import {
 import { createOwnedModelTransport } from './owned-transport.ts';
 
 type Fetch = typeof globalThis.fetch;
+
+function codexBearerDeadline(request: Request) {
+  const token = request.headers
+    .get('authorization')
+    ?.match(/^Bearer (\S+)$/i)?.[1];
+  const parts = token?.split('.');
+  if (parts?.length !== 3 || !parts[1]) return;
+  let expiry: unknown;
+  try {
+    expiry = (
+      JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        exp?: unknown;
+      }
+    ).exp;
+  } catch {
+    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+  }
+  if (expiry === undefined) return;
+  if (typeof expiry !== 'number' || !Number.isSafeInteger(expiry))
+    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+  return () => {
+    if (expiry * 1000 <= Date.now())
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+  };
+}
 async function waitForWire(
   observed: Promise<void>,
   signal: AbortSignal,
@@ -399,6 +424,7 @@ export function createMeteredTransport(options: {
         classification.kind === 'model' &&
           options.binding.provider === 'openai' &&
           options.binding.native.attemptKind === 'assistant' &&
+          !options.binding.native.brandMediaAi &&
           options.provider.hostedWebSearch?.provider ===
             options.binding.provider &&
           options.provider.hostedWebSearch.model === options.binding.model,
@@ -532,7 +558,8 @@ export function createMeteredTransport(options: {
           approved.model === options.binding.model;
         const hostedSearch =
           managedHostedSearch &&
-          options.binding.native.attemptKind === 'assistant';
+          options.binding.native.attemptKind === 'assistant' &&
+          !options.binding.native.brandMediaAi;
         if (publicResponses)
           request = await prepareOpenAiResponsesRequest(
             request,
@@ -575,6 +602,10 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
+        const assertProviderCredential =
+          modelWrite && options.binding.provider === 'openai-codex'
+            ? codexBearerDeadline(request)
+            : undefined;
         // Preparation and intent are complete. Observe revocation while connecting.
         if (!refreshing) await options.observeModelDelivery?.(requestSignal);
         const scheduledWrite =
@@ -722,12 +753,15 @@ export function createMeteredTransport(options: {
                 wireSignal.throwIfAborted();
                 if (options.canDispatchModel?.() === false) throw proofPending;
                 authority?.assertCurrent();
+                assertProviderCredential?.();
                 if (authorized)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 assertLoginCurrent?.();
                 retryBudget?.assertCurrent();
                 assertFirstPayload = () => {
                   active.throwIfAborted();
+                  authority?.assertCurrent();
+                  assertProviderCredential?.();
                   assertLoginCurrent?.();
                   if (!wire.wroteBody) retryBudget?.assertCurrent();
                 };
@@ -880,6 +914,7 @@ export function createMeteredTransport(options: {
           if (!refreshing && options.canDispatchModel?.() === false)
             throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
           authority?.assertCurrent();
+          assertProviderCredential?.();
           dispatched = true;
           response = await send(dispatchInit);
         }

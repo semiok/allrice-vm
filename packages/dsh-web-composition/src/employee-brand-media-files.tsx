@@ -17,6 +17,15 @@ export type BrandMediaClient = ReturnType<
   typeof createEmployeeBrandMediaClient
 >;
 
+export function saveBrandMediaFile(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function BrandMediaPdfPreview({
   base64,
   name,
@@ -137,9 +146,8 @@ export function BrandMediaFiles({
           }
         : { ...ref.file, label: '参考资料' },
     ),
-    ...article.images.map(({ file }) => ({ ...file, label: '配图' })),
   ];
-  return files.map((file) => (
+  const row = (file: Asset) => (
     <BrandMediaFileRow
       key={file.label + ('objectId' in file ? file.objectId : file.revisionId)}
       file={file}
@@ -148,7 +156,68 @@ export function BrandMediaFiles({
       source={source}
       signal={signal}
     />
-  ));
+  );
+  return (
+    <>
+      {article.images.length > 0 && (
+        <div className={css['image-grid']}>
+          {article.images.map(({ file }, index) => (
+            <div key={file.objectId} className={css['image-card']}>
+              <BrandMediaThumbnail
+                client={client}
+                file={file}
+                label={index === 0 ? '封面图' : '配图 ' + index}
+              />
+              {row({ ...file, label: '配图' })}
+            </div>
+          ))}
+        </div>
+      )}
+      {files.map(row)}
+    </>
+  );
+}
+
+function BrandMediaThumbnail({
+  client,
+  file,
+  label,
+}: {
+  client: BrandMediaClient;
+  file: BrandMediaArticle['images'][number]['file'];
+  label: string;
+}) {
+  const { objectId, checksum } = file;
+  const [preview, setPreview] =
+    useState<Extract<ArtifactPreview, { kind: 'image' }>>();
+  useEffect(() => {
+    const active = new AbortController();
+    void client
+      .fileInfo({ objectId, checksum })
+      .then(() => client.previewFile(objectId, undefined, active.signal))
+      .then((value) => {
+        if (
+          !active.signal.aborted &&
+          value.kind === 'image' &&
+          ['image/png', 'image/jpeg', 'image/webp'].includes(value.mediaType)
+        )
+          setPreview(value);
+      })
+      .catch(() => undefined);
+    return () => active.abort();
+  }, [client, objectId, checksum]);
+  return (
+    <div className={css['image-preview']}>
+      {preview ? (
+        <img
+          src={`data:${preview.mediaType};base64,${preview.base64}`}
+          alt={label}
+        />
+      ) : (
+        <small>{label}</small>
+      )}
+    </div>
+  );
 }
 
 function BrandMediaFileRow({
@@ -247,12 +316,7 @@ function BrandMediaFileRow({
         );
       }
       signal.throwIfAborted();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBrandMediaFile(blob, fileName);
     } catch (error) {
       if (!signal.aborted) {
         setOpen(false);

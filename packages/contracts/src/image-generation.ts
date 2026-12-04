@@ -76,9 +76,10 @@ export const CodexImageReceiptSchema = z
     imageModel: z.enum(PLATFORM_IMAGE_MODELS),
     usage: z
       .object({
-        inputTokens: z.number().int().nonnegative(),
+        inputTokens: z.number().int().nonnegative().nullable(),
         cachedInputTokens: z.number().int().nonnegative().nullable(),
-        outputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative().nullable(),
+        totalTokens: z.number().int().nonnegative().optional(),
       })
       .strict()
       .nullable(),
@@ -89,7 +90,26 @@ export type CodexImageReceipt = z.infer<typeof CodexImageReceiptSchema>;
 /** A completed provider response whose image attempts all explicitly failed. */
 export const CodexImageFailureReceiptSchema = CodexImageReceiptSchema.omit({
   imageBase64: true,
-}).extend({ status: z.literal('failed') });
+}).extend({
+  status: z.literal('failed'),
+  httpStatus: z
+    .union([
+      z.literal(400),
+      z.literal(401),
+      z.literal(403),
+      z.literal(404),
+      z.literal(429),
+    ])
+    .optional(),
+});
 export type CodexImageFailureReceipt = z.infer<
   typeof CodexImageFailureReceiptSchema
+>;
+export const CodexImageUnknownReceiptSchema =
+  CodexImageFailureReceiptSchema.extend({
+    status: z.literal('unknown'),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+  });
+export type CodexImageUnknownReceipt = z.infer<
+  typeof CodexImageUnknownReceiptSchema
 >;

@@ -11,6 +11,9 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  assertBrandMediaAiTicket,
+  lockBrandMediaAiSettlement,
+  readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
@@ -615,6 +618,17 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
+    const brandMediaAi = task.input.brandMediaAi;
+    if (
+      brandMediaAi &&
+      (!wanted.brandMediaGrant ||
+        parent ||
+        rootRelay ||
+        messages ||
+        goalInput ||
+        kind !== 'assistant')
+    )
+      return denied();
     async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
@@ -628,6 +642,34 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
+      let assertSourcesCurrent: (() => void) | undefined;
+      if (brandMediaAi) {
+        if (tx) {
+          await lockBrandMediaAiSettlement(tx, exactTaskId);
+          const ticket = await assertBrandMediaAiTicket(
+            tx,
+            context,
+            brandMediaAi,
+            signal,
+            session,
+            exactTaskId,
+          );
+          assertSourcesCurrent = await readBrandMediaAiSourceDeadline(
+            tx,
+            ticket,
+          );
+        } else
+          await getDatabase().begin((locked) =>
+            assertBrandMediaAiTicket(
+              locked,
+              context,
+              brandMediaAi,
+              signal,
+              session,
+              exactTaskId,
+            ),
+          );
+      }
       if (wanted.brandMediaGrant) {
         const grant = tx
           ? await readAccountBrandMediaGrant(tx, teamEmployee, true)
@@ -702,6 +744,7 @@ export function createProductionAccountModel(
           throw error;
         }
       }
+      return assertSourcesCurrent;
     }
     async function withTeamReturnDelivery(
       signal: AbortSignal,
@@ -771,7 +814,7 @@ export function createProductionAccountModel(
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       const active = AbortSignal.any([signal, guest.revoked]);
       await lockVocationalAdmission(active, tx);
-      await assertPluginGrants(active, tx);
+      return assertPluginGrants(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,
@@ -827,6 +870,7 @@ export function createProductionAccountModel(
           }
         : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
+      brandMediaAi: Boolean(brandMediaAi),
       session,
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
@@ -855,6 +899,7 @@ export function createProductionAccountModel(
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
+        brandMediaAi ||
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
@@ -868,6 +913,7 @@ export function createProductionAccountModel(
       memoryPrompt:
         kind === 'assistant' &&
         source.kind === 'human' &&
+        !brandMediaAi &&
         !messages &&
         !rootRelay &&
         prompted &&

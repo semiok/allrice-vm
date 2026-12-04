@@ -31,6 +31,7 @@ import {
   brandMediaRelease,
   sameDEntryIdentity,
   type BrandMediaArticle,
+  type BrandMediaReadInput,
   type BrandMediaReadResult,
   type BrandMediaTopic,
   type BrandMediaWorkspaceMutationResult,
@@ -80,6 +81,7 @@ import {
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
 } from './repository.ts';
+import { brandMediaAiDeliveryPattern } from './account-root.ts';
 import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
 import type postgres from 'postgres';
 import type { BrandContentIdentity } from '../brand-content/types.ts';
@@ -190,7 +192,7 @@ export async function requireDEntryBrandMediaWriteAccess(
 // This is the only brand module adapter to the current core. MET-252/253 can
 // replace named port imports here without moving business rules or duplicating
 // bindings, requests, audit, permissions or native execution lifecycle.
-async function holdFileAuthority(
+export async function holdFileAuthority(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
@@ -209,7 +211,15 @@ async function holdFileAuthority(
   if (!access.canRead) {
     // Preserve the existing source/error checks and denial audit, then fail
     // closed even if a narrower reader ever admits this denied origin.
-    await assertBrandContentFile(tx, context, scope, file, false, lock);
+    await assertBrandContentFile(
+      tx,
+      context,
+      scope,
+      file,
+      false,
+      lock,
+      'brand-media',
+    );
     throw new DataAccessError('authorization_denied');
   }
 }
@@ -223,7 +233,7 @@ async function assertImages(
   for (const image of images) {
     await holdFileAuthority(tx, context, scope, image.file, lock);
     if ('origin' in image)
-      await assertUpload(tx, scope, image.file, lock, true);
+      await assertBrandMediaUpload(tx, scope, image.file, lock, true);
   }
   // Media types, exact versions and generated-operation receipts remain core.
   await assertBrandContentImages(
@@ -238,9 +248,10 @@ async function assertImages(
       caption: '',
     })),
     lock,
+    'brand-media',
   );
 }
-async function assertUpload(
+export async function assertBrandMediaUpload(
   tx: Tx,
   scope: BrandMediaScope,
   file: { objectId: string; checksum: string },
@@ -264,9 +275,17 @@ async function assertReferences(
   for (const pin of references) {
     if (pin.origin === 'file' || pin.origin === 'upload') {
       await holdFileAuthority(tx, context, scope, pin.file, lock);
-      await assertBrandContentFile(tx, context, scope, pin.file, false, lock);
+      await assertBrandContentFile(
+        tx,
+        context,
+        scope,
+        pin.file,
+        false,
+        lock,
+        'brand-media',
+      );
       if (pin.origin === 'upload')
-        await assertUpload(tx, scope, pin.file, lock);
+        await assertBrandMediaUpload(tx, scope, pin.file, lock);
     } else {
       const selected = await readReferenceSelection(
         { ...context, workspaceId: scope.workspaceId },
@@ -296,17 +315,31 @@ async function assertSourceRun(
       and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
       and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
       ${lock ? tx`for share of er,r` : tx``}`;
-  if (!row) fail('source_unavailable');
+  const native = row
+    ? undefined
+    : (
+        await tx<{ session_id: string }[]>`
+    select q.thread_id as session_id from allrice_d_entry_task_queue q
+    join allrice_runs r on r.id=q.id and r.organization_id=q.organization_id
+      and r.workspace_id=q.workspace_id and r.owner_id=q.person_id
+    where q.id=${runId} and q.organization_id=${scope.organizationId}
+      and q.workspace_id=${scope.workspaceId} and q.person_id=${scope.ownerId}
+      and q.employee_instance_id=${scope.instanceId} and q.source='prompt'
+      and q.input->'brandMediaAi'->'input'->>'operation'='topics'
+      ${lock ? tx`for share of q,r` : tx``}`
+      )[0];
+  const source = row ?? native;
+  if (!source) fail('source_unavailable');
   await assertBrandContentSession(
     tx,
     context,
     scope,
-    row.session_id,
+    source.session_id,
     false,
     lock,
   );
 }
-async function assertArticle(
+export async function assertArticle(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
@@ -314,9 +347,19 @@ async function assertArticle(
   lock = true,
 ) {
   await assertReferences(tx, context, scope, article.references, lock);
+  const topic = await readTopic(tx, scope, article.topicId, false);
+  await assertReferences(tx, context, scope, topic.references, lock);
   if (article.body) {
     await holdFileAuthority(tx, context, scope, article.body, lock);
-    await assertBrandContentFile(tx, context, scope, article.body, false, lock);
+    await assertBrandContentFile(
+      tx,
+      context,
+      scope,
+      article.body,
+      false,
+      lock,
+      'brand-media',
+    );
   }
   await assertImages(tx, context, scope, article.images, lock);
 }
@@ -583,8 +626,16 @@ export async function commandBrandMediaUser(
     );
     if ('references' in input)
       await assertReferences(tx, context, scope, input.references);
-    if (input.operation === 'topic.add' && input.sourceRunId !== null)
+    if (input.operation === 'topic.add' && input.sourceRunId !== null) {
+      // The page Run already stores its candidates with the original fixed
+      // sources. Public commands cannot reissue that result with new inputs.
+      const [pageRun] = await tx`select id from allrice_d_entry_task_queue
+        where id=${input.sourceRunId} and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId} and person_id=${scope.ownerId}
+          and employee_instance_id=${scope.instanceId} and input ? 'brandMediaAi' for share`;
+      if (pageRun) fail('source_reference_invalid');
       await assertSourceRun(tx, context, scope, input.sourceRunId);
+    }
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);
     const assertStartingTopic = async () => {
@@ -609,7 +660,7 @@ export async function commandBrandMediaUser(
       async () => {
         await assertStartingTopic();
         const result = resultSchema.parse(
-          await applyBrandMediaUserCommand(tx, scope, input),
+          await applyBrandMediaUserCommand(tx, scope, input, Boolean(access)),
         );
         await assertResult(tx, context, scope, result);
         return result;
@@ -625,6 +676,112 @@ export async function commandBrandMediaUser(
     return result;
   });
 }
+async function canReadBrandMediaListItem(
+  validate: () => Promise<void>,
+  hasPageAiSource?: () => Promise<boolean>,
+) {
+  try {
+    await validate();
+    return true;
+  } catch (error) {
+    if (
+      (error instanceof ReferenceRuntimeError ||
+        ((error instanceof BrandMediaError ||
+          error instanceof BrandContentError ||
+          error instanceof DataAccessError) &&
+          [
+            'not_found',
+            'authorization_denied',
+            'authority_denied',
+            'source_unavailable',
+            'source_changed',
+            'source_reference_invalid',
+          ].includes(error.code))) &&
+      (await hasPageAiSource?.())
+    )
+      return false;
+    throw error;
+  }
+}
+
+const pageAiTopic = (tx: Tx, scope: BrandMediaScope) => tx`
+  exists (
+    select 1 from allrice_d_entry_task_queue q
+    where q.id=allrice_brand_media_topics.source_run_id and q.input ? 'brandMediaAi'
+      and q.organization_id=${scope.organizationId} and q.workspace_id=${scope.workspaceId}
+      and q.person_id=${scope.ownerId} and q.employee_instance_id=${scope.instanceId}
+  ) or exists (
+    select 1 from allrice_workbench_artifacts a
+    where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+      and a.owner_id=${scope.ownerId} and a.request_id like ${brandMediaAiDeliveryPattern}
+      and a.version_id in (
+        select (pin->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_topics.reference_pins) as pin
+      )
+  )`;
+const pageAiArticle = (tx: Tx, scope: BrandMediaScope) => tx`
+  exists (
+    select 1 from allrice_brand_media_topics where id=allrice_brand_media_articles.topic_id
+      and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId} and (${pageAiTopic(tx, scope)})
+  ) or exists (
+    select 1 from allrice_workbench_artifacts a
+    where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+      and a.owner_id=${scope.ownerId} and a.request_id like ${brandMediaAiDeliveryPattern}
+      and a.version_id in (
+        select (allrice_brand_media_articles.body_file->>'versionId')::uuid
+        union all
+        select (image->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_articles.images) as image
+        union all
+        select (pin->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_articles.reference_pins) as pin
+      )
+  )`;
+
+async function readAuthorizedBrandMedia(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  input: BrandMediaReadInput,
+  workspace: boolean,
+) {
+  const topics = pageAiTopic(tx, scope);
+  const articles = pageAiArticle(tx, scope);
+  // Only this workspace can open page-generated records. Omit a derived
+  // record whose fixed source was withdrawn. Report errors for existing
+  // records through their original API contract.
+  async function hasPageAiSource(
+    table: 'allrice_brand_media_topics' | 'allrice_brand_media_articles',
+    predicate: typeof topics,
+    id: string,
+  ) {
+    if (!workspace) return false;
+    const [row] = await tx<{ found: boolean }[]>`select (${predicate}) as found
+      from ${tx(table)} where id=${id} and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}`;
+    return row?.found === true;
+  }
+  const result = await readBrandMediaRecords(tx, scope, input, workspace, {
+    topicPredicate: workspace ? undefined : tx`not (${topics})`,
+    articlePredicate: workspace ? undefined : tx`not (${articles})`,
+    canReadTopic: (topic) =>
+      canReadBrandMediaListItem(
+        () => assertResult(tx, context, scope, { kind: 'topic', topic }, false),
+        () => hasPageAiSource('allrice_brand_media_topics', topics, topic.id),
+      ),
+    canReadArticle: (article) =>
+      canReadBrandMediaListItem(
+        () => assertArticle(tx, context, scope, article, false),
+        () =>
+          hasPageAiSource('allrice_brand_media_articles', articles, article.id),
+      ),
+  });
+  if (result.view === 'article')
+    await assertArticle(tx, context, scope, result.article, false);
+  return result;
+}
+
 export function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
@@ -668,22 +825,26 @@ export async function readBrandMedia(
         ? BrandMediaWorkspaceReadResultSchema
         : BrandMediaReadResultSchema;
       const result = readSchema.parse(
-        await readBrandMediaRecords(tx, scope, input, Boolean(access)),
+        await readAuthorizedBrandMedia(
+          tx,
+          context,
+          scope,
+          input,
+          Boolean(access),
+        ),
       );
-      if (result.view === 'article')
-        await assertArticle(tx, context, scope, result.article, false);
-      else if (result.view === 'topics') {
-        for (const topic of result.items)
-          await assertResult(
-            tx,
-            context,
-            scope,
-            { kind: 'topic', topic },
-            false,
-          );
-      } else
-        for (const article of result.items)
-          await assertArticle(tx, context, scope, article, false);
+      if (
+        access &&
+        input.view === 'articles' &&
+        result.view === 'articles' &&
+        !input.state &&
+        !input.cursor &&
+        !result.nextCursor
+      ) {
+        const counts = { draft: 0, scheduled: 0, published: 0 };
+        for (const article of result.items) counts[article.publication.state]++;
+        Object.assign(result, { counts });
+      }
       access?.signal.throwIfAborted();
       return result;
     },
@@ -1035,7 +1196,8 @@ export async function generateBrandMedia(
         }
       const writingSource =
         intent.operation === 'article'
-          ? await readBrandMediaWritingSource(tx, scope, intent.articleId)
+          ? (await readBrandMediaWritingSource(tx, scope, intent.articleId))
+              .brief
           : null;
       return { uploadIds: ids, writingSource };
     },
@@ -1402,20 +1564,20 @@ async function readBrandMediaToolRecords(
     instanceId: scope.instanceId,
   });
   const result = BrandMediaReadResultSchema.parse(
-    await readBrandMediaRecords(tx, scope, input),
+    await readBrandMediaRecords(tx, scope, input, false, {
+      topicPredicate: tx`not (${pageAiTopic(tx, scope)})`,
+      articlePredicate: tx`not (${pageAiArticle(tx, scope)})`,
+    }),
   );
   if (result.view === 'article')
     await assertArticle(tx, context, scope, result.article);
-  else
-    for (const item of result.items)
-      await assertResult(
-        tx,
-        context,
-        scope,
-        result.view === 'topics'
-          ? { kind: 'topic', topic: item as BrandMediaTopic }
-          : { kind: 'article', article: item as BrandMediaArticle },
-      );
+  else if (result.view === 'topics') {
+    for (const topic of result.items)
+      await assertResult(tx, context, scope, { kind: 'topic', topic });
+  } else {
+    for (const article of result.items)
+      await assertArticle(tx, context, scope, article);
+  }
   return result;
 }
 
@@ -1440,6 +1602,7 @@ export async function readAccountBrandMediaTool(
     throw new DataAccessError('authorization_denied');
   return readBrandMediaToolRecords(tx, context, scope, args);
 }
+
 /** A one-way audit of the existing immutable delivery, committed with it. */
 export async function recordBrandMediaDelivery(
   tx: Tx,

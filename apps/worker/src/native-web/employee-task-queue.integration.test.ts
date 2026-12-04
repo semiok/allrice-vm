@@ -14,12 +14,16 @@ import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
+  BrandMediaAiInput,
+  BrandMediaAiOutput,
   DEntryEmployeeSessionBinding,
   DEntryGoalCloseReceipt,
   DEntryGoalMutationReceipt,
   DEntryGoalRoundReceipt,
+  ExecutionContext,
 } from '@allrice/contracts';
 import {
+  BrandMediaAiTicketSchema,
   brandMediaRelease,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -32,6 +36,16 @@ import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
+  readAccountBrandMediaGrant,
+  readAccountBrandMediaTool,
+  readBrandMedia,
+  readBrandMediaAiRuns,
+  readArtifact,
+  listWorkbenchArtifacts,
+  readWorkbenchFile,
+  listWorkspaceFiles,
+  cancelBrandMediaAiRun,
+  brandMediaAiThread,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -106,6 +120,12 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import {
+  assertToolBrokerSourceFile,
+  getToolBrokerFile,
+  listDeliverableVersions,
+  listToolBrokerFiles,
+} from '../../../../packages/database/src/execution/tool-broker.ts';
 import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
 import {
   closeServer,
@@ -132,6 +152,11 @@ import {
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import {
+  brandMediaImageBeforeSend,
+  openBrandMediaImageMeter,
+  reconcileAdoptedBrandMediaImage,
+} from './account-brand-media-image-meter.js';
+import {
   readAccountGuestSession,
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
@@ -145,6 +170,12 @@ import {
 } from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
+import { enqueueBrandMediaFixture } from '../../test/account-brand-media-ai.fixture.js';
+import { openBrandMediaImageFixture } from '../../test/account-brand-media-image.fixture.js';
+import {
+  publishBrandMediaReference,
+  saveLegacyBrandMediaReference,
+} from '../../test/account-brand-media-reference.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import type { NativeWebOwner } from './owner.js';
@@ -5373,6 +5404,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         db,
         { identity, signal },
       );
+      const enterprise = await publishBrandMediaReference(isolated, context);
       const { result } = await commandBrandMediaUser(
         context,
         {
@@ -5385,7 +5417,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             summary: 'Synthetic only',
           },
           sourceRunId: f.historicalRunId,
-          references: [],
+          references: [enterprise.pin],
         },
         db,
         { identity, bindingRevision: module.revision, signal },
@@ -5614,6 +5646,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(readNative()).rejects.toMatchObject({
           code: 'source_unavailable',
         });
+        await db`delete from allrice_brand_media_topics where source_run_id=${orphan}`;
+        await enterprise.revoke();
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'REFERENCE_UNAVAILABLE',
+        });
         await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
           and owner_id=${root.personId} and instance_id=${root.employeeInstanceId}
@@ -5646,6 +5683,777 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
     },
   );
+
+  it('commits BrandMedia AI results only on the hidden accepted account Run', async () => {
+    await openModelGate();
+    const f = await setup({ productionFence: true, historicalEmployee: true });
+    const { a: root, context, initial: host, queue } = f;
+    const { db, storageRoot } = isolated;
+    const oldStorageRoot = process.env.ALLRICE_STORAGE_ROOT;
+    process.env.ALLRICE_STORAGE_ROOT = storageRoot;
+    const { configuration: imageConfiguration } =
+      await readPlatformModelSettings(db);
+    await db`update allrice_model_connections set status='ready' where id=${imageConfiguration.connectionId}`;
+    const scope = {
+      workspaceId: root.workspaceId,
+      instanceId: root.employeeInstanceId,
+    };
+    const identity = await requireEmployeePanelsAccess(
+      context,
+      {
+        workspaceId: root.workspaceId,
+        employeeInstanceId: root.employeeInstanceId,
+        threadId: root.threadId,
+      },
+      db,
+    );
+    const { binding: installed } = await addEmployeeInstanceModule(
+      context,
+      {
+        ...scope,
+        requestId: randomUUID(),
+        release: brandMediaRelease,
+      },
+      db,
+      { identity, signal },
+    );
+    const access = { identity, bindingRevision: installed.revision, signal };
+    const relay = await openBrandMediaControlFixture(
+      host,
+      f.hostStore,
+      db,
+      f.jobId,
+    );
+    const imageProvider = await openBrandMediaImageFixture({
+      requestId: 'fixture-image-response',
+      outputTokens: 21,
+    });
+    const enterprise = await publishBrandMediaReference(isolated, context);
+    const unselected = await publishBrandMediaReference(isolated, context, {
+      fileName: '另一项活动资料.txt',
+      text: '从未选中的企业资料：鹦鹉螺展品移交清单。',
+    });
+    const legacy = await saveLegacyBrandMediaReference(isolated, context);
+    const readModelBrandMedia = (input: unknown) =>
+      withDEntryBusinessAuthority(
+        { address: root, host, source: { kind: 'human', context } },
+        signal,
+        async (business, tx) => {
+          const grant = await readAccountBrandMediaGrant(
+            tx,
+            business.origin.session,
+            true,
+          );
+          if (!grant) throw Error('Missing model BrandMedia grant');
+          return readAccountBrandMediaTool(
+            tx,
+            business,
+            context.requestId,
+            grant,
+            input,
+          );
+        },
+      );
+    async function enqueue(input: BrandMediaAiInput) {
+      const ticket = BrandMediaAiTicketSchema.parse({
+        identity,
+        bindingRevision: installed.revision,
+        input,
+      });
+      return enqueueBrandMediaFixture({
+        context,
+        host,
+        store: f.hostStore,
+        queue,
+        ticket,
+        signal,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+      });
+    }
+    async function submit(
+      input: BrandMediaAiInput,
+      output: BrandMediaAiOutput,
+      before?: () => Promise<void>,
+    ) {
+      const prepared = await enqueue(input);
+      const { binding, task } = prepared;
+      if (input.operation === 'draft' && input.references?.length === 0)
+        expect(prepared.text).not.toContain(enterprise.text);
+      else if (input.operation !== 'image')
+        expect(prepared.text).toContain(enterprise.text);
+      const inbox = await prepared.reserve();
+      const args = {
+        id: binding.nativeSessionId,
+        requestId: input.requestId,
+        messageId: randomUUID(),
+        cursor: 5,
+      };
+      await expect(
+        relay.request('brand-media-ai', { ...args, output }),
+      ).rejects.toThrow();
+      const native = await openBrandMediaNativeFixture({
+        relay,
+        host,
+        identity: { ...identity, threadId: binding.threadId },
+        context,
+        sessionId: binding.nativeSessionId,
+        title: '',
+        signal,
+        meter: { binding, runId: task.id },
+      });
+      try {
+        await native.prompt(
+          input.requestId,
+          true,
+          async (id, cursor) => {
+            await inbox.acceptObserved(native.watch, id, cursor);
+            await before?.();
+          },
+          {
+            text: prepared.text,
+            output,
+            expectedState: before ? 'conflict' : 'succeeded',
+            attemptId: inbox.attemptId,
+            wireMaterials: {
+              include:
+                input.operation !== 'image' &&
+                (input.operation !== 'draft' || input.references?.length !== 0)
+                  ? [enterprise.text]
+                  : [],
+              exclude:
+                input.operation === 'image' ||
+                (input.operation === 'draft' && input.references?.length === 0)
+                  ? [enterprise.text, unselected.text, legacy.text]
+                  : [unselected.text, legacy.text],
+            },
+          },
+        );
+        await prepared.finish(native.watch);
+      } finally {
+        await native.close();
+      }
+      const receipt = (await readBrandMediaAiRuns(context, access)).find(
+        ({ id }) => id === task.id,
+      );
+      expect(receipt).toBeDefined();
+      return { receipt: receipt!, binding };
+    }
+    try {
+      const collision: BrandMediaAiInput = {
+        operation: 'topics',
+        direction: '冲突 ID 验证',
+        requestId: randomUUID(),
+      };
+      const threadId = brandMediaAiThread({
+        identity: { ...identity, threadId: root.threadId },
+        bindingRevision: installed.revision,
+        input: collision,
+      });
+      await openDEntryAccountThread(
+        context,
+        {
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+        },
+        threadId,
+        signal,
+      );
+      await expect(enqueue(collision)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(
+        (await listChatSessions(context, root.workspaceId)).sessions,
+      ).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: threadId })]),
+      );
+      const topics = await submit(
+        {
+          operation: 'topics',
+          direction: '门店冬季活动',
+          requestId: randomUUID(),
+          references: [enterprise.pin],
+        },
+        {
+          candidates: [
+            { title: '冬日门店与老顾客', summary: '围绕冬季茶饮写一篇纪实。' },
+            { title: '冬日店员的准备', summary: '记录开门前的准备工作。' },
+          ],
+        },
+      );
+      expect(topics.receipt.state).toBe('succeeded');
+      const [proof] = await db`select input->'referenceReads' as reads
+        from allrice_d_entry_task_queue where id=${topics.receipt.id}`;
+      expect(proof?.reads).toEqual([
+        expect.objectContaining({
+          sourceId: enterprise.pin.sourceId,
+          revisionId: enterprise.pin.revisionId,
+          documentId: expect.any(String),
+          locator: expect.objectContaining({ start: expect.any(Number) }),
+          contentChecksum: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        }),
+      ]);
+      expect(
+        (await listChatSessions(context, root.workspaceId)).sessions.some(
+          ({ id }) => id === topics.binding.threadId,
+        ),
+      ).toBe(false);
+      const list = await readBrandMedia(
+        context,
+        { ...scope, view: 'topics' },
+        db,
+        access,
+      );
+      if (list.view !== 'topics') throw Error('Missing fixture topics');
+      const topic = list.items.find(
+        ({ candidate }) => candidate.title === '冬日门店与老顾客',
+      );
+      const retainedTopic = list.items.find(
+        ({ candidate }) => candidate.title === '冬日店员的准备',
+      );
+      if (!retainedTopic) throw Error('Missing retained-source topic');
+      expect(topic).toMatchObject({
+        sourceRunId: topics.receipt.id,
+        references: [enterprise.pin],
+      });
+      await expect(
+        commandBrandMediaUser(
+          context,
+          {
+            ...scope,
+            operation: 'topic.add',
+            sourceRunId: topics.receipt.id,
+            candidate: topic!.candidate,
+            direction: topic!.direction,
+            references: [],
+            requestId: randomUUID(),
+          },
+          db,
+          access,
+        ),
+      ).rejects.toMatchObject({ code: 'source_reference_invalid' });
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'topics' }, db),
+      ).resolves.toMatchObject({ items: [], nextCursor: null });
+      const historical = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.add',
+          sourceRunId: f.historicalRunId,
+          candidate: { title: '历史选题', summary: '普通模型可读的原记录。' },
+          direction: '历史读取',
+          references: [],
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      if (historical.result.kind !== 'topic')
+        throw Error('Missing historical topic fixture');
+      await expect(
+        readModelBrandMedia({ view: 'topics' }),
+      ).resolves.toMatchObject({
+        items: [{ id: historical.result.topic.id }],
+        nextCursor: null,
+      });
+      await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.delete',
+          topicId: historical.result.topic.id,
+          expectedRevision: historical.result.topic.revision,
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      const draft = await submit(
+        {
+          operation: 'draft',
+          topicId: topic!.id,
+          expectedRevision: topic!.revision,
+          instructions: '保留客人采访的内容。',
+          requestId: randomUUID(),
+        },
+        { draft: { title: '冬日慢茶', text: '冬天，客人们走进店里取暖。' } },
+      );
+      const articleId = draft.receipt.articleId!;
+      await expect(
+        readBrandMediaAiRuns(context, access, {
+          articleId,
+          receipts: true,
+        }),
+      ).resolves.toMatchObject([{ id: draft.receipt.id, state: 'succeeded' }]);
+      async function article() {
+        const record = await readBrandMedia(
+          context,
+          { ...scope, view: 'article', articleId },
+          db,
+          access,
+        );
+        if (record.view !== 'article') throw Error('Missing fixture draft');
+        return record.article;
+      }
+      const original = await article();
+      expect(original.references).toEqual([enterprise.pin]);
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'article', articleId }, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        readModelBrandMedia({ view: 'article', articleId }),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      const omitted = await submit(
+        {
+          operation: 'draft',
+          topicId: retainedTopic.id,
+          expectedRevision: retainedTopic.revision,
+          instructions: '只写这个选题，不附上原文。',
+          references: [],
+          requestId: randomUUID(),
+        },
+        { draft: { title: '开门前的准备', text: '开门前，店员先清点库存。' } },
+      );
+      const omittedArticle = await readBrandMedia(
+        context,
+        { ...scope, view: 'article', articleId: omitted.receipt.articleId! },
+        db,
+        access,
+      );
+      if (omittedArticle.view !== 'article' || !omittedArticle.article.body)
+        throw Error('Missing retained-source draft');
+      expect(omittedArticle.article.references).toEqual([]);
+      const omittedObjectId = omittedArticle.article.body.objectId;
+      await expect(
+        commandBrandMediaUser(
+          context,
+          {
+            ...scope,
+            operation: 'article.references',
+            articleId,
+            expectedRevision: original.revision,
+            references: original.references,
+            requestId: randomUUID(),
+          },
+          db,
+          access,
+        ),
+      ).resolves.toMatchObject({
+        result: { article: { revision: original.revision } },
+      });
+      const rewrite = await submit(
+        {
+          operation: 'rewrite',
+          articleId,
+          expectedRevision: original.revision,
+          instructions: '缩短开头',
+          requestId: randomUUID(),
+        },
+        { draft: { title: '店里见', text: '天冷了，店里见。' } },
+        async () => {
+          await commandBrandMediaUser(
+            context,
+            {
+              ...scope,
+              operation: 'article.publication',
+              articleId,
+              expectedRevision: original.revision,
+              requestId: randomUUID(),
+              change: {
+                action: 'schedule',
+                schedule: {
+                  plannedAt: new Date(Date.now() + 86_400_000).toISOString(),
+                  timezone: 'UTC',
+                },
+              },
+            },
+            db,
+            access,
+          );
+        },
+      );
+      expect(rewrite.receipt).toMatchObject({
+        state: 'conflict',
+        draft: { title: '店里见' },
+      });
+      expect(await article()).toMatchObject({
+        revision: original.revision + 1,
+        body: original.body,
+      });
+      const sourceId = original.body?.objectId;
+      if (!sourceId) throw Error('Missing original BrandMedia draft file');
+      const [derived] = await db<{ id: string; object_id: string }[]>`
+        select v.id,v.object_id from allrice_workbench_artifacts a
+        join allrice_deliverable_versions v on v.id=a.version_id
+        where a.run_id=${rewrite.receipt.id}`;
+      if (!derived) throw Error('Missing BrandMedia conflict file');
+      const derivedFile = await readWorkbenchFile(
+        context,
+        derived.object_id,
+        db,
+      );
+      expect(derivedFile.object.id).toBe(derived.object_id);
+      await expect(
+        readArtifact(
+          db,
+          context,
+          rewrite.binding.threadId,
+          derived.id,
+          false,
+          true,
+        ),
+      ).resolves.toMatchObject({ object: { id: derived.object_id } });
+      await expect(
+        readArtifact(db, context, rewrite.binding.threadId, derived.id),
+      ).rejects.toMatchObject({ code: 'artifact_not_found' });
+      const files = await listWorkspaceFiles(context, root.workspaceId);
+      expect(files.some(({ id }) => id === derived.object_id)).toBe(false);
+      const now = new Date();
+      const ordinaryTool: ExecutionContext = {
+        executionId: randomUUID(),
+        runId: randomUUID(),
+        jobId: f.jobId,
+        worker: { type: 'worker', id: randomUUID() },
+        delegatedBy: { type: 'user', id: root.personId },
+        organizationId: root.organizationId,
+        workspaceId: root.workspaceId,
+        startedAt: now.toISOString(),
+        policySnapshot: {
+          id: randomUUID(),
+          organizationId: root.organizationId,
+          subjectId: root.personId,
+          version: 1,
+          issuedAt: now.toISOString(),
+          expiresAt: new Date(now.getTime() + 60_000).toISOString(),
+          memberships: context.memberships,
+          grants: [
+            {
+              resourceType: 'storage_object',
+              action: 'resource:read',
+              workspaceId: root.workspaceId,
+            },
+          ],
+        },
+      };
+      await expect(
+        getToolBrokerFile(ordinaryTool, derived.object_id, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        db.begin((tx) =>
+          assertToolBrokerSourceFile(tx, ordinaryTool, {
+            objectId: derived.object_id,
+            checksum: derivedFile.object.checksum,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      expect(
+        (await listToolBrokerFiles(ordinaryTool, 50)).map(({ id }) => id),
+      ).not.toContain(derived.object_id);
+      await expect(
+        listDeliverableVersions({
+          context,
+          workspaceId: root.workspaceId,
+          objectId: derived.object_id,
+        }),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      const imageInput = {
+        operation: 'image',
+        articleId,
+        expectedRevision: original.revision + 1,
+        description: '冬季门店画面',
+        requestId: randomUUID(),
+      } satisfies BrandMediaAiInput;
+      await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
+      await db`update allrice_storage_objects set retention_until=clock_timestamp()-interval '1 second' where id=${sourceId}`;
+      try {
+        const expired = (await readBrandMediaAiRuns(context, access)).find(
+          ({ id }) => id === rewrite.receipt.id,
+        );
+        expect(expired).toMatchObject({ state: 'conflict' });
+        expect(expired?.draft).toBeUndefined();
+        await expect(
+          readBrandMediaAiRuns(context, access, { articleId }),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+        await expect(
+          readWorkbenchFile(context, derived.object_id, db),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        await expect(enqueue(imageInput)).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+      } finally {
+        await db`update allrice_storage_objects set retention_until=null where id=${sourceId}`;
+      }
+      await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','false') where singleton`;
+      await expect(enqueue(imageInput)).rejects.toMatchObject({
+        code: 'image_channel_unavailable',
+      });
+      expect(imageProvider.provider).not.toHaveBeenCalled();
+      await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
+      const selected = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'article.references',
+          articleId,
+          expectedRevision: imageInput.expectedRevision,
+          references: [...original.references, legacy.pin],
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      if (selected.result.kind !== 'article')
+        throw Error('Missing legacy reference fixture');
+      const image = await submit(
+        { ...imageInput, expectedRevision: selected.result.article.revision },
+        { image: true },
+      );
+      expect(image.receipt.state).toBe('succeeded');
+      expect((await article()).images).toHaveLength(1);
+      expect(
+        await db`select provider_request_id,usage from allrice_image_operations where run_id=${image.receipt.id}`,
+      ).toEqual([
+        {
+          provider_request_id: 'fixture-image-response',
+          usage: { inputTokens: 12, cachedInputTokens: null, outputTokens: 21 },
+        },
+      ]);
+      expect(
+        await db`select a.receipt->'usage' as usage from allrice_model_gateway_attempts a
+          join allrice_model_gateway_calls c on c.id=a.call_id
+          where c.binding#>>'{execution,runId}'=${image.receipt.id}
+            and c.binding->>'model'='gpt-image-2.5-flare'`,
+      ).toEqual([
+        {
+          usage: {
+            inputTokens: 12,
+            outputTokens: 21,
+            totalTokens: 33,
+            cachedInputTokens: null,
+            usageComplete: true,
+            cacheUsageKnown: false,
+          },
+        },
+      ]);
+      expect(imageProvider.provider).toHaveBeenCalledExactlyOnceWith(
+        '冬季门店画面',
+      );
+      const pending = await enqueue({
+        operation: 'topics',
+        direction: '取消',
+        requestId: randomUUID(),
+      });
+      expect(
+        await enqueue({ ...pending.task.input, requestId: randomUUID() }),
+      ).toMatchObject({
+        task: { id: pending.task.id },
+      });
+      await expect(
+        enqueue({
+          operation: 'topics',
+          direction: '第二个不同选题同时提交',
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: 'generation_busy' });
+      const stopped = await cancelBrandMediaAiRun(
+        context,
+        access,
+        pending.task.id,
+      );
+      expect(stopped.state).toBe('cancelled');
+      const requestId = randomUUID();
+      const revoked = await enqueue({
+        operation: 'topics',
+        direction: '撤权',
+        requestId,
+      });
+      const inbox = await revoked.reserve();
+      const request = {
+        id: revoked.binding.nativeSessionId,
+        requestId,
+        messageId: randomUUID(),
+        cursor: 5,
+      };
+      await inbox.accept(request.messageId, request.cursor);
+      expect(
+        await cancelBrandMediaAiRun(context, access, revoked.task.id),
+      ).toMatchObject({ state: 'cancelling', canCancel: false });
+      await expect(
+        enqueue({
+          operation: 'topics',
+          direction: '未结算时防止重复生成',
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: 'generation_busy' });
+      const interrupted = await enqueue({
+        ...imageInput,
+        expectedRevision: (await article()).revision,
+        requestId: randomUUID(),
+      });
+      const interruptedInbox = await interrupted.reserve();
+      await interruptedInbox.accept(randomUUID(), 5);
+      const [previousMeter] = await db<
+        { binding: ModelCallBinding; owner_id: string }[]
+      >`select c.binding,a.owner_id from allrice_model_gateway_calls c
+        join allrice_model_gateway_attempts a on a.call_id=c.id
+        where c.binding#>>'{execution,runId}'=${image.receipt.id}
+          and c.binding->>'model'='gpt-image-2.5-flare'`;
+      if (!previousMeter) throw Error('Missing BrandMedia meter fixture');
+      const operationId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_image_operations
+          (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status,error_code)
+          values (${operationId},${root.organizationId},${root.workspaceId},${root.personId},
+            ${interrupted.task.id},${interrupted.binding.threadId},'brand-media:ai-image',
+            'fixture-interrupted-before-send','generate','gpt-6.2-sol','gpt-image-2.5-flare',
+            'running',${brandMediaImageBeforeSend})`;
+        await openBrandMediaImageMeter(
+          {
+            ...previousMeter.binding,
+            ownerId: previousMeter.owner_id,
+            allriceThreadRef: interrupted.binding.threadId,
+            execution: {
+              ...previousMeter.binding.execution!,
+              runId: interrupted.task.id,
+            },
+            native: {
+              ...previousMeter.binding.native,
+              sessionId: interrupted.binding.nativeSessionId,
+              rootSessionId: interrupted.binding.nativeSessionId,
+            },
+          },
+          operationId,
+          'gpt-image-2.5-flare',
+          '未送出的配图',
+          signal,
+          tx,
+        );
+      });
+      const personal = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.add',
+          candidate: {
+            title: '独立人工选题',
+            summary: '来源权限变化不影响这条记录。',
+          },
+          sourceRunId: null,
+          publicationPlatform: 'wechat',
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      if (personal.result.kind !== 'topic') throw Error('Missing manual topic');
+      await enterprise.revoke();
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'topics' }, db, access),
+      ).resolves.toMatchObject({ items: [{ id: personal.result.topic.id }] });
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'articles' }, db, access),
+      ).resolves.toMatchObject({ items: [] });
+      await expect(
+        readWorkbenchFile(context, derived.object_id, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        readWorkbenchFile(context, omittedObjectId, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        db.begin((tx) =>
+          readArtifact(
+            tx,
+            context,
+            rewrite.binding.threadId,
+            derived.id,
+            true,
+            true,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'artifact_not_found' });
+      await expect(
+        listWorkbenchArtifacts(
+          context,
+          rewrite.binding.threadId,
+          undefined,
+          db,
+        ),
+      ).resolves.toMatchObject({ artifacts: [] });
+      await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
+        where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
+      await expect(
+        relay.request('brand-media-ai', {
+          ...request,
+          output: {
+            candidates: [{ title: '不得保存', summary: '授权已撤回' }],
+          },
+        }),
+      ).rejects.toThrow();
+      expect(
+        await db`select id from allrice_brand_media_topics where source_run_id=${revoked.task.id}`,
+      ).toEqual([]);
+      const predecessor = await db`
+        select h.phase,h.generation,vm.phase as vm_phase,vm.lease_owner,q.state,q.claim_generation
+        from allrice_d_entry_account_hosts h
+        join person_virtual_machines vm on vm.person_id=h.person_id
+        join allrice_d_entry_task_queue q on q.person_id=h.person_id
+        where h.person_id=${host.personId} and q.id=${interrupted.task.id}`;
+      expect(predecessor).toMatchObject([
+        {
+          phase: 'running',
+          vm_phase: 'running',
+          lease_owner: null,
+          state: 'running',
+          generation: host.generation,
+          claim_generation: host.generation,
+        },
+      ]);
+      const successor = await f.takeover(true);
+      const recoveryCandidates =
+        await f.hostStore.readRecoveryCandidates(successor);
+      expect(
+        recoveryCandidates.some(
+          ({ executionId }) => executionId === interrupted.task.id,
+        ),
+      ).toBe(true);
+      for (const candidate of recoveryCandidates)
+        await f.hostStore.recordRecovery(successor, candidate, {
+          state: 'needs-reconciliation',
+        });
+      let adopted = await queue.recoverNext(successor);
+      while (
+        adopted &&
+        (adopted.kind !== 'reconcile' ||
+          adopted.task.id !== interrupted.task.id)
+      )
+        adopted = await queue.recoverNext(successor);
+      if (adopted?.kind !== 'reconcile')
+        throw Error('Missing adopted BrandMedia image');
+      expect(adopted.task.id).toBe(interrupted.task.id);
+      await reconcileAdoptedBrandMediaImage(successor, adopted.task, signal);
+      await reconcileAdoptedBrandMediaImage(successor, adopted.task, signal);
+      expect(
+        await db`select status,error_code from allrice_image_operations where id=${operationId}`,
+      ).toEqual([{ status: 'failed', error_code: brandMediaImageBeforeSend }]);
+      expect(
+        await db`select a.receipt->>'dispatchObserved' as sent,s.attempt_id as slot
+          from allrice_model_gateway_calls c
+          join allrice_model_gateway_attempts a on a.call_id=c.id
+          left join allrice_model_gateway_slots s on s.attempt_id=a.id
+          where c.binding#>>'{native,callId}'=${operationId}`,
+      ).toEqual([{ sent: 'false', slot: null }]);
+      expect(imageProvider.provider).toHaveBeenCalledOnce();
+    } finally {
+      try {
+        await Promise.all([imageProvider.close(), relay.close()]);
+      } finally {
+        await db`update allrice_platform_model_settings set configuration=${db.json(imageConfiguration)} where singleton`;
+        if (oldStorageRoot === undefined)
+          delete process.env.ALLRICE_STORAGE_ROOT;
+        else process.env.ALLRICE_STORAGE_ROOT = oldStorageRoot;
+      }
+    }
+  }, 75_000);
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
     const f = await setup();

@@ -2,6 +2,10 @@ import {
   accountDelegationPrepared,
   accountDelegationPublished,
 } from '../d-entry-delegation.ts';
+import {
+  accountBrandMediaRoot,
+  brandMediaAiObject,
+} from '../brand-media/account-root.ts';
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
@@ -597,6 +601,7 @@ export async function createAssignedChatSession(
     freezeAccountCapabilities?: true;
     legacyBrowser?: { sessionId: string; writer: true | 'brand-media' };
     executionGeneration?: ExecutionGeneration;
+    accountPurpose?: 'brand-media';
   } = {},
   transaction?: TransactionSql,
 ): Promise<z.infer<typeof ChatSessionSchema>> {
@@ -752,6 +757,28 @@ export async function createAssignedChatSession(
     row.execution_generation !== executionGeneration
   )
     throw new DataAccessError('authorization_denied');
+  if (executionGeneration === '4.0' && options.sessionId) {
+    if (rows.length && options.accountPurpose === 'brand-media') {
+      await audit(
+        {
+          context,
+          workspaceId,
+          action: 'session.brand_media.prepare',
+          resourceType: 'chat_session',
+          resourceId: row.id,
+          decision: 'recorded',
+          reason: 'pending_native_queue_receipt',
+        },
+        sql,
+      );
+    } else if (!rows.length) {
+      const [target] = await sql<{ brand_media: boolean }[]>`
+        select ${accountBrandMediaRoot(sql)} as brand_media
+        from allrice_chat_sessions s where id=${row.id}`;
+      if (target?.brand_media !== (options.accountPurpose === 'brand-media'))
+        throw new DataAccessError('authorization_denied');
+    }
+  }
   await audit(
     {
       context,
@@ -936,6 +963,7 @@ async function readChatSessionPage(
     where organization_id = ${context.organizationId}
       and workspace_id = ${workspaceId}
       ${publishedSession}
+      and not ${accountBrandMediaRoot(sql)}
       and (${employeeAssignmentId}::uuid is null or employee_assignment_id = ${employeeAssignmentId}::uuid)
       and (${employeeInstanceId}::uuid is null or coalesce(employee_instance_id,employee_assignment_id)=${employeeInstanceId}::uuid)
       ${archivedSessionFilter}
@@ -1005,6 +1033,7 @@ async function readChatSessionPage(
         left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id)
         where s.organization_id = ${context.organizationId}
           and s.workspace_id = ${workspaceId}
+          and not ${accountBrandMediaRoot(sql)}
           ${archivedSessionFilter}
           and (${options.query ?? ''} = '' or position(lower(${options.query ?? ''}) in lower(s.title)) > 0)
           and (s.owner_id = ${requireUser(context)} or s.visibility <> 'private')
@@ -2544,6 +2573,7 @@ export async function linkFileToSession(input: {
       and o.workspace_id = ${input.workspaceId}
       and o.owner_id = ${requireUser(input.context)}
       and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and exists(select 1 from allrice_chat_sessions s where s.id=${session.id}
         and s.organization_id=${input.context.organizationId} and s.workspace_id=${input.workspaceId}
         and s.owner_id=${requireUser(input.context)} and s.execution_generation='3.x')
@@ -2601,6 +2631,7 @@ export async function listWorkspaceFiles(
     where o.organization_id = ${context.organizationId}
       and o.workspace_id = ${workspaceId}
       and o.category in ('uploads', 'exports') and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and (o.owner_id = ${requireUser(context)} or o.visibility <> 'private')
       and not exists(select 1 from allrice_company_asset_revisions reserved where reserved.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
@@ -2658,6 +2689,7 @@ export async function linkWorkspaceFileToSession(input: {
       and o.organization_id = ${input.context.organizationId}
       and o.workspace_id = ${input.workspaceId}
       and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and (o.owner_id = ${requireUser(input.context)} or o.visibility <> 'private')
       and not exists(select 1 from allrice_company_asset_revisions reserved where reserved.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)

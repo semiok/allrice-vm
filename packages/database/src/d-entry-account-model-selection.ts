@@ -351,7 +351,7 @@ export async function withDEntryAccountFirstModelDispatch(
   signal: AbortSignal,
   send: (assertLoginCurrent?: () => void) => Promise<void>,
   transaction?: Sql,
-  lockExecution?: (tx: Sql) => Promise<void>,
+  lockExecution?: (tx: Sql) => Promise<void | (() => void)>,
 ) {
   async function lockBrowser(tx: Sql, context: RequestContext) {
     if (
@@ -390,18 +390,24 @@ export async function withDEntryAccountFirstModelDispatch(
     };
   }
   async function locked(tx: Sql) {
+    let assertExecutionCurrent: void | (() => void) = undefined;
     if (lockExecution) {
       await tx`select set_config('lock_timeout', '500ms', true),
         set_config('statement_timeout', '1500ms', true)`;
-      await lockExecution(tx);
+      assertExecutionCurrent = await lockExecution(tx);
     }
     const assertLoginCurrent = context
       ? await lockBrowser(tx, context)
       : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
-    assertLoginCurrent?.();
-    await send(assertLoginCurrent);
+    if (!assertLoginCurrent && !assertExecutionCurrent) return send();
+    function assertCurrent() {
+      assertLoginCurrent?.();
+      assertExecutionCurrent?.();
+    }
+    assertCurrent();
+    await send(assertCurrent);
   }
   if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();

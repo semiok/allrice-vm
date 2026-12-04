@@ -19,6 +19,10 @@ import {
 } from '@allrice/contracts';
 
 import { DataAccessError } from '../data.ts';
+import {
+  accountBrandMediaRoot,
+  brandMediaAiObject,
+} from '../brand-media/account-root.ts';
 import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.ts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
@@ -130,6 +134,7 @@ export async function listToolBrokerFiles(
     where o.organization_id = ${context.organizationId}
       and o.workspace_id = ${context.workspaceId}
       and o.category in ('uploads', 'exports') and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
@@ -236,6 +241,7 @@ export async function getToolBrokerFile(
     where o.id = ${UuidSchema.parse(objectIdInput)}
       and o.organization_id = ${context.organizationId}
       and o.workspace_id = ${context.workspaceId} and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
@@ -282,12 +288,13 @@ export async function assertToolBrokerSourceFile(
     (ResourceRow & { checksum: string; media_type: string })[]
   >`
     select id, organization_id, workspace_id, owner_id, visibility, checksum, media_type
-    from allrice_storage_objects
+    from allrice_storage_objects o
     where id=${source.objectId} and organization_id=${context.organizationId}
       and workspace_id=${context.workspaceId ?? null} and state='ready'
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=allrice_storage_objects.id)
-      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
-    for share
+      and not ${brandMediaAiObject(tx, 'o')}
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
+    for share of o
   `;
   if (!row) throw new DataAccessError('not_found');
   authorizeRead(context, 'storage_object', row);
@@ -847,6 +854,7 @@ export async function listDeliverableVersions(input: {
       and version.organization_id = ${input.context.organizationId}
       and version.workspace_id = ${workspaceId}
       and object.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'object')}
   `;
   const anchor = anchors[0];
   if (!anchor) throw new DataAccessError('not_found');
@@ -867,6 +875,7 @@ export async function listDeliverableVersions(input: {
       and version.workspace_id = ${workspaceId}
       and version.series_id = ${anchor.series_id}
       and object.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'object')}
       and (
         version.owner_id = ${input.context.actor.id}
         or object.visibility <> 'private'
@@ -887,9 +896,10 @@ export async function searchToolBrokerSessions(
   const rows = await sql<(ResourceRow & { title: string; updated_at: Date })[]>`
     select id, organization_id, workspace_id, owner_id, visibility,
       title, updated_at
-    from allrice_chat_sessions
+    from allrice_chat_sessions s
     where organization_id = ${context.organizationId}
       and workspace_id = ${context.workspaceId} and archived_at is null
+      and not ${accountBrandMediaRoot(sql)}
       and (owner_id = ${context.policySnapshot.subjectId}
         or visibility <> 'private')
       and title ilike ${pattern}

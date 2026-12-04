@@ -12,9 +12,12 @@ import { Agent as HttpsAgent, request as requestHttps } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { TLSSocket } from 'node:tls';
 import { dshEgressEnvironment } from './dsh-egress-environment.js';
 
-export type BrandMediaDispatch = (send: () => Promise<void>) => Promise<void>;
+export type BrandMediaDispatch = (
+  send: (assertCurrent?: () => void) => Promise<void>,
+) => Promise<void>;
 export type BrandMediaRelay = { socketPath: string; token: string };
 
 export const brandMediaCodexEndpoint =
@@ -53,6 +56,24 @@ function publicHeaders(headers: IncomingHttpHeaders) {
   );
 }
 
+function assertProviderBearerCurrent(authorization: string | undefined) {
+  if (!authorization) return;
+  const payload = authorization.startsWith('Bearer ')
+    ? authorization.slice(7).split('.')[1]
+    : undefined;
+  if (!payload) throw Error('BRAND_MEDIA_PROVIDER_AUTHORITY_INVALID');
+  const grant = JSON.parse(
+    Buffer.from(payload, 'base64url').toString('utf8'),
+  ) as {
+    exp?: number;
+  };
+  if (
+    grant.exp !== undefined &&
+    (!Number.isSafeInteger(grant.exp) || grant.exp * 1000 <= Date.now())
+  )
+    throw Error('BRAND_MEDIA_PROVIDER_AUTHORITY_EXPIRED');
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -69,6 +90,7 @@ export async function openBrandMediaRelay(
   endpoints: readonly string[],
   dispatch: BrandMediaDispatch,
   ownerSignal?: AbortSignal,
+  options?: { once: true },
 ) {
   ownerSignal?.throwIfAborted();
   const allowed = new Map(
@@ -128,6 +150,7 @@ export async function openBrandMediaRelay(
       outgoing.writeHead(403).end();
       return;
     }
+    if (options?.once) fenced = true;
 
     const stopped = new AbortController();
     const signal = AbortSignal.any([active, stopped.signal]);
@@ -144,9 +167,26 @@ export async function openBrandMediaRelay(
     let attempted = false;
     let closeUpstream: (() => void) | undefined;
     try {
-      await dispatch(async () => {
+      await dispatch(async (assertCurrent) => {
         signal.throwIfAborted();
+        let body: Buffer | undefined;
+        if (assertCurrent) {
+          // The image request is a bounded JSON payload. Complete intake
+          // before connecting so the expiry check runs at the first write.
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of incoming as AsyncIterable<Buffer>) {
+            signal.throwIfAborted();
+            size += chunk.length;
+            if (size > 32 * 1024 * 1024)
+              throw Error('BRAND_MEDIA_REQUEST_TOO_LARGE');
+            chunks.push(chunk);
+          }
+          body = Buffer.concat(chunks, size);
+        }
         const completedWrite = deferred<void>();
+        const connected = deferred<void>();
+        void completedWrite.promise.catch(() => {});
         const usesTls = target.protocol === 'https:';
         const upstream = (usesTls ? requestHttps : requestHttp)(
           target,
@@ -166,12 +206,19 @@ export async function openBrandMediaRelay(
         // cancellation/error, join the request's actual destruction instead.
         let socketClosed: Promise<void> | undefined;
         upstream.on('socket', (socket) => {
-          attempted = true;
+          if (!assertCurrent) attempted = true;
           socketClosed = socket.closed
             ? Promise.resolve()
             : new Promise<void>((resolve) =>
                 socket.once('close', () => resolve()),
               );
+          if (!assertCurrent) return;
+          if (socket instanceof TLSSocket) {
+            if (socket.authorized) connected.resolve();
+            else socket.once('secureConnect', connected.resolve);
+          } else if (socket.connecting)
+            socket.once('connect', connected.resolve);
+          else connected.resolve();
         });
         upstream.once('finish', () => {
           sent = true;
@@ -191,8 +238,19 @@ export async function openBrandMediaRelay(
           10_000,
         ).unref();
         try {
-          incoming.pipe(upstream);
+          if (assertCurrent) {
+            await Promise.race([connected.promise, completedWrite.promise]);
+            signal.throwIfAborted();
+            assertProviderBearerCurrent(incoming.headers.authorization);
+            assertCurrent();
+            attempted = true;
+            upstream.end(body);
+          } else incoming.pipe(upstream);
           await completedWrite.promise;
+        } catch (error) {
+          upstream.destroy();
+          await completedWrite.promise.catch(() => {});
+          throw error;
         } finally {
           clearTimeout(deadline);
           if (!sent) incoming.unpipe(upstream);

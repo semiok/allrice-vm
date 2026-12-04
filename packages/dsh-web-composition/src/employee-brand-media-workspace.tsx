@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   Button,
@@ -21,13 +22,22 @@ import {
 import {
   BrandMediaPublicationPlatformSchema,
   platformFileMaximumBytes,
+  type BrandMediaAiInput,
+  type BrandMediaAiRun,
   type BrandMediaArticle,
   type BrandMediaPublication,
   type BrandMediaReadInput,
   type BrandMediaWorkspaceTopic,
+  type ReferenceRevision,
 } from '@allrice/contracts';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import { SelectField } from '../../../apps/web/components/select-field';
+import {
+  BrandMediaAiHistory,
+  BrandMediaAiStatus,
+  brandMediaAiActive,
+  useBrandMediaAiRuns,
+} from './employee-brand-media-ai';
 import { fileToBase64 } from '../../../apps/web/app/chatflow/chatflow-utils';
 import {
   localDate,
@@ -38,13 +48,22 @@ import {
 import {
   BrandMediaFiles,
   BrandMediaReadError,
+  saveBrandMediaFile,
   useBrandMediaAsset,
 } from './employee-brand-media-files';
 import {
   createEmployeeBrandMediaClient,
   EmployeeBrandMediaRequestError,
 } from './employee-brand-media-client';
-import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
+import {
+  EmployeePluginUnavailableError,
+  type EmployeePluginWriteTarget,
+} from './employee-plugin-carrier-authority';
+import {
+  BrandMediaEnterprisePicker,
+  BrandMediaSavedReference,
+  BrandMediaSelectedReferences,
+} from './employee-brand-media-references';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import css from './employee-brand-media.module.css';
 
@@ -83,12 +102,25 @@ const tones = {
 const platforms = { wechat: '微信公众号', xiaohongshu: '小红书' } as const;
 type PublicationPlatform = keyof typeof platforms;
 const filters = ['all', 'draft', 'scheduled', 'published'] as const;
-const uploadKinds = ['reference', 'image'] as const;
 const uploadLabels = { reference: '参考资料', image: '配图' } as const;
-type UploadKind = (typeof uploadKinds)[number];
+type UploadKind = keyof typeof uploadLabels;
 type Cursor = Extract<BrandMediaReadInput, { view: 'articles' }>['cursor'];
+type AiDialog = Extract<
+  BrandMediaAiInput,
+  { operation: 'topics' | 'draft' | 'image' }
+>;
 type Operation =
   | { kind: 'help' }
+  | {
+      kind: 'ai';
+      input: AiDialog;
+      article?: BrandMediaArticle;
+      title?: string;
+      referenceSource?: 'enterprise' | 'upload';
+      savedReferences?: BrandMediaArticle['references'];
+      materials?: ReferenceRevision[];
+      file?: File;
+    }
   | {
       kind: 'add-topic';
       title: string;
@@ -107,9 +139,26 @@ type Operation =
       kind: 'upload';
       article: BrandMediaArticle;
       media: UploadKind;
+      referenceSource?: 'enterprise' | 'upload';
+      materials?: ReferenceRevision[];
       file?: File;
       requestId: string;
     };
+
+function referenceKey(pin: BrandMediaArticle['references'][number]) {
+  return pin.origin === 'reference'
+    ? 'reference:' + pin.sourceId
+    : 'file:' + pin.file.objectId;
+}
+
+function combineReferences(
+  saved: BrandMediaArticle['references'],
+  added: BrandMediaArticle['references'],
+) {
+  const distinct = new Map(saved.map((pin) => [referenceKey(pin), pin]));
+  for (const pin of added) distinct.set(referenceKey(pin), pin);
+  return [...distinct.values()];
+}
 
 export type BrandMediaUploadRetry = {
   pending?: { fingerprint: string; requestId: string };
@@ -162,16 +211,6 @@ function scheduledTime(publication: BrandMediaPublication, timezone: string) {
   return localDate(date, timezone) + 'T' + time;
 }
 
-function publishedPlatforms(publication: BrandMediaPublication) {
-  return publication.state === 'published'
-    ? Object.entries(platforms)
-        .flatMap(([key, label]) =>
-          publication.links[key as keyof typeof platforms] ? [label] : [],
-        )
-        .join(' · ')
-    : '';
-}
-
 function compactDay(day: string) {
   return day.slice(5).split('-').map(Number).join('/');
 }
@@ -182,6 +221,29 @@ function PublicationTag({ state }: { state: PublicationState }) {
       {names[state]}
     </Tag>
   );
+}
+
+function PublicationLinks({
+  publication,
+}: {
+  publication: BrandMediaPublication;
+}) {
+  if (publication.state !== 'published') return null;
+  return Object.entries(platforms).map(([platform, label]) => {
+    const href = publication.links?.[platform as PublicationPlatform];
+    return href ? (
+      <a
+        key={platform}
+        className={css['platform-link']}
+        data-platform={platform}
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        {label} ↗
+      </a>
+    ) : null;
+  });
 }
 
 function BrandCalendar({
@@ -207,6 +269,7 @@ function BrandCalendar({
       <div className={css['month-bar']}>
         <div className={css.actions}>
           <Button
+            size="sm"
             aria-label="上个月"
             icon={<IconChevronLeftOutlineRegular size={16} />}
             onClick={() => setMonth(shiftMonth(month, -1))}
@@ -215,14 +278,19 @@ function BrandCalendar({
             {month.slice(0, 4)} 年 {Number(month.slice(5))} 月
           </strong>
           <Button
+            size="sm"
             aria-label="下个月"
             icon={<IconChevronRightOutlineRegular size={16} />}
             onClick={() => setMonth(shiftMonth(month, 1))}
           />
-          <Button onClick={() => setMonth(now)}>返回本月</Button>
+          <Button size="sm" onClick={() => setMonth(now)}>
+            返回本月
+          </Button>
         </div>
       </div>
       {naturalWeeks(month).map(({ start, end }, index) => {
+        const today = localDate(new Date(), timezone);
+        const current = today >= start && today <= end;
         const first = start < month + '-01' ? month + '-01' : start;
         const last = end > lastDay ? lastDay : end;
         const scheduled = records.flatMap((article) => {
@@ -233,8 +301,10 @@ function BrandCalendar({
         });
         return (
           <div className={css.week} key={start}>
-            <div className={css['week-date']}>
-              <strong>第 {index + 1} 周</strong>
+            <div className={css['week-date']} data-current={current}>
+              <strong>
+                第 {index + 1} 周{current && ' · 本周'}
+              </strong>
               <small>
                 {compactDay(first)}
                 {first === last ? '' : ' – ' + compactDay(last)}
@@ -255,9 +325,7 @@ function BrandCalendar({
                     </Button>
                     <span className={css.actions}>
                       <PublicationTag state={article.publication.state} />
-                      {publishedPlatforms(article.publication) && (
-                        <small>{publishedPlatforms(article.publication)}</small>
-                      )}
+                      <PublicationLinks publication={article.publication} />
                     </span>
                   </div>
                 ))
@@ -279,6 +347,11 @@ function ArticleDetail({
   onBack,
   schedule,
   upload,
+  addImage,
+  rewrite,
+  aiRuns,
+  aiEnabled,
+  aiStatus,
 }: {
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
@@ -286,13 +359,89 @@ function ArticleDetail({
   onBack: () => void;
   schedule: () => void;
   upload: (media: UploadKind) => void;
+  addImage: () => void;
+  rewrite: (instructions: string) => Promise<boolean>;
+  aiRuns: BrandMediaAiRun[];
+  aiEnabled: boolean;
+  aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
 }) {
   const body = useBrandMediaAsset(client, article.body);
+  const [instructions, setInstructions] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [rewriting, setRewriting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [fileError, setFileError] = useState('');
+  const [receipts, setReceipts] = useState<{
+    client: typeof client;
+    runs: BrandMediaAiRun[];
+  }>();
+  const [receiptError, setReceiptError] = useState(false);
+  const [receiptRetry, setReceiptRetry] = useState(0);
+  const articleReceipts = receipts?.client === client ? receipts.runs : [];
+  const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
+  useEffect(() => {
+    if (!aiEnabled) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function readReceipts() {
+      try {
+        const runs = await client.aiArticleReceipts(article.id);
+        if (!active) return;
+        setReceipts({ client, runs });
+        setReceiptError(false);
+        if (
+          runs.some(
+            (run) => brandMediaAiActive(run) || run.state === 'uncertain',
+          )
+        )
+          timer = setTimeout(readReceipts, 5_000);
+      } catch {
+        if (active && !panel.signal.aborted) setReceiptError(true);
+      }
+    }
+    void readReceipts();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [aiEnabled, article.id, client, panel.signal, receiptRetry]);
   const writable = article.publication.state !== 'published';
+  async function copyBody() {
+    if (!article.body) return;
+    setCopied(false);
+    setFileError('');
+    try {
+      await client.fileInfo(article.body);
+      const text = await (
+        await client.downloadFile(article.body.objectId)
+      ).text();
+      panel.signal.throwIfAborted();
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      if (!panel.signal.aborted) setFileError('复制正文失败，请重试。');
+    }
+  }
+  async function downloadImages() {
+    setDownloading(true);
+    setFileError('');
+    try {
+      for (const { file } of article.images) {
+        const { fileName } = await client.fileInfo(file);
+        const data = await client.downloadFile(file.objectId);
+        panel.signal.throwIfAborted();
+        saveBrandMediaFile(data, fileName);
+      }
+    } catch {
+      if (!panel.signal.aborted) setFileError('部分配图未能下载，请重试。');
+    } finally {
+      setDownloading(false);
+    }
+  }
   return (
     <article className={css['article-detail']}>
       <div className={css['detail-actions']}>
@@ -305,14 +454,25 @@ function ArticleDetail({
           文章库
         </Button>
         <PublicationTag state={article.publication.state} />
-        {publishedPlatforms(article.publication) && (
-          <small>{publishedPlatforms(article.publication)}</small>
-        )}
-        {writable && (
-          <Button variant="primary" onClick={schedule}>
-            排期
-          </Button>
-        )}
+        <small>版本 {article.revision}</small>
+        <PublicationLinks publication={article.publication} />
+        <span className={css['article-tools']}>
+          {article.body && (
+            <Button size="sm" variant="outline" onClick={() => void copyBody()}>
+              {copied ? '已复制' : '复制正文'}
+            </Button>
+          )}
+          {writable && (
+            <Button
+              size="sm"
+              className={css.accent}
+              variant="primary"
+              onClick={schedule}
+            >
+              排期
+            </Button>
+          )}
+        </span>
       </div>
       <div className={css['article-body']}>
         <h2 ref={title} tabIndex={-1}>
@@ -325,23 +485,110 @@ function ArticleDetail({
         )}
       </div>
       <div className={`${css['section-bar']} ${css['file-header']}`}>
-        <h2>稿件和素材</h2>
-        {writable && (
-          <span className={css.actions}>
-            {uploadKinds.map((kind) => (
-              <Button
-                key={kind}
-                variant="outline"
-                icon={<IconPlusOutlineRegular size={16} />}
-                onClick={() => upload(kind)}
-              >
-                上传{uploadLabels[kind]}
-              </Button>
-            ))}
-          </span>
-        )}
+        <h2>配图 {article.images.length} 张</h2>
+        <span className={css.actions}>
+          {writable && (
+            <Button
+              size="sm"
+              variant="outline"
+              icon={<IconPlusOutlineRegular size={16} />}
+              disabled={aiRuns.some(
+                (run) =>
+                  run.input.operation === 'image' && brandMediaAiActive(run),
+              )}
+              onClick={aiEnabled ? addImage : () => upload('image')}
+            >
+              加配图
+            </Button>
+          )}
+          {article.images.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={downloading}
+              onClick={() => void downloadImages()}
+            >
+              下载全部
+            </Button>
+          )}
+        </span>
       </div>
+      {fileError && <BrandMediaReadError message={fileError} />}
+      {aiStatus(
+        aiRuns.find(({ input }) => input.operation === 'image') ??
+          articleReceipts.find(({ input }) => input.operation === 'image'),
+      )}
       <BrandMediaFiles article={article} client={client} panel={panel} />
+      {writable && (
+        <div className={css['reference-actions']}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => upload('reference')}
+          >
+            添加参考资料
+          </Button>
+        </div>
+      )}
+      {writable && aiEnabled && (
+        <form
+          className={css['rewrite-form']}
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (rewriting || !instructions.trim()) return;
+            setRewriting(true);
+            try {
+              if (await rewrite(instructions.trim())) setInstructions('');
+            } finally {
+              setRewriting(false);
+            }
+          }}
+        >
+          <Input
+            aria-label="改稿要求"
+            value={instructions}
+            maxLength={8000}
+            placeholder={
+              article.body
+                ? '让 Rice 改 · 开头再短一点'
+                : '让 Rice 起草 · 加上活动安排'
+            }
+            onChange={(event) => setInstructions(event.target.value)}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            type="submit"
+            disabled={
+              !instructions.trim() ||
+              rewriting ||
+              aiRuns.some(
+                (run) =>
+                  run.input.operation === 'rewrite' && brandMediaAiActive(run),
+              )
+            }
+          >
+            {article.body ? 'AI 改稿' : 'AI 撰稿'}
+          </Button>
+        </form>
+      )}
+      {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
+      {aiStatus(
+        loadedDraft ??
+          articleReceipts.find(({ input }) => input.operation === 'draft'),
+      )}
+      {receiptError && (
+        <BrandMediaReadError
+          message="生成回执暂时无法读取。"
+          retry={() => {
+            setReceiptError(false);
+            setReceiptRetry((value) => value + 1);
+          }}
+        />
+      )}
+      {aiEnabled && (
+        <BrandMediaAiHistory articleId={article.id} client={client} />
+      )}
     </article>
   );
 }
@@ -350,12 +597,10 @@ export function EmployeeBrandMediaWorkspace({
   panel,
   uploadRetry,
   loginSessionId,
-  generateTopics,
 }: {
   panel: EmployeePluginPanel;
   uploadRetry: BrandMediaUploadRetry;
   loginSessionId?: string;
-  generateTopics?: () => Promise<void>;
 }) {
   const client = useMemo(
     () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
@@ -385,6 +630,17 @@ export function EmployeeBrandMediaWorkspace({
   const topicFormId = useId();
 
   const reload = useCallback(() => setRevision((next) => next + 1), []);
+  const ai = useBrandMediaAiRuns(
+    client,
+    panel.signal,
+    Boolean(loginSessionId),
+    panel.returnToChat,
+    reload,
+    (run) =>
+      panel.write((target) =>
+        run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
+      ),
+  );
   const loadContext = useMemo(() => () => client.context(), [client, revision]);
   const loadCollection = useMemo(
     () => () =>
@@ -470,26 +726,76 @@ export function EmployeeBrandMediaWorkspace({
     setOperation(next);
   }
 
-  async function generate() {
-    if (!generateTopics || inFlight.current) return;
-    inFlight.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      await generateTopics();
-    } catch (error) {
-      if (!panel.signal.aborted) setError(message(error));
-    } finally {
-      inFlight.current = false;
-      if (!panel.signal.aborted) setBusy(false);
-    }
-  }
-
   function closeOperation() {
     if (inFlight.current) return;
     setError('');
     setNeedsRevision(false);
     setOperation(undefined);
+  }
+
+  function selectAiMaterials(materials: ReferenceRevision[]) {
+    if (operation?.kind !== 'ai') return;
+    setOperation({
+      ...operation,
+      materials,
+      input: { ...operation.input, requestId: crypto.randomUUID() },
+    });
+  }
+
+  async function uploadAsset(
+    active: ReturnType<typeof createEmployeeBrandMediaClient>,
+    target: EmployeePluginWriteTarget,
+    key: string,
+    file: File | undefined,
+    media: UploadKind,
+  ) {
+    if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
+      throw Error('请选择不超过 9 MB 的非空文件。');
+    if (media === 'image' && !['image/png', 'image/jpeg'].includes(file.type))
+      throw Error('请选择 PNG 或 JPEG 配图。');
+    const checksum =
+      'sha256:' +
+      Array.from(
+        new Uint8Array(
+          await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
+        ),
+        (byte) => byte.toString(16).padStart(2, '0'),
+      ).join('');
+    target.signal.throwIfAborted();
+    const mediaType = file.type || 'application/octet-stream';
+    const fingerprint = JSON.stringify({
+      scope: target.scope,
+      grant: target.grant,
+      key,
+      media,
+      fileName: file.name,
+      mediaType,
+      checksum,
+    });
+    const upload =
+      uploadRetry.pending?.fingerprint === fingerprint
+        ? uploadRetry.pending
+        : { fingerprint, requestId: crypto.randomUUID() };
+    uploadRetry.pending = upload;
+    const contentBase64 = await fileToBase64(file);
+    target.signal.throwIfAborted();
+    const { objectId } = await active
+      .upload({
+        requestId: upload.requestId,
+        fileName: file.name,
+        mediaType,
+        contentBase64,
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof EmployeeBrandMediaRequestError &&
+          error.status === 410 &&
+          uploadRetry.pending === upload
+        )
+          delete uploadRetry.pending;
+        throw error;
+      });
+    return { pin: { objectId, checksum }, upload };
   }
 
   async function submit() {
@@ -504,6 +810,50 @@ export function EmployeeBrandMediaWorkspace({
     inFlight.current = true;
     setBusy(true);
     setError('');
+    if (operation.kind === 'ai') {
+      try {
+        let input = operation.input;
+        let submittedUpload: BrandMediaUploadRetry['pending'];
+        if (input.operation !== 'image') {
+          const added: BrandMediaArticle['references'] = await Promise.all(
+            (operation.materials ?? []).map(client.pinEnterpriseMaterial),
+          );
+          if (operation.file) {
+            const key = input.operation === 'draft' ? input.topicId : 'topics';
+            const { pin, upload } = await panel.write((target) =>
+              uploadAsset(
+                createEmployeeBrandMediaClient({ ...target, loginSessionId }),
+                target,
+                key,
+                operation.file,
+                'reference',
+              ),
+            );
+            added.push({ origin: 'upload', file: pin });
+            submittedUpload = upload;
+          }
+          if (input.operation === 'draft' || added.length)
+            input = {
+              ...input,
+              references: combineReferences(
+                operation.savedReferences ?? [],
+                added,
+              ),
+            };
+        }
+        if (await ai.start(input)) {
+          if (submittedUpload && uploadRetry.pending === submittedUpload)
+            delete uploadRetry.pending;
+          setOperation(undefined);
+        }
+      } catch (error) {
+        if (!panel.signal.aborted) setError(message(error));
+      } finally {
+        inFlight.current = false;
+        if (!panel.signal.aborted) setBusy(false);
+      }
+      return;
+    }
     let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
@@ -560,58 +910,28 @@ export function EmployeeBrandMediaWorkspace({
                   : localSchedule(operation.value, timezone),
             },
           });
-        const { file, media } = operation;
-        if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
-          throw Error('请选择不超过 9 MB 的非空文件。');
         if (
-          media === 'image' &&
-          !['image/png', 'image/jpeg'].includes(file.type)
-        )
-          throw Error('请选择 PNG 或 JPEG 配图。');
-        const checksum =
-          'sha256:' +
-          Array.from(
-            new Uint8Array(
-              await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
-            ),
-            (byte) => byte.toString(16).padStart(2, '0'),
-          ).join('');
-        target.signal.throwIfAborted();
-        const mediaType = file.type || 'application/octet-stream';
-        const fingerprint = JSON.stringify({
-          scope: target.scope,
-          grant: target.grant,
-          articleId: article.id,
-          media,
-          fileName: file.name,
-          mediaType,
-          checksum,
-        });
-        const upload =
-          uploadRetry.pending?.fingerprint === fingerprint
-            ? uploadRetry.pending
-            : { fingerprint, requestId: crypto.randomUUID() };
-        uploadRetry.pending = upload;
-        submittedUpload = upload;
-        const contentBase64 = await fileToBase64(file);
-        target.signal.throwIfAborted();
-        const { objectId } = await active
-          .upload({
-            requestId: upload.requestId,
-            fileName: file.name,
-            mediaType,
-            contentBase64,
-          })
-          .catch((error: unknown) => {
-            if (
-              error instanceof EmployeeBrandMediaRequestError &&
-              error.status === 410 &&
-              uploadRetry.pending === upload
-            )
-              delete uploadRetry.pending;
-            throw error;
+          operation.media === 'reference' &&
+          operation.referenceSource !== 'upload'
+        ) {
+          const references = await Promise.all(
+            (operation.materials ?? []).map(active.pinEnterpriseMaterial),
+          );
+          return active.command({
+            ...identity,
+            operation: 'article.references',
+            references: combineReferences(article.references, references),
           });
-        const pin = { objectId, checksum };
+        }
+        const { media } = operation;
+        const { pin, upload } = await uploadAsset(
+          active,
+          target,
+          article.id,
+          operation.file,
+          media,
+        );
+        submittedUpload = upload;
         const attached =
           media === 'image'
             ? article.images.some(({ file }) => file.objectId === pin.objectId)
@@ -684,31 +1004,52 @@ export function EmployeeBrandMediaWorkspace({
       ? '从选题创建稿件'
       : operation?.kind === 'schedule'
         ? '修改排期'
-        : operation?.kind === 'upload'
-          ? '上传' + uploadLabels[operation.media]
-          : '使用说明';
+        : operation?.kind === 'ai'
+          ? { topics: 'AI 生成选题', draft: 'AI 撰稿', image: '加配图' }[
+              operation.input.operation
+            ]
+          : operation?.kind === 'upload'
+            ? operation.media === 'image'
+              ? '加配图'
+              : '添加参考资料'
+            : '使用说明';
   const action = manualTopic
     ? '保存选题'
     : operation?.kind === 'topic'
       ? '创建稿件'
-      : operation?.kind === 'schedule'
-        ? '保存排期'
-        : '添加';
+      : operation?.kind === 'ai'
+        ? '开始生成'
+        : operation?.kind === 'schedule'
+          ? '保存排期'
+          : '添加';
   const invalid =
     (manualTopic &&
       (!manualTopic.title.trim() || !manualTopic.summary.trim())) ||
     (operation?.kind === 'schedule' && !operation.value) ||
-    (operation?.kind === 'upload' && !operation.file);
+    (operation?.kind === 'upload' &&
+      (operation.media === 'reference' && operation.referenceSource !== 'upload'
+        ? !operation.materials?.length
+        : !operation.file)) ||
+    (operation?.kind === 'ai' &&
+      (operation.input.operation === 'topics'
+        ? !operation.input.direction.trim()
+        : operation.input.operation === 'image' &&
+          !operation.input.description.trim()));
   const latestArticle =
     operation &&
-    'article' in operation &&
+    (operation.kind === 'schedule' || operation.kind === 'upload') &&
     article?.id === operation.article.id &&
     article.publication.state !== 'published'
       ? article
       : undefined;
 
   function adoptRevision() {
-    if (!operation || !('article' in operation) || !latestArticle) return;
+    if (
+      !operation ||
+      (operation.kind !== 'schedule' && operation.kind !== 'upload') ||
+      !latestArticle
+    )
+      return;
     setOperation({
       ...operation,
       article: latestArticle,
@@ -729,17 +1070,9 @@ export function EmployeeBrandMediaWorkspace({
 
   const topicActions = (
     <div className={`${css.actions} ${css['topic-actions']}`}>
-      {generateTopics && (
-        <Button
-          variant="primary"
-          disabled={busy}
-          onClick={() => void generate()}
-        >
-          AI 生成选题
-        </Button>
-      )}
       {loginSessionId && (
         <Button
+          size="sm"
           variant="outline"
           disabled={busy}
           onClick={() =>
@@ -755,8 +1088,68 @@ export function EmployeeBrandMediaWorkspace({
           新建选题
         </Button>
       )}
+      {loginSessionId && (
+        <Button
+          size="sm"
+          variant="primary"
+          className={css.accent}
+          icon={<IconPlusOutlineRegular size={16} />}
+          disabled={
+            busy ||
+            ai.runs.some(
+              (run) =>
+                run.input.operation === 'topics' && brandMediaAiActive(run),
+            )
+          }
+          onClick={() =>
+            openOperation({
+              kind: 'ai',
+              input: {
+                operation: 'topics',
+                requestId: crypto.randomUUID(),
+                direction: '为当前品牌提出一组可发布的选题。',
+              },
+            })
+          }
+        >
+          AI 生成选题
+        </Button>
+      )}
     </div>
   );
+  const latestAiRuns = Array.from(
+    ai.runs.reduce((latest, run) => {
+      const { input } = run;
+      const target =
+        'articleId' in input
+          ? input.articleId
+          : 'topicId' in input
+            ? input.topicId
+            : '';
+      const key = input.operation + ':' + target;
+      if (!latest.has(key)) latest.set(key, run);
+      return latest;
+    }, new Map<string, BrandMediaAiRun>()),
+    ([, run]) => run,
+  );
+  function aiStatus(run: BrandMediaAiRun | undefined, inArticle = false) {
+    if (!run) return null;
+    return (
+      <BrandMediaAiStatus
+        key={run.id}
+        run={run}
+        cancel={() => void ai.cancel(run.id)}
+        retry={() =>
+          void ai.start({ ...run.input, requestId: crypto.randomUUID() })
+        }
+        open={
+          !inArticle && run.articleId && run.input.operation === 'draft'
+            ? () => openArticle(run.articleId!)
+            : undefined
+        }
+      />
+    );
+  }
 
   return (
     <main
@@ -765,23 +1158,20 @@ export function EmployeeBrandMediaWorkspace({
       data-employee-brand-media
     >
       <header className={css['surface-header']}>
-        <div className={css['surface-topline']}>
-          <Button
-            ref={back}
-            icon={<IconChevronLeftOutlineRegular size={16} />}
-            onClick={() => panel.returnToChat()}
-          >
-            返回聊天
-          </Button>
-          <h1>品牌自媒体</h1>
-          <Button
-            aria-label="使用说明"
-            icon={<IconInfoOutlineRegular size={16} />}
-            onClick={() => openOperation({ kind: 'help' })}
-          >
-            使用说明
-          </Button>
-        </div>
+        <Button
+          ref={back}
+          size="sm"
+          icon={<IconChevronLeftOutlineRegular size={16} />}
+          onClick={() => panel.returnToChat()}
+        >
+          返回聊天
+        </Button>
+        <h1>
+          <span className={css['brand-icon']} aria-hidden="true">
+            文
+          </span>
+          品牌自媒体
+        </h1>
         <SegmentedTabs
           items={tabs}
           value={tab}
@@ -789,6 +1179,15 @@ export function EmployeeBrandMediaWorkspace({
           label="品牌自媒体工作区"
           className={css.navigation}
         />
+        <Button
+          size="sm"
+          variant="outline"
+          className={css.help}
+          icon={<IconInfoOutlineRegular size={16} />}
+          onClick={() => openOperation({ kind: 'help' })}
+        >
+          使用说明
+        </Button>
       </header>
       <div
         className={css['scroll-area']}
@@ -796,30 +1195,23 @@ export function EmployeeBrandMediaWorkspace({
         role="tabpanel"
         aria-labelledby={'brand-' + tab + '-tab'}
       >
-        {context?.data && (
-          <div className={css['context-row']}>
-            <span>
-              <small>品牌</small>{' '}
-              {context.data.brands.map(({ name }) => name).join(' · ') ||
-                '暂无品牌'}
-              {context.data.truncated && (
-                <small>（仅显示最近 {context.data.brands.length} 个）</small>
-              )}
-            </span>
-            <span>
-              <small>栏目</small>{' '}
-              {context.data.publicationPlatforms
-                .map((key) => platforms[key])
-                .join(' · ')}
-            </span>
-          </div>
-        )}
         {tab === 'topics' && (
           <div className={css['section-bar']}>
-            <h2>选题库</h2>
+            <small>{topics ? topics.length + ' 个选题' : '选题'}</small>
             {topicActions}
           </div>
         )}
+        {ai.error && !operation && (
+          <BrandMediaReadError message={ai.error} retry={ai.refresh} />
+        )}
+        {latestAiRuns
+          .filter(
+            ({ input }) =>
+              (tab === 'topics' && input.operation === 'topics') ||
+              ((tab === 'topics' || (tab === 'articles' && !selected)) &&
+                input.operation === 'draft'),
+          )
+          .map((run) => aiStatus(run))}
         {(context?.error || collection?.error) && (
           <BrandMediaReadError
             message={context?.error ?? collection?.error ?? ''}
@@ -851,8 +1243,9 @@ export function EmployeeBrandMediaWorkspace({
           <>
             {topics.length ? (
               topics.map((topic) => (
-                <div
+                <article
                   key={topic.id}
+                  aria-label={topic.candidate.title}
                   className={`${css['topic-row']} ${css['section-bar']}`}
                 >
                   <div>
@@ -862,22 +1255,55 @@ export function EmployeeBrandMediaWorkspace({
                       <small>{platforms[topic.publicationPlatform]}</small>
                     )}
                   </div>
-                  <Button
-                    ref={
-                      savedTopic?.id === topic.id ? savedTopicAction : undefined
-                    }
-                    variant="outline"
-                    onClick={() =>
-                      openOperation({
-                        kind: 'topic',
-                        topic,
-                        requestId: crypto.randomUUID(),
-                      })
-                    }
-                  >
-                    创建稿件
-                  </Button>
-                </div>
+                  <span className={css.actions}>
+                    {loginSessionId && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={ai.runs.some(
+                          (run) =>
+                            run.input.operation === 'draft' &&
+                            run.input.topicId === topic.id &&
+                            brandMediaAiActive(run),
+                        )}
+                        onClick={() =>
+                          openOperation({
+                            kind: 'ai',
+                            title: topic.candidate.title,
+                            savedReferences: topic.references,
+                            input: {
+                              operation: 'draft',
+                              topicId: topic.id,
+                              expectedRevision: topic.revision,
+                              instructions: '',
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        AI 撰稿
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      ref={
+                        savedTopic?.id === topic.id
+                          ? savedTopicAction
+                          : undefined
+                      }
+                      variant="outline"
+                      onClick={() =>
+                        openOperation({
+                          kind: 'topic',
+                          topic,
+                          requestId: crypto.randomUUID(),
+                        })
+                      }
+                    >
+                      创建稿件
+                    </Button>
+                  </span>
+                </article>
               ))
             ) : (
               <div className={`${css.empty} ${css['topic-empty']}`}>
@@ -885,7 +1311,6 @@ export function EmployeeBrandMediaWorkspace({
                 {loginSessionId && (
                   <p>让 AI 起草一组选题，或保存你自己的想法。</p>
                 )}
-                {topicActions}
               </div>
             )}
             {topicList?.nextCursor && (
@@ -906,22 +1331,31 @@ export function EmployeeBrandMediaWorkspace({
           >
             <div className={css['article-list']}>
               <div className={`${css['section-bar']} ${css.channels}`}>
-                {filters.map((value) => (
-                  <Button
-                    ref={filter === value ? activeFilter : undefined}
-                    size="sm"
-                    variant={filter === value ? 'outline' : 'ghost'}
-                    aria-pressed={filter === value}
-                    key={value}
-                    onClick={() => {
-                      setFilter(value);
-                      setCursor(undefined);
-                      setSelected(undefined);
-                    }}
-                  >
-                    {value === 'all' ? '全部' : names[value]}
-                  </Button>
-                ))}
+                {filters.map((value) => {
+                  const counts = list?.view === 'articles' && list.counts;
+                  const count =
+                    counts &&
+                    (value === 'all'
+                      ? counts.draft + counts.scheduled + counts.published
+                      : counts[value]);
+                  return (
+                    <Button
+                      ref={filter === value ? activeFilter : undefined}
+                      size="sm"
+                      variant={filter === value ? 'outline' : 'ghost'}
+                      aria-pressed={filter === value}
+                      key={value}
+                      onClick={() => {
+                        setFilter(value);
+                        setCursor(undefined);
+                        setSelected(undefined);
+                      }}
+                    >
+                      {value === 'all' ? '全部' : names[value]}
+                      {typeof count === 'number' && ' ' + count}
+                    </Button>
+                  );
+                })}
               </div>
               {list?.view === 'articles' && (
                 <>
@@ -941,14 +1375,21 @@ export function EmployeeBrandMediaWorkspace({
                         >
                           {item.title}
                         </Button>
-                        <div className={css['row-meta']}>
-                          {publishedPlatforms(item.publication) && (
-                            <small>
-                              {publishedPlatforms(item.publication)}
-                            </small>
+                        <PublicationTag state={item.publication.state} />
+                        <small>
+                          {new Intl.DateTimeFormat('zh-CN', {
+                            month: 'numeric',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            timeZone: timezone,
+                          }).format(
+                            new Date(
+                              item.publication.schedule?.plannedAt ??
+                                item.updatedAt,
+                            ),
                           )}
-                          <PublicationTag state={item.publication.state} />
-                        </div>
+                        </small>
                       </div>
                     ))
                   ) : (
@@ -988,9 +1429,40 @@ export function EmployeeBrandMediaWorkspace({
             )}
             {article && (
               <ArticleDetail
+                key={article.id}
                 article={article}
                 client={client}
                 panel={panel}
+                aiEnabled={Boolean(loginSessionId)}
+                aiRuns={latestAiRuns.filter(
+                  (run) =>
+                    run.articleId === article.id ||
+                    ('articleId' in run.input &&
+                      run.input.articleId === article.id),
+                )}
+                aiStatus={(run) => aiStatus(run, true)}
+                rewrite={(instructions) =>
+                  ai.start({
+                    operation: 'rewrite',
+                    articleId: article.id,
+                    expectedRevision: article.revision,
+                    instructions,
+                    requestId: crypto.randomUUID(),
+                  })
+                }
+                addImage={() =>
+                  openOperation({
+                    kind: 'ai',
+                    article,
+                    input: {
+                      operation: 'image',
+                      articleId: article.id,
+                      expectedRevision: article.revision,
+                      description: '',
+                      requestId: crypto.randomUUID(),
+                    },
+                  })
+                }
                 onBack={() => {
                   setSelected(undefined);
                   requestAnimationFrame(() => {
@@ -1061,7 +1533,196 @@ export function EmployeeBrandMediaWorkspace({
           }
         >
           {operation.kind === 'help' && (
-            <p>在选题库整理想法，从选题创建稿件，再到排期表安排发布。</p>
+            <>
+              <p>
+                在选题库整理想法，从选题创建稿件，再到排期表安排发布。AI
+                生成的结果会保存到当前工作区。
+              </p>
+              {context?.data && (
+                <>
+                  <p>
+                    品牌{' '}
+                    {context.data.brands.map(({ name }) => name).join(' · ') ||
+                      '暂无品牌'}
+                    {context.data.truncated &&
+                      `（仅显示最近 ${context.data.brands.length} 个）`}
+                  </p>
+                  <p>
+                    栏目{' '}
+                    {context.data.publicationPlatforms
+                      .map((key) => platforms[key])
+                      .join(' · ')}
+                  </p>
+                </>
+              )}
+            </>
+          )}
+          {operation.kind === 'ai' && (
+            <>
+              <AiFields
+                input={operation.input}
+                title={operation.title}
+                disabled={busy}
+                onChange={(input) => setOperation({ ...operation, input })}
+                upload={
+                  operation.article &&
+                  (() =>
+                    openOperation({
+                      kind: 'upload',
+                      article: operation.article!,
+                      media: 'image',
+                      requestId: crypto.randomUUID(),
+                    }))
+                }
+              />
+              {operation.input.operation !== 'image' && (
+                <div className={css['reference-picker']}>
+                  <div className={css['dialog-tabs']}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      aria-expanded={!!operation.referenceSource}
+                      onClick={() =>
+                        setOperation({
+                          ...operation,
+                          referenceSource: operation.referenceSource
+                            ? undefined
+                            : 'enterprise',
+                        })
+                      }
+                    >
+                      添加参考资料
+                    </Button>
+                  </div>
+                  {(operation.savedReferences ?? [])
+                    .filter(
+                      (pin) =>
+                        pin.origin !== 'reference' ||
+                        !operation.materials?.some(
+                          ({ sourceId }) => sourceId === pin.sourceId,
+                        ),
+                    )
+                    .map((reference) => (
+                      <BrandMediaSavedReference
+                        key={referenceKey(reference)}
+                        client={client}
+                        reference={reference}
+                        disabled={busy}
+                        remove={() =>
+                          setOperation({
+                            ...operation,
+                            savedReferences: operation.savedReferences?.filter(
+                              (pin) => pin !== reference,
+                            ),
+                            input: {
+                              ...operation.input,
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      />
+                    ))}
+                  <BrandMediaSelectedReferences
+                    selected={operation.materials ?? []}
+                    disabled={busy}
+                    onChange={selectAiMaterials}
+                  />
+                  {operation.file && (
+                    <span className={css['reference-chip']}>
+                      <Tag tone="info">{operation.file.name}</Tag>
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          setOperation({
+                            ...operation,
+                            file: undefined,
+                            input: {
+                              ...operation.input,
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        移除上传文件
+                      </Button>
+                    </span>
+                  )}
+                  {operation.referenceSource && (
+                    <>
+                      <SegmentedTabs
+                        label="AI 参考资料来源"
+                        value={operation.referenceSource}
+                        onChange={(referenceSource) =>
+                          setOperation({ ...operation, referenceSource })
+                        }
+                        items={[
+                          {
+                            value: 'enterprise',
+                            label: '从企业资料选',
+                            id: 'brand-ai-enterprise-tab',
+                            panelId: 'brand-ai-enterprise',
+                          },
+                          {
+                            value: 'upload',
+                            label: '上传文件',
+                            id: 'brand-ai-upload-tab',
+                            panelId: 'brand-ai-upload',
+                          },
+                        ]}
+                      />
+                      {operation.referenceSource === 'enterprise' ? (
+                        <div
+                          role="tabpanel"
+                          id="brand-ai-enterprise"
+                          aria-labelledby="brand-ai-enterprise-tab"
+                        >
+                          <BrandMediaEnterprisePicker
+                            client={client}
+                            selected={operation.materials ?? []}
+                            disabled={busy}
+                            showSelected={false}
+                            onChange={selectAiMaterials}
+                          />
+                        </div>
+                      ) : (
+                        <div
+                          role="tabpanel"
+                          id="brand-ai-upload"
+                          aria-labelledby="brand-ai-upload-tab"
+                        >
+                          <input
+                            ref={picker}
+                            type="file"
+                            hidden
+                            onChange={(event) =>
+                              setOperation({
+                                ...operation,
+                                file: event.target.files?.[0],
+                                input: {
+                                  ...operation.input,
+                                  requestId: crypto.randomUUID(),
+                                },
+                              })
+                            }
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() => picker.current?.click()}
+                          >
+                            选择文件
+                          </Button>
+                          <small>文件将保存到你的交付成果。</small>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </>
           )}
           {manualTopic && (
             <form
@@ -1142,37 +1803,117 @@ export function EmployeeBrandMediaWorkspace({
           )}
           {operation.kind === 'upload' && (
             <>
-              <input
-                ref={picker}
-                hidden
-                type="file"
-                accept={
-                  operation.media === 'image'
-                    ? 'image/png,image/jpeg'
-                    : undefined
-                }
-                onChange={(event) =>
-                  setOperation({
-                    ...operation,
-                    file: event.target.files?.[0],
-                    requestId: crypto.randomUUID(),
-                  })
-                }
-              />
-              <Button
-                data-modal-autofocus
-                variant="outline"
-                disabled={busy}
-                onClick={() => picker.current?.click()}
-              >
-                选择文件
-              </Button>
-              {operation.file && (
-                <p className={css.wrap}>{operation.file.name}</p>
+              {operation.media === 'reference' && (
+                <SegmentedTabs
+                  label="参考资料来源"
+                  value={operation.referenceSource ?? 'enterprise'}
+                  onChange={(referenceSource) =>
+                    setOperation({ ...operation, referenceSource })
+                  }
+                  items={[
+                    {
+                      value: 'enterprise',
+                      label: '从企业资料选',
+                      id: 'brand-reference-enterprise-tab',
+                      panelId: 'brand-reference-enterprise',
+                    },
+                    {
+                      value: 'upload',
+                      label: '上传文件',
+                      id: 'brand-reference-upload-tab',
+                      panelId: 'brand-reference-upload',
+                    },
+                  ]}
+                />
+              )}
+              {operation.media === 'reference' &&
+              operation.referenceSource !== 'upload' ? (
+                <div
+                  role="tabpanel"
+                  id="brand-reference-enterprise"
+                  aria-labelledby="brand-reference-enterprise-tab"
+                >
+                  <BrandMediaEnterprisePicker
+                    client={client}
+                    selected={operation.materials ?? []}
+                    disabled={busy}
+                    onChange={(materials) =>
+                      setOperation({
+                        ...operation,
+                        materials,
+                        requestId: crypto.randomUUID(),
+                      })
+                    }
+                  />
+                </div>
+              ) : (
+                <div
+                  {...(operation.media === 'reference' && {
+                    role: 'tabpanel',
+                    id: 'brand-reference-upload',
+                    'aria-labelledby': 'brand-reference-upload-tab',
+                  })}
+                >
+                  {operation.media === 'image' && loginSessionId && (
+                    <div className={css['dialog-tabs']}>
+                      <Button
+                        size="sm"
+                        onClick={() =>
+                          openOperation({
+                            kind: 'ai',
+                            article: operation.article,
+                            input: {
+                              operation: 'image',
+                              articleId: operation.article.id,
+                              expectedRevision: operation.article.revision,
+                              description: '',
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        让 Rice 生成
+                      </Button>
+                      <Button size="sm" aria-pressed="true">
+                        自己上传
+                      </Button>
+                    </div>
+                  )}
+                  <input
+                    ref={picker}
+                    hidden
+                    type="file"
+                    accept={
+                      operation.media === 'image'
+                        ? 'image/png,image/jpeg'
+                        : undefined
+                    }
+                    onChange={(event) =>
+                      setOperation({
+                        ...operation,
+                        file: event.target.files?.[0],
+                        requestId: crypto.randomUUID(),
+                      })
+                    }
+                  />
+                  <Button
+                    data-modal-autofocus
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => picker.current?.click()}
+                  >
+                    选择文件
+                  </Button>
+                  {operation.file && (
+                    <p className={css.wrap}>{operation.file.name}</p>
+                  )}
+                </div>
               )}
             </>
           )}
-          {error && <BrandMediaReadError message={error} />}
+          {(error || (operation.kind === 'ai' && ai.error)) && (
+            <BrandMediaReadError message={error || ai.error} />
+          )}
           {needsRevision && latestArticle && (
             <Button variant="outline" onClick={adoptRevision}>
               按最新版本继续
@@ -1181,5 +1922,68 @@ export function EmployeeBrandMediaWorkspace({
         </Modal>
       )}
     </main>
+  );
+}
+
+function AiFields({
+  input,
+  title,
+  disabled,
+  onChange,
+  upload,
+}: {
+  input: AiDialog;
+  title?: string;
+  disabled: boolean;
+  onChange: (input: AiDialog) => void;
+  upload?: () => void;
+}) {
+  const value =
+    input.operation === 'topics'
+      ? input.direction
+      : input.operation === 'image'
+        ? input.description
+        : input.instructions;
+  const label =
+    input.operation === 'topics'
+      ? '选题方向'
+      : input.operation === 'image'
+        ? '画面描述'
+        : '写作要求（可选）';
+  return (
+    <div className={css['topic-fields']}>
+      {title && <strong>{title}</strong>}
+      {upload && (
+        <div className={css['dialog-tabs']}>
+          <Button size="sm" aria-pressed="true">
+            让 Rice 生成
+          </Button>
+          <Button size="sm" disabled={disabled} onClick={upload}>
+            自己上传
+          </Button>
+        </div>
+      )}
+      <label className={css.field}>
+        {label}
+        <DshTextarea
+          data-modal-autofocus
+          rows={4}
+          value={value}
+          maxLength={input.operation === 'image' ? 4000 : 8000}
+          disabled={disabled}
+          onChange={(event) => {
+            const value = event.target.value;
+            const requestId = crypto.randomUUID();
+            onChange(
+              input.operation === 'topics'
+                ? { ...input, direction: value, requestId }
+                : input.operation === 'image'
+                  ? { ...input, description: value, requestId }
+                  : { ...input, instructions: value, requestId },
+            );
+          }}
+        />
+      </label>
+    </div>
   );
 }

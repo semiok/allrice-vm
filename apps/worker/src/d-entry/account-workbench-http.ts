@@ -4,6 +4,8 @@ import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  BrandMediaAiRunSchema,
+  BrandMediaAiTicketSchema,
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamRequestSchema,
@@ -34,10 +36,13 @@ import {
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type RequestContext,
+  type BrandMediaAiTicket,
   UuidSchema,
 } from '@allrice/contracts';
 import {
   authenticateSession,
+  BrandMediaError,
+  EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
   DEntryA2WriteFrozenError,
@@ -163,6 +168,10 @@ async function writeObservedSessionList(
 
 const organizationId = UuidSchema;
 const inputs = {
+  'brand-media-ai': z.strictObject({
+    organizationId,
+    ticket: BrandMediaAiTicketSchema,
+  }),
   bootstrap: z.strictObject({
     organizationId,
     selection: DEntrySelectionInputSchema,
@@ -300,6 +309,11 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  startBrandMediaAi?(
+    context: RequestContext,
+    ticket: BrandMediaAiTicket,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof BrandMediaAiRunSchema>>;
   prepare?(
     context: RequestContext,
     fields: z.infer<typeof accountPreparationRequest>,
@@ -634,15 +648,80 @@ export function createDEntryAccountWorkbenchHandlers(
         }
         return true;
       }
+      // A bounded BrandMedia instruction can use more bytes than the
+      // default account RPC, particularly after UTF-8 or JSON escaping.
       const body = await readBody(
         request,
         operation === 'rpc'
           ? 2 * accountPromptMaxEnvelopeBytes + 4096
-          : 16384 + 4096,
+          : operation === 'brand-media-ai'
+            ? 64 * 1024
+            : 16384 + 4096,
         signal,
       );
       const owner = dependencies.owner();
       if (!owner) throw unavailable();
+      if (operation === 'brand-media-ai') {
+        const { organizationId, ticket } = inputs[operation].parse(body);
+        if (
+          !owner.startBrandMediaAi ||
+          organizationId !== ticket.identity.organizationId
+        )
+          throw denied();
+        const login = await context(
+          token,
+          organizationId,
+          ticket.identity.workspaceId,
+          signal,
+        );
+        try {
+          // The accepted button action owns admission even if its observer closes.
+          const run = await owner.startBrandMediaAi(
+            login,
+            ticket,
+            AbortSignal.any([service, AbortSignal.timeout(60_000)]),
+          );
+          if (!response.destroyed)
+            json(response, BrandMediaAiRunSchema.parse(run));
+        } catch (cause) {
+          if (!(
+            cause instanceof BrandMediaError ||
+            cause instanceof EmployeeModuleError
+          ))
+            throw cause;
+          const revoked =
+            cause instanceof EmployeeModuleError &&
+            cause.code === 'module_unavailable';
+          const messages: Record<string, string> = {
+            generation_busy: '该选题或稿件还有一项生成未结清。',
+            image_channel_unavailable:
+              '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
+            source_too_long:
+              '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
+            source_text_unavailable:
+              '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
+            source_unavailable: '原稿或参考资料已不可用，请重新选择。',
+            source_changed: '原稿或参考资料已更新，请核对最新版本。',
+            module_unavailable: '当前员工的品牌自媒体授权已撤回。',
+          };
+          if (!response.destroyed)
+            json(
+              response,
+              {
+                error: {
+                  code: revoked ? 'AUTHORIZATION_DENIED' : 'CONFLICT',
+                  message:
+                    messages[cause.code] ??
+                    '选题或稿件已有更新，请刷新后重试。',
+                  requestId: login.requestId,
+                  retryable: false,
+                },
+              },
+              revoked ? 403 : 409,
+            );
+        }
+        return true;
+      }
       if (operation === 'first-entry') {
         const { organizationId, ...fields } = inputs[operation].parse(body);
         const login = await context(

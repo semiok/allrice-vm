@@ -30,6 +30,8 @@ import {
 } from './account-employee-tool-guard.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
+import { createAccountBrandMedia } from './account-brand-media.js';
+import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -102,6 +104,7 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
 async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
   antCollab?: Parameters<typeof installAccountEmployeeTools>[1]['antCollab'],
+  restrictBrandMedia?: true,
 ) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
@@ -268,6 +271,22 @@ async function managedFixture(
   });
 
   const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  const brandMedia = restrictBrandMedia
+    ? createAccountBrandMedia(
+        ctx,
+        {
+          rootKind: (current) =>
+            current === agent ? 'brand-media' : 'ordinary',
+          input: () => undefined,
+          grant: async () => null,
+          read: async () => {
+            throw Error('Unexpected brand read');
+          },
+        },
+        lifetime.signal,
+        accountBrandMediaDescriptor,
+      )
+    : undefined;
   await ctx.plugin({
     inject: ['tools'],
     async apply(scope) {
@@ -287,6 +306,7 @@ async function managedFixture(
         ],
         lifetime: lifetime.signal,
         antCollab,
+        brandMedia,
         readCurrent,
       });
     },
@@ -342,6 +362,25 @@ async function managedFixture(
     },
   };
 }
+
+it('blocks the registered employee tools when a BrandMedia root owns the turn', async () => {
+  const fixture = await managedFixture('read-only', undefined, true);
+  try {
+    expect(await fixture.call('bash', fixture.shellArgs)).toMatchObject({
+      isError: true,
+      error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+    });
+    expect(fixture.shell).not.toHaveBeenCalled();
+    expect(
+      await fixture.call('bash', fixture.shellArgs, fixture.peer),
+    ).not.toMatchObject({
+      isError: true,
+    });
+    expect(fixture.shell).toHaveBeenCalledOnce();
+  } finally {
+    await fixture.close();
+  }
+});
 
 it('rejects a late managed tool from a revoked subagent even after reinstall', async () => {
   const { ctx, execute } = await createToolRuntime();

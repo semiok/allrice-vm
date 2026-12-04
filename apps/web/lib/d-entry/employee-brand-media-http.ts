@@ -1,6 +1,10 @@
 import { z } from 'zod';
+import { NextRequest } from 'next/server';
 import {
   AddEmployeeModuleInputSchema,
+  BrandMediaAiActionSchema,
+  BrandMediaAiRunSchema,
+  BrandMediaAiTicketSchema,
   BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceCommandSchema,
@@ -14,6 +18,7 @@ import {
 import {
   BrandContentError,
   addEmployeeInstanceModule,
+  cancelBrandMediaAiRun,
   commandBrandMediaUser,
   DataAccessError,
   EmployeeInstanceError,
@@ -23,6 +28,7 @@ import {
   listBrandContentBrands,
   listEmployeeInstanceModules,
   readBrandMedia,
+  readBrandMediaAiRuns,
   ReferenceLibraryError,
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
@@ -36,6 +42,12 @@ import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
+import { sessionCookieName } from '../identity/session';
+import {
+  DEntryWorkerProblem,
+  readDEntryWorkerJson,
+  requestAccountWorkbench,
+} from './native-worker';
 import type { PanelRoute } from './employee-panels-http';
 
 const bindingRevisionHeader = 'x-allrice-module-binding-revision';
@@ -121,6 +133,75 @@ function errorResponse(error: unknown) {
   for (const [header, value] of Object.entries(workbenchFileHeaders))
     response.headers.set(header, value);
   return response;
+}
+
+export async function employeeBrandMediaAi(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const write = request.method === 'POST';
+    const { current, expectedLogin } = await brandMediaRequest(
+      request,
+      route,
+      write,
+    );
+    const { context, access } = await current();
+    if (!write) {
+      const query = new URL(request.url).searchParams;
+      const articleId = query.get('articleId');
+      const before = query.get('before');
+      const history = articleId
+        ? {
+            articleId: UuidSchema.parse(articleId),
+            ...(before && { before: UuidSchema.parse(before) }),
+            receipts: query.get('receipt') === 'article',
+          }
+        : undefined;
+      return Response.json(
+        await readBrandMediaAiRuns(context, access, history),
+        {
+          headers: workbenchFileHeaders,
+        },
+      );
+    }
+    if (!expectedLogin || expectedLogin !== context.sessionId)
+      throw new DataAccessError('authorization_denied');
+    const action = BrandMediaAiActionSchema.parse(await request.json());
+    if (action.action === 'cancel')
+      return Response.json(
+        await cancelBrandMediaAiRun(context, access, action.id),
+        { headers: workbenchFileHeaders },
+      );
+    const token = new NextRequest(request.url, {
+      headers: request.headers,
+    }).cookies.get(sessionCookieName)?.value;
+    if (!token) throw new DataAccessError('authentication_required');
+    const ticket = BrandMediaAiTicketSchema.parse({
+      identity: access.identity,
+      bindingRevision: access.bindingRevision,
+      input: action.input,
+    });
+    const upstream = await requestAccountWorkbench(
+      { context, token, signal: request.signal },
+      'brand-media-ai',
+      { ticket },
+    );
+    const run = await readDEntryWorkerJson(
+      upstream,
+      BrandMediaAiRunSchema.parse,
+    );
+    await current();
+    request.signal.throwIfAborted();
+    return Response.json(run, { headers: workbenchFileHeaders });
+  } catch (error) {
+    if (error instanceof DEntryWorkerProblem)
+      return Response.json(error.problem, {
+        headers: workbenchFileHeaders,
+        status: error.status === 404 ? 403 : error.status,
+      });
+    return errorResponse(error);
+  }
 }
 
 function withTarget(

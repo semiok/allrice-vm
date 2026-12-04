@@ -38,6 +38,10 @@ import type { TransactionSql } from 'postgres';
 import { businessDeliverablePredicate } from './organization-dashboard.ts';
 import { isBusinessDeliverable } from './workbench-file-personal.ts';
 import {
+  brandMediaAiDeliveryPattern,
+  brandMediaAiDeliveryPrefix,
+} from './brand-media/account-root.ts';
+import {
   requireTenantAdministrationAuthority,
   requireTenantAdministrationTarget,
 } from './tenant-administration.ts';
@@ -49,7 +53,10 @@ import {
   assertToolBrokerSourceFile,
 } from './execution/tool-broker.ts';
 import { runtimePolicyDigest } from './runtime-policy.ts';
-import { workbenchFileAccess } from './workbench-file-access.ts';
+import {
+  workbenchFileAccess,
+  workbenchOriginFileAccess,
+} from './workbench-file-access.ts';
 import { recordTransactionRetry } from './core/transaction-retries.ts';
 import {
   parseOfficeDeliveryReceiptForObject,
@@ -239,6 +246,7 @@ async function artifactRows(
     includeUnavailable?: boolean;
     businessOnly?: boolean;
     lockObjects?: boolean;
+    allowBrandMedia?: boolean;
   },
 ) {
   return db<
@@ -257,6 +265,7 @@ async function artifactRows(
         and (o.retention_until is null or o.retention_until>clock_timestamp())))
       and (${!delivery?.ownedRunIds} or a.run_id=any(${[...(delivery?.ownedRunIds ?? [])]}::uuid[]))
       and (${!delivery?.businessOnly} or a.version_id is null or a.kind in ('document','plan','file','changeset'))
+      and (${delivery?.allowBrandMedia === true} or coalesce(a.request_id,'') not like ${brandMediaAiDeliveryPattern})
       and (${artifactId}::uuid is null or v.id=${artifactId}::uuid)
       and (${runId}::uuid is null or a.run_id=${runId}::uuid)
       and (${includeToolResults} or coalesce(a.provenance->>'kind','') <> 'project_snapshot')
@@ -957,6 +966,7 @@ export async function readArtifact(
   sessionId: string,
   id: string,
   lockRead = false,
+  allowBrandMedia = false,
 ) {
   UuidSchema.parse(id);
   const [row] = await artifactRows(
@@ -972,18 +982,35 @@ export async function readArtifact(
     undefined,
     null,
     true,
-    { lockObjects: lockRead },
+    { lockObjects: lockRead, allowBrandMedia },
   );
   if (!row) fail('artifact_not_found');
   const artifact = mapArtifact(row);
-  const fileAccess = await workbenchFileAccess(
-    context,
-    artifact.object.id,
-    db,
-    lockRead,
-  );
-  if (fileAccess && !fileAccess.canRead) fail('artifact_not_found');
+  if (
+    !(await artifactFileReadable(
+      db,
+      context,
+      row.publication_call_id,
+      artifact.object.id,
+      lockRead,
+    ))
+  )
+    fail('artifact_not_found');
   return artifact;
+}
+
+async function artifactFileReadable(
+  db: Reader,
+  context: RequestContext | WorkbenchPrincipal,
+  publicationCallId: string | null,
+  objectId: string,
+  lockRead = false,
+) {
+  if (publicationCallId?.startsWith(brandMediaAiDeliveryPrefix))
+    return (await workbenchOriginFileAccess(context, objectId, db, lockRead))
+      .canRead;
+  const access = await workbenchFileAccess(context, objectId, db, lockRead);
+  return !access || access.canRead;
 }
 export async function getWorkbenchArtifact(
   context: WorkbenchPrincipal,
@@ -1039,12 +1066,14 @@ export async function inspectTenantRunArtifacts(
         const artifact = mapArtifact(row);
         if (!isBusinessDeliverable(artifact.kind, artifact.provenance.kind))
           continue;
-        const access = await workbenchFileAccess(
-          issuer,
-          artifact.object.id,
-          tx,
-        );
-        if (!access || access.canRead)
+        if (
+          await artifactFileReadable(
+            tx,
+            issuer,
+            row.publication_call_id,
+            artifact.object.id,
+          )
+        )
           visible.push({
             ...artifact,
             version: { ...artifact.version, changeSummary: null },
@@ -1113,12 +1142,15 @@ export async function inspectCompanyDeliverable(
     );
     if (!artifactRow) fail('artifact_not_found');
     const artifact = mapArtifact(artifactRow);
-    const fileAccess = await workbenchFileAccess(
-      issuer,
-      artifact.object.id,
-      tx,
-    );
-    if (fileAccess && !fileAccess.canRead) fail('artifact_not_found');
+    if (
+      !(await artifactFileReadable(
+        tx,
+        issuer,
+        artifactRow.publication_call_id,
+        artifact.object.id,
+      ))
+    )
+      fail('artifact_not_found');
     await tx`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
       values(${organizationId},${row.workspace_id},${issuer.actor.id},'company.deliverable.inspected','artifact',${artifactId},'recorded','read_only_company_delivery',${tx.json({ subjectId: row.owner_id, sessionId: row.session_id, readOnly: true })})`;
     const sourceRows =

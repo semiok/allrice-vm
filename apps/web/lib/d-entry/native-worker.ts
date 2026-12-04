@@ -125,6 +125,7 @@ export function requestAccountWorkbench(
     | 'bundle'
     | 'status'
     | 'delegation'
+    | 'brand-media-ai'
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,

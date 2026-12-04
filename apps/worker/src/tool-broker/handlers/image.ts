@@ -18,6 +18,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import {
   requestCodexImage,
   CodexImageGenerationFailedError,
+  CodexImageOutcomeUnknownError,
 } from '../../codex-image-broker.js';
 import { loadHarnessImages } from '../../harness/prompt-images.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
@@ -264,7 +265,10 @@ export const generateImage: RiceToolHandler = async ({
   } catch (error) {
     const code =
       error instanceof HandlerError ? error.code : 'IMAGE_RESULT_UNKNOWN';
-    if (error instanceof CodexImageGenerationFailedError)
+    if (
+      error instanceof CodexImageGenerationFailedError ||
+      error instanceof CodexImageOutcomeUnknownError
+    )
       await recordImageReceipt({
         context: input.context,
         operationId: claimed.id,

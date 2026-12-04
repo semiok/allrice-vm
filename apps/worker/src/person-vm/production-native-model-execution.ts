@@ -2861,7 +2861,9 @@ export function createProductionNativeModelExecution(
                   context: structuredClone(context),
                   vm: binding,
                   execution,
-                  native,
+                  native: accountAdmission.brandMediaAi
+                    ? { ...native, brandMediaAi: true }
+                    : native,
                   employeeInstanceId: identity.employeeInstanceId,
                   employeeRelease: identity.employeeVersionId,
                   allriceThreadRef: session.threadId,
@@ -3622,7 +3624,7 @@ export function createProductionNativeModelExecution(
               JSON.stringify(call) !== JSON.stringify(entry.call)
             )
               return reject();
-            await lock(
+            return lock(
               AbortSignal.any([signal, entry.delivery]),
               tx as BusinessTransaction,
             );
@@ -3638,7 +3640,7 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           const current = AbortSignal.any([signal, entry.delivery]);
-          await entry.account.lockAdmission(
+          return entry.account.lockAdmission(
             current,
             transaction as BusinessTransaction,
           );
@@ -3847,6 +3849,9 @@ export function createProductionNativeModelExecution(
           if (!entry?.delivery) return undefined;
           const active = AbortSignal.any([signal, entry.delivery, entry.route]);
           active.throwIfAborted();
+          // This admitted page action already carries its exact fixed excerpt
+          // set. Links inside a reference are part of the source text.
+          if (entry.account?.brandMediaAi) return undefined;
           const prepared = await prepareFileMentions(
             call,
             messages,

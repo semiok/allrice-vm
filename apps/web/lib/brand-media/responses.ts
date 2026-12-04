@@ -66,6 +66,12 @@ export function brandMediaErrorResponse(error: unknown) {
         not_found: '未找到当前员工的品牌自媒体记录。',
         version_conflict: '记录已更新，请刷新后继续；本次没有覆盖。',
         request_conflict: '这个请求标识已用于另一项操作，请核对原结果。',
+        generation_busy: '该选题或稿件还有一项生成未结清。',
+        image_channel_unavailable:
+          '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
+        source_too_long: '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
+        source_text_unavailable:
+          '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
         invalid_state: '当前状态不允许这项操作，已发布文章请先改回已排期。',
         source_unavailable:
           '固定资料、来源记录或交付文件已不可用，请重新核对。',

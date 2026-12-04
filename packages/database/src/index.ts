@@ -505,6 +505,7 @@ export {
   readReferenceBytes,
 } from './reference-image-read.ts';
 export * from './brand-media/server-wiring.ts';
+export * from './brand-media/account-ai.ts';
 export * from './employees/employee-module-bindings.ts';
 
 // Host-only named baseline callers; internal SQL/source bindings stay private.

@@ -45,6 +45,7 @@ import {
 } from './account-workbench-http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
+import { startAccountBrandMedia } from './account-brand-media-start.js';
 
 type NativeCarrier = Pick<
   DEntryAccountDocument,
@@ -245,6 +246,9 @@ export function createStageAAccountWorkbenchOwner(input: {
   }
 
   const owner: DEntryAccountWorkbenchOwner = {
+    startBrandMediaAi(context, ticket, signal) {
+      return startAccountBrandMedia(runtime, context, ticket, signal);
+    },
     async firstEntry(context, fields, signal) {
       const caller = AbortSignal.any([signal, lifetime]);
       const workspaceId = fields.workspaceId;

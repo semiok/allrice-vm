@@ -29,7 +29,7 @@ export function sameEmployeeModuleRelease(
 }
 /** Caller supplies the current authenticated, locked instance scope. */
 export async function readEmployeeModuleBinding(
-  tx: postgres.TransactionSql,
+  tx: postgres.Sql | postgres.TransactionSql,
   scope: EmployeeModuleScope,
   moduleId: string,
   lock = true,
@@ -56,7 +56,7 @@ export async function readEmployeeModuleBinding(
 /** The same gate is usable with a frozen exact release/revision. It never
  * upgrades a Run by looking up the latest version under a display name. */
 export async function requireEmployeeModuleBinding(
-  tx: postgres.TransactionSql,
+  tx: postgres.Sql | postgres.TransactionSql,
   scope: EmployeeModuleScope,
   release: EmployeeModuleRelease,
   expectedBindingRevision?: number,

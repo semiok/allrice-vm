@@ -6,6 +6,73 @@ import {
   type BrandMediaRelay,
 } from './brand-media-egress.js';
 
+it.each(['account login', 'provider grant'])(
+  'refuses an expired %s before any HTTP bytes are sent',
+  async (expired) => {
+    const receivedRequest = vi.fn();
+    const provider = createServer(receivedRequest);
+    let accepted = false;
+    provider.on('connection', () => {
+      accepted = true;
+    });
+    provider.listen(0, '127.0.0.1');
+    await once(provider, 'listening');
+    const target = `http://127.0.0.1:${(provider.address() as { port: number }).port}/image`;
+    const assertCurrent = vi.fn(() => {
+      expect(accepted).toBe(true);
+      if (expired === 'account login')
+        throw Error('fixture authorization expired');
+    });
+    const relay = await openBrandMediaRelay(
+      [target],
+      (send) => send(assertCurrent),
+      undefined,
+      { once: true },
+    );
+    try {
+      const received = await new Promise<[number | undefined, unknown]>(
+        (resolve, reject) => {
+          const local = request(
+            {
+              socketPath: relay.descriptor.socketPath,
+              method: 'POST',
+              path: '/',
+              headers: {
+                'x-allrice-provider-target': target,
+                'x-allrice-provider-token': relay.descriptor.token,
+                ...(expired === 'provider grant' && {
+                  authorization: `Bearer fixture.${Buffer.from(JSON.stringify({ exp: 1 })).toString('base64url')}.fixture`,
+                }),
+              },
+            },
+            (response) => {
+              response.on('end', () =>
+                resolve([
+                  response.statusCode,
+                  response.headers['x-allrice-send-denied'],
+                ]),
+              );
+              response.resume();
+            },
+          );
+          local.on('error', reject);
+          local.end('{"prompt":"synthetic image"}');
+        },
+      );
+      expect(received).toEqual([403, 'before-send']);
+      expect(accepted).toBe(true);
+      expect(assertCurrent).toHaveBeenCalledTimes(
+        expired === 'account login' ? 1 : 0,
+      );
+      expect(receivedRequest).not.toHaveBeenCalled();
+    } finally {
+      await relay.close();
+      provider.closeAllConnections();
+      await new Promise<void>((done) => provider.close(() => done()));
+    }
+  },
+);
+
 it('writes an authorized POST under the send guard, releases before response, and denies the next POST', async () => {
   let finishResponse!: () => void;
   const responseReady = new Promise<void>((resolve) => {

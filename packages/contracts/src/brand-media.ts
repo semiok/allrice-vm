@@ -382,7 +382,18 @@ export const BrandMediaWorkspaceReadResultSchema = z.discriminatedUnion(
   'view',
   [
     topicReadResult.extend({ items: z.array(BrandMediaWorkspaceTopicSchema) }),
-    ...articleReadResults,
+    articleReadResults[0].extend({
+      counts: z
+        .object({
+          draft: z.number().int().nonnegative(),
+          scheduled: z.number().int().nonnegative(),
+          published: z.number().int().nonnegative(),
+        })
+        .strict()
+        .optional(),
+    }),
+    articleReadResults[1],
+    articleReadResults[2],
   ],
 );
 const topicMutationResult = z

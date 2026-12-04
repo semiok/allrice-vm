@@ -104,9 +104,17 @@ export function nativeCallKey(binding: ModelCallBinding): string {
 export function createPostgresModelGatewayStore(
   db: postgres.Sql,
   listenCapacity?: ListenCapacity,
+  transaction?: postgres.TransactionSql,
 ): ModelGatewayStore {
   const json = (value: unknown) =>
     db.json(JSON.parse(JSON.stringify(value)) as postgres.JSONValue);
+  const claimSql = transaction ?? db;
+  async function withTransaction<T>(
+    apply: (tx: postgres.TransactionSql) => Promise<T>,
+  ): Promise<T> {
+    if (transaction) return apply(transaction);
+    return db.begin(apply) as Promise<T>;
+  }
   return {
     async reserveNativeCall(binding) {
       if (
@@ -123,7 +131,7 @@ export function createPostgresModelGatewayStore(
       const digest = createHash('sha256')
         .update(JSON.stringify(binding))
         .digest('hex');
-      const rows = await db<{ id: string }[]>`
+      const rows = await claimSql<{ id: string }[]>`
         insert into allrice_model_gateway_calls
           (id,native_key,person_id,organization_id,binding,request_digest)
         values(${randomUUID()},${key},${binding.vm.personId},${binding.vm.organizationId},
@@ -135,7 +143,7 @@ export function createPostgresModelGatewayStore(
       const id = randomUUID();
       const key = nativeCallKey(binding);
       const identity = json(binding);
-      const rows = await db<{ id: string }[]>`
+      const rows = await claimSql<{ id: string }[]>`
         insert into allrice_model_gateway_calls
           (id,native_key,person_id,organization_id,binding,request_digest)
         select ${id},${key},${binding.vm.personId},${binding.vm.organizationId},
@@ -210,7 +218,7 @@ export function createPostgresModelGatewayStore(
       };
     },
     async tryStartAttempt(attempt) {
-      return db.begin(async (tx) => {
+      return withTransaction(async (tx) => {
         const [call] = await tx<
           { person_id: string; provider: string }[]
         >`select person_id, binding->>'provider' as provider from allrice_model_gateway_calls where id=${attempt.callId}`;
@@ -238,10 +246,10 @@ export function createPostgresModelGatewayStore(
           await tx`insert into allrice_model_gateway_slots(person_id,slot,attempt_id,owner_id)
           values(${attempt.personId},${slot},${attempt.id},${attempt.ownerId})`;
         return true;
-      }) as Promise<boolean>;
+      });
     },
     async finishAttempt(receipt) {
-      await db.begin(async (tx) => {
+      await withTransaction(async (tx) => {
         const [row] = await tx<
           AttemptRow[]
         >`select * from allrice_model_gateway_attempts where id=${receipt.id} for update`;
@@ -286,14 +294,16 @@ export function createPostgresModelGatewayStore(
         ).map(fromRow),
       );
     },
-    async reconcileOwner(ownerId, evidenceRef) {
+    async reconcileOwner(ownerId, evidenceRef, attemptId) {
       if (!evidenceRef.trim())
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
-      return db.begin(async (tx) => {
+      return withTransaction(async (tx) => {
         const rows = await tx<
           AttemptRow[]
         >`select * from allrice_model_gateway_attempts
-          where owner_id=${ownerId} and (closed_at is null or
+          where owner_id=${ownerId}
+            and (${attemptId ?? null}::uuid is null or id=${attemptId ?? null}::uuid)
+            and (closed_at is null or
             (receipt->>'outcome'='unknown' and recovery_evidence_ref is null))
           order by id for update`;
         for (const row of rows) {
@@ -307,7 +317,7 @@ export function createPostgresModelGatewayStore(
           await tx`select pg_notify(${CHANNEL},${row.person_id})`;
         }
         return rows.length;
-      }) as Promise<number>;
+      });
     },
   };
 }

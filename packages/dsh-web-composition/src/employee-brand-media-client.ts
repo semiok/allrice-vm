@@ -1,5 +1,7 @@
 import {
   ApiErrorSchema,
+  BrandMediaAiActionSchema,
+  BrandMediaAiRunSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
@@ -9,9 +11,14 @@ import {
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
+  type BrandMediaAiInput,
+  type BrandMediaArticle,
   type BrandMediaWorkspaceCommand,
+  type ReferencePublicationQuery,
+  type ReferenceRevision,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
 import { parseArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import {
@@ -74,6 +81,19 @@ export function createEmployeeBrandMediaClient(
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
   };
+  const materials = createEmployeePanelsHttpClient(
+    { ...selections, employeeInstanceId: scope.employeeInstanceId },
+    {
+      fetch(input, init) {
+        const headers = new Headers(init?.headers);
+        headers.set('x-allrice-organization-id', scope.organizationId);
+        headers.set('x-allrice-workspace-id', scope.workspaceId);
+        return fetcher(input, { ...init, headers });
+      },
+      expectedViewerId: scope.personId,
+      lifetimeSignal: signal,
+    },
+  );
 
   async function call(url: string, active: AbortSignal, body?: unknown) {
     active.throwIfAborted();
@@ -125,7 +145,105 @@ export function createEmployeeBrandMediaClient(
     return `/api/v1/workbench/files/${UuidSchema.parse(objectId)}/${action}?${query}`;
   }
 
+  async function selectEnterpriseMaterial(
+    revision: Pick<ReferenceRevision, 'sourceId' | 'revisionId'>,
+  ) {
+    const result = await materials.selectMaterial(
+      { workspaceId: scope.workspaceId, revisionId: revision.revisionId },
+      signal,
+    );
+    if (
+      result.viewerId !== scope.personId ||
+      result.workspaceId !== scope.workspaceId ||
+      result.selection.sourceId !== revision.sourceId ||
+      result.selection.revisionId !== revision.revisionId ||
+      !result.readCapabilities?.text
+    )
+      throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+    return result.selection;
+  }
+
+  async function fileInfo(file: { objectId: string; checksum: string }) {
+    const objectId = UuidSchema.parse(file.objectId);
+    const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+    const result = fileMetadata.parse(
+      await (
+        await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
+      ).json(),
+    );
+    signal.throwIfAborted();
+    if (
+      result.viewerId !== scope.personId ||
+      result.objectId !== objectId ||
+      result.checksum !== file.checksum
+    )
+      throw Error('当前版本的文件不可用。');
+    return result;
+  }
+
   return {
+    async enterpriseMaterials(
+      query: Partial<ReferencePublicationQuery>,
+      active: AbortSignal,
+    ) {
+      const result = await materials.queryMaterials(
+        { workspaceId: scope.workspaceId, query },
+        active,
+      );
+      if (result.viewerId !== scope.personId)
+        throw new EmployeePluginUnavailableError();
+      return result;
+    },
+    async pinEnterpriseMaterial(revision: ReferenceRevision) {
+      const selected = await selectEnterpriseMaterial(revision);
+      return {
+        origin: 'reference' as const,
+        sourceId: selected.sourceId,
+        revisionId: selected.revisionId,
+      };
+    },
+    async referenceName(pin: BrandMediaArticle['references'][number]) {
+      if (pin.origin !== 'reference')
+        return (await fileInfo(pin.file)).fileName;
+      const reference = await selectEnterpriseMaterial(pin);
+      return `${reference.fileName} · v${reference.revision}`;
+    },
+    async aiRuns() {
+      return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
+    },
+    async aiArticleReceipts(articleId: string) {
+      const query = new URLSearchParams({
+        ...selections,
+        articleId,
+        receipt: 'article',
+      });
+      return z
+        .array(BrandMediaAiRunSchema)
+        .parse(await json('/ai', undefined, query));
+    },
+    async aiConflicts(articleId: string, before?: string) {
+      const query = new URLSearchParams({ ...selections, articleId });
+      if (before) query.set('before', before);
+      return z
+        .array(BrandMediaAiRunSchema)
+        .parse(await json('/ai', undefined, query));
+    },
+    async startAi(input: BrandMediaAiInput) {
+      return BrandMediaAiRunSchema.parse(
+        await json(
+          '/ai',
+          BrandMediaAiActionSchema.parse({ action: 'start', input }),
+        ),
+      );
+    },
+    async cancelAi(id: string) {
+      return BrandMediaAiRunSchema.parse(
+        await json(
+          '/ai',
+          BrandMediaAiActionSchema.parse({ action: 'cancel', id }),
+        ),
+      );
+    },
     async context() {
       return BrandMediaWorkspaceContextSchema.parse(await json('/context'));
     },
@@ -161,25 +279,7 @@ export function createEmployeeBrandMediaClient(
         await json('/files', upload.parse(input)),
       );
     },
-    async fileInfo(file: { objectId: string; checksum: string }) {
-      const objectId = UuidSchema.parse(file.objectId);
-      const query = new URLSearchParams({
-        workspaceId: scope.workspaceId,
-      });
-      const result = fileMetadata.parse(
-        await (
-          await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
-        ).json(),
-      );
-      signal.throwIfAborted();
-      if (
-        result.viewerId !== scope.personId ||
-        result.objectId !== objectId ||
-        result.checksum !== file.checksum
-      )
-        throw Error('当前版本的文件不可用。');
-      return result;
-    },
+    fileInfo,
     async previewFile(
       objectId: string,
       page?: { source?: boolean; offset?: number },

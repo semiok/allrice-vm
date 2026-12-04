@@ -95,20 +95,23 @@ export async function generateCodexImage(models, params, request = fetch) {
     );
   }
   if (!response.ok) {
-    await response.body?.cancel();
-    throw Error(
-      response.status === 401 || response.status === 403
-        ? 'IMAGE_AUTH_REQUIRED'
-        : response.status === 429
-          ? 'IMAGE_RATE_LIMITED'
-          : response.status === 400 || response.status === 404
-            ? 'IMAGE_MODEL_UNAVAILABLE'
-            : 'IMAGE_RESULT_UNKNOWN',
-    );
+    await response.body?.cancel().catch(() => {});
+    return {
+      status: [400, 401, 403, 404, 429].includes(response.status)
+        ? 'failed'
+        : 'unknown',
+      httpStatus: response.status,
+      workModel: params.workModel,
+      imageModel: params.imageModel,
+      requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,
+      usage: null,
+    };
   }
   let imageBase64;
   let imageFailed = false;
   let completed = false;
+  let providerFailed = false;
+  let interrupted = false;
   let usage = null;
   let total = 0;
   let pending = '';
@@ -123,12 +126,53 @@ export async function generateCodexImage(models, params, request = fetch) {
     } catch {
       throw Error('IMAGE_RESULT_INVALID');
     }
-    if (
+    const interruption =
       event.type === 'error' ||
       event.type === 'response.failed' ||
-      event.type === 'response.incomplete'
-    )
-      throw Error('IMAGE_GENERATION_FAILED');
+      event.type === 'response.incomplete';
+    if (interruption || event.type === 'response.completed') {
+      providerFailed ||= event.type === 'response.failed';
+      interrupted ||= interruption;
+      completed ||= !interruption;
+      const u = event.response?.usage;
+      if (u) {
+        const count = (value) =>
+          Number.isSafeInteger(value) && value >= 0 ? value : null;
+        const inputTokens = count(u.input_tokens);
+        const outputTokens = count(u.output_tokens);
+        const cached = count(u.input_tokens_details?.cached_tokens);
+        const total =
+          inputTokens !== null && outputTokens !== null
+            ? count(inputTokens + outputTokens)
+            : null;
+        const declaredTotal = count(u.total_tokens);
+        const contradictory =
+          (inputTokens !== null && outputTokens !== null && total === null) ||
+          (u.total_tokens !== undefined &&
+            (declaredTotal === null ||
+              declaredTotal < Math.max(inputTokens ?? 0, outputTokens ?? 0) ||
+              (total !== null && declaredTotal !== total)));
+        usage =
+          contradictory ||
+          (inputTokens === null &&
+            outputTokens === null &&
+            declaredTotal === null)
+            ? null
+            : {
+                inputTokens,
+                outputTokens,
+                ...(total === null &&
+                  declaredTotal !== null && { totalTokens: declaredTotal }),
+                cachedInputTokens:
+                  inputTokens !== null &&
+                  cached !== null &&
+                  cached <= inputTokens
+                    ? cached
+                    : null,
+              };
+      }
+    }
+    if (interrupted) return;
     if (
       event.type === 'response.output_item.done' &&
       event.item?.type === 'image_generation_call'
@@ -136,7 +180,7 @@ export async function generateCodexImage(models, params, request = fetch) {
       // A failed attempt has no result. The same provider response may still
       // continue and deliver an image, so wait for its complete receipt.
       if (event.item.status === 'failed') {
-        if (event.item.result) throw Error('IMAGE_RESULT_INVALID');
+        if (event.item.result) interrupted = true;
         imageFailed = true;
         return;
       }
@@ -144,29 +188,11 @@ export async function generateCodexImage(models, params, request = fetch) {
         imageBase64 ||
         typeof event.item.result !== 'string' ||
         event.item.result.length > 11_000_000
-      )
-        throw Error('IMAGE_RESULT_INVALID');
-      imageBase64 = event.item.result;
-    }
-    if (event.type === 'response.completed') {
-      completed = true;
-      const u = event.response?.usage;
-      if (
-        Number.isSafeInteger(u?.input_tokens) &&
-        u.input_tokens >= 0 &&
-        Number.isSafeInteger(u?.output_tokens) &&
-        u.output_tokens >= 0
       ) {
-        usage = {
-          inputTokens: u.input_tokens,
-          outputTokens: u.output_tokens,
-          cachedInputTokens:
-            Number.isSafeInteger(u.input_tokens_details?.cached_tokens) &&
-            u.input_tokens_details.cached_tokens >= 0
-              ? u.input_tokens_details.cached_tokens
-              : null,
-        };
+        interrupted = true;
+        return;
       }
+      imageBase64 = event.item.result;
     }
   };
   try {
@@ -181,19 +207,18 @@ export async function generateCodexImage(models, params, request = fetch) {
       }
     }
     consume((pending + decoder.decode()).trim());
-  } catch (error) {
-    throw Error(
-      ['IMAGE_RESULT_INVALID', 'IMAGE_GENERATION_FAILED'].includes(
-        error?.message,
-      )
-        ? error.message
-        : 'IMAGE_RESULT_UNKNOWN',
-    );
+  } catch {
+    interrupted = true;
   }
-  if (!completed || (!imageBase64 && !imageFailed))
-    throw Error('IMAGE_RESULT_UNKNOWN');
+  if (!completed || (!imageBase64 && !imageFailed)) interrupted = true;
   return {
-    ...(imageBase64 ? { imageBase64 } : { status: 'failed' }),
+    ...(providerFailed && !completed
+      ? { status: 'failed' }
+      : interrupted
+        ? { status: 'unknown' }
+        : imageBase64
+          ? { imageBase64 }
+          : { status: 'failed' }),
     workModel: params.workModel,
     imageModel: params.imageModel,
     requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,

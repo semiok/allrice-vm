@@ -63,7 +63,7 @@ export interface ProductionNativeModelExecution {
           tx: NonNullable<
             Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
           >,
-        ) => Promise<void>)
+        ) => Promise<void | (() => void)>)
       | undefined;
     lockAccountExecution?(
       binding: ModelCallBinding,
@@ -71,7 +71,7 @@ export interface ProductionNativeModelExecution {
       transaction: NonNullable<
         Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
       >,
-    ): Promise<void>;
+    ): Promise<void | (() => void)>;
   };
   attach(
     host: HostInput,

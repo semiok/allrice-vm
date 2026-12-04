@@ -1,0 +1,284 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Button,
+  StateDot,
+  TextShimmer,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
+import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
+import type { BrandMediaClient } from './employee-brand-media-files';
+import css from './employee-brand-media.module.css';
+
+export function brandMediaAiActive(run: BrandMediaAiRun) {
+  return (
+    run.state === 'queued' ||
+    run.state === 'running' ||
+    run.state === 'cancelling'
+  );
+}
+
+function runMessage({ input, state }: BrandMediaAiRun) {
+  const name = {
+    topics: 'AI 生成选题',
+    draft: 'AI 撰稿',
+    rewrite: 'AI 改稿',
+    image: 'AI 配图',
+  }[input.operation];
+  return (
+    name +
+    ' · ' +
+    {
+      queued: '等待生成',
+      running: '生成中…',
+      cancelling: '正在取消并确认结算…',
+      succeeded: {
+        topics: '已加入选题库',
+        draft: '稿件已保存',
+        rewrite: '新版本已回填',
+        image: '已加入配图',
+      }[input.operation],
+      failed: '生成失败',
+      uncertain: '结果待核对',
+      cancelled: '已取消',
+      conflict: '已有更新，未覆盖当前版本',
+    }[state]
+  );
+}
+
+export function useBrandMediaAiRuns(
+  client: BrandMediaClient,
+  signal: AbortSignal,
+  enabled: boolean,
+  unavailable: () => void,
+  reload: () => void,
+  write: (
+    operation: (client: BrandMediaClient) => Promise<BrandMediaAiRun>,
+  ) => Promise<BrandMediaAiRun>,
+) {
+  const [runs, setRuns] = useState<BrandMediaAiRun[]>([]);
+  const [readError, setReadError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const currentRuns = useRef<BrandMediaAiRun[]>([]);
+  const version = useRef(0);
+  const reading = useRef<AbortSignal | undefined>(undefined);
+  const request = useRef(false);
+  const failure = useCallback(
+    (cause: unknown) => {
+      if (signal.aborted) return;
+      if (cause instanceof EmployeePluginUnavailableError) unavailable();
+      else
+        setReadError(
+          cause instanceof Error ? cause.message : '无法读取生成状态。',
+        );
+    },
+    [signal, unavailable],
+  );
+  const refresh = useCallback(async () => {
+    if (signal.aborted || reading.current === signal) return;
+    reading.current = signal;
+    const before = ++version.current;
+    try {
+      const result = await client.aiRuns();
+      if (signal.aborted || before !== version.current) return;
+      if (
+        result.some(
+          (run) =>
+            !brandMediaAiActive(run) &&
+            currentRuns.current.some(
+              (prior) => prior.id === run.id && brandMediaAiActive(prior),
+            ),
+        )
+      )
+        reload();
+      currentRuns.current = result;
+      setRuns(result);
+      setReadError('');
+    } catch (cause) {
+      if (before === version.current) failure(cause);
+    } finally {
+      if (reading.current === signal) reading.current = undefined;
+    }
+  }, [client, failure, reload, signal]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    void refresh();
+    const visible = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', visible);
+    return () => document.removeEventListener('visibilitychange', visible);
+  }, [enabled, refresh]);
+
+  const pending = runs.some(brandMediaAiActive);
+  const uncertain = runs.some(({ state }) => state === 'uncertain');
+  useEffect(() => {
+    if (!enabled || (!pending && !uncertain)) return;
+    const timer = window.setInterval(
+      () => void refresh(),
+      pending ? 1500 : 5000,
+    );
+    return () => window.clearInterval(timer);
+  }, [enabled, pending, uncertain, refresh]);
+
+  async function change(action: () => Promise<BrandMediaAiRun>) {
+    if (!enabled || request.current) return false;
+    request.current = true;
+    setActionError('');
+    try {
+      const run = await action();
+      signal.throwIfAborted();
+      version.current += 1;
+      const result = [
+        run,
+        ...currentRuns.current.filter((prior) => prior.id !== run.id),
+      ];
+      currentRuns.current = result;
+      setRuns(result);
+      if (!brandMediaAiActive(run)) reload();
+      return true;
+    } catch (cause) {
+      if (!signal.aborted) {
+        setActionError(
+          cause instanceof EmployeePluginUnavailableError
+            ? '当前对话已切换，请重新打开品牌自媒体。'
+            : cause instanceof Error
+              ? cause.message
+              : '无法提交生成请求。',
+        );
+      }
+      void refresh();
+      return false;
+    } finally {
+      request.current = false;
+    }
+  }
+  return {
+    runs,
+    error: actionError || readError,
+    refresh,
+    start: (input: BrandMediaAiInput) =>
+      change(() => write((current) => current.startAi(input))),
+    cancel: (id: string) =>
+      change(() => write((current) => current.cancelAi(id))),
+  };
+}
+
+export function BrandMediaAiStatus({
+  run,
+  cancel,
+  retry,
+  open,
+}: {
+  run: BrandMediaAiRun;
+  cancel: () => void;
+  retry: () => void;
+  open?: () => void;
+}) {
+  const pending = brandMediaAiActive(run);
+  return (
+    <div className={css['ai-status']} data-state={run.state}>
+      <span role="status" className={css.actions}>
+        <StateDot
+          state={
+            run.state === 'succeeded'
+              ? 'done'
+              : pending
+                ? 'ongoing'
+                : run.state === 'failed'
+                  ? 'error'
+                  : 'idle'
+          }
+        />
+        {pending ? (
+          <TextShimmer active>{runMessage(run)}</TextShimmer>
+        ) : (
+          runMessage(run)
+        )}
+      </span>
+      <span className={css.actions}>
+        {pending && run.state !== 'cancelling' && run.canCancel !== false && (
+          <Button size="sm" variant="outline" onClick={cancel}>
+            取消生成
+          </Button>
+        )}
+        {(run.state === 'failed' || run.state === 'cancelled') && (
+          <Button size="sm" variant="outline" onClick={retry}>
+            重试
+          </Button>
+        )}
+        {open && (
+          <Button size="sm" variant="outline" onClick={open}>
+            查看稿件
+          </Button>
+        )}
+      </span>
+      {run.draft && run.state === 'conflict' && (
+        <details className={css['generated-draft']}>
+          <summary>查看保留的 AI 稿</summary>
+          <strong>{run.draft.title}</strong>
+          <p>{run.draft.text}</p>
+        </details>
+      )}
+    </div>
+  );
+}
+
+export function BrandMediaAiHistory({
+  articleId,
+  client,
+}: {
+  articleId: string;
+  client: BrandMediaClient;
+}) {
+  const [history, setHistory] = useState<BrandMediaAiRun[]>();
+  const [next, setNext] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  async function load(before?: string) {
+    setBusy(true);
+    setError(false);
+    try {
+      const batch = await client.aiConflicts(articleId, before);
+      setHistory((existing) =>
+        before ? [...(existing ?? []), ...batch] : batch,
+      );
+      setNext(batch.length === 10 ? batch.at(-1)?.id : undefined);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className={css['ai-history']}>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={busy}
+        onClick={() => {
+          if (history) setHistory(undefined);
+          else void load();
+        }}
+      >
+        {history ? '收起冲突稿件' : '查看历史冲突稿'}
+      </Button>
+      {error && <p role="alert">无法读取历史冲突稿，请重试。</p>}
+      {history?.length === 0 && <p role="status">没有保留的冲突稿件。</p>}
+      {history?.map(
+        (run) =>
+          run.draft && (
+            <details className={css['generated-draft']} key={run.id}>
+              <summary>{run.draft.title}</summary>
+              <p>{run.draft.text}</p>
+            </details>
+          ),
+      )}
+      {history && next && (
+        <Button size="sm" disabled={busy} onClick={() => void load(next)}>
+          查看更早的冲突稿
+        </Button>
+      )}
+    </div>
+  );
+}

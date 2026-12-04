@@ -25,6 +25,7 @@ import {
   IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
+import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
@@ -55,11 +56,14 @@ import {
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
+  readLockedPersonVmEmployeeInstructions,
   readPlatformModelSettings,
   withDEntryAccountModelPoolDispatch,
   subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
+import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import {
   createRuntimeFixtureDatabase,
@@ -124,6 +128,7 @@ import {
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
+import { openBrandMediaAiBrowserRunner } from './fixtures/account-brand-media-ai-browser';
 
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import {
@@ -2002,7 +2007,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   () => {
     it(
       'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
-      { timeout: 120_000 },
+      { timeout: 240_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
         let browserOpening: ReturnType<typeof chromium.launch> | undefined;
@@ -2032,6 +2037,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
         let storageMock: { mockRestore(): void } | undefined;
+        let brandAi:
+          Awaited<ReturnType<typeof openBrandMediaAiBrowserRunner>> | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -2104,6 +2111,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await closeAcquired(hostOpening, (host) => host.close());
               } finally {
                 try {
+                  await brandAi?.close();
                   await taskRuntime?.close();
                 } finally {
                   // Closing a socket does not join its async request handler.
@@ -2425,12 +2433,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeVersionId: version.id,
             };
             // The isolated rc.2 fixture has already created the native IDs.
-            const claim = await db.begin((tx) =>
-              claimDEntryEmployeeSessionRoot(tx, target, {
+            const claim = await db.begin(async (tx) => {
+              const profile = await readLockedPersonVmEmployeeInstructions(tx, {
+                employeeInstanceId,
+                employeeVersionId: version.id,
+              });
+              return claimDEntryEmployeeSessionRoot(tx, target, {
                 ...preset,
-                instructions: 'Synthetic browser employee',
-              }),
-            );
+                instructions: renderEmployeeInstructions(profile),
+              });
+            });
             expect(claim).toBeTruthy();
             await db.begin((tx) =>
               pinDEntryEmployeeSession(tx, {
@@ -3239,7 +3251,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const claimed = await claimDEntryEmployeeSessionRoot(
                   tx,
                   { ...root, cwd },
-                  { ...preset, instructions: 'Synthetic browser employee' },
+                  source.preset,
                 );
                 expect(claimed).toBeTruthy();
                 await pinDEntryEmployeeSession(tx, {
@@ -3406,6 +3418,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           };
           const owner: DEntryAccountWorkbenchOwner = {
+            startBrandMediaAi(login, ticket, signal) {
+              if (!brandAi)
+                throw Error('Browser BrandMedia runner has not started');
+              return brandAi.start(login, ticket, signal);
+            },
             bootstrap: async (login, selection, signal) => {
               const initial = {
                 ...selection,
@@ -6438,16 +6455,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const title = '账号工作台品牌选题';
           await page.setViewportSize({ width: 1440, height: 900 });
+          await runtime.close();
+          expect(
+            await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
+          ).toBe(true);
+          await preparePersonNativeWebRoster(context, db);
+          const enterprise = await publishBrandMediaReference(
+            isolated,
+            context,
+          );
+          const aiRunner = (brandAi = await openBrandMediaAiBrowserRunner({
+            host: hostKey,
+            store: accountStore,
+            queue: taskQueue,
+            jobId,
+            nativeWorkspaceId: pendingB.nativeWorkspaceId,
+            storageRoot: isolated.storageRoot,
+            referenceText: enterprise.text,
+            signal: active,
+          }));
+          const originalWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
+          vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
           await exerciseAccountBrandMedia({
             page,
-            observe: (stage, observed) =>
-              waitForAccountFixture(stage, whileFixtureOpen(observed)),
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
-            cancelNavigation: () =>
-              page.evaluate(() => window.__a6Observed!.cancelNavigation()),
-            openDetailsDialog: () => openDetails('数据分析'),
+            enterprise,
+            finishAi: (id) => aiRunner.finish(id),
             promptCount: () =>
               calls.filter(({ method }) => method === 'session/prompt').length,
             async verifyTopic() {
@@ -8119,18 +8154,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 binding: { revision: binding.revision + 1 },
               });
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() =>
+              vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', originalWorkerUrl),
             );
-          });
+          await aiRunner.close();
+          brandAi = undefined;
+          await enterprise.revoke();
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
@@ -8446,8 +8488,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await detailEntry('数据分析', '团队任务').count()).toBe(0);
           await closeDetails('数据分析');
           expect(
-            await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
-          ).toEqual([{ roots: 2 }]);
+            await db`select
+              count(*) filter (where marker.resource_id is null)::int as visible,
+              count(*) filter (where marker.resource_id is not null)::int as brand_media
+              from allrice_d_entry_employee_sessions s
+              left join lateral (
+                select a.resource_id from allrice_audit_events a
+                where a.resource_id=s.thread_id and a.organization_id=s.organization_id
+                  and a.workspace_id=s.workspace_id and a.actor_id=s.person_id
+                  and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
+                limit 1
+              ) marker on true where s.person_id=${viewerId}`,
+          ).toEqual([{ visible: 2, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,
@@ -8551,13 +8603,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.url() === selectUrl &&
             typeof request.postDataJSON()?.operationId === 'string';
           const focusDispatched = Promise.withResolvers<void>();
+          const creationPersisted = Promise.withResolvers<void>();
+          void creationPersisted.promise.catch(() => {});
           const holdCreation = async (route: Route) => {
             if (!isCreation(route.request())) return route.fallback();
-            const reply = await route.fetch();
-            // The carrier has chosen the new root. Keep Chromium on the old
-            // root across at least one background renewal.
-            await Promise.all([delay(2_200), focusDispatched.promise]);
-            await route.fulfill({ response: reply });
+            try {
+              const reply = await route.fetch();
+              if (!reply.ok())
+                throw Error(
+                  `Fixture new-session selection failed ${reply.status()} ${await reply.text()}`,
+                );
+              creationPersisted.resolve();
+              // Keep Chromium on the old root across at least one renewal.
+              await Promise.all([delay(2_200), focusDispatched.promise]);
+              await route.fulfill({ response: reply });
+            } catch (error) {
+              creationPersisted.reject(error);
+              await route.abort().catch(() => {});
+            }
           };
           await page.route(selectUrl, holdCreation);
           const selectionReceipt = page.waitForResponse((reply) =>
@@ -8659,7 +8722,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .getByRole('button', { name: /和 产品策划 开新会话/ })
               .click();
-            await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
+            await waitForAccountFixture(
+              'new-session creation',
+              creationPersisted.promise,
+            );
+            expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
             expect(created.employeeInstanceId).toBe(employeeInstanceId);
             expect(created.threadId).not.toBe(threadId);

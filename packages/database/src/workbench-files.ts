@@ -18,6 +18,7 @@ import {
   type AuthorizedDeliverableResource,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { brandMediaAiObject } from './brand-media/account-root.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   abandonStorageMetadata,
@@ -199,7 +200,7 @@ export async function readWorkbenchFile(
       source.ownership.scope !== 'platform' &&
       !source.legacy;
   } else {
-    await getStoredFile(context, objectId, sql);
+    await getStoredFile(context, objectId, sql, 'brand-media');
     canMaintain =
       principal.writable &&
       (row.owner_id === principal.userId ||
@@ -798,6 +799,7 @@ export async function readWorkbenchFileCatalog(
     left join lateral (select file_name from allrice_file_references where object_id=o.id order by created_at desc limit 1) f on true
     where o.organization_id=${context.organizationId} and o.state='ready' and o.deleted_at is null and (o.category in ('uploads','exports') or (o.category='artifacts' and d.series_id is not null))
       and o.workspace_id=${input.workspaceId} and o.owner_id=${context.actor.id}
+      and not ${brandMediaAiObject(db, 'o')}
       and (${input.scope !== 'my'} or o.owner_id=${context.actor.id})
       and (${input.scope !== 'current'} or exists(select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=${input.sessionId ?? null})
         or exists(select 1 from allrice_deliverable_versions v where v.object_id=o.id and v.session_id=${input.sessionId ?? null}))
