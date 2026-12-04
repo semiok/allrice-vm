@@ -79,6 +79,22 @@ describe('workbench style policy', () => {
     });
     expect(issues.map(({ rule }) => rule)).toEqual(['css-member']);
   });
+
+  it('rejects rest props that can regain styles after destructuring', () => {
+    const issues = inspect({
+      [entry]: `import { Button } from '@allrice/ui/workbench';
+        export function Save({style, className, ...props}) {
+          Object.assign(props, {style});
+          return <Button {...props}>保存</Button>;
+        }
+        export function Cancel({style, className, ...props}) {
+          return <Button {...props} disabled={props.disabled}>取消</Button>;
+        }`,
+    });
+    expect(issues).toEqual([
+      expect.objectContaining({ rule: 'ui-control-style' }),
+    ]);
+  });
   it('accepts the workbench API, semantic styles, and an unchanged upstream shell', () => {
     const native = prefix + 'native-shell.tsx';
     expect(

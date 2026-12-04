@@ -186,6 +186,53 @@ export function staticExpressions(source) {
       }
     }
   }
+  const safeRestUses = new WeakMap();
+  function isStyleFreeRest(declaration) {
+    if (
+      !declaration ||
+      !ts.isBindingElement(declaration) ||
+      !declaration.dotDotDotToken ||
+      !ts.isIdentifier(declaration.name) ||
+      !ts.isObjectBindingPattern(declaration.parent)
+    )
+      return false;
+    if (safeRestUses.has(declaration)) return safeRestUses.get(declaration);
+    const removed = new Set(
+      declaration.parent.elements
+        .filter((item) => !item.dotDotDotToken)
+        .map((item) => nameOf(item.propertyName ?? item.name, source)),
+    );
+    function unsafeUse(node) {
+      if (
+        ts.isIdentifier(node) &&
+        node !== declaration.name &&
+        node.text === declaration.name.text &&
+        declarationOf(node) === declaration
+      ) {
+        const use = node.parent;
+        if (ts.isJsxSpreadAttribute(use) || ts.isSpreadAssignment(use)) return;
+        const [target, key] = member(use);
+        // Passing the object to a call or alias can put removed keys back.
+        // Non-style property reads do not expose the rest object itself.
+        const invokesMember =
+          ts.isCallExpression(use.parent) && use.parent.expression === use;
+        if (
+          target !== node ||
+          !key ||
+          key === 'style' ||
+          key === 'className' ||
+          invokesMember
+        )
+          return true;
+      }
+      return ts.forEachChild(node, unsafeUse);
+    }
+    const safe =
+      removed.has('style') && removed.has('className') && !unsafeUse(source);
+    safeRestUses.set(declaration, safe);
+    return safe;
+  }
+
   function hasKnownStyleKeys(
     input,
     { allowStyleFreeRest = false } = {},
@@ -196,24 +243,12 @@ export function staticExpressions(source) {
       candidates.length > 0 &&
       candidates.every((node) => {
         if (seen.has(node)) return false;
-        if (allowStyleFreeRest && ts.isIdentifier(node)) {
-          const declaration = declarationOf(node);
-          if (
-            declaration &&
-            ts.isBindingElement(declaration) &&
-            declaration.dotDotDotToken &&
-            ts.isObjectBindingPattern(declaration.parent)
-          ) {
-            const removed = new Set(
-              declaration.parent.elements
-                .filter((element) => !element.dotDotDotToken)
-                .map((element) =>
-                  nameOf(element.propertyName ?? element.name, source),
-                ),
-            );
-            if (removed.has('style') && removed.has('className')) return true;
-          }
-        }
+        if (
+          allowStyleFreeRest &&
+          ts.isIdentifier(node) &&
+          isStyleFreeRest(declarationOf(node))
+        )
+          return true;
         if (
           node.kind === ts.SyntaxKind.NullKeyword ||
           (ts.isIdentifier(node) && node.text === 'undefined')
