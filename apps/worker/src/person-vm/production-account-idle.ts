@@ -126,18 +126,17 @@ export function createProductionAccountIdle(input: {
     checking: AbortSignal,
     proof: Promise<unknown>,
   ) {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const expire = () => resolve();
-    if (checking.aborted) expire();
-    else checking.addEventListener('abort', expire, { once: true });
-    void proof
-      .then(() => {
-        if (!checking.aborted) observeBrowserPresence(host, connection);
-      })
-      .then(resolve, reject);
-    const settled = promise.finally(() =>
-      checking.removeEventListener('abort', expire),
-    );
+    const settled = new Promise<void>((resolve, reject) => {
+      const expire = () => resolve();
+      if (checking.aborted) expire();
+      else checking.addEventListener('abort', expire, { once: true });
+      void proof
+        .then(() => {
+          if (!checking.aborted) observeBrowserPresence(host, connection);
+        })
+        .then(resolve, reject)
+        .finally(() => checking.removeEventListener('abort', expire));
+    });
     const entry = { host, checking, settled };
     pending.add(entry);
     const remove = () => pending.delete(entry);
