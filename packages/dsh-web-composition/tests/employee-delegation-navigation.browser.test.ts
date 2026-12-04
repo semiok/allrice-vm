@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Locator, type Page } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -286,7 +286,7 @@ async function assertTeamSidebar(
   const otherTask = () =>
     menu.getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ });
   const closeTab = async (name: string) => {
-    await tab(name).hover();
+    await tab(name).click();
     await tab(name).getByRole('button', { name: '关闭', exact: true }).click();
   };
   const confirmMain = async () => {
@@ -390,9 +390,14 @@ async function assertTeamSidebar(
           { cause },
         );
       });
-    await revealDelegationReceipt(pane);
+    await pane.getByText(resultText, { exact: true }).waitFor({
+      state: 'attached',
+    });
     expect(
-      await pane.getByRole('button', { name: '打开同事的会话' }).count(),
+      await pane
+        .locator('button')
+        .filter({ hasText: '打开同事的会话' })
+        .count(),
     ).toBe(0);
     await tab('实验助理').waitFor();
     await tab('数据分析').click();
@@ -469,7 +474,7 @@ async function assertTeamSidebar(
     console.info('Team popover and member sidebar screenshots:', output);
 }
 
-async function revealDelegationReceipt(page: Page | Locator) {
+async function delegationLink(page: Page) {
   const result = page.getByText(resultText, { exact: true });
   await result.waitFor({ state: 'attached' });
   const turnId = await result.evaluate((node) =>
@@ -485,11 +490,6 @@ async function revealDelegationReceipt(page: Page | Locator) {
     if ((await group.getAttribute('aria-expanded')) === 'false')
       await group.click();
   }
-  await result.waitFor();
-}
-
-async function delegationLink(page: Page) {
-  await revealDelegationReceipt(page);
   return page.getByRole('button', { name: '打开同事的会话', exact: true });
 }
 
