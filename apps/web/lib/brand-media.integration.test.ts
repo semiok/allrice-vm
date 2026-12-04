@@ -879,6 +879,36 @@ suite(
       );
       expect(reordered.status).toBe(200);
       expect(await reordered.json()).toMatchObject({ result: withPins });
+      const replacement = await reference(a);
+      expect(replacement.sourceId).not.toBe(pins[1]!.sourceId);
+      const updatedPins = [pins[0]!, replacement];
+      const replaced = await nativeBusiness.POST(
+        nativeRequest('', {
+          ...fileUpdate,
+          references: updatedPins,
+          expectedRevision: withPins.article.revision,
+          requestId: randomUUID(),
+        }),
+        route,
+      );
+      expect(replaced.status).toBe(200);
+      const verify = nativeRequest();
+      const articleUrl = new URL(verify.url);
+      articleUrl.searchParams.set('view', 'article');
+      articleUrl.searchParams.set('articleId', withPins.article.id);
+      const reread = await nativeBusiness.GET(
+        new Request(articleUrl, { headers: verify.headers }),
+        route,
+      );
+      expect(reread.status).toBe(200);
+      expect(await reread.json()).toMatchObject({
+        view: 'article',
+        article: {
+          id: withPins.article.id,
+          references: updatedPins,
+          revision: withPins.article.revision + 1,
+        },
+      });
       const withdrawn = await reference(a);
       const createdTopic = await nativeBusiness.POST(
         nativeRequest('', {
