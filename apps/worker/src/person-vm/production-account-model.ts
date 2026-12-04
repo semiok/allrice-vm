@@ -621,6 +621,7 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    let subagentGrantRetryUntil: number | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -642,8 +643,15 @@ export function createProductionAccountModel(
                 readSubagentPluginGrant(read, teamEmployee),
               )
         ).catch((error: unknown) => {
-          if (error instanceof SubagentPluginReadBusy)
-            throw new AccountAuthorityLeaseBusy();
+          if (error instanceof SubagentPluginReadBusy) {
+            const now = performance.now();
+            subagentGrantRetryUntil ??= now + 1_500;
+            if (now < subagentGrantRetryUntil)
+              throw new AccountAuthorityLeaseBusy();
+            throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE', {
+              cause: error,
+            });
+          }
           throw error;
         });
         if (grant !== wanted.subagentGrantEpoch) return denied();

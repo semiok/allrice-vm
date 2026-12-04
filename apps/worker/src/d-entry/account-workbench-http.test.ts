@@ -5,7 +5,11 @@ import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
-import { DataAccessError, type authenticateSession } from '@allrice/database';
+import {
+  DataAccessError,
+  DEntryA2WriteFrozenError,
+  type authenticateSession,
+} from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
@@ -404,6 +408,24 @@ it.for(['document', 'guest-control', 'delivery'] as const)(
     expect(f.revoke.signal.aborted).toBe(false);
   },
 );
+
+it('classifies a frozen Team status read as temporarily unavailable', async (t) => {
+  const f = await fixture(t);
+  f.rpc.mockRejectedValueOnce(new DEntryA2WriteFrozenError());
+  const endpoint = 'allrice-ant-collab/read';
+  const response = await f.post('rpc', {
+    endpoint,
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: endpoint,
+      rpcId: 'fixture-team-freeze',
+      payload: { args: { sessionId: 'fixture-session' } },
+    }),
+  });
+  expect(response.status).toBe(503);
+  await response.text();
+  expect(f.revoke.signal.aborted).toBe(false);
+});
 
 it('renews an exact retired document during a transient RPC receipt read', async (t) => {
   const f = await fixture(t);

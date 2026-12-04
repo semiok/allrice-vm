@@ -1131,15 +1131,24 @@ export function createProductionStageAAccountControl(input: {
       throw denied();
   }
 
-  async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
+  async function assertPhysical(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    guestRead = false,
+  ) {
     signal.throwIfAborted();
     const vm = await waitForPromptFact(
       input.vmStore.read(binding.personId),
       signal,
     );
+    const sameVm =
+      vm?.instanceId &&
+      sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId });
+    if (guestRead && vm?.instanceId && !sameVm)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
     if (
       !vm?.instanceId ||
-      !sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId }) ||
+      !sameVm ||
       vm.phase !== 'running' ||
       !vm.diskRetained ||
       !vm.nativeCreated
@@ -1166,7 +1175,7 @@ export function createProductionStageAAccountControl(input: {
     entry.stop.signal.throwIfAborted();
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
-      await assertPhysical(entry.host, signal);
+      await assertPhysical(entry.host, signal, guestReadJobId !== undefined);
     } catch (error) {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
@@ -3054,9 +3063,18 @@ export function createProductionStageAAccountControl(input: {
           return new EgressError('DENIED');
         return error;
       }
-      if (!job || body.generation !== entry.host.generation) {
+      if (body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
         if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
+        throw denied();
+      }
+      if (!job) {
+        if (brandRead) logBrandMediaReadFailure('guest-generation');
+        if (waitsForReadAuthority) {
+          const failure = unavailable();
+          logGuestReadFailure('exact-host', failure, signal);
+          throw failure;
+        }
         throw denied();
       }
       const finishing =

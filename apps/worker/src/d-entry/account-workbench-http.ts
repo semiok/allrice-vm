@@ -38,6 +38,7 @@ import {
   authenticateSession,
   assertDEntryCutoverOpen,
   DataAccessError,
+  DEntryA2WriteFrozenError,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
@@ -847,6 +848,8 @@ export function createDEntryAccountWorkbenchHandlers(
         response.setHeader('x-allrice-account-renew', '1');
         json(response, { state: 'renew' }, 409);
       } else if (!attachmentRequestId) {
+        if (teamRead && failure instanceof DEntryA2WriteFrozenError)
+          failure = unavailable();
         sendDEntryHttpProblem(response, failure);
       } else {
         if (!request.complete && !response.headersSent)

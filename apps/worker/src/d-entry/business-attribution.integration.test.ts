@@ -1244,6 +1244,19 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         const missingBinding = await readGrant(randomUUID(), 'read-session');
         expect(missingBinding.status).toBe(403);
         await missingBinding.text();
+        const replacedVm = vi
+          .spyOn(vmStore, 'read')
+          .mockImplementationOnce(async (personId) => {
+            const current = await readVm(personId);
+            return current ? { ...current, instanceId: randomUUID() } : current;
+          });
+        try {
+          const deniedVm = await readGrant(f.a.address.nativeSessionId);
+          expect(deniedVm.status).toBe(403);
+          await deniedVm.text();
+        } finally {
+          replacedVm.mockRestore();
+        }
         expect(readWarnings).toHaveBeenCalledWith(
           '[person-vm] account Guest session read failed',
           expect.objectContaining({
