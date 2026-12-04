@@ -221,6 +221,7 @@ export async function assertBrandMediaAiTicket(
         scope,
         ticket.sources,
         ticket.input.operation !== 'image',
+        true,
       );
     if ('articleId' in ticket.input)
       await assertBrandMediaAiArticle(tx, context, ticket);
@@ -271,37 +272,42 @@ async function resolveWritingSources(
   scope: BrandMediaScope,
   sources: NonNullable<BrandMediaAiTicket['sources']>,
   usesWritingMaterial: boolean,
+  lock: boolean,
 ) {
   const readFile = async (
     file: Parameters<typeof assertBrandContentFile>[3],
+    lock: boolean,
   ) => {
-    await holdFileAuthority(tx, context, scope, file, true);
+    await holdFileAuthority(tx, context, scope, file, lock);
     return assertBrandContentFile(
       tx,
       context,
       scope,
       file,
       false,
-      true,
+      lock,
       'brand-media',
     );
   };
-  const body = sources.body ? (await readFile(sources.body)).object : undefined;
+  const body = sources.body
+    ? (await readFile(sources.body, lock)).object
+    : undefined;
   async function readPin(
     pin: BrandMediaArticle['references'][number],
     usedAsMaterial: boolean,
+    lock: boolean,
   ) {
     if (pin.origin !== 'reference') {
-      const file = await readFile(pin.file);
+      const file = await readFile(pin.file, lock);
       if (pin.origin === 'upload')
-        await assertBrandMediaUpload(tx, scope, pin.file, true);
+        await assertBrandMediaUpload(tx, scope, pin.file, lock);
       return { file };
     }
     const reference = await readReferenceSelection(
       context,
       pin.revisionId,
       tx,
-      true,
+      lock,
     );
     if (
       (usedAsMaterial && !reference.publication) ||
@@ -310,10 +316,11 @@ async function resolveWritingSources(
       throw new BrandMediaError('source_reference_invalid');
     return { reference };
   }
-  const references = await Promise.all(
-    sources.references.map((pin) => readPin(pin, usesWritingMaterial)),
-  );
-  for (const pin of sources.topicReferences ?? []) await readPin(pin, false);
+  const references: Awaited<ReturnType<typeof readPin>>[] = [];
+  for (const pin of sources.references)
+    references.push(await readPin(pin, usesWritingMaterial, lock));
+  for (const pin of sources.topicReferences ?? [])
+    await readPin(pin, false, lock);
   return { body, references };
 }
 
@@ -329,6 +336,7 @@ async function writingMaterial(
     context,
     scope,
     sources,
+    true,
     true,
   ).catch((error: unknown) => {
     if (error instanceof ReferenceRuntimeError)
@@ -661,7 +669,7 @@ async function projectReadable(
   const { sources } = BrandMediaAiTicketSchema.parse(row.data);
   try {
     if (sources) {
-      await resolveWritingSources(tx, context, scope, sources, false);
+      await resolveWritingSources(tx, context, scope, sources, false, false);
       return result;
     }
   } catch (error) {
