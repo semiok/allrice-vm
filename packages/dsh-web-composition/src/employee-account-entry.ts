@@ -8,6 +8,7 @@ import {
   type EmployeeWebEntryClose,
   type EmployeeWebEntryStart,
 } from './employee-web-entry';
+import './employee-new-session-layout.css';
 
 /** Called by the admitted account document with exactly one native transport.
  * The server owns the account Host generation, authentication and catalog ACL. */
