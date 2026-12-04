@@ -187,6 +187,24 @@ export async function assertDEntryAccountHostWriter(
   noWait = false,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
+  return lockAccountHostAuthority(tx, key, noWait);
+}
+
+/** Pins the exact live Guest through a read-only admission and reply. */
+export function assertDEntryAccountHostReader(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  jobId: string,
+) {
+  return lockAccountHostAuthority(tx, key, true, jobId);
+}
+
+async function lockAccountHostAuthority(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  noWait: boolean,
+  readJobId?: string,
+) {
   let busy: DEntryAccountHostLeaseBusy | undefined;
   try {
     await lockCurrentVm(tx, key, null, false, noWait);
@@ -198,8 +216,10 @@ export async function assertDEntryAccountHostWriter(
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${key.vmId} and instance_id=${key.instanceId}
       and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
-      and (phase='running' or (${Boolean(busy)} and phase='stopping'))
-      and job_id is not null for share ${noWait ? tx`nowait` : tx``}`;
+      and (phase='running' or (${readJobId !== undefined} and phase='starting')
+        or (${Boolean(busy)} and phase='stopping'))
+      and ${readJobId === undefined ? tx`job_id is not null` : tx`job_id=${readJobId}`}
+      for share ${noWait ? tx`nowait` : tx``}`;
   if (!row) denied();
   if (busy) throw busy;
 }

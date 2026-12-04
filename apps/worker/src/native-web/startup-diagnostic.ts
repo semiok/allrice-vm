@@ -26,6 +26,11 @@ const ioCodes = new Set([
 
 type Failure = Omit<NativeWebSetupFailure, 'step' | 'target'>;
 
+export const accountWorkbenchClientDisconnected = new DOMException(
+  'Account workbench client disconnected',
+  'AbortError',
+);
+
 /** Project known values only. Never serialize errors, messages, URLs, or headers. */
 export function nativeSetupError(error: unknown, status?: number): Failure {
   const httpStatus =

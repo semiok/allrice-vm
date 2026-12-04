@@ -869,14 +869,29 @@ async function readAccountGuestToolGrant(
     signal.throwIfAborted();
     return { ok: true as const, value };
   };
-  const first = AbortSignal.timeout(1_000);
+  const first = AbortSignal.timeout(
+    command === 'read-subagent-grant' ? 2_000 : 1_000,
+  );
   try {
     return await read(first);
   } catch (error) {
     caller.throwIfAborted();
-    if (!first.aborted || error !== first.reason) throw error;
-    // Retry this read once after its own deadline. The original caller and
-    // Guest lifetime still fence authority.
+    const cause = error instanceof TypeError ? error.cause : undefined;
+    if (
+      !(first.aborted && error === first.reason) &&
+      !(error instanceof DOMException && error.name === 'AbortError') &&
+      !(
+        cause instanceof Error &&
+        'code' in cause &&
+        typeof cause.code === 'string' &&
+        ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(
+          cause.code,
+        )
+      )
+    )
+      throw error;
+    // Retry only the read after a local timeout or interrupted transport.
+    // Caller cancellation and the original Guest lifetime still fence it.
     return read(AbortSignal.timeout(1_000));
   }
 }
@@ -923,7 +938,10 @@ export async function readAccountGuestSubagentGrant(
     caller,
   );
   caller.throwIfAborted();
-  if (!response.ok) throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
+  if (!response.ok) {
+    if (response.status === 403 || response.status === 404) return null;
+    throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
+  }
   const { epoch } = z
     .strictObject({ epoch: z.uuid().nullable() })
     .parse(response.value);

@@ -311,6 +311,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let delayedGrant:
         | {
             command: 'read-ant-collab-grant' | 'read-subagent-grant';
+            delayMs: number;
+            disconnect?: true;
             reads: number;
             aborted: boolean;
           }
@@ -460,7 +462,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               response.once('close', () => {
                 fault.aborted = !response.writableEnded;
               });
-              await delay(1_250, undefined, { signal });
+              await delay(fault.delayMs, undefined, { signal });
+              if (fault.disconnect) {
+                response.destroy();
+                return;
+              }
               if (response.destroyed) return;
             }
             if (body.command === 'read-ant-collab-grant') {
@@ -1654,11 +1660,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         tools: [DEntryDelegationToolName],
       });
       expect(returnedToOldRoom.result).toMatchObject({ isError: false });
-      for (const command of [
-        'read-ant-collab-grant',
-        'read-subagent-grant',
+      for (const interruption of [
+        { command: 'read-ant-collab-grant', delayMs: 1_250 },
+        { command: 'read-subagent-grant', delayMs: 2_250 },
+        { command: 'read-ant-collab-grant', delayMs: 45, disconnect: true },
       ] as const) {
-        const fault = { command, reads: 0, aborted: false };
+        const fault = { ...interruption, reads: 0, aborted: false };
         delayedGrant = fault;
         try {
           const retried = await prompt(false, false, listColleagues, {

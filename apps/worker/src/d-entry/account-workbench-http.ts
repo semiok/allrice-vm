@@ -51,6 +51,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
+import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import {
@@ -451,7 +452,7 @@ export function createDEntryAccountWorkbenchHandlers(
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
-    const close = () => stop.abort();
+    const close = () => stop.abort(accountWorkbenchClientDisconnected);
     response.once('close', close);
     const signal = AbortSignal.any([service, stop.signal]);
     const cancelBody = () => {

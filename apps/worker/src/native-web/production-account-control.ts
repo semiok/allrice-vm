@@ -49,6 +49,7 @@ import {
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
+  assertDEntryAccountHostReader,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
   dEntryDelegationDeliveryIds,
@@ -729,28 +730,34 @@ async function hasActiveDelegation(
 export function readAccountGuestTeamGrant(
   session: DEntryEmployeeSessionBinding,
   forExecution?: true,
+  transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
 ) {
   if (session.parentNativeSessionId !== null) throw denied();
-  return getDatabase().begin(async (tx) => {
+  const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
     await assertDEntryA2WriteOpen(tx, session);
-    const epoch = await readTeamTaskPluginGrant(tx, session);
     // Keep the user's opt-in while the receiver is running a delegated turn.
-    const blocked =
-      epoch && forExecution && (await hasActiveDelegation(tx, session));
-    return { epoch, ...(blocked && { delegationActive: true as const }) };
-  });
+    const blocked = forExecution && (await hasActiveDelegation(tx, session));
+    const epoch = await readTeamTaskPluginGrant(tx, session);
+    return {
+      epoch,
+      ...(epoch && blocked && { delegationActive: true as const }),
+    };
+  };
+  return transaction ? read(transaction) : getDatabase().begin(read);
 }
 
 export function readAccountGuestSubagentGrant(
   session: DEntryEmployeeSessionBinding,
+  transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
 ) {
-  return getDatabase().begin(async (tx) => {
+  const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
     await assertDEntryA2WriteOpen(tx, session);
     // An A4 Team delivery or return reserves a delegation Run. A native
     // subagent can wake the root after that Run's turn has ended.
     if (await hasActiveDelegation(tx, session)) return { epoch: null };
     return { epoch: await readSubagentPluginGrant(tx, session) };
-  });
+  };
+  return transaction ? read(transaction) : getDatabase().begin(read);
 }
 
 export async function readAccountGuestSession(input: {
@@ -2977,8 +2984,11 @@ export function createProductionStageAAccountControl(input: {
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
       const sessionRead = body.command === 'read-session';
+      const pluginGrantRead =
+        body.command === 'read-ant-collab-grant' ||
+        body.command === 'read-subagent-grant';
       const received = performance.now();
-      function logSessionReadFailure(
+      function logGuestReadFailure(
         stage:
           | 'exact-host'
           | 'root-origin'
@@ -2988,12 +2998,18 @@ export function createProductionStageAAccountControl(input: {
         error: unknown,
         active: AbortSignal,
       ) {
-        if (!sessionRead) return;
-        console.warn('[person-vm] account Guest session read failed', {
-          stage,
-          elapsedMs: Math.round(performance.now() - received),
-          ...accountControlDiagnostic(error, active),
-        });
+        if (!sessionRead && !pluginGrantRead) return;
+        console.warn(
+          sessionRead
+            ? '[person-vm] account Guest session read failed'
+            : '[person-vm] account Guest plugin grant read failed',
+          {
+            stage,
+            command: body.command,
+            elapsedMs: Math.round(performance.now() - received),
+            ...accountControlDiagnostic(error, active),
+          },
+        );
       }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
@@ -3005,9 +3021,6 @@ export function createProductionStageAAccountControl(input: {
         body.command === 'discard-terminal-a2-write' ||
         body.command === 'finish-attachment' ||
         body.command === 'record-goal-mutation';
-      const pluginGrantRead =
-        body.command === 'read-ant-collab-grant' ||
-        body.command === 'read-subagent-grant';
       const readWithCurrentHost = <T>(
         active: AbortSignal,
         read: (checking: AbortSignal) => Promise<T>,
@@ -3031,7 +3044,7 @@ export function createProductionStageAAccountControl(input: {
         await verify(signal);
       } catch (error) {
         if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
-        logSessionReadFailure('exact-host', error, signal);
+        logGuestReadFailure('exact-host', error, signal);
         throw error;
       }
       const id =
@@ -3044,7 +3057,7 @@ export function createProductionStageAAccountControl(input: {
       const origin = finishing
         ? null
         : await currentOrigin(entry, id).catch((error: unknown) => {
-            logSessionReadFailure('root-origin', error, signal);
+            logGuestReadFailure('root-origin', error, signal);
             throw error;
           });
       if (!finishing && !origin) {
@@ -3063,38 +3076,53 @@ export function createProductionStageAAccountControl(input: {
       return {
         context,
         assertCurrent: verify,
-        ...((brandRead || sessionRead) && {
+        ...((brandRead || sessionRead || pluginGrantRead) && {
           onAuthorizationFailure(error: unknown, active: AbortSignal) {
             if (brandRead) logBrandMediaReadFailure('egress-admission', error);
-            logSessionReadFailure('egress-admission', error, active);
+            logGuestReadFailure('egress-admission', error, active);
           },
         }),
         async dispatch(response, active) {
           if (pluginGrantRead) {
             if (!origin) throw denied();
-            const result = await readWithCurrentHost(
-              active,
-              async (checking) => {
-                await assertExact(entry, checking, true);
-                const grant =
-                  body.command === 'read-ant-collab-grant'
-                    ? await readAccountGuestTeamGrant(
-                        origin.binding,
-                        body.args.forExecution,
-                      )
-                    : await readAccountGuestSubagentGrant(origin.binding);
-                // Read the epoch after the asynchronous Host fence.
-                checking.throwIfAborted();
-                if (entries.get(personId) !== entry || entry.job !== job)
-                  throw denied();
-                return grant;
-              },
-            );
-            response.writeHead(200, {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
+            await readWithCurrentHost(active, async (checking) => {
+              await assertExact(entry, checking, true);
+              await getDatabase()
+                .begin(async (tx) => {
+                  await assertDEntryAccountHostReader(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                  );
+                  const grant =
+                    body.command === 'read-ant-collab-grant'
+                      ? await readAccountGuestTeamGrant(
+                          origin.binding,
+                          body.args.forExecution,
+                          tx,
+                        )
+                      : await readAccountGuestSubagentGrant(origin.binding, tx);
+                  checking.throwIfAborted();
+                  if (entries.get(personId) !== entry || entry.job !== job)
+                    throw denied();
+                  // Queue the reply under the shared physical and Host fence.
+                  response.writeHead(200, {
+                    'content-type': 'application/json',
+                    'cache-control': 'no-store',
+                  });
+                  response.end(JSON.stringify(grant));
+                })
+                .catch((error: unknown) => {
+                  if (response.headersSent)
+                    throw new Error('Account plugin grant delivery failed', {
+                      cause: error,
+                    });
+                  throw error;
+                });
+            }).catch((error: unknown) => {
+              logGuestReadFailure('delivery', error, active);
+              throw error;
             });
-            response.end(JSON.stringify(result));
             return;
           }
           if (body.command === 'read-session') {
@@ -3110,13 +3138,13 @@ export function createProductionStageAAccountControl(input: {
                   requestId: context.requestId,
                   signal: checking,
                 }).catch((error: unknown) => {
-                  logSessionReadFailure('projection', error, checking);
+                  logGuestReadFailure('projection', error, checking);
                   if (error instanceof DEntryA2WriteFrozenError) return null;
                   throw error;
                 });
                 await assertExact(entry, checking, true).catch(
                   (error: unknown) => {
-                    logSessionReadFailure('delivery', error, checking);
+                    logGuestReadFailure('delivery', error, checking);
                     throw error;
                   },
                 );

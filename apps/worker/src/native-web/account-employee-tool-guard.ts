@@ -802,10 +802,20 @@ export function installAccountEmployeeToolGuard(
         scope === agent &&
         !goalRound(agent) &&
         (!delegated || childEpoch)
-          ? await subagents.readGrant(agent.id, signal).catch(() => {
-              signal.throwIfAborted();
-              return null;
-            })
+          ? await subagents
+              .readGrant(agent.id, signal)
+              .catch((error: unknown) => {
+                signal.throwIfAborted();
+                ctx.logger.warn('Account subagent grant read failed', {
+                  stage: 'prompt-assembly',
+                  reason:
+                    error instanceof DOMException &&
+                    error.name === 'TimeoutError'
+                      ? 'TIMEOUT'
+                      : 'AUTHORITY_UNAVAILABLE',
+                });
+                return null;
+              })
           : null;
       const subagentEpoch =
         !delegated || childEpoch === subagentGrant ? subagentGrant : null;

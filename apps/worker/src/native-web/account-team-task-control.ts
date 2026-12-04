@@ -15,7 +15,10 @@ import {
   withTeamTaskSessionMutation,
 } from '@allrice/database/team-task-plugin';
 import type { z } from 'zod';
-import { accountControlDiagnostic } from './startup-diagnostic.js';
+import {
+  accountControlDiagnostic,
+  accountWorkbenchClientDisconnected,
+} from './startup-diagnostic.js';
 
 type AccountTeamTaskState = z.infer<typeof accountAntCollabStateSchema>;
 
@@ -94,12 +97,21 @@ export async function runAccountTeamTaskControl(input: {
       grantEpoch: epoch,
     });
   } catch (error) {
-    if (!state)
-      console.warn('[person-vm] account Team read failed', {
-        phase,
-        elapsedMs: Math.round(performance.now() - began),
-        ...accountControlDiagnostic(error, signal),
-      });
+    if (!state) {
+      const elapsedMs = Math.round(performance.now() - began);
+      if (signal.reason === accountWorkbenchClientDisconnected)
+        console.info('[person-vm] account Team read cancelled', {
+          phase,
+          elapsedMs,
+          reason: 'CLIENT_DISCONNECTED',
+        });
+      else
+        console.warn('[person-vm] account Team read failed', {
+          phase,
+          elapsedMs,
+          ...accountControlDiagnostic(error, signal),
+        });
+    }
     throw error;
   }
 }

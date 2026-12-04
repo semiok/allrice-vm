@@ -1085,25 +1085,34 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           })})`;
         const readVm = vmStore.read.bind(vmStore);
         for (const scenario of ['grant', 'revoked', 'session'] as const) {
+          const leaseOwner = randomUUID();
+          const releaseLease = () => db`update person_virtual_machines
+            set lease_owner=null, lease_expires_at=null where person_id=${host.personId}
+              and lease_owner=${leaseOwner}`;
           let checks = 0;
           const observe = vi
             .spyOn(vmStore, 'read')
             .mockImplementation(async (personId) => {
-              if (++checks !== 3) return readVm(personId);
+              ++checks;
+              if (checks === 4 && scenario === 'grant') await releaseLease();
+              if (checks !== 3) return readVm(personId);
               if (scenario === 'revoked') {
                 const current = await readVm(personId);
                 await db`delete from allrice_settings where scope_type='user'
                     and scope_id=${personId} and key=${setting}`;
                 return current;
               }
-              await db`update person_virtual_machines set lease_owner=${randomUUID()},
+              const current = await readVm(personId);
+              await db`update person_virtual_machines set lease_owner=${leaseOwner},
               lease_expires_at=clock_timestamp() + interval '10 seconds'
               where person_id=${personId}`;
+              // Acquire the lease after the outer Host check samples this
+              // row. The protected grant read must see the later lease.
+              if (scenario === 'grant') return current;
               try {
                 return await readVm(personId);
               } finally {
-                await db`update person_virtual_machines set lease_owner=null,
-                lease_expires_at=null where person_id=${personId}`;
+                await releaseLease();
               }
             });
           const active = AbortSignal.any([
@@ -1150,6 +1159,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             }
           } finally {
             observe.mockRestore();
+            await releaseLease();
           }
         }
         const prepare = async () => {
