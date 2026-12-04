@@ -74,6 +74,7 @@ ${js}
       return module.exports;
     })();
     const baseApply = exports.apply;
+    exports.inject = [...exports.inject, 'configForms'];
     exports.apply = (ctx) => {
       baseApply(ctx);
       ctx.effect(() => {
@@ -97,6 +98,13 @@ ${js}
       topbar.apply(ctx);
       ctx.inject(['sidebarRight', 'sessions'], (scope) => {
         childPane.registerChildPane(scope, require('react'));
+      });
+      // Join the native settings read during plugin boot so Chat paints with
+      // the accepted Host preference on its first render.
+      const settingsMirror = ctx.configForms.describe();
+      // The native mirror returns to idle after an unsuccessful first read.
+      return settingsMirror.ensure().then(() => {
+        if (settingsMirror.getSnapshot().status === 'idle') return settingsMirror.ensure();
       });
     };
     exports.ChatSidebarFrame = sidebar.ChatSidebarFrame;

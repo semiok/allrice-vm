@@ -3818,7 +3818,7 @@ suite(
       for (let i = 0; i < 52; i++) visible.push(await seed(owner, true));
       const legacy = await seedLegacyThread(owner);
       await f.db`update allrice_chat_sessions set archived_at=now() where id=${legacy}`;
-      await seed(owner, false);
+      const retained = await seed(owner, false);
       await seed(owner, true, false);
       const shared = await seed(owner, true);
       const colleagueSession = await seed(colleague, true);
@@ -3861,6 +3861,30 @@ suite(
           .map(({ id }: { id: string }) => id)
           .sort(),
       ).toEqual(visible.sort());
+      query.delete('cursor');
+      query.set('includeArchivedEmployeeHistory', 'true');
+      const historyResponse = await list(owner);
+      expect(historyResponse.status).toBe(200);
+      const history = await historyResponse.json();
+      expect(history.sessions).toContainEqual(
+        expect.objectContaining({ id: retained, archivedAt: null }),
+      );
+      expect(history.employeeGroups).toEqual([
+        {
+          employeeAssignmentId: owner.selection.employeeInstanceId,
+          employeeInstanceId: owner.selection.employeeInstanceId,
+          employeeName: expect.any(String),
+          count: visible.length + 1,
+        },
+      ]);
+      query.set('cursor', history.nextCursor);
+      const remainder = await list(owner);
+      expect(remainder.status).toBe(200);
+      expect(
+        [...history.sessions, ...(await remainder.json()).sessions]
+          .map(({ id }: { id: string }) => id)
+          .sort(),
+      ).toEqual([...visible, retained].sort());
       query.delete('cursor');
       query.set('employeeInstanceId', colleague.selection.employeeInstanceId);
       expect(await (await list(owner)).json()).toEqual({

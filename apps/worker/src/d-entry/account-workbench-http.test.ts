@@ -299,6 +299,13 @@ it.for([
       ops: [{ op: 'set', path: ['preference'], value: 'light' }],
     },
   },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-chat',
+      ops: [{ op: 'set', path: ['performanceUsage'], value: 'detailed' }],
+    },
+  },
 ])(
   'joins an admitted $endpoint after the client disconnects while retaining the document fence',
   async ({ endpoint, args }, t) => {

@@ -177,8 +177,9 @@ export type NativeWebCapacityEntry = {
   workspaceId: string;
 };
 
-/** The when-enabled projection belongs only to authorized writers holding the
- * person's fence. It neither admits a disabled user nor materializes an intent. */
+/** The when-enabled projection counts pending assignments for enrollment.
+ * Writers hold the person's fence. A read-only snapshot is advisory and neither
+ * admits a disabled user nor materializes an intent. */
 export async function readNativeWebEmployeeIds(
   tx: Tx,
   owner: RosterOwner,

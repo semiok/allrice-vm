@@ -2119,11 +2119,12 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     expect((await getEmployeeInstanceForHistory(f.a.context, i.id)).id).toBe(
       i.id,
     );
-    expect(
-      (
-        await listHistoricalEmployeeInstances(f.a.context, f.a.workspaceId)
-      ).instances.map((x) => x.id),
-    ).toContain(i.id);
+    const withdrawn = await listHistoricalEmployeeInstances(
+      f.a.context,
+      f.a.workspaceId,
+    );
+    expect(withdrawn.instances.map((x) => x.id)).toContain(i.id);
+    expect(withdrawn.restorableInstances).toEqual([]);
     await expect(
       changeEmployeeInstanceLifecycle(f.a.context, i.id, {
         workspaceId: f.a.workspaceId,
@@ -2142,6 +2143,201 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         (x) => x.id,
       ),
     ).not.toContain(i.id);
+    expect(
+      (await listHistoricalEmployeeInstances(f.a.context, f.a.workspaceId))
+        .restorableInstances,
+    ).toContainEqual(expect.objectContaining({ id: i.id }));
+  });
+
+  it('finds a restorable 4.1 employee past a full page of withdrawn history', async () => {
+    const f = await setup();
+    const { workspaceId, organizationId, context, user } = f.a;
+    const db = fixture.db;
+    const old = await f.custom('Withdrawn employee');
+    await changeEmployeeInstanceLifecycle(context, old.id, {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: old.revision,
+      operation: 'archive',
+    });
+    // The cutover disabled the assignment independently of deployment status.
+    await db`update allrice_employee_assignments set active=false,is_default=false
+      where id=${old.assignmentId}`;
+    // The UUIDs sort above generated v4 IDs, so no eligible employee can
+    // share the first page with this legacy history.
+    await db`insert into allrice_employee_instances
+      (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,
+       creation_request_id,creation_input,profile,revision,archived_at)
+      select ('ffffffff-ffff-8fff-bfff-' || lpad(n::text,12,'0'))::uuid,
+        i.organization_id,i.workspace_id,i.owner_id,i.assignment_id,i.kind,
+        i.creation_version_id,gen_random_uuid(),i.creation_input,i.profile,i.revision,i.archived_at
+      from allrice_employee_instances i cross join generate_series(1,100) n
+      where i.id=${old.id}`;
+    const earlierId = 'ffffffff-ffff-8fff-bfff-000000000100';
+    await db`insert into allrice_employee_instance_revisions
+      (instance_id,revision,profile,operation,archived_at)
+      select ${earlierId},revision,profile,operation,archived_at
+      from allrice_employee_instance_revisions where instance_id=${old.id}`;
+    await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'restorable-employee-history-test',
+        defaultGeneration: '3.x',
+        selections: [{ organizationId, personId: user.id }],
+      })})`;
+    e3HttpAuth.context = context;
+    try {
+      const create = (name: string) =>
+        createEmployeeInstance(context, {
+          workspaceId,
+          expectedOwnerId: user.id,
+          requestId: randomUUID(),
+          profile: { name },
+        });
+      const live = await create('Active 4.1 employee');
+      const target = await create('Archived 4.1 employee');
+      const archived = await changeEmployeeInstanceLifecycle(
+        context,
+        target.id,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: target.revision,
+          operation: 'archive',
+        },
+      );
+      const routePath =
+        '../../../../apps/web/app/api/v1/employee-instances/route.ts';
+      const { GET: listInstances } = await import(routePath);
+      const read = async (beforeId?: string) => {
+        const query = new URLSearchParams({ workspaceId, view: 'history' });
+        if (beforeId) query.set('beforeId', beforeId);
+        const response: Response = await listInstances(
+          new Request(
+            `https://allrice.test/api/v1/employee-instances?${query}`,
+          ),
+        );
+        expect(response.status).toBe(200);
+        return (await response.json()) as Awaited<
+          ReturnType<typeof listHistoricalEmployeeInstances>
+        >;
+      };
+      const first = await read();
+      expect(first.instances).toHaveLength(100);
+      expect(first.restorableInstances).toBeUndefined();
+      expect(first.nextBeforeId).toBe('ffffffff-ffff-8fff-bfff-000000000001');
+      const second = await read(first.nextBeforeId!);
+      expect(second.nextBeforeId).toBeNull();
+      expect(second.instances.map((instance) => instance.id)).toEqual(
+        expect.arrayContaining([old.id, live.id, target.id]),
+      );
+      expect(second.restorableInstances).toEqual([archived]);
+      // Eligibility is current for the whole scope, even for a record whose
+      // history row was read before an administrator revoked its assignment.
+      await db`update allrice_employee_assignments set active=true
+        where id=${old.assignmentId}`;
+      const earlierArchived = (
+        await read(first.nextBeforeId!)
+      ).restorableInstances?.find(({ id }) => id === earlierId);
+      expect(earlierArchived?.archivedAt).not.toBeNull();
+      const earlierLive = await changeEmployeeInstanceLifecycle(
+        context,
+        earlierId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: earlierArchived!.revision,
+          operation: 'restore',
+          sourceRevision: earlierArchived!.revision,
+        },
+      );
+      expect((await read()).instances[0]).toEqual(earlierLive);
+      const earlier = await changeEmployeeInstanceLifecycle(
+        context,
+        earlierId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: earlierLive.revision,
+          operation: 'archive',
+        },
+      );
+      expect(
+        (await read(first.nextBeforeId!)).restorableInstances,
+      ).toContainEqual(earlier);
+      await db`update allrice_employee_assignments set active=false
+        where id=${old.assignmentId}`;
+      expect((await read(first.nextBeforeId!)).restorableInstances).toEqual([
+        archived,
+      ]);
+      await db`update allrice_memberships set role='viewer'
+        where user_id=${user.id} and organization_id=${organizationId}`;
+      expect(await read(first.nextBeforeId!)).toMatchObject({
+        instances: second.instances,
+        restorableInstances: [],
+      });
+      await db`update allrice_memberships set role='member'
+        where user_id=${user.id} and organization_id=${organizationId}`;
+      const restore = () =>
+        changeEmployeeInstanceLifecycle(context, target.id, {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: archived.revision,
+          operation: 'restore',
+          sourceRevision: archived.revision,
+        });
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier)
+        values (${user.id},${randomUUID()},${f.admin.organizationId},'stopped','warm')`;
+      try {
+        await expect(restore()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(await read(first.nextBeforeId!)).toMatchObject({
+          instances: second.instances,
+          restorableInstances: [],
+        });
+        await db`update person_virtual_machines set
+          organization_id=${organizationId},verified_web_slot_capacity=1
+          where person_id=${user.id}`;
+        await expect(restore()).rejects.toMatchObject({
+          code: 'employee_port_slots_full',
+        });
+        expect(await read(first.nextBeforeId!)).toMatchObject({
+          instances: second.instances,
+          restorableInstances: [],
+        });
+        await db`update person_virtual_machines set
+          phase='running',instance_id=${randomUUID()},native_created=true,
+          egress_receipt='{}',verified_web_slot_capacity=null
+          where person_id=${user.id}`;
+        await expect(restore()).rejects.toMatchObject({
+          code: 'employee_port_slots_full',
+        });
+        expect(await read(first.nextBeforeId!)).toMatchObject({
+          instances: second.instances,
+          restorableInstances: [],
+        });
+      } finally {
+        await db`delete from person_virtual_machines where person_id=${user.id}`;
+      }
+      // The advisory VM query times out in its own savepoint. The authority
+      // and historical rows were read successfully on a separate connection.
+      await db.begin(async (blocker) => {
+        await blocker`lock table person_virtual_machines in access exclusive mode`;
+        expect(await read(first.nextBeforeId!)).toMatchObject({
+          instances: second.instances,
+          restorableInstances: [],
+        });
+      });
+      await expect(restore()).resolves.toMatchObject({
+        id: target.id,
+        archivedAt: null,
+      });
+      expect((await read(first.nextBeforeId!)).restorableInstances).toEqual([]);
+    } finally {
+      e3HttpAuth.context = null;
+      await db`delete from allrice_settings where key=${dEntryReleasePolicyKey}`;
+    }
   });
   it('E3 lets only the real platform Rice owner change name/style through HTTP and chat with CAS, receipts and immutable Run profiles', async () => {
     const f = await setup(true, true),

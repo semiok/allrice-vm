@@ -9,7 +9,7 @@ import * as database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
-  accountThemeMutationArgs,
+  accountPresentationMutationArgs,
   renameAccountSession,
 } from './account-presentation-rpc.js';
 import { projectAccountCatalog } from './production-account-carrier.js';
@@ -24,7 +24,7 @@ it('permits only one native appearance preference change', () => {
   const args = { ns: 'ui-theme', ops: [set], expectedRevision: 2 };
   for (const value of ['light', 'dark', 'system']) {
     const change = { ...args, ops: [{ ...set, value }] };
-    expect(accountThemeMutationArgs.parse(change)).toEqual(change);
+    expect(accountPresentationMutationArgs.parse(change)).toEqual(change);
   }
   for (const change of [
     { ...args, ns: 'provider' },
@@ -34,19 +34,44 @@ it('permits only one native appearance preference change', () => {
     { ...args, ops: [{ op: 'unset', path: ['preference'] }] },
     { ...args, owner: 'another' },
   ]) {
-    expect(accountThemeMutationArgs.safeParse(change).success).toBe(false);
+    expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
+      false,
+    );
   }
 });
 
-it('routes only native appearance revision hints to the account event stream', () => {
+it('permits only a single native performance usage choice in the chat namespace', () => {
+  const set = { op: 'set', path: ['performanceUsage'], value: 'compact' };
+  const detailed = { ...set, value: 'detailed' };
+  const args = { ns: 'ui-chat', ops: [set], expectedRevision: 2 };
+  for (const change of [args, { ...args, ops: [detailed] }])
+    expect(accountPresentationMutationArgs.parse(change)).toEqual(change);
+  for (const change of [
+    { ...args, ns: 'agent-default-model' },
+    { ...args, ops: [{ ...set, path: ['transcriptView'] }] },
+    { ...args, ops: [{ ...set, path: ['performanceUsage', 'other'] }] },
+    { ...args, ops: [{ ...set, value: 'verbose' }] },
+    { ...args, ops: [{ op: 'unset', path: set.path }] },
+    { ...args, ops: [set, detailed] },
+  ]) {
+    expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
+      false,
+    );
+  }
+});
+
+it('routes only allowed native presentation revision hints to the account event stream', () => {
   const frame = {
     type: 'emit',
     event: 'settings/document-updated',
     args: ['ui-theme', 7],
   };
   expect(projectAccountCatalog('$events', frame, { roots: [] })).toEqual(frame);
+  const usage = { ...frame, args: ['ui-chat', 2] };
+  expect(projectAccountCatalog('$events', usage, { roots: [] })).toEqual(usage);
   for (const args of [
     ['ui-theme', 7, { settings: 'private' }],
+    ['ui-chat', 2, { usage: 'private' }],
     ['configured-provider', 7],
     ['ui-theme', '7'],
   ]) {
