@@ -281,6 +281,7 @@ async function controls(page: Page, size: number) {
     await page.getByRole('button', { name: '暂不可用' }).first().isDisabled(),
   ).toBe(true);
   await catalog.click();
+  await expect.poll(() => catalog.getAttribute('aria-selected')).toBe('true');
 
   const select = page.getByRole('combobox', { name: '适用员工' });
   await select.click();
@@ -303,7 +304,7 @@ async function controls(page: Page, size: number) {
   const catalogCards = page
     .getByRole('tabpanel', { name: '能力目录' })
     .getByRole('article');
-  expect(await catalogCards.count()).toBe(3);
+  await expect.poll(() => catalogCards.count()).toBe(3);
   const edges = await catalogCards.evaluateAll((cards) =>
     cards.map((card) => {
       const { x, top, height } = card.getBoundingClientRect();
@@ -383,9 +384,16 @@ async function dialogContract(
   }
   for (let index = 0; index < 5; index++) {
     await page.keyboard.press('Tab');
-    expect(
-      await dialog.evaluate((el) => el.contains(document.activeElement)),
-    ).toBe(true);
+    await expect
+      .poll(() =>
+        dialog.evaluate((el) => {
+          const active = document.activeElement;
+          return el.contains(active)
+            ? 'dialog'
+            : (active?.getAttribute('data-slot') ?? active?.tagName);
+        }),
+      )
+      .toBe('dialog');
   }
   await dialog.getByRole('combobox', { name: '分配给' }).click();
   await page.getByRole('option', { name: '内容编辑' }).click();

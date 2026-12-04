@@ -154,6 +154,7 @@ function neutralValue(value, tokenRule, definitions, seen = new Set()) {
 }
 
 function cssRole(selector, tracked) {
+  selector = selector.replace(/:global\(([^)]*)\)/g, '$1');
   if (
     /\[\s*role\s*=\s*['"]?(?:alertdialog|dialog)\b|\[\s*data-slot\s*=\s*['"]?workbench-dialog-content\b|(?:^|[\s>+~])dialog\b/.test(
       selector,
@@ -459,12 +460,13 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         if (factoryAliases.has(name)) [tag, attrs] = node.arguments;
         const [object, setter] = member(node.expression);
         if (setter === 'setProperty' && member(object)[1] === 'style') {
-          const [property, value] = node.arguments.map(literal);
+          const [property] = node.arguments.map(literal);
+          const value = node.arguments[1]?.getText(source);
           if (property && value !== undefined)
             checks.push([
               file,
               property,
-              value,
+              literal(node.arguments[1]) ?? value,
               locate(node, source),
               'style.setProperty',
             ]);
@@ -474,12 +476,11 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken
       ) {
         const [object, property] = member(node.left);
-        const value = literal(unwrapped(node.right));
-        if (property && value !== undefined && member(object)[1] === 'style')
+        if (property && member(object)[1] === 'style')
           checks.push([
             file,
             property.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()),
-            value,
+            literal(unwrapped(node.right)) ?? node.right.getText(source),
             locate(node, source),
             'style assignment',
           ]);
@@ -522,7 +523,7 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
           );
       }
       for (const style of styles) {
-        const properties = [...values.styles(style)];
+        const properties = [...values.styles(style, true)];
         if (
           !properties.length &&
           role &&

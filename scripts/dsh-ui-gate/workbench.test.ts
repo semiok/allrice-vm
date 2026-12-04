@@ -126,6 +126,24 @@ describe('workbench style policy', () => {
     );
   });
 
+  it('checks migrated modules for runtime-sized dialogs and cloned capability list surfaces', () => {
+    const issues = inspect({
+      [entry]: `import { DialogContent } from '@allrice/ui/workbench';
+        import styles from './page.module.css';
+        export const Page = ({ size, items }) => <>
+          <DialogContent style={{width: size}} />
+          {items.map(item => <div className={styles.tile}>{item.name}</div>)}
+        </>;`,
+      [prefix + 'page.module.css']:
+        `.tile { border: 1px solid var(--dsw-alias-border-l2);
+        border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); }`,
+    });
+    expect(issues).toEqual([
+      expect.objectContaining({ rule: 'ui-capability-card', migrated: true }),
+      expect.objectContaining({ rule: 'ui-dialog-size', migrated: true }),
+    ]);
+  });
+
   it('requires a separate allowance for duplicate findings and disallows moved debt', () => {
     expect(
       addedWorkbenchDebt(

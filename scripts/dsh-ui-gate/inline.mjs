@@ -160,7 +160,7 @@ export function staticExpressions(source) {
     for (const table of propertyTables(input))
       for (const entry of table.values()) yield* entry.assignments;
   }
-  function* styles(object) {
+  function* styles(object, includeDynamic = false) {
     for (const [property, initializer, key] of properties(object)) {
       if (!key) continue;
       const name = key.startsWith('--')
@@ -174,7 +174,8 @@ export function staticExpressions(source) {
             ts.isNumericLiteral(value.operand))
             ? value.getText(source)
             : undefined);
-        if (text !== undefined) yield { node: property, name, text };
+        if (text !== undefined || includeDynamic)
+          yield { node: property, name, text: text ?? value.getText(source) };
       }
     }
   }
