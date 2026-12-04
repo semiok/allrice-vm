@@ -1126,7 +1126,7 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     const nativeList = defineTool({
       name: 'list_agents',
       description: 'List ordinary native subagents.',
-      parameters: { type: 'object' },
+      parameters: {},
       output: {
         schema: { type: 'string' },
         render: (_args, text) => [{ type: 'text', text }],
