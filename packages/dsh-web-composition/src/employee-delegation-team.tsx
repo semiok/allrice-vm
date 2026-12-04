@@ -305,7 +305,7 @@ export function bindEmployeeDelegationTeam(
       let timer: number | undefined;
       async function refresh() {
         try {
-          const current = await sidebar.readTeam(owner);
+          const current = await sidebar.readTeam(owner, signal);
           if (signal.aborted) return;
           setView(current);
           setFailed(false);

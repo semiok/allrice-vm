@@ -63,10 +63,17 @@ type ConversationTab = {
   label: string;
   stop: AbortController;
 };
+type TabEntry = ConversationTab | 'read-failed' | null;
+type TeamRead = {
+  promise: Promise<DEntryDelegationTeam>;
+  stop: AbortController;
+  readers: number;
+};
 type SourceTeam = {
-  tabs: Map<string, ConversationTab | null>;
+  tabs: Map<string, TabEntry>;
+  stop: AbortController;
   roster?: readonly Member[];
-  reading?: Promise<DEntryDelegationTeam>;
+  reading?: TeamRead;
 };
 type TeamHistory = {
   reference: SessionReference;
@@ -188,10 +195,11 @@ export function bindEmployeeDelegationSidebar(
   const observers = new Set<() => void>();
   const publish = () => observers.forEach((listener) => listener());
 
-  function forget(target: ConversationTab) {
+  function forget(target: ConversationTab, unavailable = true) {
     const tabs = teams.get(target.source)?.tabs;
     if (tabs?.get(target.member.threadId) === target) {
-      tabs.set(target.member.threadId, null);
+      if (unavailable) tabs.set(target.member.threadId, null);
+      else tabs.delete(target.member.threadId);
       target.stop.abort();
       publish();
     }
@@ -256,6 +264,7 @@ export function bindEmployeeDelegationSidebar(
       return state.root !== current || state.busy ? undefined : null;
     }
     const target = teams.get(current)?.tabs.get(threadId);
+    if (target === 'read-failed') return null;
     if (target?.root && target.root !== findRoot(target.member)) return null;
     return target;
   }
@@ -263,7 +272,7 @@ export function bindEmployeeDelegationSidebar(
   function teamFor(source: EmployeeAccountActiveRoot) {
     const existing = teams.get(source);
     if (existing) return existing;
-    const team: SourceTeam = { tabs: new Map() };
+    const team: SourceTeam = { tabs: new Map(), stop: new AbortController() };
     teams.set(source, team);
     return team;
   }
@@ -272,12 +281,18 @@ export function bindEmployeeDelegationSidebar(
     const { tabs } = teamFor(source);
     const root = findRoot(member);
     const existing = tabs.get(member.threadId);
-    if (existing && existing.root === root) return;
-    if (existing) forget(existing);
+    if (existing && existing !== 'read-failed') {
+      if (existing.root === root) return;
+      forget(existing);
+    }
     if (member.workspaceId === source.root.target.workspaceId && !root) {
       tabs.set(member.threadId, null);
     } else {
-      const labels = new Set([...tabs.values()].map((tab) => tab?.label));
+      const labels = new Set(
+        [...tabs.values()].map((tab) =>
+          tab === 'read-failed' ? undefined : tab?.label,
+        ),
+      );
       let label = member.employeeName;
       for (let index = 2; labels.has(label); index++)
         label = member.employeeName + ' · ' + index;
@@ -301,31 +316,77 @@ export function bindEmployeeDelegationSidebar(
     );
   }
 
-  function readTeam(source: EmployeeAccountActiveRoot) {
-    const state = teamFor(source);
-    if (state.reading) return state.reading;
-    const signal = AbortSignal.any([source.signal, lifetime]);
+  function memberInTeam(
+    source: EmployeeAccountActiveRoot,
+    roster: readonly Member[],
+    threadId: string,
+  ) {
+    const parent = source.root.target;
+    if (!roster.some((row) => sameMember(row, parent))) return;
+    return roster.find(
+      (row) =>
+        row.threadId === threadId &&
+        row.nativeSessionId !== parent.nativeSessionId,
+    );
+  }
+
+  function beginRead(source: EmployeeAccountActiveRoot, state: SourceTeam) {
+    const stop = new AbortController();
+    const signal = AbortSignal.any([
+      source.signal,
+      state.stop.signal,
+      stop.signal,
+      lifetime,
+    ]);
     // The menu and restored tabs use one in-flight roster per selection.
     // A slower restoration cannot replace a newer menu roster.
-    const pending = read(source.root.target, signal)
+    const promise = Promise.resolve()
+      .then(() => {
+        signal.throwIfAborted();
+        return read(source.root.target, signal);
+      })
       .then((team) => {
         signal.throwIfAborted();
         if (selected() !== source) throw Error('Team unavailable');
         state.roster = [team.lead, ...team.tasks];
-        for (const target of state.tabs.values()) {
-          if (
+        for (const [id, target] of state.tabs) {
+          const member = memberInTeam(source, state.roster, id);
+          if (target === 'read-failed' && member) remember(source, member);
+          else if (
             target &&
-            !state.roster.some((row) => sameMember(row, target.member))
+            target !== 'read-failed' &&
+            (!member || !sameMember(member, target.member))
           )
             forget(target);
         }
         return team;
       })
       .finally(() => {
-        state.reading = undefined;
+        if (state.reading?.stop === stop) state.reading = undefined;
       });
+    const pending: TeamRead = { promise, stop, readers: 0 };
     state.reading = pending;
     return pending;
+  }
+
+  function readTeam(source: EmployeeAccountActiveRoot, caller: AbortSignal) {
+    if (caller.aborted || selected() !== source)
+      return Promise.reject(Error('Team unavailable'));
+    const state = teamFor(source);
+    const pending = state.reading ?? beginRead(source, state);
+    pending.readers++;
+    let attached = true;
+    const release = () => {
+      if (!attached) return;
+      attached = false;
+      caller.removeEventListener('abort', release);
+      if (--pending.readers === 0 && state.reading === pending) {
+        state.reading = undefined;
+        pending.stop.abort();
+      }
+    };
+    caller.addEventListener('abort', release, { once: true });
+    return pending.promise.finally(release);
   }
 
   async function restore(
@@ -333,27 +394,24 @@ export function bindEmployeeDelegationSidebar(
     threadId: string,
     tabSignal: AbortSignal,
   ) {
-    const { tabs } = teamFor(source);
+    const state = teamFor(source);
+    const { tabs } = state;
     if (tabs.has(threadId) || tabSignal.aborted) return;
     // rc.2 keeps the address in the source session's layout. The address is
     // a lookup hint. Read the team again to establish the new Host selection's
     // history scope before retaining any member or displaying their name.
-    const team = await readTeam(source).catch(() => undefined);
-    if (tabSignal.aborted || selected() !== source || tabs.has(threadId))
+    const team = await readTeam(source, tabSignal).catch(() => undefined);
+    if (
+      state.stop.signal.aborted ||
+      tabSignal.aborted ||
+      selected() !== source ||
+      tabs.has(threadId)
+    )
       return;
-    const members = team ? [team.lead, ...team.tasks] : [];
-    const parent = source.root.target;
-    const ownsTeam = members.some((member) => sameMember(member, parent));
-    const member =
-      ownsTeam &&
-      members.find(
-        (row) =>
-          row.threadId === threadId &&
-          row.nativeSessionId !== parent.nativeSessionId,
-      );
+    const member = team && memberInTeam(source, state.roster ?? [], threadId);
     if (member) remember(source, member);
     else {
-      tabs.set(threadId, null);
+      tabs.set(threadId, team ? null : 'read-failed');
       publish();
     }
   }
@@ -384,13 +442,33 @@ export function bindEmployeeDelegationSidebar(
       resolve(contentId, sessionId),
     );
     useEffect(() => {
-      if (!source || !visible || signal.aborted) return;
+      if (!source || signal.aborted) return;
       const threadId = memberThread(contentId, source);
       if (!threadId) actions.close();
-      else if (target === undefined) void restore(source, threadId, signal);
+      else if (visible && target === undefined)
+        void restore(source, threadId, signal);
     }, [source, contentId, signal, visible, actions, target]);
     return target;
   }
+
+  ctx.effect(() => {
+    const withdraw = () => {
+      const current = currentRoot();
+      const state = current && teams.get(current);
+      if (!current || !state || hasTeam(current)) return;
+      teams.delete(current);
+      state.stop.abort();
+      for (const target of state.tabs.values())
+        if (target && target !== 'read-failed') target.stop.abort();
+      publish();
+    };
+    const offDock = dock.subscribe(withdraw);
+    const offDirectory = port.subscribeDirectory(withdraw);
+    return () => {
+      offDock();
+      offDirectory();
+    };
+  });
 
   ctx.effect(() =>
     ctx.sidebarRight.openTabs.subscribe(() => {
@@ -409,7 +487,7 @@ export function bindEmployeeDelegationSidebar(
       for (const [id, target] of state.tabs) {
         if (remaining.has(resourcePrefix + threadId + '/' + id)) continue;
         state.tabs.delete(id);
-        target?.stop.abort();
+        if (target && target !== 'read-failed') target.stop.abort();
         publish();
       }
     }),
@@ -458,15 +536,16 @@ export function bindEmployeeDelegationSidebar(
   ) {
     const history = histories.get(target) ?? beginHistory(target, id);
     history.readers++;
-    signal.addEventListener(
-      'abort',
-      () => {
-        if (--history.readers !== 0) return;
-        histories.delete(target);
-        history.stop.abort();
-      },
-      { once: true },
-    );
+    const release = () => {
+      if (--history.readers !== 0) return;
+      histories.delete(target);
+      history.stop.abort();
+    };
+    if (signal.aborted) {
+      release();
+      signal.throwIfAborted();
+    }
+    signal.addEventListener('abort', release, { once: true });
     return history.reference;
   }
 
@@ -546,7 +625,7 @@ export function bindEmployeeDelegationSidebar(
                 },
               });
             } catch {
-              forget(target);
+              if (!signal.aborted) forget(target);
               stop.abort();
             }
           } else {
@@ -624,7 +703,12 @@ export function bindEmployeeDelegationSidebar(
     readTeam,
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
       for (const target of teams.get(source)?.tabs.values() ?? []) {
-        if (target?.member.nativeSessionId === nativeSessionId) forget(target);
+        if (
+          target &&
+          target !== 'read-failed' &&
+          target.member.nativeSessionId === nativeSessionId
+        )
+          forget(target, false);
       }
     },
     canOpen(member: Member) {

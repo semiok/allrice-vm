@@ -33,10 +33,11 @@ type Trace = {
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   retained(nativeId: string): number;
   duplicateColleagueTab(): void;
+  failNextPromotion(): void;
   captureSidebarSession(): void;
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
-  revokeTeamGrant(): void;
+  setTeamGrant(enabled: boolean): void;
   inspect(): {
     rootKnown: boolean;
     nativeSession: boolean;
@@ -203,8 +204,8 @@ async function accountBrowserBundle() {
           let granted = true;
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
-            revokeTeamGrant() {
-              granted = false;
+            setTeamGrant(enabled) {
+              granted = enabled;
               window.dispatchEvent(new Event('focus'));
             },
           };
@@ -488,8 +489,18 @@ async function assertTeamSidebar(
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
   expect(await retained(colleague.nativeSessionId)).toBeGreaterThan(0);
-  await releaseColleague();
   await tab('数据分析').click();
+  await page.evaluate(() =>
+    window.__delegationNavigation.duplicateColleagueTab(),
+  );
+  await expect.poll(() => tab('数据分析').count()).toBe(2);
+  await tab('数据分析')
+    .and(page.getByRole('tab', { selected: true }))
+    .getByRole('button', { name: '关闭', exact: true })
+    .click();
+  await expect.poll(() => tab('数据分析').count()).toBe(1);
+  await tab('数据分析').click();
+  await releaseColleague();
   await pane.getByText('A6-b-start A6-b-complete', { exact: true }).waitFor();
   await confirmMain();
   const uploadedTo: string[] = [];
@@ -613,6 +624,7 @@ type TeamReads = {
   sources: string[];
   hold?: Promise<void>;
   removeColleague: boolean;
+  failNext?: boolean;
 };
 
 async function assertTeamRestored(
@@ -620,6 +632,7 @@ async function assertTeamRestored(
   fixture: ReturnType<typeof accountFixture>,
   unrelated: { threadId: string; nativeSessionId: string },
   reads: TeamReads,
+  setGrant: (enabled: boolean) => Promise<void>,
 ) {
   const { first, colleague } = fixture;
   const editor = composer(page, first.nativeSessionId);
@@ -701,6 +714,10 @@ async function assertTeamRestored(
     await trigger.click();
     await menu.getByRole('button', { name: new RegExp('^' + name) }).click();
   };
+  const closeMenu = async () => {
+    await trigger.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
+  };
   const teamTabCount = (id: string) =>
     page.evaluate((session) => {
       const stored = localStorage.getItem('dsh.sidebar-right.v1.' + session);
@@ -742,6 +759,31 @@ async function assertTeamRestored(
     await expect.poll(() => editor.textContent()).toBe(draft);
   };
   await editor.fill(draft);
+
+  // The menu can close while it is the only consumer of a slow response.
+  // Reopening must start a fresh read, even before the old response arrives.
+  const oldRead = Promise.withResolvers<void>();
+  reads.hold = oldRead.promise;
+  let before = reads.sources.length;
+  try {
+    await trigger.click();
+    await expect.poll(() => reads.sources.length - before).toBe(1);
+    await closeMenu();
+    reads.hold = undefined;
+    reads.removeColleague = true;
+    await trigger.click();
+    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+    expect(reads.sources.length - before).toBe(2);
+    expect(await menu.getByRole('button', { name: /^数据分析/ }).count()).toBe(
+      0,
+    );
+    await closeMenu();
+  } finally {
+    reads.removeColleague = false;
+    reads.hold = undefined;
+    oldRead.resolve();
+  }
+
   await show('数据分析');
   await tab.waitFor();
   await reply.waitFor();
@@ -825,8 +867,7 @@ async function assertTeamRestored(
 
     await menu.getByRole('heading', { name: /^成员/ }).waitFor();
     expect(reads.sources.slice(before)).toEqual([first.threadId]);
-    await trigger.press('Escape');
-    await menu.waitFor({ state: 'hidden' });
+    await closeMenu();
     await tab.waitFor();
     await reply.waitFor();
     await message.waitFor();
@@ -864,6 +905,30 @@ async function assertTeamRestored(
   await message.waitFor();
   await emptyTab.waitFor();
   expect(reads.sources.slice(beforeReload)).toEqual([first.threadId]);
+
+  // A menu read can recover an open tab from a transient roster read failure.
+  await away();
+  reads.failNext = true;
+  await back();
+  await status(unavailable);
+  await trigger.click();
+  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await closeMenu();
+  await reply.waitFor();
+
+  await setGrant(false);
+  await trigger.waitFor({ state: 'hidden' });
+  await expect.poll(retainCount).toBe(0);
+  expect(await tab.count()).toBe(0);
+  reads.removeColleague = true;
+  before = reads.sources.length;
+  await setGrant(true);
+  await expect
+    .poll(() => reads.sources.slice(before))
+    .toEqual([first.threadId]);
+  await status(unavailable);
+  expect(await tab.count()).toBe(0);
+  expect(await retainCount()).toBe(0);
   expect(reads.sources.every((source) => source === first.threadId)).toBe(true);
 }
 
@@ -1119,9 +1184,15 @@ suite(
                     const request = route.request().postDataJSON();
                     if (roster && request.threadId) {
                       expect(request.threadId).toBe(first.threadId);
+                      const removeColleague = reads.removeColleague;
                       if (restoring) {
                         expect(serverThread).toBe(first.threadId);
                         reads.sources.push(request.threadId);
+                        if (reads.failNext) {
+                          reads.failNext = false;
+                          await route.fulfill({ json: {} });
+                          return;
+                        }
                         await reads.hold;
                       }
                       await route.fulfill({
@@ -1134,7 +1205,7 @@ suite(
                           },
                           leadRunning: false,
                           tasks: [
-                            ...(!reads.removeColleague
+                            ...(!removeColleague
                               ? [{ ...colleagues[0], state: 'running' }]
                               : []),
                             colleagues[1],
@@ -1220,7 +1291,20 @@ suite(
                     join(host.root, 'fixture-plugin/release-b'),
                     '',
                   );
-                  await assertTeamRestored(page, fixture, unrelated, reads);
+                  await assertTeamRestored(
+                    page,
+                    fixture,
+                    unrelated,
+                    reads,
+                    async (enabled) => {
+                      teamEnabled = enabled;
+                      await page.evaluate(
+                        (value) =>
+                          window.__delegationNavigation.setTeamGrant(value),
+                        enabled,
+                      );
+                    },
+                  );
                   expect(pageErrors).toEqual([]);
                   continue;
                 }
@@ -1247,6 +1331,25 @@ suite(
                     await page
                       .getByRole('treeitem', { name: /数据分析.*个工作/ })
                       .click();
+                  await page.evaluate(() =>
+                    window.__delegationNavigation.failNextPromotion(),
+                  );
+                  await targetThread.click();
+                  await expect
+                    .poll(() =>
+                      page.evaluate(() =>
+                        window.__delegationNavigation.replacedSidebarSession(),
+                      ),
+                    )
+                    .toBe(true);
+                  await page
+                    .locator('[data-team-conversation]:visible')
+                    .getByText('A6-b-start A6-b-complete', { exact: true })
+                    .waitFor();
+                  await firstComposer.waitFor();
+                  await page.evaluate(() =>
+                    window.__delegationNavigation.captureSidebarSession(),
+                  );
                   await targetThread.click();
                   await composer(page, target.nativeSessionId).waitFor();
                   expect(
@@ -1312,7 +1415,7 @@ suite(
                     async () => {
                       teamEnabled = false;
                       await page.evaluate(() =>
-                        window.__delegationNavigation.revokeTeamGrant(),
+                        window.__delegationNavigation.setTeamGrant(false),
                       );
                     },
                   );

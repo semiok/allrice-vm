@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     inject: [
       'sessions',
       'workspaces',
+      'uiWorkspace',
       'sidebarRight',
       'theme',
       'slots',
@@ -124,6 +125,17 @@ window.__ModuleLoader__.load({
             revealIfOpened: false,
             preferNewPane: false,
           });
+        },
+        failNextPromotion() {
+          const workspace = ctx.uiWorkspace;
+          const open = workspace.openSession;
+          workspace.openSession = function (id) {
+            if (id === target.nativeSessionId) {
+              workspace.openSession = open;
+              throw Error('Test native open failure');
+            }
+            return open.call(workspace, id);
+          };
         },
         captureSidebarSession() {
           sidebarSession = ctx.sessions.binding(
