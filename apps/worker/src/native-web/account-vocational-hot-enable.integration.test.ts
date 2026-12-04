@@ -413,12 +413,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (body.command === 'read-session' ||
                 body.command === 'read-ant-collab-grant')
             ) {
-              toggleProfile.reverse.push({
+              sample.reverse.push({
                 command: body.command,
-                ms: performance.now() - toggleProfile.started,
+                ms: performance.now() - sample.started,
               });
-              if (toggleProfile.reverseDelayMs)
-                await delay(toggleProfile.reverseDelayMs, undefined, {
+              if (sample.reverseDelayMs)
+                await delay(sample.reverseDelayMs, undefined, {
                   signal,
                 });
             }
