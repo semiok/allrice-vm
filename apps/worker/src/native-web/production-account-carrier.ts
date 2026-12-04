@@ -166,7 +166,9 @@ const sessionEvents = new Set([
 const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
 const nativeRemovalArgs = z.tuple([z.string().min(1)]);
 const nativeSessionList = TYPERT_REMOTE.methods['session/list'].result.create();
-type NativeSessionRow = z.output<typeof nativeSessionList>['items'][number];
+type NativeSessionRow = ReturnType<
+  typeof nativeSessionList.parse
+>['items'][number];
 
 function subagentActivityRow(
   item: NativeSessionRow,
@@ -692,8 +694,9 @@ export function createProductionAccountCarrier(
         Array.isArray(frame.args) &&
         frame.args.length === 1
       ) {
-        const child = nativeSessionList.safeParse({ items: frame.args }).data
-          ?.items[0];
+        const summary = jsonObject.parse(frame.args[0]);
+        if (summary.origin !== 'subagent') return;
+        const [child] = nativeSessionList.parse({ items: [summary] }).items;
         if (
           child?.origin === 'subagent' &&
           child.parentSessionId &&
