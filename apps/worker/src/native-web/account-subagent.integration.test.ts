@@ -829,7 +829,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                 }
               } else if (!startChildren) {
-                chunks = [{ type: 'text-delta', index: 0, text: ordinaryReply }];
+                chunks = [
+                  { type: 'text-delta', index: 0, text: ordinaryReply },
+                ];
               } else if (!dispatchedChildren) {
                 expect(schemas).toContain('subagent');
                 dispatchedChildren = true;
