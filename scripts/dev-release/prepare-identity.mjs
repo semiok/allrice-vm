@@ -92,10 +92,11 @@ if (hostConfiguration) {
     const linuxCapture = runtime
       ? (
           await import('../person-vm-image/employee-profile.mjs')
-        ).createEmployeeLinuxCapture(config.native, {
-          ...runtime,
-          terminalEnabled: profile.terminalEnabled,
-        })
+        ).createEmployeeLinuxCapture(
+          config.native,
+          { ...runtime, terminalEnabled: profile.terminalEnabled },
+          profile.name,
+        )
       : undefined;
     await prepareEmployeeWebServiceArtifact(
       join(root, 'apps/worker/dist', profile.name),
