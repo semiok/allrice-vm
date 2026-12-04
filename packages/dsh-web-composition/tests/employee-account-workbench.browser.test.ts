@@ -51,6 +51,7 @@ import {
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
+  DataAccessError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
@@ -2898,7 +2899,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
                     );
-                    if (!root) throw Error('Unexpected collaboration root');
+                    if (!root)
+                      throw new DataAccessError('authorization_denied');
                     const epoch = await db.begin((tx) =>
                       readTeamTaskPluginGrant(tx, {
                         organizationId,
@@ -2907,7 +2909,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         employeeInstanceId: root.employeeInstanceId,
                       }),
                     );
-                    if (!epoch) throw Error('Team Task is unavailable');
+                    if (!epoch || (state && state.grantEpoch !== epoch))
+                      throw new DataAccessError('authorization_denied');
                     const employeeId = root.employeeInstanceId;
                     const stored =
                       antEpochs.get(employeeId) === epoch
@@ -2921,10 +2924,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                     if (failTeamWrite)
                       throw Error('Team preference write failed');
-                    if (
-                      current.revision !== state.revision ||
-                      state.grantEpoch !== epoch
-                    )
+                    if (current.revision !== state.revision)
                       throw Error('Stale collaboration option');
                     const next = {
                       enabled: state.enabled,
@@ -8626,6 +8626,172 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseOldRead.resolve();
             await page.unroute(accountRpcUrl, holdOldTeamRead);
           }
+
+          phase = 'team-write-across-employees';
+          const isSecondEmployeeSave = (request: PlaywrightRequest) =>
+            isTeamSave(request) &&
+            JSON.parse(request.postDataJSON().envelope).payload.args
+              .sessionId === pendingB.nativeSessionId;
+          const issued = Promise.withResolvers<void>();
+          const sendB = Promise.withResolvers<void>();
+          const savedB = Promise.withResolvers<APIResponse>();
+          void savedB.promise.catch(() => {});
+          const acknowledgeB = Promise.withResolvers<void>();
+          const holdB = async (route: Route) => {
+            if (!isSecondEmployeeSave(route.request())) return route.fallback();
+            issued.resolve();
+            try {
+              await sendB.promise;
+              const response = await route.fetch();
+              savedB.resolve(response);
+              await acknowledgeB.promise;
+              await route.fulfill({ response });
+            } catch (error) {
+              savedB.reject(error);
+              await route.abort().catch(() => {});
+            }
+          };
+          await page.route(accountRpcUrl, holdB);
+          try {
+            if (!(await sessionRow(threadId).isVisible()))
+              await employeeHeader(/产品策划.*个工作/).click();
+            const transition = await composerTeam.evaluate(
+              async (element, id) => {
+                const button = element as HTMLButtonElement;
+                const other = document.querySelector<HTMLElement>(
+                  `[data-row-key="session:${id}"]`,
+                )!;
+                const start = performance.now();
+                button.click();
+                await new Promise((resolve) => setTimeout(resolve, 12));
+                const checked = button.getAttribute('aria-checked');
+                const elapsedMs = performance.now() - start;
+                other.click();
+                return { checked, elapsedMs };
+              },
+              threadId,
+            );
+            expect(transition.checked).toBe('true');
+            console.info(
+              'Team toggle to employee switch (ms):',
+              transition.elapsedMs,
+            );
+            await whileFixtureOpen(issued.promise);
+            await editor(roots[0]!).waitFor();
+            await composerTeamState(true).waitFor();
+            await clickComposerAndWaitForSave(false);
+            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(false);
+            // B reaches the real Worker only after A has committed its own write.
+            sendB.resolve();
+            const saved = await whileFixtureOpen(savedB.promise);
+            expect(saved.status()).toBe(200);
+            expect(await saved.json()).toMatchObject({
+              result: { ok: true, value: { enabled: true, revision: 1 } },
+            });
+            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
+              enabled: true,
+              revision: 1,
+            });
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await editor(roots[1]!).waitFor();
+            // B's browser still has no write receipt when its switch reappears.
+            await composerTeamState(true).waitFor();
+            const delivered = page.waitForResponse((response) =>
+              isSecondEmployeeSave(response.request()),
+            );
+            acknowledgeB.resolve();
+            expect((await delivered).status()).toBe(200);
+          } finally {
+            sendB.resolve();
+            acknowledgeB.resolve();
+            await page.unroute(accountRpcUrl, holdB);
+          }
+
+          const revokedSave = await holdTeamRpc(isSecondEmployeeSave);
+          try {
+            await clickComposerFirstFrame(false);
+            const request = await revokedSave.entered;
+            const cancelled = page.waitForEvent('requestfailed', {
+              predicate: (failed) => failed === request,
+            });
+            void cancelled.catch(() => {});
+            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await editor(roots[0]!).waitFor();
+            await composerTeamState(false).waitFor();
+            expect(request.failure()).toBeNull();
+            const currentGrant = await readTeamTaskPlugin(
+              context,
+              employeeB,
+              db,
+            );
+            const withdrawn = await changeTeamTaskPlugin(
+              context,
+              employeeB,
+              {
+                operation: 'configure',
+                revision: currentGrant.revision,
+                employeeChanges: [
+                  { employeeId: employeeB.employeeInstanceId, enabled: false },
+                ],
+              },
+              active,
+              db,
+            );
+            await page.evaluate(
+              ({ topic, workspaceId, employee }) => {
+                window.dispatchEvent(
+                  new CustomEvent(topic, {
+                    detail: { workspaceId, employees: [employee] },
+                  }),
+                );
+              },
+              {
+                topic: `allrice.team-task-plugin:${organizationId}:${viewerId}`,
+                workspaceId,
+                employee: pendingB.employeeInstanceId,
+              },
+            );
+            await cancelled;
+            const rejected = await page.request.post(accountRpcUrl, {
+              data: request.postDataJSON(),
+              headers: {
+                'x-allrice-organization-id': organizationId,
+                'x-allrice-workspace-id': workspaceId,
+                'x-allrice-expected-viewer-id': viewerId,
+              },
+            });
+            expect(rejected.status()).toBe(404);
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await editor(roots[1]!).waitFor();
+            await composerTeam.waitFor({ state: 'hidden' });
+            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
+              enabled: true,
+              revision: 1,
+            });
+            await changeTeamTaskPlugin(
+              context,
+              employeeB,
+              {
+                operation: 'configure',
+                revision: withdrawn.revision,
+                employeeChanges: [
+                  { employeeId: employeeB.employeeInstanceId, enabled: true },
+                ],
+              },
+              active,
+              db,
+            );
+            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await editor(roots[0]!).waitFor();
+            await composerTeamState(false).waitFor();
+            await clickComposerAndWaitForSave(true);
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await editor(roots[1]!).waitFor();
+            await composerTeamState(false).waitFor();
+          } finally {
+            await revokedSave.dispose();
+          }
+
           const selections: {
             selection: { threadId?: string };
             operationId?: string;
@@ -9121,14 +9287,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 request.postDataJSON().envelope,
               ).payload.args;
               return (
-                sessionId === created.nativeSessionId && state.enabled === false
+                sessionId === roots[0]!.nativeSessionId &&
+                state.enabled === false
               );
             });
             await navigateTo(createdUrl);
             await createdEditor.waitFor();
-            await composerTeam
-              .and(page.locator('[aria-checked="false"]:disabled'))
-              .waitFor();
+            await composerTeamState(false).waitFor();
             heldPreference.release();
             expect(await (await applied).json()).toMatchObject({
               result: {
