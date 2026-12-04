@@ -16,7 +16,7 @@ const suite =
 suite('A4 PostgreSQL commit hints', () => {
   let isolated: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   let url: string;
-  const hint = (personId = randomUUID()): DEntryTaskWake => ({
+  const hint = (personId: string = randomUUID()): DEntryTaskWake => ({
     personId,
     kind: 'settled',
     taskId: randomUUID(),
