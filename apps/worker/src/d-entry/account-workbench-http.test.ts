@@ -995,9 +995,10 @@ it('rechecks an independent catalog guard at the observed write', async () => {
   const throughCommit = vi.fn(async () => {
     authorized = false;
   });
+  const close = vi.fn(() => true);
   const subscription = vi
     .spyOn(database, 'subscribeDEntryScopedChanges')
-    .mockResolvedValue({ throughCommit, close() {} });
+    .mockResolvedValue({ throughCommit, close });
   onTestFinished(() => subscription.mockRestore());
   const rpcId = randomUUID();
   const reply = Response.json({
@@ -1040,6 +1041,7 @@ it('rechecks an independent catalog guard at the observed write', async () => {
   expect(throughCommit).toHaveBeenCalled();
   expect(response.status).toBe(404);
   expect(await response.text()).not.toContain('private-child');
+  expect(close).toHaveBeenCalledOnce();
   expect(release).toHaveBeenCalledOnce();
 });
 
