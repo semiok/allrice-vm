@@ -1,0 +1,311 @@
+import type {
+  BusinessTransaction,
+  NativeModelBusinessAdmission,
+} from '../production-dentry-business.js';
+import { isDeepStrictEqual } from 'node:util';
+import { type DEntryGoalModelReceipt } from '@allrice/contracts';
+import {
+  dEntryGoalRoundFromModelReceipt,
+  type DEntryTaskScheduleTurn,
+  getDEntryNativeRootPin,
+  getDatabase,
+  readDEntryNativeExecution,
+} from '@allrice/database';
+import { type ModelCallBinding } from '@allrice/model-gateway';
+import {
+  type NativePromptOccurrence,
+  type NativeRequestObservation,
+} from '../../native-web/prompt-observation.js';
+import {
+  recordNativeExecutionRequest,
+  type NativeExecutionBuild,
+} from '../production-native-execution-evidence.js';
+import type { NativeModelSelection, PromptOwner } from './types.js';
+import { reject } from './reference-request.js';
+
+export async function persistExecution(
+  call: ModelCallBinding,
+  prompt: PromptOwner,
+  contributingRequestIds: readonly string[],
+  directRequestIds: readonly string[],
+  delegated: boolean,
+  provenance: {
+    build: NativeExecutionBuild;
+    observation: NativeRequestObservation | null;
+    prompts: readonly NativePromptOccurrence[];
+    moduleConfigRevisionRef?: string;
+    recoveredOriginalRequestId?: string;
+    accountDelegated?: true;
+    toolDelegation?: boolean;
+    accountSchedule?: DEntryTaskScheduleTurn;
+    accountGoal?: DEntryGoalModelReceipt;
+    managedTools?: Parameters<typeof recordNativeExecutionRequest>[7];
+  },
+  signal: AbortSignal,
+  business?: NativeModelBusinessAdmission,
+) {
+  const { context, vm, native, execution } = call;
+  const identity = prompt.identity;
+  const pin =
+    business?.root ??
+    (prompt.scheduled
+      ? await prompt.scheduled.readPin(signal)
+      : await getDEntryNativeRootPin(context, {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: identity.employeeInstanceId,
+          threadId: call.allriceThreadRef,
+        }));
+  if (
+    pin.vmId !== vm.vmId ||
+    pin.rootNativeSessionId !== native.rootSessionId ||
+    pin.forkedFromNativeSessionId !== prompt.forkedFromNativeSessionId
+  )
+    return reject();
+  const scheduled = prompt.scheduled || native.scheduledOnly;
+  const accountSchedule = provenance.accountSchedule;
+  const accountGoal =
+    provenance.accountGoal &&
+    dEntryGoalRoundFromModelReceipt(provenance.accountGoal);
+  if (
+    accountSchedule &&
+    !isDeepStrictEqual(
+      native.scheduledMessageIds,
+      accountSchedule.messages.map(({ messageId }) => messageId),
+    )
+  )
+    return reject();
+  const runSource = {
+    generation: '4.0',
+    source: accountGoal
+      ? 'dsh-native-goal'
+      : scheduled
+        ? 'dsh-native-schedule'
+        : delegated
+          ? 'dsh-native-delegation'
+          : 'dsh-native-prompt',
+    threadId: call.allriceThreadRef,
+    employeeInstanceId: call.employeeInstanceId,
+    employeeRelease: call.employeeRelease,
+    personId: vm.personId,
+    vmId: vm.vmId,
+    rootSessionId: native.rootSessionId,
+    adapterId: prompt.adapterId,
+    ...(scheduled
+      ? {
+          // Later steps may adopt more native messages in the same turn.
+          // The Run's original scheduling anchor remains stable.
+          scheduledMessageIds: accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : native.scheduledMessageIds,
+        }
+      : { loginSessionId: context.sessionId }),
+    nativeRequestId: provenance.recoveredOriginalRequestId ?? prompt.requestId,
+    ...(accountGoal && { accountGoal }),
+    ...(pin.forkedFromNativeSessionId && {
+      forkedFromNativeSessionId: pin.forkedFromNativeSessionId,
+    }),
+  };
+  const invocation = {
+    source: 'dsh-native-attempt',
+    profile: native.profile,
+    sessionId: native.sessionId,
+    parentSessionId: native.parentSessionId,
+    nativeInstanceId: native.instanceId,
+    vmInstanceId: vm.instanceId,
+    leaseEpoch: vm.leaseEpoch,
+    attemptId: native.attemptId!,
+    kind: native.attemptKind!,
+    cursor: native.attemptCursor!,
+    turn: native.attemptTurn ?? null,
+    contributingRequestIds,
+    ...(business?.recovering && { recoveredAccount: true }),
+    ...(provenance.accountDelegated && { accountDelegated: true }),
+    ...(native.scheduledMessageIds && {
+      scheduledMessageIds: native.scheduledMessageIds,
+    }),
+    ...(accountSchedule && {
+      accountScheduleTurn: accountSchedule.turn,
+      accountScheduleContributors: accountSchedule.messages,
+    }),
+    ...(accountGoal && { goalReceiptId: accountGoal.receiptId }),
+    ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
+  };
+  signal.throwIfAborted();
+  const write = async (tx: BusinessTransaction, active: AbortSignal) => {
+    active.throwIfAborted();
+    if (!provenance.recoveredOriginalRequestId && !business?.recovering)
+      await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
+      values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
+      on conflict (id) do nothing`;
+    // Step sequence allocation needs exclusive writers. A child holding
+    // the parent identity for attribution can use a compatible key lock.
+    const [run] =
+      await tx`select id from allrice_runs where id=${execution.runId}
+      and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
+      and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
+      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for no key update`;
+    if (!run) return reject();
+    if (business?.recovering) {
+      const [seen] = await tx`select id from allrice_run_events
+        where run_id=${execution.runId} and event_type='step.started' and id<>${execution.executionId}
+          and payload->>'sessionId'=${native.sessionId}
+          and payload->>'attemptId'=${native.attemptId ?? ''}
+          and payload->>'kind'=${native.attemptKind ?? ''} limit 1`;
+      if (seen) return reject();
+    }
+    const [event] =
+      await tx`select id from allrice_run_events where id=${execution.executionId}
+      and run_id=${execution.runId} and event_type='step.started' and payload=${tx.json(invocation)}`;
+    if (!event) {
+      await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${execution.executionId},${vm.organizationId},${identity.workspaceId},${execution.runId},
+          coalesce(max(sequence)+1,0),'step.started',${tx.json(invocation)}
+        from allrice_run_events where run_id=${execution.runId}`;
+    }
+    const observed = provenance.observation;
+    // A delegated input can still prove the actual model configuration.
+    // Its receipt cannot attest to a human statement or inherit one.
+    const humanObservation = provenance.toolDelegation
+      ? undefined
+      : observed?.human;
+    const claimed = humanObservation?.occurrence;
+    const adopted =
+      claimed &&
+      provenance.prompts.find(
+        (candidate) =>
+          candidate.sessionId === claimed.sessionId &&
+          candidate.scopeId === claimed.scopeId &&
+          candidate.requestId === claimed.requestId &&
+          candidate.messageId === claimed.messageId &&
+          candidate.turn === claimed.turn &&
+          candidate.parentSessionId === claimed.parentSessionId,
+      );
+    const human =
+      claimed &&
+      adopted &&
+      claimed.sessionId === native.rootSessionId &&
+      claimed.parentSessionId === undefined &&
+      claimed.turn === native.attemptTurn &&
+      observed?.proofState === 'adopted' &&
+      humanObservation.sequence <= native.attemptCursor!
+        ? humanObservation
+        : null;
+    const config = observed?.request;
+    const adoptedModelConfiguration =
+      config?.provider === call.provider && config.model === call.model
+        ? config
+        : null;
+    const evidence =
+      !accountGoal &&
+      !scheduled &&
+      !delegated &&
+      native.attemptKind === 'assistant' &&
+      native.sessionId === native.rootSessionId &&
+      native.parentSessionId === null
+        ? await recordNativeExecutionRequest(
+            tx,
+            {
+              runId: execution.runId,
+              organizationId: vm.organizationId,
+              workspaceId: identity.workspaceId,
+              ownerId: vm.personId,
+            },
+            call,
+            {
+              originalRequestId: runSource.nativeRequestId,
+              rootOriginRef: pin.rootOriginDigest,
+              rootSessionRef: native.rootSessionId,
+              nativeOwnerRef: native.instanceId,
+              nativeProfileRef: native.profile,
+              applicationBuild: provenance.build,
+              ...(human?.kind === 'ordinary-human-message' &&
+                observed?.proofState === 'adopted' &&
+                observed.firstMemoryAttempt &&
+                adoptedModelConfiguration && {
+                  moduleConfigRevisionRef: provenance.moduleConfigRevisionRef,
+                }),
+              employeeInstanceId: identity.employeeInstanceId,
+              employeeRelease: identity.employeeVersionId,
+              employeeRevision: identity.employeeRevision,
+              threadId: call.allriceThreadRef,
+              vm,
+              human,
+              adoptedModelConfiguration,
+            },
+            contributingRequestIds,
+            !!event,
+            provenance.toolDelegation ? undefined : observed?.originalHuman,
+            provenance.managedTools,
+          )
+        : null;
+    active.throwIfAborted();
+    return evidence;
+  };
+  const receipt = business
+    ? await business.persist(signal, write)
+    : await getDatabase().begin((tx) => write(tx, signal));
+  signal.throwIfAborted();
+  return receipt;
+}
+
+export async function assertPersistedExecution(
+  call: ModelCallBinding,
+  signal: AbortSignal,
+  scheduled?: NativeModelSelection['scheduled'],
+  business?: NativeModelBusinessAdmission,
+  accountSchedule?: DEntryTaskScheduleTurn,
+  accountGoal?: DEntryGoalModelReceipt,
+) {
+  const { state, prompt, attempt } = await readDEntryNativeExecution(
+    call.context,
+    call.execution,
+    signal,
+    business ? undefined : scheduled?.readPin,
+    business?.assertCurrent,
+  );
+  if (
+    (accountGoal
+      ? prompt.source !== 'dsh-native-goal' ||
+        !isDeepStrictEqual(
+          prompt.accountGoal,
+          dEntryGoalRoundFromModelReceipt(accountGoal),
+        ) ||
+        attempt.goalReceiptId !== accountGoal.receiptId ||
+        attempt.turn !== accountGoal.nativeTurn ||
+        attempt.cursor !== accountGoal.nativeAttemptCursor
+      : prompt.source === 'dsh-native-goal') ||
+    (scheduled || call.native.scheduledOnly
+      ? !isDeepStrictEqual(
+          prompt.scheduledMessageIds,
+          accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : call.native.scheduledMessageIds,
+        )
+      : !business?.recovering &&
+        prompt.loginSessionId !== call.context.sessionId) ||
+    (accountSchedule &&
+      (attempt.accountScheduleTurn !== accountSchedule.turn ||
+        !isDeepStrictEqual(
+          attempt.accountScheduleContributors,
+          accountSchedule.messages,
+        ))) ||
+    prompt.threadId !== call.allriceThreadRef ||
+    (!business?.recovering &&
+      prompt.employeeRelease !== call.employeeRelease) ||
+    prompt.vmId !== call.vm.vmId ||
+    attempt.vmInstanceId !== call.vm.instanceId ||
+    attempt.leaseEpoch !== call.vm.leaseEpoch ||
+    JSON.stringify(attempt.scheduledMessageIds) !==
+      JSON.stringify(call.native.scheduledMessageIds) ||
+    attempt.nativeInstanceId !== call.native.instanceId ||
+    attempt.profile !== call.native.profile ||
+    attempt.sessionId !== call.native.sessionId ||
+    attempt.attemptId !== call.native.attemptId ||
+    (state !== 'running' && call.native.attemptKind !== 'session-title')
+  )
+    return reject();
+}
+
+export type EvidenceReceipt = NonNullable<
+  Awaited<ReturnType<typeof persistExecution>>
+>;

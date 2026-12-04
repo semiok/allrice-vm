@@ -1,0 +1,27 @@
+import type { ReadProductionModelImage } from './model-images.js';
+import type { ReadAuthorizedCall, RunInTurn } from './types.js';
+
+export function createTurnImageReader(
+  run: RunInTurn,
+  readAuthorizedCall: ReadAuthorizedCall,
+): ReadProductionModelImage {
+  return function readModelImage(call, ref, target, signal) {
+    return run(signal, async (active) => {
+      const { owner, attempt } = await readAuthorizedCall(call, active);
+      const image = await owner.readManagedModelImageFor(
+        call.context,
+        {
+          sessionId: call.native.sessionId,
+          kind: attempt.kind,
+          id: attempt.managedAttemptId ?? attempt.id,
+        },
+        ref,
+        target,
+        active,
+      );
+      await readAuthorizedCall(call, active);
+      active.throwIfAborted();
+      return image;
+    });
+  };
+}
