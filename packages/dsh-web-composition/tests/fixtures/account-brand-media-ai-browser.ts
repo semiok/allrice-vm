@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { vi } from 'vitest';
 import type {
   BrandMediaAiOutput,
@@ -134,6 +133,7 @@ export async function openBrandMediaAiBrowserRunner(input: {
         } finally {
           await native.close();
         }
+        await prepared.finish();
       })();
       void done.catch(() => {});
       gates.set(prepared.task.id, { release: gate.resolve, done });
@@ -149,21 +149,6 @@ export async function openBrandMediaAiBrowserRunner(input: {
       gate.release();
       await gate.done;
       gates.delete(id);
-      // The native fixture owns the real message and control. Reconcile that
-      // terminal receipt before allowing the next isolated test turn.
-      const task = (await input.queue.readActiveAttempts(input.host)).find(
-        (item) => item.id === id,
-      );
-      if (
-        !task ||
-        !(await input.queue.terminal(
-          input.host,
-          task,
-          'succeeded',
-          randomUUID(),
-        ))
-      )
-        throw Error('Could not settle browser fixture Run');
     },
     async close() {
       for (const gate of gates.values()) gate.release();

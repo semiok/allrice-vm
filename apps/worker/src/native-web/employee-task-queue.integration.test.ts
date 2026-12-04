@@ -5742,7 +5742,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         relay.request('brand-media-ai', { ...args, output }),
       ).rejects.toThrow();
-      let running: DEntryTaskClaim | undefined;
       if (nativeTurn) {
         const native = await openBrandMediaNativeFixture({
           relay,
@@ -5759,7 +5758,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             true,
             async (id, cursor) => {
               Object.assign(args, { messageId: id, cursor });
-              running = await inbox.accept(id, cursor);
+              await inbox.accept(id, cursor);
             },
             { text: prepared.text, output, expectedState: 'succeeded' },
           );
@@ -5767,18 +5766,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await native.close();
         }
       } else {
-        running = await inbox.accept(args.messageId, args.cursor);
+        await inbox.accept(args.messageId, args.cursor);
         await before?.();
         await relay.request('brand-media-ai', { ...args, output });
       }
-      if (!running) throw Error('Missing fixture native acceptance');
       const receipt = (await readBrandMediaAiRuns(context, access)).find(
         ({ id }) => id === task.id,
       );
       expect(receipt).toBeDefined();
-      expect(
-        await queue.terminal(host, running, 'succeeded', randomUUID()),
-      ).toBe(true);
+      await prepared.finish();
       return { receipt: receipt!, binding };
     }
     try {

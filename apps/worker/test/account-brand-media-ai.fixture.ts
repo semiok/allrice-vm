@@ -106,6 +106,21 @@ export async function enqueueBrandMediaFixture(input: {
     task,
     binding,
     text,
+    async finish() {
+      // The model fixture supplies the A5 Run start above. Close it only
+      // after the native terminal, then let the real A4 guard check it.
+      const [run] = await db`update allrice_runs set state='succeeded'
+        where id=${task.id} and state='running' returning id`;
+      if (!run) throw Error('Missing running BrandMedia A5 fixture Run');
+      const active = (await queue.readActiveAttempts(host)).find(
+        ({ id }) => id === task.id,
+      );
+      if (
+        !active ||
+        !(await queue.terminal(host, active, 'succeeded', randomUUID()))
+      )
+        throw Error('Could not settle BrandMedia A4 fixture Run');
+    },
     async reserve() {
       const reserved = await queue.reserve(host);
       if (reserved?.id !== task.id)
@@ -139,7 +154,6 @@ export async function enqueueBrandMediaFixture(input: {
               await recordDEntryBusinessRunOrigin(tx, scope, task.id, source);
             },
           );
-          return armed;
         },
       };
     },
