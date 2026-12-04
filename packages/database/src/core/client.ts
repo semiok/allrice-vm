@@ -1,5 +1,7 @@
 import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { types as pgTypes } from 'pg';
 import postgres from 'postgres';
 import type { PersonVmSqlFactory } from '@allrice/person-vm';
 import { openPostgresNotifications } from './notification-client.ts';
@@ -7,19 +9,55 @@ import { openPostgresNotifications } from './notification-client.ts';
 type Database = ReturnType<PersonVmSqlFactory>;
 type ShortRead = NonNullable<Database['shortRead']>;
 let client: Database | undefined;
-let shortReads: ReturnType<typeof createShortReadPool> | undefined;
+let shortReads:
+  | {
+      binding: ReturnType<typeof shortReadBinding>;
+      pool: ReturnType<typeof createShortReadPool>;
+    }
+  | undefined;
 let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
+const borrowedReads = new WeakMap<Database, Set<Promise<unknown>>>();
 const shortReadLimits = {
   max: 1,
   lockTimeoutMs: 500,
   statementTimeoutMs: 3000,
 };
+const shortReadTimeoutMs = 5_000;
+const shortReadQueueLimit = 32;
+const int4ArrayOid = 1007;
 
 export function registerDatabaseCloseHook(hook: () => Promise<void>) {
   closeHooks.add(hook);
   return () => closeHooks.delete(hook);
+}
+
+function shortReadBinding(databaseUrl: string, database: Database) {
+  const {
+    host,
+    port,
+    path,
+    database: name,
+    user,
+    pass,
+    ssl,
+    target_session_attrs,
+    connection,
+  } = database.options;
+  // postgres.js can fill omitted connection fields from PG environment values.
+  return {
+    databaseUrl,
+    host: [...host],
+    port: [...port],
+    path,
+    name,
+    user,
+    pass,
+    ssl,
+    target_session_attrs,
+    connection: { ...connection },
+  };
 }
 
 export function getDatabase() {
@@ -39,8 +77,22 @@ export function getDatabase() {
         application_name: worker ? 'allrice-worker' : 'allrice-app',
       },
     });
-    shortReads = createShortReadPool(database);
-    client = Object.assign(database, { shortRead: shortReads.read });
+    const binding = shortReadBinding(databaseUrl, database);
+    shortReads = { binding, pool: createShortReadPool(database) };
+    const shortRead: ShortRead = (signal, read) => {
+      const current = shortReads;
+      // A retained VM store can follow an explicit reopen of the same
+      // database. It must never follow a different connection configuration.
+      if (
+        closingDatabase ||
+        !current ||
+        (current.binding !== binding &&
+          !isDeepStrictEqual(current.binding, binding))
+      )
+        return Promise.reject(Error('DATABASE_SHORT_READS_CLOSED'));
+      return current.pool.read(signal, read);
+    };
+    client = Object.assign(database, { shortRead });
   }
 
   return client;
@@ -56,23 +108,76 @@ export async function withDatabaseShortRead<T>(
   signal.throwIfAborted();
   const source = database ?? getDatabase();
   if (source.shortRead) return source.shortRead(signal, read);
+  return withShortReadDeadline([signal], (active) =>
+    readFromBorrowedPool(source, active, read),
+  );
+}
+
+function shortReadPoolBusy() {
+  return Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
+    code: '53300',
+  });
+}
+
+function withShortReadDeadline<T>(
+  signals: AbortSignal[],
+  run: (active: AbortSignal) => Promise<T>,
+) {
+  const deadline = AbortSignal.timeout(shortReadTimeoutMs);
+  const active = AbortSignal.any([...signals, deadline]);
+  return run(active).catch((error: unknown) => {
+    // Long-lived VM observers already retry a transient database timeout.
+    // Keep the caller's own abort reason intact.
+    if (deadline.aborted && error === deadline.reason)
+      throw Object.assign(
+        Error('DATABASE_SHORT_READ_DEADLINE', { cause: error }),
+        { code: 'CONNECT_TIMEOUT' },
+      );
+    throw error;
+  });
+}
+
+async function readFromBorrowedPool<T>(
+  source: Database,
+  active: AbortSignal,
+  read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+): Promise<T> {
+  active.throwIfAborted();
+  let pending = borrowedReads.get(source);
+  if (!pending) {
+    pending = new Set();
+    borrowedReads.set(source, pending);
+  }
+  if (pending.size >= source.options.max + shortReadQueueLimit)
+    throw shortReadPoolBusy();
+
   let work: Promise<{ value: T }> | undefined;
-  let result: { value: T };
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(active.reason);
+    active.addEventListener('abort', abort, { once: true });
+  });
   try {
-    result = await source.begin('read only', (tx) => {
-      work = (async () => {
-        signal.throwIfAborted();
-        await setShortReadTimeouts(tx);
-        signal.throwIfAborted();
-        return { value: await read(tx, signal) };
-      })();
+    const transaction = source.begin('read only', async (tx) => {
+      // The borrowed driver has no cancellable BEGIN handle. A late checkout
+      // rolls back without entering the caller or closing the shared pool.
+      active.throwIfAborted();
+      await setShortReadTimeouts(tx);
+      active.throwIfAborted();
+      work = (async () => ({ value: await read(tx, active) }))();
       return work;
     });
+    pending.add(transaction);
+    const settled = () => pending.delete(transaction);
+    // Detached checkouts count against the bound until the driver joins.
+    void transaction.then(settled, settled);
+    const result = await Promise.race([transaction, cancelled]);
+    active.throwIfAborted();
+    return result.value;
   } finally {
+    active.removeEventListener('abort', abort);
     await work?.catch(() => {});
   }
-  signal.throwIfAborted();
-  return result.value;
 }
 
 function setShortReadTimeouts(tx: postgres.TransactionSql) {
@@ -94,26 +199,57 @@ class ShortReadSocket extends Socket {
   }
 }
 
-function openShortReadConnection(options: Database['options']) {
-  const { host, port, path, ssl } = options;
+class ShortReadTargetMismatch extends Error {
+  readonly code = '08001';
+  constructor() {
+    super('DATABASE_SHORT_READ_TARGET_MISMATCH');
+  }
+}
+
+function openShortReadConnection(
+  options: Database['options'],
+  slot: { nextHost: number; dials: number },
+) {
+  const { host, port, path, ssl, target_session_attrs: target } = options;
+  const multiHost = !path && port.length > 1;
+  const dialTimeoutMs = Math.max(
+    1,
+    Math.floor(shortReadTimeoutMs / port.length),
+  );
   let socket: ShortReadSocket | undefined;
+  let verifiedSocket: ShortReadSocket | undefined;
   const lifetime = new AbortController();
-  let nextHost = 0;
   const readerOptions = {
     ...options,
+    // This socket factory owns endpoint rotation. A second host in the
+    // driver's configuration would suppress a final socket factory error.
+    host: [host[slot.nextHost]!],
+    port: [port[slot.nextHost]!],
+    // Authority reads use scalars and JSON. postgres.js does not join its
+    // internal array and server-role discovery when a cold reader is closed.
+    fetch_types: false,
+    parsers: {
+      ...options.parsers,
+      // Retained VM rows can still expose gateway_ports as int4[].
+      [int4ArrayOid]:
+        options.parsers[int4ArrayOid] ?? pgTypes.getTypeParser(int4ArrayOid),
+    },
+    target_session_attrs: undefined,
     socket: async () => {
-      // The public socket factory is responsible for TCP setup. The driver
-      // still negotiates TLS, authenticates and checks target_session_attrs.
-      for (;;) {
+      // Fast refusals get one additional attempt per configured TCP endpoint.
+      for (let remaining = multiHost ? 2 * port.length : 1; ; remaining--) {
         await socket?.whenClosed;
         lifetime.signal.throwIfAborted();
-        const hostname = host[nextHost]!;
-        const serverPort = port[nextHost]!;
-        nextHost = (nextHost + 1) % port.length;
+        const hostname = host[slot.nextHost]!;
+        const serverPort = port[slot.nextHost]!;
+        // Keep the next endpoint even when this checkout retires the client.
+        slot.nextHost = (slot.nextHost + 1) % port.length;
+        slot.dials++;
         const raw = new ShortReadSocket();
         if (!path)
           Object.assign(raw, { host: hostname, port: serverPort, ssl });
         socket = raw;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await new Promise<void>((resolve, reject) => {
             raw.once('connect', resolve);
@@ -121,16 +257,24 @@ function openShortReadConnection(options: Database['options']) {
             void raw.whenClosed.then(() =>
               reject(Error('DATABASE_SHORT_READ_SOCKET_CLOSED')),
             );
+            if (multiHost)
+              timer = setTimeout(
+                () => reject(Error('DATABASE_SHORT_READ_DIAL_TIMEOUT')),
+                dialTimeoutMs,
+              ).unref();
             raw.connect(path ? { path } : { host: hostname, port: serverPort });
           });
           lifetime.signal.throwIfAborted();
           return raw;
         } catch (error) {
           raw.destroy();
-          if (path || port.length === 1) throw error;
-          // As with the normal multi-host driver, try another endpoint while
-          // this checkout is live. Its deadline retires the socket factory.
-          await delay(25, undefined, { signal: lifetime.signal, ref: false });
+          if (remaining === 1) throw error;
+          await delay(remaining <= port.length ? 100 : 25, undefined, {
+            signal: lifetime.signal,
+            ref: false,
+          });
+        } finally {
+          clearTimeout(timer);
         }
       }
     },
@@ -141,6 +285,35 @@ function openShortReadConnection(options: Database['options']) {
   );
   return {
     sql,
+    async assertTarget(
+      tx: postgres.TransactionSql,
+      active: AbortSignal,
+      allowPrimary: boolean,
+    ) {
+      const current = socket;
+      if (!target) return;
+      if (!current) throw new ShortReadTargetMismatch();
+      if (verifiedSocket === current) return;
+      const [state] = await tx<{ standby: boolean; read_only: string }[]>`
+        select pg_catalog.pg_is_in_recovery() as standby,
+          pg_catalog.current_setting('default_transaction_read_only') as read_only
+      `;
+      active.throwIfAborted();
+      if (!state || current !== socket) throw new ShortReadTargetMismatch();
+      // This transaction is explicitly read-only. The session default and
+      // recovery mode determine what an unrestricted transaction allows.
+      const standby = state.standby;
+      const readOnly = standby || state.read_only === 'on';
+      const admitted = {
+        'read-write': !readOnly,
+        'read-only': readOnly,
+        primary: !standby,
+        standby,
+        'prefer-standby': standby || allowPrimary,
+      };
+      if (!admitted[target]) throw new ShortReadTargetMismatch();
+      verifiedSocket = current;
+    },
     async close() {
       lifetime.abort(Error('DATABASE_SHORT_READS_CLOSED'));
       const end = sql.end({ timeout: 0 });
@@ -156,10 +329,15 @@ function openShortReadConnection(options: Database['options']) {
 
 function createShortReadPool(source: ReturnType<typeof postgres>) {
   type Slot = {
+    nextHost: number;
+    dials: number;
     connection?: ReturnType<typeof openShortReadConnection>;
     ending?: Promise<void>;
   };
-  const slots: Slot[] = [{}, {}, {}, {}];
+  const slots: Slot[] = Array.from({ length: 4 }, () => ({
+    nextHost: 0,
+    dials: 0,
+  }));
   const idle = [...slots];
   const waiting = new Set<(slot: Slot) => void>();
   const pending = new Set<Promise<unknown>>();
@@ -177,10 +355,7 @@ function createShortReadPool(source: ReturnType<typeof postgres>) {
     signal.throwIfAborted();
     const slot = idle.pop();
     if (slot) return slot;
-    if (waiting.size >= 32)
-      throw Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
-        code: '53300',
-      });
+    if (waiting.size >= shortReadQueueLimit) throw shortReadPoolBusy();
     return new Promise((resolve, reject) => {
       const abort = () => {
         waiting.delete(assign);
@@ -216,42 +391,27 @@ function createShortReadPool(source: ReturnType<typeof postgres>) {
   ): Promise<T> {
     const slot = await acquire(active);
     try {
-      active.throwIfAborted();
-      const { sql } = (slot.connection ??= openShortReadConnection(options));
-      let work: Promise<{ value: T }> | undefined;
-      let abort!: () => void;
-      const cancelled = new Promise<never>((_, reject) => {
-        abort = () => {
-          retire(slot);
-          reject(active.reason);
-        };
-        active.addEventListener('abort', abort, { once: true });
-      });
-      try {
-        const transaction = sql.begin('read only', (tx) => {
-          active.throwIfAborted();
-          work = (async () => {
-            await setShortReadTimeouts(tx);
-            active.throwIfAborted();
-            return { value: await read(tx, active) };
-          })();
-          return work;
-        });
-        const result = await Promise.race([transaction, cancelled]);
-        active.throwIfAborted();
-        return result.value;
-      } catch (error) {
-        // A rejected socket factory can leave the driver in its connecting
-        // queue without a socket close notification. Retire that client
-        // instead of letting another checkout queue against it.
-        if (!work) retire(slot);
-        active.throwIfAborted();
-        throw error;
-      } finally {
-        active.removeEventListener('abort', abort);
-        // The driver may reject begin() on disconnect before its callback
-        // settles. Join that callback before another read can own the slot.
-        await work?.catch(() => {});
+      const attempts = options.path ? 1 : options.port.length;
+      const initialDials = slot.dials;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await readAtSlot(
+            slot,
+            active,
+            read,
+            // Failed dials also exhaust the preference for a standby.
+            () => attempt === attempts || slot.dials - initialDials >= attempts,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof ShortReadTargetMismatch) ||
+            attempt === attempts
+          )
+            throw error;
+          await retire(slot);
+          slot.connection = undefined;
+          slot.ending = undefined;
+        }
       }
     } finally {
       if (slot.ending) {
@@ -267,21 +427,59 @@ function createShortReadPool(source: ReturnType<typeof postgres>) {
     }
   }
 
+  async function readAtSlot<T>(
+    slot: Slot,
+    active: AbortSignal,
+    read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+    allowPrimary: () => boolean,
+  ) {
+    active.throwIfAborted();
+    const connection = (slot.connection ??= openShortReadConnection(
+      options,
+      slot,
+    ));
+    let work: Promise<{ value: T }> | undefined;
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => {
+        retire(slot);
+        reject(active.reason);
+      };
+      active.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      const transaction = connection.sql.begin('read only', (tx) => {
+        active.throwIfAborted();
+        work = (async () => {
+          await connection.assertTarget(tx, active, allowPrimary());
+          await setShortReadTimeouts(tx);
+          active.throwIfAborted();
+          return { value: await read(tx, active) };
+        })();
+        return work;
+      });
+      const result = await Promise.race([transaction, cancelled]);
+      active.throwIfAborted();
+      return result.value;
+    } catch (error) {
+      // A rejected socket factory can leave the driver in its connecting
+      // queue. A role mismatch must also retire the physical endpoint.
+      if (!work || error instanceof ShortReadTargetMismatch) retire(slot);
+      active.throwIfAborted();
+      throw error;
+    } finally {
+      active.removeEventListener('abort', abort);
+      // Join any callback that outlives the driver's connection rejection.
+      await work?.catch(() => {});
+    }
+  }
+
   const read: ShortRead = (signal, read) => {
     if (closingDatabase)
       return Promise.reject(Error('DATABASE_SHORT_READS_CLOSED'));
-    const deadline = AbortSignal.timeout(5000);
-    const active = AbortSignal.any([signal, stopped.signal, deadline]);
-    const task = run(active, read).catch((error: unknown) => {
-      // Long-lived VM observers already retry a transient database timeout.
-      // Keep the caller's own abort reason intact.
-      if (deadline.aborted && error === deadline.reason)
-        throw Object.assign(
-          Error('DATABASE_SHORT_READ_DEADLINE', { cause: error }),
-          { code: 'CONNECT_TIMEOUT' },
-        );
-      throw error;
-    });
+    const task = withShortReadDeadline([signal, stopped.signal], (active) =>
+      run(active, read),
+    );
     pending.add(task);
     const settled = () => pending.delete(task);
     void task.then(settled, settled);
@@ -440,7 +638,7 @@ export function closeDatabase() {
 
 async function closeDatabaseOwners() {
   const database = client;
-  const readers = shortReads?.close();
+  const readers = shortReads?.pool.close();
   void readers?.catch(() => {});
   const errors: unknown[] = [];
   try {
