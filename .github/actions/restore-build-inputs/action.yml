@@ -4,9 +4,15 @@ inputs:
   node-version:
     description: Exact Node version used for the original build
     required: true
+  workspace-artifact-id:
+    description: Artifact ID returned by the workspace upload in this attempt
+    required: true
   store:
     description: Restore the exact pnpm CAS for independently installed offline fixtures
     default: 'false'
+  store-artifact-id:
+    description: Artifact ID returned by the pnpm CAS upload when the store is needed
+    required: false
 runs:
   using: composite
   steps:
@@ -16,21 +22,71 @@ runs:
     - uses: actions/setup-node@v4
       with:
         node-version: ${{ inputs.node-version }}
-    - uses: actions/download-artifact@v4
-      with:
-        name: ci-build-inputs-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/allrice-ci-inputs
-    - run: bash scripts/ci-build-inputs.sh restore
-      shell: bash
+    # The same-run artifact credential is available in JavaScript actions.
+    - name: Verify and restore this attempt's build inputs
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
-        CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
-    - uses: actions/download-artifact@v4
-      if: inputs.store == 'true'
+        CI_BUILD_RESTORE_STORE: ${{ inputs.store }}
+        CI_BUILD_WORKSPACE_ARTIFACT_ID: ${{ inputs.workspace-artifact-id }}
+        CI_BUILD_STORE_ARTIFACT_ID: ${{ inputs.store-artifact-id }}
       with:
-        name: ci-build-store-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/allrice-ci-inputs
-    - run: bash scripts/ci-build-inputs.sh restore-store
-      if: inputs.store == 'true'
-      shell: bash
-      env:
-        CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
+        script: |
+          const budget = process.env.CI_BUILD_RESTORE_STORE === 'true' ? '7m' : '4m'
+          const { spawn } = require('node:child_process')
+          const { mkdtempSync } = require('node:fs')
+          const { join } = require('node:path')
+          const names = ['HOME', 'PATH', 'LANG', 'TMPDIR', 'PNPM_HOME', 'COREPACK_HOME',
+            'RUNNER_OS', 'RUNNER_ARCH', 'GITHUB_REPOSITORY_ID', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']
+          const env = Object.fromEntries(names.filter(name => process.env[name] !== undefined)
+            .map(name => [name, process.env[name]]))
+          const staging = mkdtempSync(join(process.env.RUNNER_TEMP, 'allrice-ci-inputs.'))
+          const script = 'scripts/ci-build-inputs.sh'
+          let preparation
+          let interruption
+          const interrupt = signal => {
+            interruption ??= signal
+            preparation?.kill('SIGTERM')
+          }
+          const checkInterrupted = () => {
+            if (interruption) throw Error(`Restore interrupted by ${interruption}`)
+          }
+          const run = (program, args, variables, prepares = false) => new Promise((resolve, reject) => {
+            const child = spawn(program, args, { env: variables, stdio: ['ignore', 'inherit', 'inherit'] })
+            if (prepares) preparation = child
+            let processError
+            child.once('error', error => { processError = error })
+            child.once('close', (code, signal) => {
+              if (prepares) preparation = undefined
+              if (processError) reject(processError)
+              else if (code === 0) resolve()
+              else reject(Error(`${program} exited with ${signal || code}`))
+            })
+          })
+          process.on('SIGINT', interrupt)
+          process.on('SIGTERM', interrupt)
+          let failure
+          try {
+            await run('timeout', ['--kill-after=5s', budget, 'bash', script, 'prepare-restore', staging], {
+              ...env, ACTIONS_RUNTIME_TOKEN: process.env.ACTIONS_RUNTIME_TOKEN,
+              ACTIONS_RESULTS_URL: process.env.ACTIONS_RESULTS_URL,
+              CI_BUILD_RESTORE_STORE: process.env.CI_BUILD_RESTORE_STORE,
+              CI_BUILD_WORKSPACE_ARTIFACT_ID: process.env.CI_BUILD_WORKSPACE_ARTIFACT_ID,
+              CI_BUILD_STORE_ARTIFACT_ID: process.env.CI_BUILD_STORE_ARTIFACT_ID
+            }, true)
+            checkInterrupted()
+            await run('bash', [script, 'publish-restore', staging], env)
+          } catch (error) {
+            failure = error
+            throw error
+          } finally {
+            try {
+              await run('bash', [script, 'clean-restore', staging], env)
+            } catch (error) {
+              if (!failure) throw error
+              core.warning(`Build input cleanup failed: ${error.message}`)
+            } finally {
+              process.removeListener('SIGINT', interrupt)
+              process.removeListener('SIGTERM', interrupt)
+            }
+          }
+          checkInterrupted()
