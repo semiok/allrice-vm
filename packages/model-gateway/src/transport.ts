@@ -701,7 +701,12 @@ export function createMeteredTransport(options: {
                   if (!authorized) stopWire.abort(error);
                 },
               );
-              await waitForWire(wire.headersReady, connecting, sending);
+              await waitForWire(wire.headersReady, connecting, sending).catch(
+                (error: unknown) => {
+                  if (connecting !== wireSignal) requestSignal.throwIfAborted();
+                  throw error;
+                },
+              );
               if (retryBudget) {
                 forwardReconnectAbort = addAbortListener(requestSignal, () =>
                   stopWire.abort(requestSignal.reason),
