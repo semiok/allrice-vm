@@ -99,6 +99,7 @@ export function createAccountWorkbenchBrowser(
     { root: AccountWorkbenchRoot; replace: boolean } | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
+  const focusFailures = new Set<(root: AccountWorkbenchRoot) => void>();
   let catalogFocus:
     | {
         selection: DEntrySelectionInput;
@@ -486,12 +487,15 @@ export function createAccountWorkbenchBrowser(
           // The current navigation and its scoped reads share this rejection
           // until the user chooses a session again.
           catalogFocus.failed = true;
-          if (
-            pendingAddress &&
-            sameSelection(pendingAddress.root.target, selection) &&
-            !(error instanceof DOMException && error.name === 'AbortError')
-          )
-            pendingAddress = undefined;
+          if (!(error instanceof DOMException && error.name === 'AbortError')) {
+            if (
+              pendingAddress &&
+              sameSelection(pendingAddress.root.target, selection)
+            )
+              pendingAddress = undefined;
+            if (expected && expected === knownRoot(selection))
+              focusFailures.forEach((listener) => listener(expected));
+          }
         }
         throw error;
       },
@@ -762,6 +766,10 @@ export function createAccountWorkbenchBrowser(
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,
+    subscribeFocusFailure(listener) {
+      focusFailures.add(listener);
+      return () => focusFailures.delete(listener);
+    },
     isHostSelectionCurrent,
     async antCollab(root, state, caller, beforeDispatch) {
       // Retire reads from the beginning of admission, including the focus

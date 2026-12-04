@@ -94,6 +94,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     threadId: string;
     operationId?: string;
     signal: AbortSignal;
+    deny(): void;
     acknowledge(
       threadId?: string,
       revision?: number,
@@ -181,6 +182,9 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
           threadId,
           operationId: body.operationId as string | undefined,
           signal: init.signal!,
+          deny() {
+            resolve(new Response(null, { status: 403 }));
+          },
           acknowledge(
             confirmed = threadId,
             revision = bootstrap.directory.revision,
@@ -705,27 +709,44 @@ describe('account workbench browser focus', () => {
     expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
   });
 
-  it('rechecks focus after the account reconnects and only then persists the address', async () => {
-    const { next, pending, commit, socket, modelCatalog, workbench } =
-      fixture();
-    const connection = socket();
-    const first = expect(commit(next)).rejects.toMatchObject({
-      name: 'AbortError',
-    });
-    connection.close(1006);
-    pending[0]!.acknowledge();
-    await first;
-    expect(history.pushState).not.toHaveBeenCalled();
-    await vi.waitFor(() =>
-      expect(workbench.queryReadAuthority?.().aborted).toBe(false),
-    );
-    const models = modelCatalog();
-    await vi.waitFor(() => expect(pending).toHaveLength(2));
-    pending[1]!.acknowledge();
-    await expect(models).resolves.toMatchObject({ status: 200 });
-    expect(history.pushState).toHaveBeenCalledOnce();
-    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
-  });
+  it.each(['accepted', 'denied'] as const)(
+    'rechecks focus after an account reconnect and handles a %s receipt',
+    async (outcome) => {
+      const { next, pending, commit, socket, modelCatalog, workbench } =
+        fixture();
+      const connection = socket();
+      const first = expect(commit(next)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      connection.close(1006);
+      pending[0]!.acknowledge();
+      await first;
+      expect(history.pushState).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(workbench.queryReadAuthority?.().aborted).toBe(false),
+      );
+      const models = modelCatalog();
+      await vi.waitFor(() => expect(pending).toHaveLength(2));
+      const denied = vi.fn();
+      const off = workbench.subscribeFocusFailure?.(denied);
+      if (outcome === 'denied') {
+        pending[1]!.deny();
+        await expect(models).resolves.toMatchObject({ status: 503 });
+        expect(denied).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ target: next }),
+        );
+        expect(history.pushState).not.toHaveBeenCalled();
+        off?.();
+        return;
+      }
+      pending[1]!.acknowledge();
+      await expect(models).resolves.toMatchObject({ status: 200 });
+      expect(history.pushState).toHaveBeenCalledOnce();
+      expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+      expect(denied).not.toHaveBeenCalled();
+      off?.();
+    },
+  );
 
   it('rejects a previous selection after archive and restore before its first native projection', async () => {
     const { first, next, pending, workbench, open, publishDirectory } = fixture(

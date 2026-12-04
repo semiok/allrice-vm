@@ -132,6 +132,9 @@ export interface EmployeeAccountWorkbenchPort {
   onSelectionFocused?(
     selection: DEntrySelectionInput,
   ): Promise<void> | undefined;
+  subscribeFocusFailure?(
+    listener: (root: AccountWorkbenchRoot) => void,
+  ): () => void;
   isHostSelectionCurrent?(root: AccountWorkbenchRoot['target']): boolean;
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
@@ -532,6 +535,7 @@ export function bindEmployeeAccountWorkbench(
         )
           return;
         const order = ++selectionOrder;
+        const replacedPreview = request?.preview && !request.signal.aborted;
         request?.controller.abort();
         if (order !== selectionOrder || active.aborted || caller?.aborted)
           return;
@@ -736,7 +740,7 @@ export function bindEmployeeAccountWorkbench(
             }
             // Select on the Host so it republishes this root's catalog entries.
           }
-          if (request?.preview) publish();
+          if (request?.preview || replacedPreview) publish();
           if (signal.aborted || !currentIntent()) return completion;
           dispatched = true;
           void port
@@ -887,6 +891,9 @@ export function bindEmployeeAccountWorkbench(
       });
       const offStatus = sidebarStatus.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
+      const offFailedFocus = port.subscribeFocusFailure?.((root) => {
+        if (activeRoot() === root) withdrawCurrent(true);
+      });
       const offPanel = native.layout.panelInfo.subscribe(() => {
         if (
           !active.aborted &&
@@ -1121,6 +1128,7 @@ export function bindEmployeeAccountWorkbench(
         offDirectory();
         offStatus();
         offMounted();
+        offFailedFocus?.();
         offPanel();
         clearSelected?.();
         selected = null;

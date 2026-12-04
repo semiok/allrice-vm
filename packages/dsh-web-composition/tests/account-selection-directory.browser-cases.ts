@@ -561,6 +561,45 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       },
     );
 
+    it('clears a superseded sidebar highlight while an explicit create waits', async () => {
+      const { page, first, next, calls, interceptSelect } = await open();
+      const release = Promise.withResolvers<void>();
+      const selecting = Promise.withResolvers<void>();
+      const creating = Promise.withResolvers<void>();
+      try {
+        interceptSelect(async (route) => {
+          const { threadId } = calls.at(-1)!;
+          if (threadId === next.root.threadId) selecting.resolve();
+          if (!threadId) creating.resolve();
+          await release.promise;
+          await route.fulfill({ status: 403 }).catch(() => {});
+        });
+        const sidebar = page.locator('#chat-sidebar');
+        const group = sidebar.getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        await group.getByText(name.b, { exact: true }).click();
+        const row = group.getByRole('treeitem').filter({ hasText: title.b });
+        await row.click();
+        await selecting.promise;
+        expect(await row.getAttribute('aria-selected')).toBe('true');
+        await sidebar
+          .getByRole('button', {
+            name: '和 ' + name.a + ' 开新会话',
+          })
+          .click();
+        await creating.promise;
+        expect(await row.getAttribute('aria-selected')).toBe('false');
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          first.root.threadId,
+        );
+      } finally {
+        release.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
     it('keeps an acknowledged root exact while waiting for the native lists', async () => {
       const { page, bootstrap, first, next, interceptSelect } = await open();
       const acknowledged = {
