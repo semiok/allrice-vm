@@ -85,7 +85,7 @@ import {
 } from './production-account-control.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'runs concurrent native subagents and completes a new child relay after reinstall on the same account Host',
+  'completes concurrent native subagents after a lost Team read and after plugin changes on the same account Host',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -1065,7 +1065,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 async () => {
                   const terminal = await readTerminal();
                   return (
-                    !!terminal &&
+                    terminal?.reason === 'completed' &&
                     publishDEntryNativeRunTerminal(
                       candidate,
                       terminal,
