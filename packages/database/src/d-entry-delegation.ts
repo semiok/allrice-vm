@@ -11,6 +11,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import {
@@ -246,6 +247,17 @@ export async function readDEntryDelegationTeam(
         and vm_id=${host.vmId} and person_id=${host.personId} and organization_id=${host.organizationId}
         and input->>'teamReturnToLead' is distinct from 'true'
       order by position limit 1`;
+    // Published delegation roots retain a history link. The ordinary source
+    // root requires the employee's current application plugin grant.
+    if (
+      !delegated &&
+      !(await readTeamTaskPluginGrant(tx, {
+        ...selected,
+        organizationId: host.organizationId,
+        personId: host.personId,
+      }))
+    )
+      throw deny();
     const [upstream] = delegated
       ? await tx<
           Root[]

@@ -15,6 +15,7 @@ import {
   dEntryAuthorityChannel,
   dEntryOfficialSkillChange,
   dEntrySessionTitleChannel,
+  dEntryTeamTaskPluginChange,
 } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
@@ -229,6 +230,7 @@ export async function subscribeDEntryScopedChanges(
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
+  teamSource?: DEntryIdentity,
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -263,25 +265,28 @@ export async function subscribeDEntryScopedChanges(
           change.organizationId !== identity.organizationId
         )
           return;
-        if (change.workspaceId && change.workspaceId !== identity.workspaceId)
-          return;
         if (change.personId && change.personId !== identity.personId) return;
-        if (
-          change.table === dEntryOfficialSkillChange &&
-          (!includeOfficialSkillChanges ||
-            (change.id && change.id !== identity.employeeInstanceId))
-        )
+        if (change.table === dEntryTeamTaskPluginChange) {
+          if (teamSource) changed();
           return;
+        }
+        const matches = (
+          scope: typeof identity,
+          scopeThread: DEntryIdentity['threadId'] | undefined,
+        ) =>
+          (!change.workspaceId || change.workspaceId === scope.workspaceId) &&
+          (!scopeThread ||
+            change.table !== 'allrice_chat_sessions' ||
+            change.id === scopeThread) &&
+          ((change.table !== 'allrice_employee_instances' &&
+            change.table !== 'allrice_employee_content_sets') ||
+            change.id === scope.employeeInstanceId) &&
+          (change.table !== dEntryOfficialSkillChange ||
+            (includeOfficialSkillChanges &&
+              (!change.id || change.id === scope.employeeInstanceId)));
         if (
-          threadId &&
-          change.table === 'allrice_chat_sessions' &&
-          change.id !== threadId
-        )
-          return;
-        if (
-          (change.table === 'allrice_employee_instances' ||
-            change.table === 'allrice_employee_content_sets') &&
-          change.id !== identity.employeeInstanceId
+          !matches(identity, threadId) &&
+          !(teamSource && matches(teamSource, teamSource.threadId))
         )
           return;
         changed();

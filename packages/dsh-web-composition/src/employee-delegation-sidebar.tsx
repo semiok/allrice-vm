@@ -46,11 +46,12 @@ const tabKind = 'allrice-team-conversation';
 const resourcePrefix = 'dsh-resource://allrice-team-conversation/';
 export const EmployeeDelegationReadOnly = createContext(false);
 
-type Member = DEntryDelegationTeam['lead'] & { description?: string };
+type Member = DEntryDelegationTeam['lead'];
 type ConversationTab = {
   member: Member;
   root: AccountWorkbenchRoot | undefined;
   source: EmployeeAccountActiveRoot;
+  label: string;
 };
 type HeldConversation = {
   target: ConversationTab;
@@ -122,6 +123,17 @@ export function bindEmployeeDelegationSidebar(
     EmployeeAccountActiveRoot,
     Map<string, ConversationTab>
   >();
+  const observers = new Set<() => void>();
+  const publish = () => observers.forEach((listener) => listener());
+
+  function forget(target: ConversationTab) {
+    const tabs = opened.get(target.source);
+    if (tabs?.get(target.member.threadId) === target) {
+      tabs.delete(target.member.threadId);
+      publish();
+    }
+  }
+
   const findRoot = (member: Member) => {
     const root = findAccountWorkbenchRoot(
       port.principal,
@@ -168,7 +180,9 @@ export function bindEmployeeDelegationSidebar(
     const offSelection = selection.subscribe(listener);
     const offDirectory = port.subscribeDirectory(listener);
     const offDock = dock.subscribe(listener);
+    observers.add(listener);
     return () => {
+      observers.delete(listener);
       offSelection();
       offDirectory();
       offDock();
@@ -181,14 +195,24 @@ export function bindEmployeeDelegationSidebar(
       kind: tabKind,
       keepMounted: true,
       canOpen: (address) => !!resolve(address),
-      title(address) {
-        const member = resolve(address)?.member;
-        if (!member) return '协作会话';
-        return member.description
-          ? member.employeeName + ' · ' + member.description
-          : member.employeeName;
-      },
+      // The DSH layout persists this fallback. Keep business data in the
+      // live title seat, with the same lifetime as the tab's contents.
+      title: () => '协作会话',
     }),
+  );
+  ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+    ctx.slots.register(
+      { name: 'sidebar.right.pane.tab.title', key: tabKind },
+      function DelegationTabTitle({
+        useTabInfo,
+      }: PropsRuntime<'sidebar.right.pane.tab.title'>) {
+        const { tab } = useTabInfo();
+        return useSyncExternalStore(
+          subscribe,
+          () => resolve(tab.contentId)?.label ?? '协作会话',
+        );
+      },
+    ),
   );
   ctx.slots.inject('sidebar.right.pane.tab', () =>
     ctx.slots.register(
@@ -230,8 +254,25 @@ export function bindEmployeeDelegationSidebar(
           ]);
           if (signal.aborted) return;
           setFailed(false);
+          const closed = () => forget(target);
+          tab.signal.addEventListener('abort', closed, { once: true });
           if (known) {
             try {
+              const blocks = ctx.get('conversation')?.blocks;
+              if (!blocks) throw Error('Native conversation unavailable');
+              const block = { reason: '只读会话' };
+              const blockStore = blocks.storeFor(id);
+              if (!blockStore.getSnapshot()) blocks.set(id, block);
+              // The rc.2 composer takeover keeps its fallback mounted.
+              // Block that fallback before it attaches a file drop handler.
+              signal.addEventListener(
+                'abort',
+                () => {
+                  if (blockStore.getSnapshot() === block)
+                    blocks.set(id, undefined);
+                },
+                { once: true },
+              );
               const reference = ctx.sessions.retain(id, {
                 source: 'allriceTeamConversation',
                 signal,
@@ -244,12 +285,13 @@ export function bindEmployeeDelegationSidebar(
                 signal,
                 reference,
                 unavailable() {
-                  setFailed(true);
+                  forget(target);
                   stop.abort();
                 },
               });
             } catch {
               setFailed(true);
+              stop.abort();
             }
           } else {
             void ctx.sessions
@@ -263,11 +305,21 @@ export function bindEmployeeDelegationSidebar(
                 )
                   return ctx.sessions.refresh();
               })
+              .then(() => {
+                if (
+                  !signal.aborted &&
+                  !ctx.sessions.list.getSnapshot().ids.includes(id)
+                )
+                  setFailed(true);
+              })
               .catch(() => {
                 if (!signal.aborted) setFailed(true);
               });
           }
-          return () => stop.abort();
+          return () => {
+            tab.signal.removeEventListener('abort', closed);
+            stop.abort();
+          };
         }, [target, id, known, tab.signal, tab.navigation.revision]);
 
         if (!target || failed)
@@ -316,6 +368,23 @@ export function bindEmployeeDelegationSidebar(
   );
 
   return {
+    update(source: EmployeeAccountActiveRoot, team: DEntryDelegationTeam) {
+      const current = opened.get(source);
+      if (!current) return;
+      const members = new Map(
+        [team.lead, ...team.tasks].map((member) => [member.threadId, member]),
+      );
+      for (const target of current.values()) {
+        const member = members.get(target.member.threadId);
+        if (
+          !member ||
+          member.nativeSessionId !== target.member.nativeSessionId ||
+          member.workspaceId !== target.member.workspaceId ||
+          member.employeeInstanceId !== target.member.employeeInstanceId
+        )
+          forget(target);
+      }
+    },
     canOpen(member: Member) {
       const current = selected();
       return (
@@ -344,8 +413,21 @@ export function bindEmployeeDelegationSidebar(
       }
       const tabs = opened.get(current) ?? new Map<string, ConversationTab>();
       opened.set(current, tabs);
-      if (!tabs.has(member.threadId))
-        tabs.set(member.threadId, { member, root, source: current });
+      const existing = tabs.get(member.threadId);
+      if (!existing || existing.root !== root) {
+        const label = member.employeeName;
+        const labels = new Set([...tabs.values()].map((tab) => tab.label));
+        let unique = label;
+        for (let index = 2; labels.has(unique); index++)
+          unique = label + ' · ' + index;
+        tabs.set(member.threadId, {
+          member,
+          root,
+          source: current,
+          label: unique,
+        });
+        publish();
+      }
       ctx.sidebarRight.openResource(
         resourcePrefix + current.root.target.threadId + '/' + member.threadId,
         { kind: tabKind, preferNewPane: false },

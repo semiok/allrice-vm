@@ -40,7 +40,6 @@ export function bindEmployeeDelegationCard(
   },
 ) {
   function Receipt({ id }: { id: string }) {
-    const readOnly = useContext(EmployeeDelegationReadOnly);
     const [status, setStatus] = useState<DEntryDelegationStatus>();
     const [failed, setFailed] = useState(false);
     useSyncExternalStore(directory.subscribe, directory.getSnapshot);
@@ -90,7 +89,7 @@ export function bindEmployeeDelegationCard(
             : labels[visible?.state ?? 'queued']}
         </Tag>
         {visible?.result && <p>{visible.result}</p>}
-        {visible && !readOnly && (
+        {visible && (
           <Button
             size="sm"
             onClick={async () => {
@@ -119,6 +118,7 @@ export function bindEmployeeDelegationCard(
     );
   }
   function Card(props: ToolCallViewProps) {
+    const readOnly = useContext(EmployeeDelegationReadOnly);
     const { phase, block } = props;
     if (phase !== 'result') return <Tag>正在受理</Tag>;
     const meta = block.meta;
@@ -128,7 +128,11 @@ export function bindEmployeeDelegationCard(
         : undefined,
     );
     if (id.success && !block.isError)
-      return <Receipt key={id.data} id={id.data} />;
+      return readOnly ? (
+        <Tag>{labels.queued}</Tag>
+      ) : (
+        <Receipt key={id.data} id={id.data} />
+      );
     if (
       meta &&
       typeof meta === 'object' &&

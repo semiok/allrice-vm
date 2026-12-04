@@ -250,10 +250,10 @@ async function assertTeamSidebar(
   expect((await trigger.boundingBox())!.x).toBeLessThan(
     (await subagents.boundingBox())!.x,
   );
-  const menu = page.getByRole('menu').filter({ hasText: '共享任务' });
+  const menu = page.getByRole('dialog', { name: '智能体团队' });
   const show = async () => {
     await trigger.click();
-    await menu.waitFor();
+    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
     expect(await trigger.getAttribute('aria-expanded')).toBe('true');
   };
   const theme = async (mode: 'light' | 'dark') => {
@@ -282,9 +282,13 @@ async function assertTeamSidebar(
   const pane = page.locator('[data-team-conversation]:visible');
   const tab = (name: string) => page.getByRole('tab', { name });
   const member = (name: string) =>
-    menu.getByRole('menuitem').filter({ hasText: name });
-  const otherTask = () =>
-    menu.getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ });
+    menu.getByRole('button', { name: new RegExp('^' + name) });
+  const task = (title: string) =>
+    menu
+      .getByRole('article')
+      .filter({ hasText: title })
+      .getByRole('button', { name: '查看会话' });
+  const otherTask = () => task('独立整理并核对实验记录');
   const closeTab = async (name: string) => {
     await tab(name).click();
     await tab(name).getByRole('button', { name: '关闭', exact: true }).click();
@@ -302,20 +306,16 @@ async function assertTeamSidebar(
   };
 
   await trigger.focus();
-  await trigger.press('ArrowDown');
+  await trigger.press('Enter');
   await menu.waitFor();
   await expect
-    .poll(() =>
-      menu
-        .getByRole('menuitem')
-        .first()
-        .evaluate((node) => document.activeElement === node),
-    )
+    .poll(() => menu.evaluate((node) => document.activeElement === node))
     .toBe(true);
   await trigger.press('Escape');
   await menu.waitFor({ state: 'hidden' });
   await show();
-  await member('发起员工').click();
+  expect(await member('产品策划').textContent()).toContain('当前会话');
+  await member('产品策划').click();
   await menu.waitFor({ state: 'hidden' });
   expect(
     await leadEditor.evaluate((node) => node === document.activeElement),
@@ -331,12 +331,12 @@ async function assertTeamSidebar(
     expect(
       await menu.evaluate((node) => {
         const style = getComputedStyle(node);
-        const color = style.getPropertyValue('--dsw-menu-surface-fill').trim();
         return (
-          style.getPropertyValue('--dsw-menu-backdrop-filter').trim() ===
-            'none' &&
-          CSS.supports('color', color) &&
-          !color.includes('rgba(') &&
+          style.backdropFilter === 'none' &&
+          style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+          !style.backgroundColor.startsWith('rgba(') &&
+          style.borderRadius === '12px' &&
+          node.getBoundingClientRect().width === 500 &&
           node.getBoundingClientRect().right <= innerWidth
         );
       }),
@@ -349,7 +349,7 @@ async function assertTeamSidebar(
     await verifyAnchor();
     await capture('team-menu-1440-' + mode);
     if (mode === 'light') holdCatalogRead();
-    await member('协作员工').filter({ hasText: '数据分析' }).click();
+    await member('数据分析').click();
     await tab('数据分析')
       .waitFor()
       .catch(async (cause: unknown) => {
@@ -390,7 +390,7 @@ async function assertTeamSidebar(
           { cause },
         );
       });
-    await pane.getByText(resultText, { exact: true }).waitFor({
+    await pane.getByText('已受理，排队中', { exact: true }).waitFor({
       state: 'attached',
     });
     expect(
@@ -408,8 +408,12 @@ async function assertTeamSidebar(
     await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
   }
 
-  await show();
-  await member('协作员工').filter({ hasText: '数据分析' }).click();
+  await trigger.hover();
+  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await trigger.click();
+  await trigger.click();
+  expect(await menu.isVisible()).toBe(true);
+  await member('数据分析').click();
   await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await show();
   await otherTask().click();
@@ -421,6 +425,23 @@ async function assertTeamSidebar(
   await tab('数据分析').click();
   await pane.getByText('A6-b-start A6-b-complete', { exact: true }).waitFor();
   await confirmMain();
+  const uploadedTo: string[] = [];
+  await page.route('**/api/session/uploadFileBinary?*', (route) => {
+    uploadedTo.push(
+      new URL(route.request().url()).searchParams.get('sessionId')!,
+    );
+    return route.continue();
+  });
+  await leadEditor.evaluate((node) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(
+      new File(['main draft only'], 'main-only.txt', { type: 'text/plain' }),
+    );
+    node.dispatchEvent(
+      new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }),
+    );
+  });
+  await expect.poll(() => uploadedTo).toEqual([first.nativeSessionId]);
 
   // A cold native catalog still follows by the directory's exact A1 address.
   // An authenticated directory revocation ends the retain and removes content.
@@ -443,7 +464,7 @@ async function assertTeamSidebar(
   await tab('实验助理').click();
   await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await confirmMain();
-  for (const name of ['实验助理', '数据分析']) await closeTab(name);
+  for (const name of ['实验助理', '协作会话']) await closeTab(name);
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -459,16 +480,15 @@ async function assertTeamSidebar(
   }
   introduceMismatchedRow();
   await show();
-  expect(
-    await menu
-      .getByRole('menuitem', { name: /会话归属不符.*查看会话/ })
-      .isDisabled(),
-  ).toBe(true);
+  expect(await task('会话归属不符').isDisabled()).toBe(true);
   await otherTask().click();
   await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await revokePlugin();
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
   await trigger.waitFor({ state: 'hidden' });
+  expect(await tab('实验助理').count()).toBe(0);
+  expect(await tab('协作会话').count()).toBe(1);
+  expect(uploadedTo).toEqual([first.nativeSessionId]);
   expect(errors).toEqual([]);
   if (output)
     console.info('Team popover and member sidebar screenshots:', output);

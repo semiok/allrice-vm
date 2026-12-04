@@ -478,6 +478,14 @@ export function createAccountWorkbenchBrowser(
       return DEntryDelegationStatusSchema.parse(await reply.json());
     },
     async readDelegationTeam(root, caller) {
+      const active = AbortSignal.any([signal, caller]);
+      while (openingThread) await waitForAcknowledgement(openingThread, active);
+      if (!sameSelection(catalogSelection, root))
+        throw Error('Team unavailable');
+      if (catalogFocus || !isHostSelectionCurrent(root))
+        await waitForCatalogFocus(syncCatalogSelection(), active);
+      active.throwIfAborted();
+      if (!isHostSelectionCurrent(root)) throw Error('Team unavailable');
       const reply = await request(
         'delegation',
         {

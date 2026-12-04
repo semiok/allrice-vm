@@ -50,7 +50,7 @@ import {
   dEntryHttpProblem,
   sendDEntryHttpProblem,
 } from './http.js';
-import { previewRelease } from '../native-web/account-preview-release.js';
+import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import {
@@ -756,11 +756,11 @@ export function createDEntryAccountWorkbenchHandlers(
         const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
         const reply = await document.rpc(login, input, active);
-        const guard = previewRelease.get(reply);
+        const guard = accountResponseGuard.get(reply);
         let writing = false;
         const release = () => {
           response.off('close', release);
-          if (previewRelease.delete(reply)) guard?.release();
+          if (accountResponseGuard.delete(reply)) guard?.release();
         };
         try {
           // Complete the admitted response before writing bytes. Neither a

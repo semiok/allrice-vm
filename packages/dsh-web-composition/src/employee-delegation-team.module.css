@@ -1,94 +1,232 @@
-.trigger {
-  padding-inline: var(--ar-space-1);
-  color: var(--dsw-alias-label-tertiary);
+/* Geometry follows rc.2 TeamAction. The anchored panel uses an opaque theme
+   layer so the workbench beneath the roster does not show through. */
+.root {
+  position: relative;
 }
 
-.trigger:hover:not(:disabled),
-.trigger:focus-visible {
+.root .trigger {
+  gap: 5px;
+  min-inline-size: 0;
+  padding: 3px 7px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.root .trigger:hover:not(:disabled),
+.root .trigger:focus-visible {
   background: transparent;
   color: var(--dsw-alias-label-primary);
 }
 
-.trigger[aria-expanded='true'] svg {
-  transform: rotate(180deg);
+@container (width <= 480px) {
+  .triggerLabel {
+    display: none;
+  }
 }
 
 .panel {
-  --dsw-menu-surface-fill: var(--dsw-alias-bg-layer-2);
-  --dsw-menu-backdrop-filter: none;
-  inline-size: min(336px, calc(100vw - 2 * var(--ar-space-4)));
-  max-block-size: min(560px, 74dvh);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+
+  position: fixed;
+  z-index: 100;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  inline-size: min(500px, calc(100vw - 32px));
+  max-block-size: min(680px, calc(100dvh - 32px));
+  overflow: hidden;
+  padding: 8px 2px 0;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  border-radius: var(--dsw-radius-md);
+  box-shadow: var(--dsw-elevation-prominent);
+  font: var(--dsw-font-xxs-12);
 }
 
-.member,
-.taskMeta {
+.panel:focus {
+  outline: none;
+}
+
+.panelCompact {
+  inline-size: min(320px, calc(100vw - 32px));
+}
+
+.body {
+  --dsh-scrollbar-track-margin: 8px;
+
+  min-block-size: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 0 9px 16px 14px;
+}
+
+.panel h3 {
   display: flex;
   align-items: center;
   gap: var(--ar-space-2);
+  margin: 16px 0 8px 4px;
+  font: var(--dsw-font-xs-strong-13);
 }
 
-.avatar {
+.panel section:first-child h3 {
+  margin-block-start: var(--ar-space-2);
+}
+
+.panel h3 span {
+  color: var(--dsw-alias-label-caption);
+  font: var(--dsw-font-xxs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.roster {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ar-space-2);
+}
+
+.panelCompact .roster {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.roster .member {
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: var(--ar-space-2);
+  min-inline-size: 0;
+  block-size: auto;
+  padding: 10px 12px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-stroke);
+  text-align: start;
+}
+
+.roster .memberCurrent {
+  --dsw-elevation-stroke-color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-business-primary) 40%,
+    transparent
+  );
+
+  box-shadow:
+    var(--dsw-elevation-stroke),
+    inset 0 0 0 1px var(--dsw-elevation-stroke-color);
+}
+
+.roster .member:not(.memberCurrent):hover:not(:disabled),
+.roster .member:not(.memberCurrent):focus-visible {
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
+
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+.memberDot,
+.memberName,
+.taskTitle,
+.taskState,
+.meta,
+.notice {
+  display: flex;
+  align-items: center;
+}
+
+.memberDot {
   flex: none;
-  display: grid;
-  place-items: center;
-  inline-size: 28px;
-  block-size: 28px;
-  border-radius: var(--dsw-radius-sm);
-  font-weight: 600;
+  block-size: 1lh;
 }
 
-.identity,
-.task {
-  display: grid;
+.memberText {
+  display: flex;
+  flex-direction: column;
   min-inline-size: 0;
 }
 
-.identity {
-  flex: 1;
+.memberName {
+  gap: 5px;
+  min-inline-size: 0;
 }
 
-.identity strong {
+.memberNameText,
+.memberText small {
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memberText .currentTag {
+  flex: 0 999 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  padding: 0 4px;
   text-overflow: ellipsis;
 }
 
-.identity small,
-.task small,
-.taskAction,
-.status,
-.notice,
+.memberText small,
+.taskState,
+.meta {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.inactiveIcon,
+.emptyNotice,
 .readOnly {
   color: var(--dsw-alias-label-tertiary);
 }
 
-.status,
-.taskAction,
-.notice {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ar-space-1);
-  font: var(--dsw-font-xxs-12);
-  white-space: nowrap;
+.emptyNotice {
+  margin: 16px 0 0 4px;
 }
 
-.status {
-  --dsw-alias-state-success-primary: var(--dsw-alias-label-primary);
-  --dsw-alias-state-warn-primary: var(--dsw-alias-label-secondary);
-  --dsw-alias-state-error-primary: var(--dsw-alias-label-secondary);
+.tasks {
+  display: grid;
+  gap: 7px;
 }
 
 .task {
-  overflow-wrap: anywhere;
-  white-space: normal;
+  padding: 11px 13px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
 }
 
-.taskAction {
+.taskTitle {
+  gap: var(--ar-space-2);
+}
+
+.taskTitle strong {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font: var(--dsw-font-xs-strong-13);
+  white-space: pre-wrap;
+}
+
+.taskState {
+  flex: none;
+  gap: 6px;
   margin-inline-start: auto;
 }
 
-.notice,
-.readOnly {
-  padding: var(--ar-space-2);
+.meta {
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+}
+
+.meta .taskAction {
+  min-inline-size: 0;
+  padding-inline: var(--ar-space-1);
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+}
+
+.notice {
+  gap: 6px;
+  padding: 9px;
 }
 
 .transcript {
@@ -101,5 +239,6 @@
 
 .readOnly {
   margin: 0;
+  padding: var(--ar-space-2);
   font: var(--dsw-font-xxs-12);
 }

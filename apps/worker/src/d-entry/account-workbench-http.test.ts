@@ -10,7 +10,7 @@ import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
-import { previewRelease } from '../native-web/account-preview-release.js';
+import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
@@ -892,7 +892,7 @@ it('drops buffered preview bytes when the source authority is lost before public
     }),
     { headers: { 'content-type': 'multipart/form-data; boundary=fixture' } },
   );
-  previewRelease.set(reply, {
+  accountResponseGuard.set(reply, {
     async verify() {
       if (!authorized) throw new DataAccessError('authorization_denied');
     },

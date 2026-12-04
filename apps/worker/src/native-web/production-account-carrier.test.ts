@@ -5,6 +5,7 @@ import type {
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import * as profile from '../d-entry/released-profile.js';
+import { accountResponseGuard } from './account-response-guard.js';
 import {
   createProductionAccountCarrier,
   projectAccountCatalog,
@@ -31,141 +32,156 @@ const nativeWorkspace = {
   sessionIds: [root.nativeSessionId, foreignId],
 };
 
-it('offers only currently delegated cross-workspace roots to native history reads', async () => {
-  const stop = new AbortController();
-  const peer = {
-    ...root,
-    workspaceId: 'colleague-business-space',
-    employeeInstanceId: 'colleague-employee',
-    threadId: 'colleague-thread',
-    nativeWorkspaceId: 'colleague-native-workspace',
-    nativeSessionId: 'colleague-native-session',
-  };
-  const unrelated = {
-    ...peer,
-    threadId: 'unrelated',
-    nativeSessionId: foreignId,
-  };
-  const team = {
-    lead: { ...root, employeeName: '产品策划' },
-    leadRunning: false,
-    tasks: [
-      {
-        ...peer,
-        id: 'delegation',
-        employeeName: '数据分析',
-        description: '核对报告',
-        state: 'running' as const,
-      },
-    ],
-  };
-  const allowedRows = [root, peer, unrelated].map(({ nativeSessionId }) => ({
-    sessionId: nativeSessionId,
-  }));
-  const invokePage = vi.fn(async (call: { endpoint: string }) => ({
-    value:
-      call.endpoint === 'session/list'
-        ? { items: allowedRows }
-        : { messages: [] },
-    attachments: [],
-  }));
-  const nextFrame = Promise.withResolvers<void>();
-  let authorityChanged = () => {};
-  const closeAuthority = vi.fn();
-  const acquire = vi.fn(({ scopeId }: { scopeId: string }) => ({
-    run: async () => ({
-      revoked: stop.signal,
-      opened: { followWithdrawals: true },
-      invokePage,
-      streamPage: () =>
-        Object.assign(
-          (async function* () {
-            yield { scopeId, value: { marker: 'permitted' } };
-            await nextFrame.promise;
-            yield { scopeId, value: { marker: 'withdrawn' } };
-          })(),
-          { confirmDelivery: async () => performance.now() + 10_000 },
-        ),
-    }),
-    close: async () => {},
-  }));
-  vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
-    directory: 'sealed-fixture',
-    manifestSha256: 'a'.repeat(64),
-  });
-  vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
-    injections: [],
-  } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
-  vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
-    allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
-  );
-  const roster = vi
-    .spyOn(database, 'readDEntryDelegationTeam')
-    .mockResolvedValue(team);
-  vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
-    async (identity, loginId, _signal, changed) => {
-      expect(identity).toEqual(peer);
-      expect(loginId).toBe('login');
-      authorityChanged = changed;
-      return { close: closeAuthority, throughCommit: async () => {} };
-    },
-  );
-  vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
-    async ({ nativeSessionId }) =>
-      ({
-        binding: {
-          ...[root, peer, unrelated].find(
-            (candidate) => candidate.nativeSessionId === nativeSessionId,
-          ),
-          parentNativeSessionId: null,
+it.each(['source', 'target'] as const)(
+  'fences cross-workspace history on %s changes',
+  async (changedScope) => {
+    const stop = new AbortController();
+    const peer = {
+      ...root,
+      workspaceId: 'colleague-business-space',
+      employeeInstanceId: 'colleague-employee',
+      threadId: 'colleague-thread',
+      nativeWorkspaceId: 'colleague-native-workspace',
+      nativeSessionId: 'colleague-native-session',
+    };
+    const unrelated = {
+      ...peer,
+      threadId: 'unrelated',
+      nativeSessionId: foreignId,
+    };
+    const team = {
+      lead: { ...root, employeeName: '产品策划' },
+      leadRunning: false,
+      tasks: [
+        {
+          ...peer,
+          id: 'delegation',
+          employeeName: '数据分析',
+          description: '核对报告',
+          state: 'running' as const,
         },
-      }) as Awaited<
-        ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
-      >,
-  );
-  const pin = vi
-    .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
-    .mockImplementation(async (context, supplied) => {
-      expect(context.workspaceId).toBe(supplied.workspaceId);
-      const target = supplied.threadId === peer.threadId ? peer : root;
-      return {
-        identity: target,
-        rootNativeSessionId: target.nativeSessionId,
-        rootOriginDigest: target.nativeSessionId,
-        rootBindingRef: target.nativeSessionId,
-      } as unknown as Awaited<
-        ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
-      >;
-    });
-  const context = {
-    actor: { type: 'user', id: root.personId },
-    organizationId: root.organizationId,
-    workspaceId: root.workspaceId,
-    sessionId: 'login',
-  } as RequestContext;
-  type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
-  const host = { ...root, generation: 'epoch' };
-  const open = createProductionAccountCarrier(
-    async () =>
-      ({
-        host,
-        jobId: 'job-1',
+      ],
+    };
+    const allowedRows = [root, peer, unrelated].map(({ nativeSessionId }) => ({
+      sessionId: nativeSessionId,
+    }));
+    const invokePage = vi.fn(async (call: { endpoint: string }) => ({
+      value:
+        call.endpoint === 'session/list'
+          ? { items: allowedRows }
+          : { messages: [] },
+      attachments: [],
+    }));
+    const nextFrame = Promise.withResolvers<void>();
+    const authorityChanged = new Map<string, () => void>();
+    const closeAuthority = vi.fn();
+    const acquire = vi.fn(({ scopeId }: { scopeId: string }) => ({
+      run: async () => ({
         revoked: stop.signal,
-        assertCurrent: vi.fn(),
-        owner: { acquirePrincipal: acquire },
-      }) as unknown as Awaited<ReturnType<OpenNative>>,
-  );
-  const carrier = await open({
-    host,
-    jobId: 'job-1',
-    context,
-    workspaceId: root.workspaceId,
-    signal: stop.signal,
-    initial: root,
-  });
-  const rpc = async (endpoint: string, args: object) =>
-    (
-      await carrier.rpc(
+        opened: { followWithdrawals: true },
+        invokePage,
+        streamPage: () =>
+          Object.assign(
+            (async function* () {
+              yield { scopeId, value: { marker: 'permitted' } };
+              await nextFrame.promise;
+              yield { scopeId, value: { marker: 'withdrawn' } };
+            })(),
+            { confirmDelivery: async () => performance.now() + 10_000 },
+          ),
+      }),
+      close: async () => {},
+    }));
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'sealed-fixture',
+      manifestSha256: 'a'.repeat(64),
+    });
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
+      allowed as Awaited<
+        ReturnType<typeof database.readDEntryAccountDirectory>
+      >,
+    );
+    const roster = vi
+      .spyOn(database, 'readDEntryDelegationTeam')
+      .mockResolvedValue(team);
+    vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+      async (
+        identity,
+        loginId,
+        _signal,
+        changed,
+        _lost,
+        threadId,
+        _skills,
+        source,
+      ) => {
+        expect(identity).toEqual(peer);
+        expect(loginId).toBe('login');
+        expect(threadId).toBe(peer.threadId);
+        expect(source).toEqual(root);
+        authorityChanged.set('source', changed);
+        authorityChanged.set('target', changed);
+        return { close: closeAuthority, throughCommit: async () => {} };
+      },
+    );
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
+      async ({ nativeSessionId }) =>
+        ({
+          binding: {
+            ...[root, peer, unrelated].find(
+              (candidate) => candidate.nativeSessionId === nativeSessionId,
+            ),
+            parentNativeSessionId: null,
+          },
+        }) as Awaited<
+          ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+        >,
+    );
+    const pin = vi
+      .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+      .mockImplementation(async (context, supplied) => {
+        expect(context.workspaceId).toBe(supplied.workspaceId);
+        const target = supplied.threadId === peer.threadId ? peer : root;
+        return {
+          identity: target,
+          rootNativeSessionId: target.nativeSessionId,
+          rootOriginDigest: target.nativeSessionId,
+          rootBindingRef: target.nativeSessionId,
+        } as unknown as Awaited<
+          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+        >;
+      });
+    const context = {
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+      sessionId: 'login',
+    } as RequestContext;
+    type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+    const host = { ...root, generation: 'epoch' };
+    const open = createProductionAccountCarrier(
+      async () =>
+        ({
+          host,
+          jobId: 'job-1',
+          revoked: stop.signal,
+          assertCurrent: vi.fn(),
+          owner: { acquirePrincipal: acquire },
+        }) as unknown as Awaited<ReturnType<OpenNative>>,
+    );
+    const carrier = await open({
+      host,
+      jobId: 'job-1',
+      context,
+      workspaceId: root.workspaceId,
+      signal: stop.signal,
+      initial: root,
+    });
+    const response = (endpoint: string, args: object) =>
+      carrier.rpc(
         context,
         {
           accountId: 'account',
@@ -178,102 +194,123 @@ it('offers only currently delegated cross-workspace roots to native history read
           }),
         },
         stop.signal,
-      )
-    ).json();
-  const history = (sessionId: string) =>
-    rpc('session/page', {
+      );
+    const historyArgs = (sessionId: string) => ({
       request: { address: { kind: 'session', sessionId }, throughSeq: 4 },
     });
-  const catalog = () => rpc('session/list', { _request: {} });
-  const socketEnd = Promise.withResolvers<void>();
-  let mux: Promise<unknown> | undefined;
-  try {
-    await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
-      code: 'authorization_denied',
-    });
-    expect(roster).not.toHaveBeenCalled();
-    await carrier.delegationTeam?.(context, root.threadId, stop.signal);
-    expect(await catalog()).toMatchObject({
-      result: { value: { items: allowedRows.slice(0, 2) } },
-    });
-    expect(await history(peer.nativeSessionId)).toMatchObject({
-      result: { ok: true },
-    });
-    expect(pin).toHaveBeenCalledWith(
-      expect.objectContaining({ workspaceId: peer.workspaceId }),
-      team.tasks[0],
-      host,
-    );
-    await expect(history(foreignId)).rejects.toMatchObject({
-      code: 'authorization_denied',
-    });
-    const dispatched = acquire.mock.calls.length;
-    await expect(
-      rpc('session/create', { request: { sessionId: peer.nativeSessionId } }),
-    ).rejects.toMatchObject({ code: 'authorization_denied' });
-    expect(acquire).toHaveBeenCalledTimes(dispatched);
+    const history = (sessionId: string) =>
+      response('session/page', historyArgs(sessionId));
+    const catalog = () => response('session/list', { _request: {} });
+    const socketEnd = Promise.withResolvers<void>();
+    let mux: Promise<unknown> | undefined;
+    try {
+      await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(roster).not.toHaveBeenCalled();
+      await carrier.delegationTeam?.(context, root.threadId, stop.signal);
+      expect(await (await catalog()).json()).toMatchObject({
+        result: { value: { items: allowedRows.slice(0, 2) } },
+      });
+      const pendingHistory = await history(peer.nativeSessionId);
+      const pendingCatalog = await catalog();
+      for (const reply of [pendingHistory, pendingCatalog]) {
+        const guard = accountResponseGuard.get(reply);
+        expect(guard).toBeDefined();
+        await guard!.verify(stop.signal);
+      }
+      expect(await pendingHistory.json()).toMatchObject({
+        result: { ok: true },
+      });
+      expect(pin).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceId: peer.workspaceId }),
+        team.tasks[0],
+        host,
+      );
+      await expect(history(foreignId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const dispatched = acquire.mock.calls.length;
+      await expect(
+        response('session/create', {
+          request: { sessionId: peer.nativeSessionId },
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(acquire).toHaveBeenCalledTimes(dispatched);
 
-    const frames: unknown[] = [];
-    mux = carrier
-      .mux({
-        signal: stop.signal,
-        current: async () => context,
-        publish: async () => {},
-        send: async (frame) => {
-          frames.push(JSON.parse(frame));
-        },
-        incoming: (async function* () {
-          yield {
-            type: 'open' as const,
-            streamId: 'team-history',
-            endpoint: 'session/follow',
-            payload: {
-              args: {
-                request: {
-                  address: { kind: 'session', sessionId: peer.nativeSessionId },
+      const frames: unknown[] = [];
+      mux = carrier
+        .mux({
+          signal: stop.signal,
+          current: async () => context,
+          publish: async () => {},
+          send: async (frame) => {
+            frames.push(JSON.parse(frame));
+          },
+          incoming: (async function* () {
+            yield {
+              type: 'open' as const,
+              streamId: 'team-history',
+              endpoint: 'session/follow',
+              payload: {
+                args: {
+                  request: {
+                    address: {
+                      kind: 'session',
+                      sessionId: peer.nativeSessionId,
+                    },
+                  },
                 },
               },
-            },
-          };
-          await socketEnd.promise;
-        })(),
-      })
-      .catch((error) => {
-        if (!stop.signal.aborted) throw error;
-      });
-    await expect
-      .poll(() => frames)
-      .toContainEqual({
+            };
+            await socketEnd.promise;
+          })(),
+        })
+        .catch((error) => {
+          if (!stop.signal.aborted) throw error;
+        });
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'team-history',
+          value: { marker: 'permitted' },
+        });
+      if (changedScope === 'source')
+        roster.mockRejectedValue(
+          new database.DataAccessError('authorization_denied'),
+        );
+      else roster.mockResolvedValue({ ...team, tasks: [] });
+      authorityChanged.get(changedScope)!();
+      nextFrame.resolve();
+      await expect
+        .poll(() => closeAuthority.mock.calls.length)
+        .toBeGreaterThan(0);
+      expect(frames).not.toContainEqual({
         type: 'item',
         streamId: 'team-history',
-        value: { marker: 'permitted' },
+        value: { marker: 'withdrawn' },
       });
-    roster.mockResolvedValue({ ...team, tasks: [] });
-    authorityChanged();
-    nextFrame.resolve();
-    await expect
-      .poll(() => closeAuthority.mock.calls.length)
-      .toBeGreaterThan(0);
-    expect(frames).not.toContainEqual({
-      type: 'item',
-      streamId: 'team-history',
-      value: { marker: 'withdrawn' },
-    });
-    await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
-      code: 'authorization_denied',
-    });
-    expect(await catalog()).toMatchObject({
-      result: { value: { items: allowedRows.slice(0, 1) } },
-    });
-  } finally {
-    stop.abort();
-    socketEnd.resolve();
-    nextFrame.resolve();
-    await mux;
-    await carrier.close();
-    vi.restoreAllMocks();
-  }
-});
+      await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      for (const reply of [pendingHistory, pendingCatalog])
+        await expect(
+          accountResponseGuard.get(reply)!.verify(stop.signal),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(await (await catalog()).json()).toMatchObject({
+        result: { value: { items: allowedRows.slice(0, 1) } },
+      });
+    } finally {
+      stop.abort();
+      socketEnd.resolve();
+      nextFrame.resolve();
+      await mux;
+      await carrier.close();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 describe('account browser directory', () => {
   afterEach(() => vi.restoreAllMocks());
