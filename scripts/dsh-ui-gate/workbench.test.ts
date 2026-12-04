@@ -80,26 +80,39 @@ describe('workbench style policy', () => {
     expect(issues.map(({ rule }) => rule)).toEqual(['css-member']);
   });
 
-  it('rejects rest props that can regain styles after destructuring', () => {
+  it('accepts read-only uses of forwarded props with style keys removed', () => {
     const issues = inspect({
       [entry]: `import { Button } from '@allrice/ui/workbench';
-        export function Save({style, className, ...props}) {
-          Object.assign(props, {style});
-          return <Button {...props}>保存</Button>;
-        }
         export function Cancel({style, className, ...props}) {
           const {disabled} = props;
           return <Button {...(props)} disabled={disabled}>取消</Button>;
         }
-        export function Wait({style, className, ...props}) {
-          (props.beforeRun)();
-          return <Button {...props}>等待</Button>;
+        export function Close({style, className, ...props}) {
+          const copied: typeof props = { ...(props) };
+          return <Button {...copied}>关闭</Button>;
         }`,
     });
-    expect(issues).toEqual([
-      expect.objectContaining({ rule: 'ui-control-style' }),
-      expect.objectContaining({ rule: 'ui-control-style' }),
-    ]);
+    expect(issues).toEqual([]);
+  });
+  it.each([
+    ['assign through an API', 'Object.assign(props, {style});'],
+    ['assign a style key', 'props.style = style;'],
+    ['assign through an alias', 'const alias = props; alias.style = style;'],
+    ['assign via rest', '({...(props)} = {style});'],
+    ['assign nested rest', '([{control: {...props}}] = [{control: {style}}]);'],
+    ['assign during iteration', 'for ({...props} of [{style}]) {}'],
+    ['call a member', '(props.beforeRun)();'],
+    ['instantiate and call a member', '(props!.beforeRun<string>)();'],
+    ['call a tag through a member', '(props.beforeRun)`wait`;'],
+  ])('rejects filtered props that %s', (_label, statement) => {
+    const issues = inspect({
+      [entry]: `import { Button } from '@allrice/ui/workbench';
+        export function Action({style, className, ...props}) {
+          ${statement}
+          return <Button {...props}>继续</Button>;
+        }`,
+    });
+    expect(issues.map(({ rule }) => rule)).toEqual(['ui-control-style']);
   });
   it('accepts the workbench API, semantic styles, and an unchanged upstream shell', () => {
     const native = prefix + 'native-shell.tsx';

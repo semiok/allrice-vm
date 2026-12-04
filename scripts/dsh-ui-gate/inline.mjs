@@ -7,7 +7,8 @@ export function unwrapped(node) {
       ts.isAsExpression(node) ||
       ts.isSatisfiesExpression(node) ||
       ts.isNonNullExpression(node) ||
-      ts.isTypeAssertionExpression(node))
+      ts.isTypeAssertionExpression(node) ||
+      ts.isExpressionWithTypeArguments(node))
   ) {
     node = node.expression;
   }
@@ -18,6 +19,26 @@ function outerExpression(node) {
   let expression = node;
   while (unwrapped(expression.parent) === node) expression = expression.parent;
   return expression;
+}
+
+function isAssignmentPattern(input) {
+  const expression = outerExpression(input);
+  const parent = expression.parent;
+  if (ts.isBinaryExpression(parent))
+    return (
+      parent.left === expression &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    );
+  if (ts.isForOfStatement(parent) || ts.isForInStatement(parent))
+    return parent.initializer === expression;
+  if (ts.isArrayLiteralExpression(parent)) return isAssignmentPattern(parent);
+  if (
+    (ts.isPropertyAssignment(parent) && parent.initializer === expression) ||
+    ts.isSpreadElement(parent) ||
+    ts.isSpreadAssignment(parent)
+  )
+    return isAssignmentPattern(parent.parent);
+  return false;
 }
 
 export function literal(node) {
@@ -219,7 +240,8 @@ export function staticExpressions(source) {
       ) {
         const reference = outerExpression(node);
         const use = reference.parent;
-        if (ts.isJsxSpreadAttribute(use) || ts.isSpreadAssignment(use)) return;
+        if (ts.isJsxSpreadAttribute(use) || ts.isTypeQueryNode(use)) return;
+        if (ts.isSpreadAssignment(use)) return isAssignmentPattern(use.parent);
         if (
           ts.isVariableDeclaration(use) &&
           ts.isObjectBindingPattern(use.name)
