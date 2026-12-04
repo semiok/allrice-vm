@@ -78,6 +78,7 @@ export function bindEmployeeAntCollab(
   let workspace: string | undefined;
   let preferenceEvents: BroadcastChannel | undefined;
   let preferenceInvalidated = false;
+  let preferenceVersion = 0;
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let deniedView: EmployeeAccountActiveRoot | undefined;
   let composerPreview: Verified | undefined;
@@ -216,7 +217,9 @@ export function bindEmployeeAntCollab(
       // A dismissed guide can cancel an unissued write. Once sent, still
       // reconcile with the server and publish the authoritative employee state.
       if (wanted && caller?.aborted) return;
+      const observed = preferenceVersion;
       const response = await readOrWrite(target, wanted, request, caller);
+      if (!wanted && observed !== preferenceVersion) return;
       if (!signal.aborted) {
         deniedView = undefined;
         granted = true;
@@ -343,6 +346,7 @@ export function bindEmployeeAntCollab(
     const target = owns.root.target;
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const previous = state;
+    const observed = preferenceVersion;
     renewing = true;
     try {
       const lease = AbortSignal.any([
@@ -350,7 +354,13 @@ export function bindEmployeeAntCollab(
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const next = await readOrWrite(target, undefined, lease);
-      if (signal.aborted || snapshot.busy || state !== previous) return;
+      if (
+        signal.aborted ||
+        snapshot.busy ||
+        state !== previous ||
+        observed !== preferenceVersion
+      )
+        return;
       const changed =
         previous?.enabled !== next.enabled ||
         previous.revision !== next.revision ||
@@ -441,6 +451,7 @@ export function bindEmployeeAntCollab(
         }
         if (data !== current?.root.target.employeeInstanceId) return;
         composerPreview = undefined;
+        preferenceVersion++;
         preferenceInvalidated = true;
         publish();
         void renewGrant();

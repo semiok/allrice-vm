@@ -8876,14 +8876,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             delayedReceipt.release();
             expect(await (await delivered).finished()).toBeNull();
-            const currentGrant = await holdTeamRpc(isSecondEmployeeRead);
+            const currentGrant = await holdTeamRpc(
+              isSecondEmployeeRead,
+              'after',
+            );
             try {
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await editor(roots[1]!).waitFor();
-              await currentGrant.entered;
+              const oldRead = await currentGrant.entered;
               expect(await composerTeam.count()).toBe(0);
-              currentGrant.release();
-              await composerTeamState(true).waitFor();
+              envelope.rpcId = randomUUID();
+              newer.enabled = false;
+              newer.revision++;
+              const latest = await page.request.post(accountRpcUrl, {
+                headers: teamRpcHeaders,
+                data: { ...put, envelope: JSON.stringify(envelope) },
+              });
+              expect(await latest.json()).toMatchObject({
+                result: {
+                  ok: true,
+                  value: { enabled: false, revision: newer.revision + 1 },
+                },
+              });
+              await announceSecondEmployeePreference();
+              const fresh = await holdTeamRpc(isSecondEmployeeRead);
+              try {
+                const oldReply = page.waitForResponse(
+                  (reply) => reply.request() === oldRead,
+                );
+                currentGrant.release();
+                expect(await (await oldReply).finished()).toBeNull();
+                await fresh.entered;
+                expect(await composerTeam.count()).toBe(0);
+                fresh.release();
+                await composerTeamState(false).waitFor();
+              } finally {
+                await fresh.dispose();
+              }
+              await clickComposerAndWaitForSave(true);
             } finally {
               await currentGrant.dispose();
             }
