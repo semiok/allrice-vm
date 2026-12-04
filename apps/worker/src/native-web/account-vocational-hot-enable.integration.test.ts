@@ -308,7 +308,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         reply?: (messages: unknown) => string | Promise<string>;
       };
       const turns = new Map<string, Turn>();
-      let delayedTeamGrant: { reads: number; aborted: boolean } | undefined;
+      let delayedGrant:
+        | {
+            command: 'read-ant-collab-grant' | 'read-subagent-grant';
+            reads: number;
+            aborted: boolean;
+          }
+        | undefined;
       const issued = new Map<string, ModelCallBinding | null>();
       const server = createServer((request, response) => {
         void (async () => {
@@ -443,15 +449,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               );
             }
+            const fault = delayedGrant;
+            if (
+              fault &&
+              body.command === fault.command &&
+              (body.command === 'read-subagent-grant' ||
+                body.args.forExecution) &&
+              ++fault.reads === 2
+            ) {
+              response.once('close', () => {
+                fault.aborted = !response.writableEnded;
+              });
+              await delay(1_250, undefined, { signal });
+              if (response.destroyed) return;
+            }
             if (body.command === 'read-ant-collab-grant') {
-              const fault = delayedTeamGrant;
-              if (fault && body.args.forExecution && ++fault.reads === 2) {
-                response.once('close', () => {
-                  fault.aborted = !response.writableEnded;
-                });
-                await delay(1_250, undefined, { signal });
-                if (response.destroyed) return;
-              }
               const origin = await readCurrentAccountGuestSessionOrigin(
                 host,
                 body.args.id,
@@ -1314,7 +1326,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             firstError.promise,
           ]),
         ).resolves.toBe('ended');
-        if (delayedTeamGrant) {
+        if (delayedGrant) {
           const facts = await fixtureControl(
             'fixture-turn-facts',
             { id: root.nativeSessionId },
@@ -1326,9 +1338,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                    (select count(*)::int from allrice_run_events
                       where run_id=${armed.id}) as events`;
           console.info(
-            'Team pre-dispatch grant recovery',
+            'Native plugin pre-dispatch grant recovery',
             JSON.stringify({
-              ...delayedTeamGrant,
+              ...delayedGrant,
               referenceReached: turn.accepted === true,
               gatewayFrames: turn.frames,
               pg: rows,
@@ -1637,19 +1649,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         sources: expect.arrayContaining(['user', 'time-context']),
         tools: [DEntryDelegationToolName],
       });
-      expect.soft(returnedToOldRoom.result).toMatchObject({ isError: false });
-      const grantFault = { reads: 0, aborted: false };
-      delayedTeamGrant = grantFault;
-      try {
-        const retried = await prompt(false, false, listColleagues, {
-          prompt: '再看看同事名单。',
-        });
-        expect(retried.result).toMatchObject({ isError: false });
-      } finally {
-        delayedTeamGrant = undefined;
+      expect(returnedToOldRoom.result).toMatchObject({ isError: false });
+      for (const command of [
+        'read-ant-collab-grant',
+        'read-subagent-grant',
+      ] as const) {
+        const fault = { command, reads: 0, aborted: false };
+        delayedGrant = fault;
+        try {
+          const retried = await prompt(false, false, listColleagues, {
+            prompt: '再看看同事名单。',
+          });
+          expect(retried.terminal.reason).toBe('completed');
+          expect(retried.result).toMatchObject({ isError: false });
+        } finally {
+          delayedGrant = undefined;
+        }
+        expect(fault).toMatchObject({ aborted: true });
+        expect(fault.reads).toBeGreaterThanOrEqual(3);
       }
-      expect(grantFault).toMatchObject({ aborted: true });
-      expect(grantFault.reads).toBeGreaterThanOrEqual(3);
       const instruction = '请独立报一个整数。';
       const delegate = (employeeInstanceId: string) => ({
         name: DEntryDelegationToolName,

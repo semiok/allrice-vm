@@ -17,12 +17,15 @@ import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
   nativeInboxFacts,
   readAccountGuestSessionBinding,
+  readAccountGuestSubagentGrant,
+  readAccountGuestTeamGrant,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
@@ -147,25 +150,26 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
   expect(stop).toHaveBeenCalledOnce();
 });
 
+const accountReverse = {
+  host: {
+    organizationId: 'organization',
+    personId: 'person',
+    vmId: 'vm',
+    instanceId: 'instance',
+    leaseEpoch: 1,
+    generation: 'generation',
+  },
+  secret: 'fixture',
+  reverseOrigin: 'http://127.0.0.1',
+  egressCapability: 'fixture',
+};
+
 it('releases account read listeners and preserves the exact Guest or caller abort', async () => {
-  const config = {
-    host: {
-      organizationId: 'organization',
-      personId: 'person',
-      vmId: 'vm',
-      instanceId: 'instance',
-      leaseEpoch: 1,
-      generation: 'generation',
-    },
-    secret: 'fixture',
-    reverseOrigin: 'http://127.0.0.1',
-    egressCapability: 'fixture',
-  };
   const guest = new AbortController();
   const caller = new AbortController();
   const id = 'native-session';
   const read = (lifetime = guest.signal, request = caller.signal) =>
-    readAccountGuestSessionBinding(config, lifetime, id, request);
+    readAccountGuestSessionBinding(accountReverse, lifetime, id, request);
   const send = vi
     .spyOn(globalThis, 'fetch')
     .mockImplementation(async () =>
@@ -242,6 +246,87 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       expect(getEventListeners(headersGuest.signal, 'abort')).toHaveLength(0);
       expect(getEventListeners(headersCaller.signal, 'abort')).toHaveLength(0);
     }
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('rechecks the current Team grant once after its own deadline and honors denial', async () => {
+  const deadline = new AbortController();
+  const caller = new AbortController();
+  const lifetime = new AbortController();
+  const timeout = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(deadline.signal);
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(async (...[, init]) => {
+      const signal = init?.signal;
+      if (!signal) throw Error('Missing plugin grant signal');
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    })
+    .mockResolvedValueOnce(new Response('Denied', { status: 403 }));
+  try {
+    const pending = readAccountGuestTeamGrant(
+      accountReverse,
+      lifetime.signal,
+      'native-session',
+      caller.signal,
+      z,
+      true,
+    );
+    deadline.abort(new DOMException('Grant read timed out', 'TimeoutError'));
+    await expect(pending).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[1]?.body).toBe(send.mock.calls[0]?.[1]?.body);
+    expect(send.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
+it('never retries a plugin grant read cancelled by the Guest or caller', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async (...[, init]) => {
+      const signal = init?.signal;
+      if (!signal) throw Error('Missing plugin grant signal');
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    });
+  try {
+    const guest = new AbortController();
+    const team = readAccountGuestTeamGrant(
+      accountReverse,
+      guest.signal,
+      'native-session',
+      new AbortController().signal,
+      z,
+    );
+    const stopped = Error('Guest stopped');
+    guest.abort(stopped);
+    await expect(team).rejects.toBe(stopped);
+    expect(send).toHaveBeenCalledOnce();
+
+    const caller = new AbortController();
+    const subagent = readAccountGuestSubagentGrant(
+      accountReverse,
+      'native-session',
+      caller.signal,
+      z,
+    );
+    const expired = new DOMException('Caller timed out', 'TimeoutError');
+    caller.abort(expired);
+    await expect(subagent).rejects.toBe(expired);
+    expect(send).toHaveBeenCalledTimes(2);
   } finally {
     send.mockRestore();
   }

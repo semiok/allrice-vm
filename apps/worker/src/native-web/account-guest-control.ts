@@ -474,9 +474,12 @@ export function nativeDelegationIssuer(
       // These rc.2 projections can follow the actual inbox message in the
       // same step. A direct message or a subagent input still ends this scan.
       if (
-        ['runtime-context', 'skill-catalog', 'skill-invocation'].includes(
-          source.kind,
-        )
+        [
+          'runtime-context',
+          'skill-catalog',
+          'skill-invocation',
+          'time-context',
+        ].includes(source.kind)
       )
         continue;
       return source?.kind === 'user' &&
@@ -840,6 +843,41 @@ function postAccountGuestControl(
   });
 }
 
+async function readAccountGuestToolGrant(
+  config: AccountGuestReverse,
+  command: 'read-ant-collab-grant' | 'read-subagent-grant',
+  args: { id: string; forExecution?: true },
+  caller: AbortSignal,
+) {
+  const read = async (deadline: AbortSignal) => {
+    const signal = AbortSignal.any([caller, deadline]);
+    const response = await postAccountGuestControl(
+      config,
+      command,
+      args,
+      signal,
+    );
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      caller.throwIfAborted();
+      return { ok: false as const, status: response.status };
+    }
+    const value: unknown = await response.json();
+    signal.throwIfAborted();
+    return { ok: true as const, value };
+  };
+  const first = AbortSignal.timeout(1_000);
+  try {
+    return await read(first);
+  } catch (error) {
+    caller.throwIfAborted();
+    if (!first.aborted || error !== first.reason) throw error;
+    // Retry this read once after its own deadline. The original caller and
+    // Guest lifetime still fence authority.
+    return read(AbortSignal.timeout(1_000));
+  }
+}
+
 export async function readAccountGuestTeamGrant(
   config: AccountGuestReverse,
   lifetime: AbortSignal,
@@ -848,19 +886,15 @@ export async function readAccountGuestTeamGrant(
   z: typeof Zod,
   forExecution?: true,
 ) {
-  const signal = AbortSignal.any([
-    caller,
-    lifetime,
-    AbortSignal.timeout(1_000),
-  ]);
-  const response = await postAccountGuestControl(
+  const active = AbortSignal.any([caller, lifetime]);
+  const response = await readAccountGuestToolGrant(
     config,
     'read-ant-collab-grant',
     { id, forExecution },
-    signal,
+    active,
   );
+  active.throwIfAborted();
   if (!response.ok) {
-    await response.body?.cancel();
     if (response.status === 403 || response.status === 404) return null;
     throw Error('ANT_COLLAB_ADMISSION_REFUSED');
   }
@@ -869,8 +903,7 @@ export async function readAccountGuestTeamGrant(
       epoch: z.uuid().nullable(),
       delegationActive: z.literal(true).optional(),
     })
-    .parse(await response.json());
-  signal.throwIfAborted();
+    .parse(response.value);
   return delegationActive ? undefined : epoch;
 }
 
@@ -880,21 +913,17 @@ export async function readAccountGuestSubagentGrant(
   caller: AbortSignal,
   z: typeof Zod,
 ) {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
-  const response = await postAccountGuestControl(
+  const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
     { id },
-    signal,
+    caller,
   );
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
-  }
+  caller.throwIfAborted();
+  if (!response.ok) throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
   const { epoch } = z
     .strictObject({ epoch: z.uuid().nullable() })
-    .parse(await response.json());
-  signal.throwIfAborted();
+    .parse(response.value);
   return epoch;
 }
 
