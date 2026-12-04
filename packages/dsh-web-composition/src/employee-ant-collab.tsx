@@ -19,6 +19,7 @@ const header = 'conversation.session.header.actions';
 const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
+const maxReceiptReadFailures = 3;
 
 function teamTaskDenied(error: unknown) {
   return (
@@ -65,6 +66,8 @@ export function bindEmployeeAntCollab(
     signal: AbortSignal;
     writing: boolean;
     unconfirmed?: boolean;
+    receiptReadFailures: number;
+    previewInvalidated: boolean;
   };
   const employeeViews = new Map<string, Verified>();
   const composerIntents = new Map<string, ComposerIntent>();
@@ -73,6 +76,7 @@ export function bindEmployeeAntCollab(
   let preferenceEvents: BroadcastChannel | undefined;
   let preferenceInvalidated = false;
   let current: ReturnType<typeof selection.getSnapshot> = null;
+  let deniedView: EmployeeAccountActiveRoot | undefined;
   let composerPreview: Verified | undefined;
   let state: Preference | undefined;
   let busy = false;
@@ -106,11 +110,14 @@ export function bindEmployeeAntCollab(
   const composerSnapshotOf = () => {
     const intent = selectedIntent();
     const employee = selectedEmployee();
+    const viewDenied = current === deniedView;
     return {
       ...snapshot,
       enabled: intent?.enabled ?? state?.enabled ?? composerPreview?.enabled,
-      canToggle: !!intent || (granted && !!state && !snapshot.busy),
+      canToggle:
+        !viewDenied && (!!intent || (granted && !!state && !snapshot.busy)),
       pending: !!intent,
+      viewDenied,
       preview: composerPreview,
       failure: employee ? composerFailures.get(employee) : undefined,
     };
@@ -199,6 +206,7 @@ export function bindEmployeeAntCollab(
       if (wanted && caller?.aborted) return;
       const response = await readOrWrite(target, wanted, request, caller);
       if (!signal.aborted) {
+        deniedView = undefined;
         granted = true;
         retryable = false;
         state = response;
@@ -240,8 +248,13 @@ export function bindEmployeeAntCollab(
         return;
       }
       const denied = teamTaskDenied(error);
+      if (denied) deniedView = owns;
       retryable = checkedGrant && !denied;
-      if (denied) forgetEmployee(target.employeeInstanceId);
+      const intent = selectedIntent();
+      // A session can retire while a different root of this employee is
+      // finishing a valid write. Only a denial of its own authority cancels it.
+      if (denied && (!checkedGrant || !intent || intent.root === owns.root))
+        forgetEmployee(target.employeeInstanceId);
       // Keep a previously verified preference for presentation while retrying
       // a failed read. It cannot authorize either entry until revalidated.
       composerPreview = retryable
@@ -358,9 +371,9 @@ export function bindEmployeeAntCollab(
   // Local changes already invalidate synchronously. Renew a visible grant
   // for changes made on another device, without another WebSocket.
   const renewTimer = window.setInterval(() => {
+    void renewGrant();
     for (const intent of composerIntents.values())
       if (intent.unconfirmed !== undefined) void writeComposerIntent(intent);
-    void renewGrant();
   }, teamGrantRefreshMs);
   window.addEventListener('focus', onForeground);
   document.addEventListener('visibilitychange', onForeground);
@@ -409,6 +422,8 @@ export function bindEmployeeAntCollab(
       preferenceEvents.onmessage = ({ data }) => {
         if (typeof data !== 'string') return;
         employeeViews.delete(data);
+        const intent = composerIntents.get(data);
+        if (intent) intent.previewInvalidated = true;
         if (data !== current?.root.target.employeeInstanceId) return;
         preferenceInvalidated = true;
         void renewGrant();
@@ -458,6 +473,8 @@ export function bindEmployeeAntCollab(
         stop,
         signal,
         writing: false,
+        receiptReadFailures: 0,
+        previewInvalidated: false,
       };
       composerIntents.set(id, pending);
       signal.addEventListener(
@@ -516,19 +533,27 @@ export function bindEmployeeAntCollab(
           return;
         }
         if (!reply) {
-          if (unresolved !== undefined) return;
+          if (unresolved !== undefined) {
+            intent.receiptReadFailures++;
+            if (intent.receiptReadFailures >= maxReceiptReadFailures) {
+              failComposerIntent(intent);
+              reload = true;
+            }
+            return;
+          }
           intent.unconfirmed = attempted;
           continue;
         }
         intent.unconfirmed = undefined;
+        intent.receiptReadFailures = 0;
         intent.preference = reply;
         const verified = {
           installed: true,
           granted: true,
           enabled: reply.enabled,
         };
-        employeeViews.set(id, verified);
-        if (selectedEmployee() === id) {
+        if (!intent.previewInvalidated) employeeViews.set(id, verified);
+        if (selectedEmployee() === id && !intent.previewInvalidated) {
           if (granted && state?.grantEpoch === reply.grantEpoch) {
             if (state.revision <= reply.revision) state = reply;
             composerPreview = undefined;
@@ -570,6 +595,7 @@ export function bindEmployeeAntCollab(
         const owns = active.root;
         if (
           !owns ||
+          active.viewDenied ||
           owns.signal.aborted ||
           owns.root.target.nativeSessionId !== sessionId
         )
