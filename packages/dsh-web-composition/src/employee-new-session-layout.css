@@ -1,0 +1,54 @@
+/* Loaded by the account document before the native composer can paint. */
+[data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+  > [data-conversation-scroll] {
+  justify-content: flex-end;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
+[data-conversation-content][data-content-phase='hero']
+  > [data-conversation-scroll]
+  > [data-composer-seat] {
+  flex: 1;
+  min-block-size: 0;
+}
+
+/* The boxless native slot anchors also exist before the guide is available. */
+[data-conversation-content][data-content-phase='hero']
+  [data-composer-seat]
+  :has(> [data-slot='conversation.composer.bar']) {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  justify-content: flex-end;
+  padding-block-end: var(--ar-space-1, 4px);
+}
+
+[data-conversation-content][data-content-phase='hero']
+  [data-composer-seat]
+  :has(> [data-slot='conversation.composer.bar'])
+  > :has([data-slot='conversation.hero.brand.mark']) {
+  display: none;
+}
+
+[data-conversation-content][data-content-phase='hero']
+  [data-slot='conversation.composer.bar']
+  [data-composer-dock]:empty {
+  display: flex;
+}
+
+/* rc.2 uses a 20px stat line, 1px padding on each side, and 4px dock
+   padding. Reserve that space only while the native dock has no reading,
+   including the visible active frames before the first turn reports usage. */
+[data-conversation-content]:is(
+    [data-content-phase='hero'],
+    [data-content-phase='active']
+  )
+  [data-slot='conversation.composer.bar']
+  [data-composer-dock]:is(
+    :empty,
+    :has(> [data-slot='conversation.composer.dock']:only-child:empty)
+  ) {
+  box-sizing: border-box;
+  min-block-size: calc(26px + var(--dsh-content-font-delta-secondary, 0px));
+}

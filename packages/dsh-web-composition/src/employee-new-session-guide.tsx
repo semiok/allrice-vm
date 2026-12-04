@@ -681,7 +681,7 @@ function NewSessionGuide({
         </header>
       )}
       <div className={css.scroll} ref={scroll} data-allrice-guide-scroll>
-        <div className={css.column}>
+        <div className={shownPage ? css.column : `${css.column} ${css.home}`}>
           {inlineDetail && actionItem ? (
             <section
               className={css.guideExample}

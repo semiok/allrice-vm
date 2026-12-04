@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { brandMediaRelease } from '@allrice/contracts';
 import { join } from 'node:path';
 import type { Locator, Page } from 'playwright-core';
@@ -13,10 +14,111 @@ type GuidePaint = {
   brandAction: boolean;
 };
 
+type ComposerFrame = {
+  sessionId: string | undefined;
+  phase: string;
+  bottom: number;
+  hasGuide: boolean;
+  hasBrandBox: boolean;
+  hasStats: boolean;
+};
+
 declare global {
   interface Window {
     __newSessionGuidePaints?: () => GuidePaint[];
+    __newSessionComposerFrames?: () => ComposerFrame[];
   }
+}
+
+export function composerBottom(page: Page) {
+  return page
+    .locator('[data-composer-card]')
+    .evaluate((card) => card.getBoundingClientRect().bottom);
+}
+
+export async function recordComposerFrames(page: Page) {
+  await page.evaluate(() => {
+    window.__newSessionComposerFrames?.();
+    const frames: ComposerFrame[] = [];
+    let next = 0;
+    function sample() {
+      const card = document.querySelector('[data-composer-card]');
+      const content = card?.closest<HTMLElement>('[data-conversation-content]');
+      const { conversationSession, contentPhase } = content?.dataset ?? {};
+      const bounds = card?.getBoundingClientRect();
+      if (
+        card &&
+        content &&
+        bounds?.height &&
+        contentPhase &&
+        getComputedStyle(card).visibility === 'visible'
+      ) {
+        const mark = content.querySelector(
+          '[data-slot="conversation.hero.brand.mark"]',
+        );
+        const stack = card.closest(
+          '[data-slot="conversation.composer.bar"]',
+        )?.parentElement;
+        const brand =
+          mark &&
+          Array.from(stack?.children ?? []).find((child) =>
+            child.contains(mark),
+          );
+        frames.push({
+          sessionId: conversationSession,
+          phase: contentPhase,
+          bottom: bounds.bottom,
+          hasGuide: !!content.querySelector('[data-allrice-guide-scroll]'),
+          hasBrandBox: !!brand?.getClientRects().length,
+          hasStats: !!content
+            .querySelector('[data-composer-stat]')
+            ?.getClientRects().length,
+        });
+      }
+      next = requestAnimationFrame(sample);
+    }
+    sample();
+    window.__newSessionComposerFrames = () => {
+      cancelAnimationFrame(next);
+      return frames;
+    };
+  });
+  return () =>
+    page.evaluate(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      return window.__newSessionComposerFrames!();
+    });
+}
+
+export async function verifyComposerFrames(
+  frames: ComposerFrame[],
+  referenceBottom: number,
+  name: string,
+) {
+  const bottoms = [...new Set(frames.map(({ bottom }) => bottom))];
+  expect(bottoms.length).toBeGreaterThan(0);
+  expect(
+    Math.max(...bottoms.map((value) => Math.abs(value - referenceBottom))),
+    JSON.stringify(bottoms),
+  ).toBeLessThanOrEqual(1);
+  expect(frames.some(({ hasBrandBox }) => hasBrandBox)).toBe(false);
+  const parent = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
+  if (parent) {
+    const path = await createBrowserArtifacts(
+      join(process.env.HOME!, '..', 'evidence', parent),
+    );
+    await writeFile(
+      join(path, `${name}.json`),
+      JSON.stringify({ referenceBottom, frames }, null, 2),
+    );
+  }
+  console.info('Composer geometry', name, {
+    referenceBottom,
+    bottoms,
+    frames: frames.length,
+  });
 }
 
 export function recordGuidePaints() {
@@ -207,7 +309,7 @@ async function checkFullHeightGuide(
   });
   const originalComposer = (await composer.boundingBox())!;
   expect(height - originalComposer.y - originalComposer.height).toBeCloseTo(
-    16,
+    30,
     0,
   );
   expect(list.bottom).toBeLessThanOrEqual(originalComposer.y);
@@ -345,6 +447,63 @@ export async function installGuideBrandMedia(
   );
 }
 
+function expectGuideGap(gap: number) {
+  expect(gap).toBeGreaterThanOrEqual(24);
+  expect(gap).toBeLessThanOrEqual(32);
+}
+
+async function checkThreeCardLayout(
+  page: Page,
+  grid: Locator,
+  screenshot?: string,
+) {
+  const before = await composerBottom(page);
+  // The prepared account has no industry provider. Exercise the production
+  // three-card grid with a third card fixture in the live scrollport.
+  await grid.evaluate((row) => {
+    const third = row
+      .querySelector('[data-guide-page="apps"]')!
+      .cloneNode(true) as HTMLElement;
+    third.dataset.guidePage = 'industry';
+    third.querySelector('strong')!.textContent = '行业技能包';
+    row.setAttribute('data-guide-pages', '3');
+    row.prepend(third);
+  });
+  try {
+    const geometry = await grid.evaluate((row) => {
+      const scroll = row.closest('[data-allrice-guide-scroll]')!;
+      scroll.scrollTop = scroll.scrollHeight;
+      const viewport = scroll.getBoundingClientRect();
+      const gridBox = row.getBoundingClientRect();
+      const cardBox = row
+        .querySelector('[data-guide-page="guide"]')!
+        .getBoundingClientRect();
+      return {
+        bottom: gridBox.bottom,
+        scrollTop: scroll.scrollTop,
+        lastCardVisible:
+          cardBox.top >= viewport.top && cardBox.bottom <= viewport.bottom,
+      };
+    });
+    const composer = (await page
+      .locator('[data-composer-card]')
+      .boundingBox())!;
+    expectGuideGap(composer.y - geometry.bottom);
+    expect(geometry.lastCardVisible).toBe(true);
+    expect(composer.y + composer.height).toBe(before);
+    if (page.viewportSize()!.height === 360)
+      expect(geometry.scrollTop).toBeGreaterThan(0);
+    if (screenshot)
+      await page.screenshot({ path: screenshot, animations: 'disabled' });
+  } finally {
+    await grid.evaluate((row) => {
+      row.querySelector('[data-guide-page="industry"]')!.remove();
+      row.setAttribute('data-guide-pages', '2');
+      row.closest('[data-allrice-guide-scroll]')!.scrollTop = 0;
+    });
+  }
+}
+
 export async function captureNewSessionGuide(
   page: Page,
   browserVersion: string,
@@ -371,7 +530,8 @@ export async function captureNewSessionGuide(
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
   if (variant === 'double') await checkShortHomeBack(page);
-  if (!enabled && !parent && variant !== 'guide') return;
+  if (!enabled && !parent && variant !== 'guide' && variant !== 'double')
+    return;
   const artifacts =
     enabled || parent
       ? await createBrowserArtifacts(
@@ -397,8 +557,15 @@ export async function captureNewSessionGuide(
           { exact: true },
         )
         .waitFor();
-    for (const width of [1440, 390]) {
-      const size = { width, height: width === 1440 ? 900 : 844 };
+    const widths =
+      variant === 'double' || variant === 'guide'
+        ? [1440, 1280, 390]
+        : [1440, 390];
+    for (const width of widths) {
+      const size = {
+        width,
+        height: width === 1440 ? 900 : width === 1280 ? 720 : 844,
+      };
       await page.setViewportSize(size);
       for (const mode of artifacts
         ? (['light', 'dark'] as const)
@@ -442,6 +609,20 @@ export async function captureNewSessionGuide(
             .locator('[data-composer-card]')
             .boundingBox();
           expect(card && composer).toBeTruthy();
+          const grid = (await guide
+            .locator('[data-guide-pages]')
+            .boundingBox())!;
+          const gap = composer!.y - grid.y - grid.height;
+          expectGuideGap(gap);
+          if (artifacts)
+            await writeFile(
+              join(artifacts, `${variant}-${width}-${mode}.json`),
+              JSON.stringify({
+                ...size,
+                gap,
+                composerBottom: composer!.y + composer!.height,
+              }),
+            );
           if (width === 390) {
             expect(card!.x).toBeCloseTo(composer!.x, 0);
             expect(card!.width).toBeCloseTo(composer!.width, 0);
@@ -460,7 +641,7 @@ export async function captureNewSessionGuide(
               .locator('[data-guide-page="guide"]')
               .boundingBox();
             expect(apps && instructions).toBeTruthy();
-            if (width === 1440) {
+            if (width !== 390) {
               expect(apps!.y).toBeCloseTo(instructions!.y, 0);
               expect(apps!.x).toBeCloseTo(composer!.x, 0);
               expect(instructions!.x + instructions!.width).toBeCloseTo(
@@ -475,6 +656,24 @@ export async function captureNewSessionGuide(
             path: join(artifacts, variant + '-' + width + '-' + mode + '.png'),
             animations: 'disabled',
           });
+        if (variant === 'double') {
+          const threeCardHeight = width === 390 ? 360 : size.height;
+          if (width === 390)
+            await page.setViewportSize({ width, height: threeCardHeight });
+          try {
+            await checkThreeCardLayout(
+              page,
+              guide.locator('[data-guide-pages]'),
+              artifacts &&
+                join(
+                  artifacts,
+                  `three-card-fixture-${width}x${threeCardHeight}-${mode}.png`,
+                ),
+            );
+          } finally {
+            if (width === 390) await page.setViewportSize(size);
+          }
+        }
         if (variant === 'guide')
           await checkFullHeightGuide(
             page,
