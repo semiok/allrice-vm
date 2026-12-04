@@ -40,7 +40,7 @@ export function visitNodes(root, visitor) {
 }
 
 export function productionGraph(root) {
-  const routeDir = `${web}/app/chatflow/4.0`;
+  const routeRoot = `${web}/app/chatflow`;
   function routes(directory) {
     return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(
       (entry) => {
@@ -76,7 +76,9 @@ export function productionGraph(root) {
   if (!contributions.size)
     throw Error('Missing managed profile contribution entry points');
   const roots = [
-    ...routes(routeDir),
+    ...readdirSync(join(root, routeRoot), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^4\.\d+$/.test(entry.name))
+      .flatMap((entry) => routes(`${routeRoot}/${entry.name}`)),
     ...contributions,
     `${composition}/src/client.cjs`,
     `${composition}/src/employee-product-entry.ts`,
@@ -86,7 +88,7 @@ export function productionGraph(root) {
   return {
     roots,
     graph: {
-      resolveLocal: createResolver(root),
+      resolveLocal: createResolver(root, ['.ts', '.tsx']),
       isOwned: ownedSource(root),
       traceableSource,
       sourceFile,
@@ -107,7 +109,7 @@ export function productionRoots(root) {
   return [...roots, workbenchEntry];
 }
 
-export function createResolver(root) {
+export function createResolver(root, jsxSourceForms = ['.ts']) {
   const config = JSON.parse(
     readFileSync(join(root, 'tsconfig.base.json'), 'utf8'),
   );
@@ -139,8 +141,10 @@ export function createResolver(root) {
         candidate + ext,
         join(candidate, 'index' + ext),
       ]);
-      const asTypeScript = candidate.replace(/\.jsx?$/, '.ts');
-      const target = [candidate, asTypeScript, ...implicit].find(
+      const sourceForms = /\.jsx?$/.test(candidate)
+        ? jsxSourceForms.map((ext) => candidate.replace(/\.jsx?$/, ext))
+        : [];
+      const target = [candidate, ...sourceForms, ...implicit].find(
         (file) => existsSync(file) && statSync(file).isFile(),
       );
       if (target) return relative(root, target);

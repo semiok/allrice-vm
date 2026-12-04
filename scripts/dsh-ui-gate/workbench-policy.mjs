@@ -10,7 +10,7 @@ const scopePath = `${folder}/workbench-scopes.json`;
 const seedPath = `${folder}/workbench-seed.json`;
 export const workbenchSeedSource = 'a7f0163d39f1822e25c0ebc626a0a82305b20ccc';
 const seedDigest =
-  'a519ae289380f19319f584589ef10c88258ed0c7283700a54eff7a6ba17fabd8';
+  '0bd9564c51f6fae36a3c1c2dd3793e5c5b79a3da10696e6616533e3414f5ff8d';
 const domains = ['capabilities', 'employees', 'operations', 'shared'];
 const shardPath = (domain) => `${folder}/workbench-baseline/${domain}.json`;
 const keyOf = ({ rule, fingerprint }) => rule + ':' + fingerprint;

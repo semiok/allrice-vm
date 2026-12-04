@@ -33,6 +33,7 @@ export function nameOf(node, source) {
 function checkerFor(source) {
   const options = {
     jsx: ts.JsxEmit.Preserve,
+    allowJs: true,
     noLib: true,
     noResolve: true,
     types: [],
@@ -58,7 +59,7 @@ export function staticExpressions(source) {
         : checker.getSymbolAtLocation(node);
     return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   }
-  function* values(input, visited = new Set()) {
+  function* values(input, visited = new Set(), objectSpread = false) {
     const node = unwrapped(input);
     if (!node || visited.has(node)) return;
     const ancestors = new Set(visited);
@@ -70,19 +71,24 @@ export function staticExpressions(source) {
         ts.isVariableDeclaration(decl) &&
         decl.parent.flags & ts.NodeFlags.Const
       ) {
-        yield* values(decl.initializer, ancestors);
+        yield* values(decl.initializer, ancestors, objectSpread);
       } else yield node;
     } else if (ts.isConditionalExpression(node)) {
-      yield* values(node.whenTrue, ancestors);
-      yield* values(node.whenFalse, ancestors);
+      yield* values(node.whenTrue, ancestors, objectSpread);
+      yield* values(node.whenFalse, ancestors, objectSpread);
     } else if (
       ts.isBinaryExpression(node) &&
       (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
         node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
         node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
     ) {
-      yield* values(node.left, ancestors);
-      yield* values(node.right, ancestors);
+      // The short-circuited branch of an object spread has no enumerable keys.
+      if (
+        !objectSpread ||
+        node.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken
+      )
+        yield* values(node.left, ancestors, objectSpread);
+      yield* values(node.right, ancestors, objectSpread);
     } else if (
       ts.isPropertyAccessExpression(node) ||
       ts.isElementAccessExpression(node)
@@ -93,7 +99,8 @@ export function staticExpressions(source) {
         return;
       }
       const { optional, assignments } = lookup(object, key, ancestors);
-      for (const [, value] of assignments) yield* values(value, ancestors);
+      for (const [, value] of assignments)
+        yield* values(value, ancestors, objectSpread);
       if (optional) yield node;
     } else yield node;
   }
@@ -180,7 +187,7 @@ export function staticExpressions(source) {
     }
   }
   function hasKnownStyleKeys(input, seen = new Set()) {
-    const candidates = [...values(input)];
+    const candidates = [...values(input, new Set(), true)];
     return (
       candidates.length > 0 &&
       candidates.every((node) => {

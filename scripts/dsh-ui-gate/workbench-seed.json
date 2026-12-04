@@ -250,7 +250,8 @@
         "ui-control-owner:8f0d063ffc32fed55d13d8c39894bd758ac1bd6d9d65106400754de9ac18320b",
         "ui-control-owner:cc0b9d19d1e61d41afd70a5303fc34c05339ed186c1bedd8ff4bf1b05ceb9966",
         "ui-control-owner:d4f1efafb41683eafe1e75b22801e2a466cb0e4dc0ec2ff89b30683974b31ba4",
-        "ui-control-owner:f1a04f3c21457cc6f491ed5a53c6dff6d28b61051a1d3ee53b251f8fd9478902"
+        "ui-control-owner:f1a04f3c21457cc6f491ed5a53c6dff6d28b61051a1d3ee53b251f8fd9478902",
+        "ui-control-style:c796141b69d6099252e3f338f5c5739d8dfa0a45bb81c0e58f6cedc27b7e4c8d"
       ],
       "apps/web/app/chatflow/employee-skills-section.module.css": [
         "ui-control-size:04159836b67975e4b49158d9902dda7cb2d55b6d39cea758c0d0bfa8f9fbcdd2",
@@ -877,6 +878,9 @@
         "ui-token-override:494e589705c9d5aa0fa7b532835ea39318f2a67d604d63609b3edc5e60013309",
         "ui-token-override:69a46f07e530bdfc5f3b8aafa328e37c9f2cdb8d69902617a7897d64ad56f48e",
         "ui-token-override:ce068c543b3d577238a6754cc29343ce8c531627ebb8915a0ea7b3e631f8a8a9"
+      ],
+      "apps/web/app/chatflow/document-preview-controls.tsx": [
+        "ui-control-style:f1676d292acacaa82b5345c0d0deaee6a21cf42ada05dcc19979b9becedf5ba4"
       ],
       "apps/web/app/chatflow/document-reader.module.css": [
         "ui-card-and-surface:1b0a6141db5254d02f7cfbf91709c501770dc4f1959fd1125bfa9d29f10b68d1",
@@ -1508,11 +1512,17 @@
       "apps/web/components/dsh-textarea.module.css": [
         "ui-control-size:97aa529489891d06bc46a011122af3bf6e0f0d6a9290e5baeceb19408616d945"
       ],
+      "apps/web/components/dsh-textarea.tsx": [
+        "ui-control-style:c14326b5339c93e3f133ea136383c1dba90bd055ff2665ad908dc6e98a022aea"
+      ],
       "apps/web/components/search-field.module.css": [
         "ui-control-size:76cb8b2a1d6e5ee36991b792bb1bcffaee64eb2a037ac1aab4f9a83bc7410a2a",
         "ui-control-size:b3262807269e6d8443141448e22da8b4afec246767604206f3b641f98679b250",
         "ui-control-size:e06a0931e2022c1d2c3d581a9c39f335611d7781a2dca9abca692236110acd66",
         "ui-type-role:d3a27b61d8b12c2172b1e5a0a67f0730ea404d7e623e2b2043cfa8c5a624ade3"
+      ],
+      "apps/web/components/search-field.tsx": [
+        "ui-control-style:2ef94c7480e2fd3c1a63ad91cf302dbf03753602ec63c038e046363ed9911369"
       ],
       "apps/web/components/select-field.module.css": [
         "ui-control-size:11f99ecfda0b589a17a3b3aba78781bac4406cd74aff72de49e72f8f9a1f9f71",
@@ -1522,8 +1532,18 @@
         "ui-type-role:99619ec71b3f8c95ad16daaf5d050280dbace0cc7157d4155837499f048a4327",
         "ui-type-role:d07fc9a2c6fe97ba4a13f6c5da1687e6aafea6d42fccdf0d817e1997dc259c04"
       ],
+      "apps/web/components/select-field.tsx": [
+        "ui-control-style:955e35aa8af8066e0bfb9429eb496e32f3c59830a00fdb9aaf736666ed858d8e"
+      ],
       "packages/dsh-web-composition/src/child-pane.cjs": [
         "ui-type-role:845413f1e801b6c3613f7d1259feb17cbf420ce61c47bba29392def54cbad6c4"
+      ],
+      "packages/dsh-web-composition/src/employee-ant-collab.module.css": [
+        "ui-card-and-surface:b813c47e75f7786b0f2be72a79ae652383e7eea7183d6a9345c362db28e8f6e4",
+        "ui-token-override:3a1f7793d734247baebf374d9cc96d89c70ab6a3765089eb817514e70509b5ec",
+        "ui-token-override:a7aed0250aacbf59ab17d7d30243e4f46b2bfba6b911dc5aad1de36d647b6767",
+        "ui-type-role:73e06493efe9cdd17b5c6c71283a719b6fcc959dfe5283aef0cbb36cc6f24da1",
+        "ui-type-role:a3dd33f89fcda08d391f103ea7d07b1d221f8ae9d194cd2ea25eeff9826b4290"
       ],
       "packages/dsh-web-composition/src/employee-brand.css": [
         "ui-card-and-surface:a429bbf29830f624f0182a6959c052ab9a507a4fc3ef0a54706eea1fd29a1f94",
@@ -1576,8 +1596,12 @@
         "ui-token-override:d37efe33df437834046c3255751dbc695c51f95e63f250c507eb53e4648ee61e",
         "ui-token-override:ec043c541e8f64902dc32629c1d2157a90c28f6bdb78769f69795454ad89c3ac"
       ],
+      "packages/dsh-web-composition/src/employee-panels.tsx": [
+        "ui-control-style:531dabf26b1bb1180bc63286f191d3d106113a06c3c6bdf57c6b96c182cb769f"
+      ],
       "packages/dsh-web-composition/src/employee-sidebar.tsx": [
-        "ui-control-owner:c792c4e908eb4bbcb71727a7701d25c3b2f4937b1ecebce32b7144d777659e6f"
+        "ui-control-owner:c792c4e908eb4bbcb71727a7701d25c3b2f4937b1ecebce32b7144d777659e6f",
+        "ui-control-style:a80b4cc8cb223950ce9b27d8ab6fafe78784fd294d7f30de627da637587777e5"
       ]
     }
   }

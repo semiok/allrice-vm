@@ -14,7 +14,11 @@ import { addedWorkbenchDebt } from './workbench-policy.mjs';
 const prefix = 'packages/dsh-web-composition/src/';
 const entry = prefix + 'employee-vocational-page.tsx';
 
-function inspect(files: Record<string, string>, upstream: string[] = []) {
+function inspect(
+  files: Record<string, string>,
+  upstream: string[] = [],
+  roots = [entry],
+) {
   const root = mkdtempSync(join(tmpdir(), 'workbench-style-gate-'));
   try {
     for (const [file, source] of Object.entries(files)) {
@@ -24,7 +28,7 @@ function inspect(files: Record<string, string>, upstream: string[] = []) {
     }
     return collectWorkbenchIssues(
       root,
-      [entry],
+      roots,
       { capabilities: [prefix + 'employee-vocational-'] },
       {
         resolveLocal(file: string, specifier: string) {
@@ -89,6 +93,7 @@ describe('workbench style policy', () => {
         '@media (max-width: 450px) { .fixed { max-inline-size: 418px !important; } }',
     });
     expect(issues.map(({ rule, file }) => [rule, file])).toEqual([
+      ['ui-control-style', prefix + 'wrapper.tsx'],
       ['ui-control-size', entry],
       ['ui-control-size', entry],
       ['ui-dialog-size', css],
@@ -230,6 +235,19 @@ describe('workbench style policy', () => {
     ]);
   });
 
+  it('handles nested dialog modifiers while leaving static conditional margins to layout', () => {
+    const issues = inspect({
+      [entry]: `import { Button, DialogContent } from '@allrice/ui/workbench';
+        import s from './page.module.css';
+        export const Dialog = ({indented}) => <DialogContent className={s.dialog} data-open>
+          <Button style={{...(indented && {marginInlineStart: 8})}}>保存</Button>
+        </DialogContent>;`,
+      [prefix + 'page.module.css']:
+        '.dialog { &[data-open] { width:99px; } & > * { width:24px; } }',
+    });
+    expect(issues.map(({ rule }) => rule)).toEqual(['ui-dialog-size']);
+  });
+
   it('requires a separate allowance for duplicate findings and disallows moved debt', () => {
     expect(
       addedWorkbenchDebt(
@@ -243,5 +261,36 @@ describe('workbench style policy', () => {
     expect(
       addedWorkbenchDebt({ 'legacy.tsx': ['a'] }, { 'legacy.tsx': ['a', 'b'] }),
     ).toEqual([]);
+  });
+
+  it('resolves defaults in JSX and refuses unresolved control prop spreads', () => {
+    const page = 'apps/web/app/chatflow/4.2/probe/page.jsx';
+    const issues = inspect(
+      {
+        [page]: `import Frame from './frame.jsx';
+        import { Button } from '@allrice/ui/workbench';
+        export const Page = ({props}) => <><Frame style={{width: 900}} /><Button {...props}/></>;`,
+        'apps/web/app/chatflow/4.2/probe/frame.jsx':
+          "export {DialogContent as default} from '@allrice/ui/workbench';",
+      },
+      [],
+      [page],
+    );
+    expect(issues.map(({ rule }) => rule).sort()).toEqual([
+      'ui-control-style',
+      'ui-dialog-size',
+    ]);
+  });
+
+  it('checks a capability card that composes its entire surface from another module', () => {
+    const issues = inspect({
+      [entry]: `import s from './page.module.css';
+        export const Page = ({items}) => items.map(it => <li className={s.tile}>{it.name}</li>);`,
+      [prefix + 'page.module.css']:
+        '.tile { composes: shell from "./shell.module.css"; }',
+      [prefix + 'shell.module.css']:
+        '.shell { background:var(--dsw-alias-bg-layer-1); border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg); }',
+    });
+    expect(issues.map(({ rule }) => rule)).toEqual(['ui-capability-card']);
   });
 });

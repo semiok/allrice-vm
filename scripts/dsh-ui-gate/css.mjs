@@ -194,7 +194,7 @@ function readClasses(node, local, classes, restore) {
   }
 }
 
-function* selectorSubjects(node, restore) {
+function* selectorSubjects(node, restore, parent) {
   if (node.type === 'selector-selector') {
     const children = node.nodes ?? [];
     const boundary = children.findLastIndex(
@@ -202,14 +202,16 @@ function* selectorSubjects(node, restore) {
     );
     if (boundary >= 0) yield '*';
     for (const child of children.slice(boundary + 1))
-      yield* selectorSubjects(child, restore);
+      yield* selectorSubjects(child, restore, parent);
   } else if (
     node.type === 'selector-root' ||
     (node.type === 'selector-pseudo' &&
       [':is', ':where', ':global', ':local'].includes(node.value))
   ) {
     for (const child of node.nodes ?? [])
-      yield* selectorSubjects(child, restore);
+      yield* selectorSubjects(child, restore, parent);
+  } else if (node.type === 'selector-nesting') {
+    yield* parent;
   } else if (node.type === 'selector-class') yield '.' + restore(node.value);
   else if (node.type === 'selector-universal') yield '*';
   else if (node.type === 'selector-tag') yield restore(node.value);
@@ -252,7 +254,7 @@ export function scanCss(css, report = () => {}, tracker) {
     if (node.type === 'css-rule' && node.selector?.type === 'selector-root') {
       const { tree: selector, restore } = decodeSelector(css, node);
       readClasses(selector, true, classes, restore);
-      const selected = [...selectorSubjects(selector, restore)];
+      const selected = [...selectorSubjects(selector, restore, subjects)];
       if (selected.length > 0) subjects = selected;
       const raw = selectorText(css, node).trim().replace(/\s+/g, ' ');
       localSelector ||= raw === ':export' || isLocalSelector(selector);

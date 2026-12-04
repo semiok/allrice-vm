@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { onlineManager } from '@tanstack/react-query';
+import { onlineManager, QueryClient } from '@tanstack/react-query';
 import { createWorkbenchQueryDocument, workbenchQueryKey } from './query';
 
 const identity = {
@@ -311,6 +311,36 @@ describe('workbench query authority', () => {
     } finally {
       document.dispose();
       onlineManager.setOnline(online);
+    }
+  });
+
+  it('releases unused resource registration when TanStack collects the cache entry', async () => {
+    vi.useFakeTimers();
+    const mounted = vi.spyOn(QueryClient.prototype, 'mount');
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const client = mounted.mock.contexts[0] as QueryClient;
+      const defaults = client.getDefaultOptions();
+      client.setDefaultOptions({
+        ...defaults,
+        queries: { ...defaults.queries, gcTime: 10 },
+      });
+      const scope = document.openScope(address, document.signal);
+      const request = { ...readFor('first'), params: ['isolated-page'] };
+      await scope.fetch(request);
+      const cache = client.getQueryCache();
+      const retired = cache.getAll()[0]!.queryKey;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(cache.getAll()).toHaveLength(0);
+      await scope.fetch(request);
+      expect(cache.getAll()[0]!.queryKey).not.toEqual(retired);
+    } finally {
+      document.dispose();
+      mounted.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

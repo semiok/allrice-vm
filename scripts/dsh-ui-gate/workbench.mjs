@@ -296,9 +296,26 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     const next = new Set([...walked, from]);
     for (const node of entry.source.statements) {
       if (
+        name === 'default' &&
+        ts.isExportAssignment(node) &&
+        !node.isExportEquals
+      )
+        return binding(
+          from,
+          renderedTag(node.expression) ?? node.expression,
+          next,
+        );
+      if (
         node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.ExportKeyword)
       ) {
-        if (ts.isFunctionDeclaration(node) && node.name?.text === name)
+        if (
+          ts.isFunctionDeclaration(node) &&
+          (node.name?.text === name ||
+            (name === 'default' &&
+              node.modifiers.some(
+                ({ kind }) => kind === ts.SyntaxKind.DefaultKeyword,
+              )))
+        )
           return binding(from, renderedTag(node), next);
         if (ts.isVariableStatement(node)) {
           const declaration = node.declarationList.declarations.find(
@@ -370,11 +387,11 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         memberName,
         walked,
       );
-    if (ts.isImportClause(declaration) && memberName)
+    if (ts.isImportClause(declaration))
       return imported(
         file,
         literal(declaration.parent.moduleSpecifier),
-        memberName,
+        memberName ?? 'default',
         walked,
       );
   }
@@ -403,26 +420,12 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     for (const expression of expressions) inspectClasses(expression);
   }
 
-  function isCardSurface(file, className) {
-    const properties = new Set(
-      css
-        .get(file)
-        ?.declarations.filter(({ subjects }) =>
-          subjects.includes('.' + className),
-        )
-        .map(({ property }) => property),
-    );
-    return hasCardSurface(properties);
-  }
-
-  function markRole(file, className, role) {
+  function* localClasses(file, className, visited = new Set()) {
     if (!file || !isOwned(file)) return;
-    if (!styledRoles.has(file)) styledRoles.set(file, new Map());
-    const classes = styledRoles.get(file);
-    if (!classes.has(className)) classes.set(className, new Set());
-    const roles = classes.get(className);
-    if (roles.has(role)) return;
-    roles.add(role);
+    const key = JSON.stringify([file, className]);
+    if (visited.has(key)) return;
+    visited.add(key);
+    yield [file, className];
     for (const declaration of css.get(file)?.declarations ?? []) {
       if (
         !['composes', 'compose-with'].includes(declaration.property) ||
@@ -435,7 +438,25 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
       if (!composed || /\sfrom\s+global$/.test(composed[1])) continue;
       const target = composed[3] ? resolveLocal(file, composed[3]) : file;
       for (const name of composed[1].trim().split(/\s+/))
-        markRole(target, name, role);
+        yield* localClasses(target, name, visited);
+    }
+  }
+
+  function isCardSurface(file, className) {
+    const properties = new Set();
+    for (const [path, name] of localClasses(file, className))
+      for (const declaration of css.get(path)?.declarations ?? [])
+        if (declaration.subjects.includes('.' + name))
+          properties.add(declaration.property);
+    return hasCardSurface(properties);
+  }
+
+  function markRole(file, className, role) {
+    for (const [path, name] of localClasses(file, className)) {
+      if (!styledRoles.has(path)) styledRoles.set(path, new Map());
+      const classes = styledRoles.get(path);
+      if (!classes.has(name)) classes.set(name, new Set());
+      classes.get(name).add(role);
     }
   }
 
@@ -548,6 +569,23 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
         source,
       );
       if (role) {
+        const propSpreads =
+          attrs && ts.isJsxAttributes(attrs)
+            ? attrs.properties
+                .filter(ts.isJsxSpreadAttribute)
+                .map(({ expression }) => expression)
+            : attrs
+              ? [attrs]
+              : [];
+        for (const spread of propSpreads)
+          if (!values.hasKnownStyleKeys(spread))
+            report(
+              file,
+              'ui-control-style',
+              [target, spread.getText(source)],
+              line,
+              `${target} 的透传属性可能覆写控件样式`,
+            );
         forClasses(file, entry, classNames, (target, name) =>
           markRole(target, name, role),
         );
