@@ -87,6 +87,7 @@ import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
@@ -101,6 +102,7 @@ import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
 import {
   AccountAuthorityLeaseBusy,
+  accountAuthorityTemporarilyUnavailable,
   awaitAccountAuthorityRead,
 } from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
@@ -3014,6 +3016,7 @@ export function createProductionStageAAccountControl(input: {
       }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
+        if (pluginGrantRead) throw new EgressError('DENIED');
         throw denied();
       }
       const finishing =
@@ -3068,6 +3071,7 @@ export function createProductionStageAAccountControl(input: {
           });
       if (!finishing && !origin) {
         if (brandRead) logBrandMediaReadFailure('root-origin');
+        if (pluginGrantRead) throw new EgressError('DENIED');
         throw denied();
       }
       const context: RequestContext = {
@@ -3141,16 +3145,26 @@ export function createProductionStageAAccountControl(input: {
               )
                 return;
               logGuestReadFailure('delivery', error, active);
+              if (
+                (error instanceof DataAccessError &&
+                  error.code === 'authorization_denied') ||
+                (error instanceof DEntryAccountHostFenceError &&
+                  !accountAuthorityTemporarilyUnavailable(error))
+              )
+                throw new EgressError('DENIED');
               throw error;
             });
             return;
           }
           if (body.command === 'read-session') {
             if (!origin) throw denied();
+            let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
             const projection = await readWithCurrentHost(
               active,
               async (checking) => {
+                stage = 'exact-host';
                 await assertExact(entry, checking, true);
+                stage = 'projection';
                 const result = await readAccountGuestSession({
                   session: origin.binding,
                   request: body.args,
@@ -3158,19 +3172,17 @@ export function createProductionStageAAccountControl(input: {
                   requestId: context.requestId,
                   signal: checking,
                 }).catch((error: unknown) => {
-                  logGuestReadFailure('projection', error, checking);
                   if (error instanceof DEntryA2WriteFrozenError) return null;
                   throw error;
                 });
-                await assertExact(entry, checking, true).catch(
-                  (error: unknown) => {
-                    logGuestReadFailure('delivery', error, checking);
-                    throw error;
-                  },
-                );
+                stage = 'delivery';
+                await assertExact(entry, checking, true);
                 return result;
               },
-            );
+            ).catch((error: unknown) => {
+              logGuestReadFailure(stage, error, active);
+              throw error;
+            });
             if (!projection) {
               response
                 .writeHead(503, {

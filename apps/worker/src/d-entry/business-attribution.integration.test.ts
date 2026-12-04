@@ -9,6 +9,7 @@ import {
   type DEntryGoalModelReceipt,
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   createPostgresModelGatewayStore,
   type ModelCallBinding,
@@ -1028,6 +1029,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         assertOpen: async () => {},
       });
       const reverseCompleted = vi.fn();
+      const readWarnings = vi.spyOn(console, 'warn');
       const server = createServer((req, res) => {
         if (req.url !== '/v1/account-control') {
           void handlers.handle(req, res);
@@ -1043,8 +1045,15 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             await resolved.dispatch(res, active);
             reverseCompleted();
           })
-          .catch(() => {
-            if (!res.headersSent && !res.destroyed) res.writeHead(502).end();
+          .catch((error: unknown) => {
+            if (!res.headersSent && !res.destroyed)
+              res
+                .writeHead(
+                  error instanceof EgressError && error.code === 'DENIED'
+                    ? 403
+                    : 502,
+                )
+                .end();
           });
       });
       try {
@@ -1103,7 +1112,8 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             .mockImplementation(async (personId) => {
               ++checks;
               if (checks === 4 && scenario === 'grant') await releaseLease();
-              if (checks !== 3) return readVm(personId);
+              if (checks !== (scenario === 'session' ? 4 : 3))
+                return readVm(personId);
               if (scenario === 'revoked') {
                 const current = await readVm(personId);
                 await db`delete from allrice_settings where scope_type='user'
@@ -1156,7 +1166,11 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               await expect(response.json()).resolves.toMatchObject({
                 binding: { nativeSessionId: f.a.address.nativeSessionId },
               });
-              expect(checks).toBeGreaterThanOrEqual(5);
+              expect(checks).toBeGreaterThanOrEqual(6);
+              expect(readWarnings).not.toHaveBeenCalledWith(
+                '[person-vm] account Guest session read failed',
+                expect.anything(),
+              );
             } else {
               await expect(response.json()).resolves.toEqual({
                 epoch: scenario === 'revoked' ? null : epoch,
@@ -1174,6 +1188,21 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             await releaseLease();
           }
         }
+        const missingOrigin = await fetch(
+          `http://127.0.0.1:${address.port}/v1/account-control`,
+          {
+            method: 'POST',
+            headers: { 'x-allrice-account-control': '1'.repeat(64) },
+            body: JSON.stringify({
+              generation: host.generation,
+              command: 'read-ant-collab-grant',
+              args: { id: randomUUID(), forExecution: true },
+            }),
+            signal: stop.signal,
+          },
+        );
+        expect(missingOrigin.status).toBe(403);
+        await missingOrigin.text();
         const prepare = async () => {
           const response = await fetch(
             `http://127.0.0.1:${address.port}/internal/d-entry/account/prepare`,
@@ -1225,6 +1254,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           await runtime.close();
           await account.close();
         } finally {
+          readWarnings.mockRestore();
           open.mockRestore();
           if (server.listening)
             await new Promise<void>((resolve, reject) =>
