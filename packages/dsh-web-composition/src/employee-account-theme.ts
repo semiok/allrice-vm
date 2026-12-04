@@ -1,62 +1,97 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { DshWindow } from '@deepseek-ai/dsh-client-modules/client';
-import type { SettingsDescribeFace } from '@deepseek-ai/dsh-client-ui-settings/client';
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client';
+import type { ThemeSettings } from '@deepseek-ai/dsh-client-ui-theme';
 import { AppearanceSchema } from '@allrice/contracts';
 import { accountWorkbenchAppearance } from '../../../apps/web/lib/theme/account-workbench-appearance';
 
 const themeModule = '@deepseek-ai/dsh-client-ui-theme';
+const themeNamespace = 'ui-theme';
 
-function waitForNativeAppearance(
-  settings: SettingsDescribeFace,
+function accountThemeContext(
+  ctx: Context,
   signal: AbortSignal,
+  viewerId: string,
 ) {
-  // Keep the startup palette during short outages. Let the normal failed
-  // document recovery take over if the native mirror never answers.
-  const startup = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  startup.throwIfAborted();
-  if (settings.getSnapshot().status === 'ready') return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    let delay = 250;
+  const forms = ctx.configForms;
+  const appearance = forms.get<ThemeSettings>(themeNamespace);
+  const settings = forms.describe();
+  const preference =
+    AppearanceSchema.safeParse(document.documentElement.dataset.dsThemeSource)
+      .data ?? 'light';
+  // rc.2 defaults for typography until the original form has its first answer.
+  // Only the theme plugin receives a paint hint; the form owns all real writes.
+  const initial: ThemeSettings = {
+    preference,
+    fontSize: 14,
+    codeFontSize: 11,
+    terminalFontSize: 13,
+    textFontFamily: '',
+    codeFontFamily: '',
+    terminalFontFamily: '',
+  };
+  const paint: ConfigForm<ThemeSettings> = {
+    getSnapshot() {
+      const snapshot = appearance.getSnapshot();
+      return snapshot.value || settings.getSnapshot().status === 'ready'
+        ? snapshot
+        : { ...snapshot, value: initial };
+    },
+    subscribe: (listener) => appearance.subscribe(listener),
+    set: (field, value) => appearance.set(field, value),
+    unset: (field) => appearance.unset(field),
+    mutate: (ops, revision) => appearance.mutate(ops, revision),
+  };
+  ctx.effect(() => {
+    let retries = 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let finished = false;
-    function finish() {
-      finished = true;
+    const remember = () => {
+      if (signal.aborted) return;
+      const value = appearance.getSnapshot().value?.preference;
+      if (value) accountWorkbenchAppearance(viewerId, value);
+    };
+    const observe = () => {
+      const { status, error } = settings.getSnapshot();
+      if (
+        signal.aborted ||
+        status !== 'idle' ||
+        !error ||
+        retry ||
+        retries >= 3
+      )
+        return;
+      retry = setTimeout(
+        () => {
+          retry = undefined;
+          if (!signal.aborted) void settings.ensure().catch(() => {});
+        },
+        250 * 2 ** retries++,
+      );
+    };
+    const stop = () => {
       clearTimeout(retry);
-      unsubscribe();
-      startup.removeEventListener('abort', abort);
-    }
-    function abort() {
-      finish();
-      reject(startup.reason);
-    }
-    function ready() {
-      if (settings.getSnapshot().status !== 'ready' || finished) return;
-      finish();
-      resolve();
-    }
-    async function read() {
-      try {
-        await settings.ensure();
-      } catch (error) {
-        if (finished) return;
-        finish();
-        reject(error);
-      }
-      if (finished) return;
-      ready();
-      if (finished) return;
-      retry = setTimeout(() => void read(), delay);
-      delay = Math.min(delay * 2, 2_000);
-    }
-    const unsubscribe = settings.subscribe(ready);
-    startup.addEventListener('abort', abort, { once: true });
-    void read();
+      stopAppearance();
+      stopObserved();
+    };
+    const stopAppearance = appearance.subscribe(remember);
+    const stopObserved = settings.subscribe(observe);
+    signal.addEventListener('abort', stop, { once: true });
+    remember();
+    observe();
+    return () => {
+      signal.removeEventListener('abort', stop);
+      stop();
+    };
+  }, 'account workbench appearance');
+  return ctx.extend({
+    configForms: {
+      get: (key: string) => (key === themeNamespace ? paint : forms.get(key)),
+    },
   });
 }
 
-/** Use the public ClientBundleRegistration to order native theme activation
- * after the native settings mirror's first answer. The sealed factory and
- * every other plugin keep their own implementations and lifecycle. */
+/** The sealed theme starts with the document's palette through its public
+ * config form. Keep the native update and write paths on the original form. */
 export function appendAccountBundle(
   script: HTMLScriptElement,
   signal: AbortSignal,
@@ -80,25 +115,9 @@ export function appendAccountBundle(
           throw Error('Native theme plugin unavailable');
         return {
           ...original,
-          async apply(ctx: Context) {
-            await waitForNativeAppearance(ctx.configForms.describe(), signal);
+          apply(ctx: Context) {
             signal.throwIfAborted();
-            const appearance = ctx.configForms.get<{ preference?: unknown }>(
-              'ui-theme',
-            );
-            const remember = () => {
-              if (signal.aborted) return;
-              const value = AppearanceSchema.safeParse(
-                appearance.getSnapshot().value?.preference,
-              );
-              if (value.success)
-                accountWorkbenchAppearance(viewerId, value.data);
-            };
-            ctx.effect(() => {
-              remember();
-              return appearance.subscribe(remember);
-            }, 'account workbench appearance');
-            return apply(ctx);
+            return apply(accountThemeContext(ctx, signal, viewerId));
           },
         };
       },

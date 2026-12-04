@@ -200,8 +200,8 @@ describe('theme selection', () => {
       dark: true,
     });
     expect(signedIn('viewer-d')).toMatchObject({
-      appearance: 'system',
-      dark: true,
+      appearance: 'light',
+      dark: false,
     });
     expect(
       run(

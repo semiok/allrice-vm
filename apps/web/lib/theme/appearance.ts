@@ -45,12 +45,10 @@ export function subscribeAppearance(listener: () => void) {
 export async function reloadAppearance() {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
   if (viewer === null) return;
-  const native =
-    location.pathname === '/chatflow/4.0' && viewer
-      ? accountWorkbenchAppearance(viewer)
-      : null;
-  if (native) {
-    setAppearance(native);
+  if (location.pathname === '/chatflow/4.0' && viewer) {
+    setAppearance(
+      accountWorkbenchAppearance(viewer) ?? themeConfig.defaults.tenant,
+    );
     return;
   }
   version += 1;

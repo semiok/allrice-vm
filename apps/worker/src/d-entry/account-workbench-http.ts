@@ -1131,10 +1131,12 @@ export function createDEntryAccountWorkbenchHandlers(
       const presence = AbortSignal.any([active, presenceStop.signal]);
       const browserPresence = admitted.browserPresence;
       let checkingPresence: Promise<void> | undefined;
+      const unfinishedPresenceReads = new Set<Promise<unknown>>();
       const onPing = (payload: Buffer) => {
         if (
           presence.aborted ||
           checkingPresence ||
+          unfinishedPresenceReads.size >= 2 ||
           !browserPresence ||
           payload.toString() !== accountBrowserPresencePing
         )
@@ -1148,6 +1150,10 @@ export function createDEntryAccountWorkbenchHandlers(
           { observe: true },
           browserPresence.assertEligible,
         );
+        // At most one expired physical read may coexist with a new proof.
+        unfinishedPresenceReads.add(proof);
+        const join = () => unfinishedPresenceReads.delete(proof);
+        void proof.then(join, join);
         checkingPresence = browserPresence
           .track(presence, checking, proof)
           .catch((error: unknown) => {

@@ -159,13 +159,15 @@ export function createProductionAccountIdle(input: {
       expire = resolve;
     });
     deadline.addEventListener('abort', expire, { once: true });
+    let waited = false;
     try {
       while (!deadline.aborted && !hasBrowserPresence(host)) {
         const checks = [...pending].filter(live).map((proof) => proof.settled);
-        if (!checks.length) return true;
+        if (!checks.length) return { waited, pending: false };
+        waited = true;
         await Promise.race([Promise.allSettled(checks), expired]);
       }
-      return ![...pending].some(live);
+      return { waited, pending: [...pending].some(live) };
     } finally {
       deadline.removeEventListener('abort', expire);
     }
@@ -295,21 +297,25 @@ export function createProductionAccountIdle(input: {
                 // A newly echoed Pong may be reading login and rollout. These
                 // checks do not acquire this lease. Only a confirmed proof can
                 // interrupt the idle window.
-                const joined = await joinBrowserPresenceChecks(host, checking);
-                checking.throwIfAborted();
+                const browser = await joinBrowserPresenceChecks(host, checking);
                 if (
+                  !input.enabled(host) ||
                   !native.idleSampleCurrent?.(host, window.revision) ||
                   hasBrowserPresence(host) ||
                   clock.get(personId) !== window
                 )
                   throw unavailable();
-                if (!joined) {
+                if (
+                  !active.aborted &&
+                  (browser.pending || (browser.waited && probe.aborted))
+                ) {
                   // Retry the stop after the overlapping proof settles. This
                   // native sample remained current under the physical lease.
                   clock.set(personId, { ...window, sampled: monotonic() });
                   retainIdleWindow = true;
                   throw unavailable();
                 }
+                checking.throwIfAborted();
               };
               await verify(active);
               offered = true;

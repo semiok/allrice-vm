@@ -26,11 +26,10 @@ function bootstrap(
   let choice: string | null = null;
   if (workspace !== null) {
     html.setAttribute('data-appearance-viewer', workspace.viewer || '');
-    const native =
+    choice =
       location.pathname === '/chatflow/4.0' && workspace.viewer
-        ? accountAppearance(workspace.viewer)
-        : null;
-    choice = native ?? workspace.choice;
+        ? (accountAppearance(workspace.viewer) ?? config.defaults.tenant)
+        : workspace.choice;
     if (choice !== null) html.setAttribute('data-appearance', choice);
   }
   apply(resolve(location.pathname, choice, config).theme);

@@ -14,7 +14,11 @@ import {
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
 import { readContentPrincipal } from './content-maintenance.ts';
-import { createDedicatedDatabase, getDatabase } from './core/client.ts';
+import {
+  createDedicatedDatabase,
+  getDatabase,
+  readPostgresQuery,
+} from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   EmployeeInstanceError,
@@ -39,15 +43,17 @@ const disabledPolicy = {
 async function readStoredReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql,
   lock = false,
+  signal?: AbortSignal,
 ) {
   // A missing settings row cannot serialize with the first publication.
   if (lock)
     await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
-  const [row] = await sql<
+  const query = sql<
     { value: string }[]
   >`select value::text as value from allrice_settings
     where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
     ${lock ? sql`for share` : sql``}`;
+  const [row] = await readPostgresQuery(query, signal);
   return row?.value ?? JSON.stringify(disabledPolicy);
 }
 
@@ -67,8 +73,11 @@ function recoveryRevision(value: string) {
 export async function readDEntryReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
   lock = false,
+  signal?: AbortSignal,
 ) {
-  const policy = parsePublishedPolicy(await readStoredReleasePolicy(sql, lock));
+  const policy = parsePublishedPolicy(
+    await readStoredReleasePolicy(sql, lock, signal),
+  );
   if (!policy) throw new Error('D entry published policy is unavailable');
   return policy;
 }

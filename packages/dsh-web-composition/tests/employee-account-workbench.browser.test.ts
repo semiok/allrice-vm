@@ -3507,7 +3507,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   viewerId,
                 );
                 return send(
-                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css">${theme.canvas}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
                   'text/html; charset=utf-8',
                 );
               }
@@ -7594,7 +7594,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor(roots[1]!),
             themeArtifacts,
           );
+          const canvas = await page.context().newPage();
+          try {
+            for (const [preference, scheme, color] of [
+              ['dark', 'light', 'rgb(21, 21, 23)'],
+              ['system', 'dark', 'rgb(21, 21, 23)'],
+              ['system', 'light', 'rgb(255, 255, 255)'],
+            ] as const) {
+              await canvas.emulateMedia({ colorScheme: scheme });
+              const boot = accountWorkbenchAppearanceMarkup(
+                preference,
+                viewerId,
+              );
+              await canvas.setContent(
+                `<!doctype html><html${boot.root}><head>${boot.head}<style>body{background:var(--dsw-alias-bg-base,#fff)}</style>${boot.canvas}</head><body${boot.body}>${boot.beforeApp}</body></html>`,
+              );
+              expect(
+                await canvas.evaluate(
+                  () => getComputedStyle(document.body).backgroundColor,
+                ),
+              ).toBe(color);
+            }
+          } finally {
+            await canvas.close();
+          }
           const workbenchUrl = page.url();
+          await page.evaluate((id) => {
+            localStorage.removeItem(
+              'allrice:account-workbench-appearance:' + id,
+            );
+          }, viewerId);
           phase = 'appearance-cold-wait';
           await page.reload();
           await page
@@ -7605,6 +7634,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await page.locator('html').getAttribute('data-theme')).toBe(
             'light',
           );
+          expect(
+            await page.evaluate(
+              (id) =>
+                localStorage.getItem(
+                  'allrice:account-workbench-appearance:' + id,
+                ),
+              viewerId,
+            ),
+          ).toBeNull();
           await expectAccountSurfaceLight(page);
           expect(
             await page.evaluate(() =>

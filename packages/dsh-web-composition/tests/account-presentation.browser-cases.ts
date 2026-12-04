@@ -143,10 +143,8 @@ export async function expectStableLightReload(
       pending.promise,
       10_000,
     );
-    // Model a live but slow settings response while native layout can paint.
-    await page.evaluate(
-      () => new Promise((resolve) => setTimeout(resolve, 500)),
-    );
+    // The real editor must open while the first settings response is held.
+    await editor.waitFor({ timeout: 8_000 });
     before = await probe();
     expect(before).toEqual({
       documentId: expect.any(String),

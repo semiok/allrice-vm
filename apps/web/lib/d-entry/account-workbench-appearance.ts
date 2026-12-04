@@ -64,6 +64,9 @@ export function accountWorkbenchAppearanceMarkup(
   viewerId: string,
 ) {
   const fallback = `<script>(${projectAccountAppearance.toString()})(${JSON.stringify(viewerId).replaceAll('<', '\\u003c')},${accountWorkbenchAppearance.toString()})</script>`;
+  // Match rc.2's boot canvas until its original presenter installs tokens.
+  const canvas =
+    '<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#151517}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#151517}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>';
   return {
     root: appearance ? ` data-ds-theme-source="${appearance}"` : '',
     head: appearance
@@ -76,5 +79,6 @@ export function accountWorkbenchAppearanceMarkup(
         : appearance
           ? ''
           : fallback,
+    canvas,
   };
 }

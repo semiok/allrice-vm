@@ -102,8 +102,8 @@ export async function assertAccountBrowserRelease(
 ) {
   if (context.actor.type !== 'user' || !context.workspaceId) throw denied();
   const [policy, principal] = await Promise.all([
-    readDEntryReleasePolicy(),
-    readContentPrincipal(context),
+    readDEntryReleasePolicy(undefined, false, signal),
+    readContentPrincipal(context, undefined, false, signal),
   ]);
   signal.throwIfAborted();
   if (

@@ -28,6 +28,29 @@ export function getDatabase() {
   return client;
 }
 
+/** Cancel a read even while it is queued. Observe the original statement so
+ * a late answer cannot reauthorize the caller. */
+export async function readPostgresQuery<T>(
+  query: PromiseLike<T> & { cancel(): void },
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return query;
+  signal.throwIfAborted();
+  const pending = new Promise<T>((resolve, reject) => {
+    void query.then(resolve, reject);
+  });
+  const cancel = () => void Promise.resolve(query.cancel()).catch(() => {});
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    if (signal.aborted) cancel();
+    const result = await pending;
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 export function openDatabaseNotifications(
   database: ReturnType<typeof postgres>,
   channels: readonly string[],

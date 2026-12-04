@@ -44,10 +44,15 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
-  it.each([undefined, 300_000])('fences idle stop (%s ms)', checkIdle, 30_000);
+  it.each([undefined, 300_000, 600_000])(
+    'fences idle stop (%s ms)',
+    checkIdle,
+    30_000,
+  );
 
   async function checkIdle(configured: number | undefined) {
     const idleMs = configured ?? PERSON_VM_IDLE_MS;
+    const physicalDeadlineFirst = configured === 600_000;
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
     const mockedDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
@@ -206,7 +211,7 @@ suite('production account idle ownership', () => {
         observeOwnedStop: observed,
         leaseTtlMs: 30_000,
         activityMaxAgeMs: 600_000,
-        cleanupTimeoutMs: 15_000,
+        cleanupTimeoutMs: physicalDeadlineFirst ? 2_500 : 15_000,
         now,
       });
       const idle = createProductionAccountIdle({
@@ -341,6 +346,44 @@ suite('production account idle ownership', () => {
       };
       await db`insert into allrice_settings(scope_type,key,value)
         values ('system',${dEntryReleasePolicyKey},${db.json(policy)})`;
+      if (configured === undefined) {
+        const context = await authenticateSession(login.token, {
+          organizationId: host.organizationId,
+          workspaceId,
+        });
+        expect(context).toBeTruthy();
+        const locked = deferred();
+        const unlock = deferred();
+        const holder = db.begin(async (tx) => {
+          await tx`lock table allrice_settings in access exclusive mode`;
+          locked.resolve();
+          await unlock.promise;
+        });
+        const blocked = () =>
+          db`select pid from pg_locks where relation='allrice_settings'::regclass
+            and mode='AccessShareLock' and not granted`;
+        try {
+          await locked.promise;
+          const cancelled = new AbortController();
+          const checked = assertAccountBrowserRelease(
+            context!,
+            cancelled.signal,
+          );
+          const rejected = expect(checked).rejects.toThrow();
+          try {
+            await vi.waitFor(async () =>
+              expect(await blocked()).toHaveLength(1),
+            );
+          } finally {
+            cancelled.abort();
+            await rejected;
+          }
+          expect(await blocked()).toHaveLength(0);
+        } finally {
+          unlock.resolve();
+          await holder;
+        }
+      }
       const readingUnknown = vi.fn();
       const readingHeartbeat = vi.fn();
       const browserInput = {
@@ -406,7 +449,7 @@ suite('production account idle ownership', () => {
         ]),
       ).toBe('checking');
       const crossesDeadline = configured !== undefined;
-      if (crossesDeadline) await delay(3_000);
+      if (crossesDeadline) await delay(physicalDeadlineFirst ? 500 : 3_000);
       socket.peer.ping(accountBrowserPresencePing);
       await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
       finishUnknownHeartbeat.resolve();
