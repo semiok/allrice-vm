@@ -228,6 +228,17 @@ export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {
           nativeSessionId: teamLeadSession,
         };
         for (const root of roots.slice(1)) {
+          if (root.employee === 'b') {
+            await ctx.sessionController.prompt(
+              {
+                sessionId: root.nativeSessionId,
+                requestId: randomUUID(),
+                mode: 'queue',
+                content: [{ type: 'text', text: '把这一项委派给同事' }],
+              },
+              AbortSignal.timeout(5000),
+            );
+          }
           const text =
             root.employee === 'b' ? '请核对报告里的数字。' : '请整理实验记录。';
           const result = await ctx.sessionController.prompt(

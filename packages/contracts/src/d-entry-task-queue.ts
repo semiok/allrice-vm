@@ -68,6 +68,7 @@ const teamSession = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
   threadId: UuidSchema,
+  nativeSessionId: z.string().min(1),
   employeeName: z.string().min(1),
   accentColor: EmployeeAccentColorSchema.optional(),
 });

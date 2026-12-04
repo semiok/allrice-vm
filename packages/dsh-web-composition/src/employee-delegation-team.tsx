@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
@@ -122,10 +122,14 @@ export function bindEmployeeDelegationTeam(
         const [view, setView] = useState<DEntryDelegationTeam>();
         const [failed, setFailed] = useState(false);
         const [retry, setRetry] = useState(0);
+        const [pinned, setPinned] = useState(false);
+        const [keyboard, setKeyboard] = useState(false);
+        const hover = useRef<number>(undefined);
         const active = !!owner && owner === opened && !owner.signal.aborted;
 
         useEffect(() => {
           if (!owner) setOpened(null);
+          return () => window.clearTimeout(hover.current);
         }, [owner]);
 
         useEffect(() => {
@@ -155,6 +159,18 @@ export function bindEmployeeDelegationTeam(
         }, [active, owner, retry]);
 
         if (!owner) return null;
+        const reveal = () => {
+          if (active || owner.signal.aborted) return;
+          setView(undefined);
+          setFailed(false);
+          setOpened(owner);
+        };
+        const close = () => {
+          window.clearTimeout(hover.current);
+          setOpened(null);
+          setPinned(false);
+          setKeyboard(false);
+        };
         const members = new Map<
           string,
           DEntryDelegationTeam['tasks'][number]
@@ -231,6 +247,8 @@ export function bindEmployeeDelegationTeam(
           <Menu
             portal
             open={active}
+            closeOnPointerLeave={!pinned}
+            autoFocus={keyboard && (!!view || failed)}
             listClassName={css.panel}
             anchor={
               <Button
@@ -239,11 +257,23 @@ export function bindEmployeeDelegationTeam(
                 variant="ghost"
                 aria-haspopup="menu"
                 aria-expanded={active}
+                onPointerEnter={(event) => {
+                  if (event.pointerType !== 'mouse' || active) return;
+                  hover.current = window.setTimeout(reveal, 150);
+                }}
+                onPointerLeave={() => window.clearTimeout(hover.current)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ArrowDown' || active) return;
+                  event.preventDefault();
+                  setKeyboard(true);
+                  setPinned(true);
+                  reveal();
+                }}
                 onClick={() => {
-                  if (active) return setOpened(null);
-                  setView(undefined);
-                  setFailed(false);
-                  setOpened(owner);
+                  window.clearTimeout(hover.current);
+                  if (active && pinned) return close();
+                  setPinned(true);
+                  reveal();
                 }}
               >
                 智能体团队
@@ -251,7 +281,7 @@ export function bindEmployeeDelegationTeam(
               </Button>
             }
             items={items}
-            onClose={() => setOpened(null)}
+            onClose={close}
             onSelect={(id) => {
               if (id === 'retry') {
                 setRetry((previous) => previous + 1);
@@ -259,7 +289,7 @@ export function bindEmployeeDelegationTeam(
               }
               const target = targets.get(id);
               if (!target) return;
-              setOpened(null);
+              close();
               sidebar.open(target);
             }}
           >

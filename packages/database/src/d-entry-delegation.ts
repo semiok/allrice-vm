@@ -234,6 +234,7 @@ export async function readDEntryDelegationTeam(
         workspaceId: root.workspaceId,
         employeeInstanceId: root.employeeInstanceId,
         threadId: root.threadId,
+        nativeSessionId: root.nativeSessionId,
         ...employee,
       };
     }

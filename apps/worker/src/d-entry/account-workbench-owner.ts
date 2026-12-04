@@ -46,7 +46,12 @@ import { nativeSessionActiveFailure } from './session-change.js';
 
 type NativeCarrier = Pick<
   DEntryAccountDocument,
-  'bundle' | 'mux' | 'rpc' | 'uploadAttachment' | 'delegationStatus'
+  | 'bundle'
+  | 'mux'
+  | 'rpc'
+  | 'uploadAttachment'
+  | 'delegationStatus'
+  | 'delegationTeam'
 > &
   Readonly<{
     host: DEntryAccountHostKey;
@@ -741,11 +746,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             delegationStatus: carrier.delegationStatus,
           }),
           delegationTeam(next, threadId, signal) {
-            return readDEntryDelegationTeam(
-              next,
-              control.host,
-              threadId,
-              signal,
+            return (
+              carrier.delegationTeam?.(next, threadId, signal) ??
+              readDEntryDelegationTeam(next, control.host, threadId, signal)
             );
           },
           ...(carrier.uploadAttachment && {

@@ -6,7 +6,8 @@ import {
   UuidSchema,
   type DEntryDelegationStatus,
 } from '@allrice/contracts';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useState, useSyncExternalStore } from 'react';
+import { EmployeeDelegationReadOnly } from './employee-delegation-sidebar';
 
 const labels = {
   queued: '已受理，排队中',
@@ -39,6 +40,7 @@ export function bindEmployeeDelegationCard(
   },
 ) {
   function Receipt({ id }: { id: string }) {
+    const readOnly = useContext(EmployeeDelegationReadOnly);
     const [status, setStatus] = useState<DEntryDelegationStatus>();
     const [failed, setFailed] = useState(false);
     useSyncExternalStore(directory.subscribe, directory.getSnapshot);
@@ -88,7 +90,7 @@ export function bindEmployeeDelegationCard(
             : labels[visible?.state ?? 'queued']}
         </Tag>
         {visible?.result && <p>{visible.result}</p>}
-        {visible && (
+        {visible && !readOnly && (
           <Button
             size="sm"
             onClick={async () => {

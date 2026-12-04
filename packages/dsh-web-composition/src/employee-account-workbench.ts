@@ -774,19 +774,28 @@ export function bindEmployeeAccountWorkbench(
             },
           })
         : undefined;
-      if (teamDock && port.readDelegationTeam)
+      if (teamDock && port.readDelegationTeam) {
+        const isTeamSession = (threadId: string) =>
+          port
+            .getDirectory()
+            ?.workspace.sessions.some(
+              (thread) => thread.id === threadId && thread.teamSession,
+            ) ?? false;
         bindEmployeeDelegationTeam(
           native,
           teamDock,
           port.readDelegationTeam,
-          bindEmployeeDelegationSidebar(native, port, selection, active),
-          (threadId) =>
-            port
-              .getDirectory()
-              ?.workspace.sessions.some(
-                (thread) => thread.id === threadId && thread.teamSession,
-              ) ?? false,
+          bindEmployeeDelegationSidebar(
+            native,
+            port,
+            selection,
+            teamDock,
+            isTeamSession,
+            active,
+          ),
+          isTeamSession,
         );
+      }
       bindEmployeeSidebar(native, {
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,

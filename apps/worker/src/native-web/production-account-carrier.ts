@@ -17,6 +17,7 @@ import type {
 import {
   DataAccessError,
   readDEntryAccountDirectory,
+  readDEntryDelegationTeam,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
   saveDEntryAccountModelSelection,
@@ -151,6 +152,11 @@ const readSession = new Set([
   'session/projections',
   'skills/list',
 ]);
+const delegationHistoryReads = new Set([
+  'session/follow',
+  'session/page',
+  'session/attachment',
+]);
 const metadata = new Set([
   'session/list',
   'session/modelCatalog',
@@ -194,6 +200,7 @@ export function projectAccountCatalog(
   value: unknown,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
   usesManagedModel?: (sessionId: string) => boolean,
+  delegationSessions?: ReadonlySet<string>,
 ): JsonValue | undefined {
   if (
     endpoint === '$events' &&
@@ -250,7 +257,12 @@ export function projectAccountCatalog(
     return {
       items: jsonRows
         .parse(frame.items)
-        .filter((item) => hasSession(item.sessionId)),
+        .filter(
+          (item) =>
+            hasSession(item.sessionId) ||
+            (typeof item.sessionId === 'string' &&
+              delegationSessions?.has(item.sessionId)),
+        ),
     };
   }
   if (endpoint === 'session/control') {
@@ -426,6 +438,12 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    let teamCatalog:
+      | {
+          signal: AbortSignal;
+          sessions: ReadonlySet<string>;
+        }
+      | undefined;
     let goalSelection = new AbortController();
     const selectionObservers = new Set<
       (catalogChanged: boolean, catalogOnly?: boolean) => void
@@ -513,10 +531,62 @@ export function createProductionAccountCarrier(
       return facts;
     }
 
+    const peersInOtherWorkspaces = (
+      team: Awaited<ReturnType<typeof readDEntryDelegationTeam>>,
+    ) =>
+      [team.lead, ...team.tasks].filter(
+        (member) => member.workspaceId !== input.workspaceId,
+      );
+
+    async function examineTeam(
+      context: RequestContext,
+      source: typeof selection,
+      focus: AbortSignal,
+      signal: AbortSignal,
+    ) {
+      const active = AbortSignal.any([signal, focus]);
+      const team = await readDEntryDelegationTeam(
+        context,
+        native.host,
+        source.threadId,
+        active,
+      );
+      active.throwIfAborted();
+      return peersInOtherWorkspaces(team);
+    }
+
+    async function teamSessionCatalog(
+      context: RequestContext,
+      source: typeof selection,
+      signal: AbortSignal,
+    ): Promise<ReadonlySet<string> | undefined> {
+      const hint = teamCatalog;
+      if (
+        !hint ||
+        hint.signal.aborted ||
+        !hint.sessions.size ||
+        source.nativeSessionId !== selection.nativeSessionId
+      )
+        return;
+      try {
+        const peers = await examineTeam(context, source, hint.signal, signal);
+        return new Set(
+          peers
+            .map((peer) => peer.nativeSessionId)
+            .filter((id) => hint.sessions.has(id)),
+        );
+      } catch {
+        signal.throwIfAborted();
+        // Team authority can be withdrawn independently of the main catalog.
+        return;
+      }
+    }
+
     async function authorize(
       context: RequestContext,
       resourceId: string,
       signal: AbortSignal,
+      canReadDelegation = false,
     ) {
       const permitted = await directory(context, signal);
       const found = (
@@ -527,7 +597,43 @@ export function createProductionAccountCarrier(
           nativeSessionId: resourceId,
         })
       )?.binding;
-      if (!found || found.workspaceId !== input.workspaceId) throw denied();
+      if (!found) throw denied();
+      if (found.workspaceId !== input.workspaceId) {
+        const source = selection;
+        const hint = teamCatalog;
+        if (
+          !canReadDelegation ||
+          found.parentNativeSessionId !== null ||
+          !hint ||
+          hint.signal.aborted ||
+          !hint.sessions.has(resourceId)
+        )
+          throw denied();
+        const peers = await examineTeam(context, source, hint.signal, signal);
+        const target = peers.find(
+          (row) =>
+            row.nativeSessionId === resourceId &&
+            row.threadId === found.threadId &&
+            row.employeeInstanceId === found.employeeInstanceId &&
+            row.workspaceId === found.workspaceId,
+        );
+        if (!target) throw denied();
+        const proof = await pin(
+          { ...context, workspaceId: target.workspaceId },
+          target,
+          signal,
+        );
+        hint.signal.throwIfAborted();
+        return {
+          proof,
+          target: found,
+          nativeSessionId: resourceId,
+          rootNativeSessionId: resourceId,
+          parentNativeSessionId: null,
+          bindingRef: proof.rootOriginDigest,
+          teamSource: hint.signal,
+        };
+      }
       const root = permitted.roots.find(
         (root) =>
           root.employeeInstanceId === found.employeeInstanceId &&
@@ -570,6 +676,7 @@ export function createProductionAccountCarrier(
         rootNativeSessionId: root.nativeSessionId,
         parentNativeSessionId: found.parentNativeSessionId,
         bindingRef: proof.rootOriginDigest,
+        teamSource: undefined,
       };
     }
 
@@ -870,7 +977,13 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
     ) =>
       authorizeDEntryNativeInvocation(
-        (id, _effect, active) => authorize(context, id, active),
+        (id, effect, active) =>
+          authorize(
+            context,
+            id,
+            active,
+            effect === 'read' && delegationHistoryReads.has(endpoint),
+          ),
         endpoint,
         payload,
         carrier,
@@ -985,6 +1098,33 @@ export function createProductionAccountCarrier(
             ),
           ),
       }),
+      delegationTeam: (context, threadId, caller) =>
+        own(
+          (async () => {
+            const active = AbortSignal.any([caller, revoked]);
+            const source = selection;
+            const focus = goalSelection.signal;
+            await native.assertCurrent(context, active);
+            const team = await readDEntryDelegationTeam(
+              context,
+              native.host,
+              threadId,
+              active,
+            );
+            await native.assertCurrent(context, active);
+            active.throwIfAborted();
+            if (!focus.aborted && source.threadId === threadId)
+              teamCatalog = {
+                signal: focus,
+                sessions: new Set(
+                  peersInOtherWorkspaces(team).map(
+                    (peer) => peer.nativeSessionId,
+                  ),
+                ),
+              };
+            return team;
+          })(),
+        ),
       setSelection(next) {
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection &&
@@ -1589,13 +1729,14 @@ export function createProductionAccountCarrier(
             const facts = catalogTarget
               ? (await authorize(context, catalogTarget, signal)).proof
               : checked
-                ? (await authorize(context, checked.nativeSessionId, signal))
-                    .proof
+                ? checked.resource.proof
                 : await pin(context, selectedRoot, signal);
             return use(
               context,
               facts,
-              signal,
+              checked?.resource.teamSource
+                ? AbortSignal.any([signal, checked.resource.teamSource])
+                : signal,
               async (scope, scopeId, active) => {
                 try {
                   if (method === 'session/attachment') {
@@ -1627,6 +1768,12 @@ export function createProductionAccountCarrier(
                           method,
                           result.value,
                           await directory(context, active),
+                          undefined,
+                          await teamSessionCatalog(
+                            context,
+                            selectedRoot,
+                            active,
+                          ),
                         )
                       : method === 'session/modelCatalog'
                         ? await modelCatalog(result.value, selectedRoot)
@@ -1961,7 +2108,9 @@ export function createProductionAccountCarrier(
                     (await openAccountStreamAuthority(
                       facts.identity,
                       context.sessionId,
-                      child,
+                      checked.resource.teamSource
+                        ? AbortSignal.any([child, checked.resource.teamSource])
+                        : child,
                       async (signal) => {
                         const current = await socket.current(signal, {
                           observe: true,
@@ -1984,6 +2133,8 @@ export function createProductionAccountCarrier(
                             checked.resource.rootNativeSessionId ||
                           currentResource.bindingRef !==
                             checked.resource.bindingRef ||
+                          currentResource.teamSource !==
+                            checked.resource.teamSource ||
                           currentResource.proof.rootBindingRef !==
                             facts.rootBindingRef ||
                           !sameDEntryIdentity(

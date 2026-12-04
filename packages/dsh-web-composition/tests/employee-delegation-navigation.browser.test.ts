@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Locator, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -29,6 +29,7 @@ type Trace = {
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   retained(nativeId: string): number;
   refreshDirectory(): void;
+  revokeTeamGrant(): void;
   inspect(): {
     rootKnown: boolean;
     nativeSession: boolean;
@@ -44,11 +45,12 @@ declare global {
   }
 }
 
-function accountFixture(native: NativeRoot[]) {
+function accountFixture(native: NativeRoot[], crossWorkspace = false) {
   const organizationId = randomUUID();
   const viewerId = randomUUID();
   const vmId = randomUUID();
   const workspaceId = randomUUID();
+  const peerWorkspaceId = randomUUID();
   const names = { a: '产品策划', b: '数据分析', c: '实验助理' };
   const employees = native.map(({ employee }) => {
     const instanceId = randomUUID();
@@ -68,14 +70,14 @@ function accountFixture(native: NativeRoot[]) {
     organizationId,
     personId: viewerId,
     vmId,
-    workspaceId,
+    workspaceId: crossWorkspace && i === 2 ? peerWorkspaceId : workspaceId,
     employeeInstanceId: employees[i]!.instanceId,
     nativeWorkspaceId,
     nativeSessionId,
     threadId: randomUUID(),
   }));
   const selection = (root: (typeof roots)[number]) => ({
-    workspaceId,
+    workspaceId: root.workspaceId,
     employeeInstanceId: root.employeeInstanceId,
     threadId: root.threadId,
   });
@@ -87,24 +89,30 @@ function accountFixture(native: NativeRoot[]) {
     initial: selection(first),
     directory: {
       revision: 1,
-      roots,
+      roots: roots.filter((root) => root.workspaceId === workspaceId),
       workspace: {
         organizationId,
         viewerId,
         workspaceId,
-        employees,
-        sessions: roots.map(({ threadId, employeeInstanceId }, i) => ({
-          id: threadId,
-          ownerId: viewerId,
-          title: ['新品产品方案', '同事的独立复核', '实验助理的独立执行'][i]!,
-          employeeAssignmentId: employees[i]!.id,
-          employeeInstanceId,
-          employeeVersionId: employees[i]!.currentVersion.id,
-          visibility: 'private',
-          archivedAt: null,
-          updatedAt: '2026-12-03T00:00:00Z',
-          ...(i > 0 && { teamSession: true }),
-        })),
+        employees: crossWorkspace ? employees.slice(0, 2) : employees,
+        sessions: roots
+          .map(({ threadId, employeeInstanceId }, i) => ({
+            id: threadId,
+            ownerId: viewerId,
+            title: ['新品产品方案', '同事的独立复核', '实验助理的独立执行'][i]!,
+            employeeAssignmentId: employees[i]!.id,
+            employeeInstanceId,
+            employeeVersionId: employees[i]!.currentVersion.id,
+            visibility: 'private',
+            archivedAt: null,
+            updatedAt: '2026-12-03T00:00:00Z',
+            ...(i > 0 && { teamSession: true }),
+          }))
+          .filter(
+            ({ employeeInstanceId }) =>
+              !crossWorkspace ||
+              employeeInstanceId !== employees[2]!.instanceId,
+          ),
       },
     },
     profile: {
@@ -133,6 +141,7 @@ function accountFixture(native: NativeRoot[]) {
     colleagues: [
       {
         ...selection(colleague),
+        nativeSessionId: colleague.nativeSessionId,
         id: delegationId,
         employeeName: names.b,
         accentColor: 'blue',
@@ -141,6 +150,7 @@ function accountFixture(native: NativeRoot[]) {
       },
       {
         ...selection(secondColleague),
+        nativeSessionId: secondColleague.nativeSessionId,
         id: secondDelegationId,
         employeeName: names.c,
         accentColor: 'teal',
@@ -175,7 +185,14 @@ async function accountBrowserBundle() {
           const { workbench } = createAccountWorkbenchBrowser(
             bootstrap, bootstrap.accountId, { root: '', bundles: [] }
           );
-          window.__delegationNavigation = { target, workbench, events, directoryListeners, roster: board };
+          let granted = true;
+          window.__delegationNavigation = {
+            target, workbench, events, directoryListeners, roster: board,
+            revokeTeamGrant() {
+              granted = false;
+              window.dispatchEvent(new Event('focus'));
+            },
+          };
           // The fixture explicitly reads team state on the native selection event.
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
             ...workbench,
@@ -187,7 +204,10 @@ async function accountBrowserBundle() {
                 off();
               };
             },
-            antCollab: board ? async () => ({ enabled: true, revision: 1, grantEpoch: bootstrap.accountId }) : undefined,
+            antCollab: board ? async () => {
+              if (!granted) throw Error('Team plugin revoked');
+              return { enabled: true, revision: 1, grantEpoch: bootstrap.accountId };
+            } : undefined,
             loginSessionId: undefined,
             sidebar: { openEmployeeSettings() {} },
           };
@@ -208,7 +228,10 @@ async function assertTeamSidebar(
   page: Page,
   fixture: ReturnType<typeof accountFixture>,
   releaseColleague: () => Promise<void>,
+  holdCatalogRead: () => void,
+  revealNativeCatalog: () => Promise<void>,
   introduceMismatchedRow: () => void,
+  revokePlugin: () => Promise<void>,
 ) {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -255,7 +278,7 @@ async function assertTeamSidebar(
     });
   const retained = (id: string) =>
     page.evaluate((value) => window.__delegationNavigation.retained(value), id);
-  const pane = page.locator('[data-team-conversation]');
+  const pane = page.locator('[data-team-conversation]:visible');
   const tab = (name: string) => page.getByRole('tab', { name });
   const member = (name: string) =>
     menu.getByRole('menuitem').filter({ hasText: name });
@@ -275,6 +298,19 @@ async function assertTeamSidebar(
     ).toBe(0);
   };
 
+  await trigger.focus();
+  await trigger.press('ArrowDown');
+  await menu.waitFor();
+  await expect
+    .poll(() =>
+      menu
+        .getByRole('menuitem')
+        .first()
+        .evaluate((node) => document.activeElement === node),
+    )
+    .toBe(true);
+  await trigger.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
   await show();
   await member('发起员工').click();
   await menu.waitFor({ state: 'hidden' });
@@ -309,6 +345,7 @@ async function assertTeamSidebar(
     await show();
     await verifyAnchor();
     await capture('team-menu-1440-' + mode);
+    if (mode === 'light') holdCatalogRead();
     await member('协作员工').filter({ hasText: '数据分析' }).click();
     await tab('数据分析')
       .waitFor()
@@ -323,6 +360,14 @@ async function assertTeamSidebar(
           { cause },
         );
       });
+    if (mode === 'light') {
+      await pane
+        .getByRole('status')
+        .filter({ hasText: '正在读取会话' })
+        .waitFor();
+      expect(await retained(colleague.nativeSessionId)).toBe(0);
+      await revealNativeCatalog();
+    }
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await confirmMain();
     await show();
@@ -331,6 +376,10 @@ async function assertTeamSidebar(
     await tab('实验助理').waitFor();
     await tab('数据分析').click();
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
+    await revealDelegationReceipt(pane);
+    expect(
+      await pane.getByRole('button', { name: '打开同事的会话' }).count(),
+    ).toBe(0);
     await capture('member-sidebar-1440-' + mode);
     await closeTab('实验助理');
     await closeTab('数据分析');
@@ -345,9 +394,9 @@ async function assertTeamSidebar(
   await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
-  await tab('数据分析').click();
-  await pane.getByText('A6-b-start', { exact: true }).waitFor();
+  expect(await retained(colleague.nativeSessionId)).toBeGreaterThan(0);
   await releaseColleague();
+  await tab('数据分析').click();
   await pane.getByText('A6-b-start A6-b-complete', { exact: true }).waitFor();
   await confirmMain();
 
@@ -393,12 +442,17 @@ async function assertTeamSidebar(
       .getByRole('menuitem', { name: /会话归属不符.*查看会话/ })
       .isDisabled(),
   ).toBe(true);
+  await otherTask().click();
+  await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+  await revokePlugin();
+  await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
+  await trigger.waitFor({ state: 'hidden' });
   expect(errors).toEqual([]);
   if (output)
     console.info('Team popover and member sidebar screenshots:', output);
 }
 
-async function delegationLink(page: Page) {
+async function revealDelegationReceipt(page: Page | Locator) {
   const result = page.getByText(resultText, { exact: true });
   await result.waitFor({ state: 'attached' });
   const turnId = await result.evaluate((node) =>
@@ -414,6 +468,11 @@ async function delegationLink(page: Page) {
     if ((await group.getAttribute('aria-expanded')) === 'false')
       await group.click();
   }
+  await result.waitFor();
+}
+
+async function delegationLink(page: Page) {
+  await revealDelegationReceipt(page);
   return page.getByRole('button', { name: '打开同事的会话', exact: true });
 }
 
@@ -515,12 +574,17 @@ suite(
               const roster = mode === 'teamSidebar';
               const fixture = accountFixture(
                 roster ? [teamLead, ...roots.slice(1)] : roots,
+                roster,
               );
               const page = await browser.newPage({
                 storageState,
                 ...(roster && { viewport: { width: 1440, height: 900 } }),
               });
               const release = Promise.withResolvers<void>();
+              const catalog = Promise.withResolvers<void>();
+              let waitForCatalog = false;
+              let catalogReads = 0;
+              let teamEnabled = true;
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
               const pageErrors: string[] = [];
@@ -555,9 +619,11 @@ suite(
                   await page.route('**/team-task-plugin?*', (route) =>
                     route.fulfill({
                       json: {
-                        installed: true,
+                        installed: teamEnabled,
                         revision: 1,
-                        enabledEmployeeIds: [first.employeeInstanceId],
+                        enabledEmployeeIds: teamEnabled
+                          ? [first.employeeInstanceId]
+                          : [],
                       },
                     }),
                   );
@@ -568,6 +634,20 @@ suite(
                         json: { ...bootstrap.directory, revision: 2 },
                       }),
                   );
+                  await page.route('**/api/session/list', async (route) => {
+                    if (waitForCatalog) {
+                      catalogReads++;
+                      await catalog.promise;
+                      return route.fallback();
+                    }
+                    const response = await route.fetch();
+                    const json = await response.json();
+                    json.result.value.items = json.result.value.items.filter(
+                      ({ sessionId }: { sessionId: string }) =>
+                        sessionId !== target.nativeSessionId,
+                    );
+                    await route.fulfill({ response, json });
+                  });
                 }
                 await page.route(
                   '**/api/v1/d-entry/account/select',
@@ -597,6 +677,7 @@ suite(
                         json: {
                           lead: {
                             ...bootstrap.initial,
+                            nativeSessionId: first.nativeSessionId,
                             employeeName: '产品策划',
                             accentColor: 'amber',
                           },
@@ -607,7 +688,7 @@ suite(
                             ...(mismatchedRow
                               ? [
                                   {
-                                    ...colleagues[1],
+                                    ...colleagues[0],
                                     id: randomUUID(),
                                     employeeInstanceId: randomUUID(),
                                     employeeName: '会话归属不符',
@@ -681,13 +762,12 @@ suite(
                   );
                 });
                 if (roster) {
-                  await page.evaluate(
-                    (value) => window.__delegationNavigation.setCold(value),
-                    {
-                      sessions: true,
-                      workspaces: true,
-                    },
-                  );
+                  expect(
+                    await page.evaluate(
+                      () =>
+                        window.__delegationNavigation.inspect().nativeSession,
+                    ),
+                  ).toBe(false);
                   await assertTeamSidebar(
                     page,
                     fixture,
@@ -697,7 +777,20 @@ suite(
                         '',
                       ),
                     () => {
+                      waitForCatalog = true;
+                    },
+                    async () => {
+                      await expect.poll(() => catalogReads).toBeGreaterThan(0);
+                      catalog.resolve();
+                    },
+                    () => {
                       mismatchedRow = true;
+                    },
+                    async () => {
+                      teamEnabled = false;
+                      await page.evaluate(() =>
+                        window.__delegationNavigation.revokeTeamGrant(),
+                      );
                     },
                   );
                   expect(selects).toEqual([]);
@@ -856,6 +949,7 @@ suite(
                 );
               } finally {
                 release.resolve();
+                catalog.resolve();
                 await page.context().close();
               }
             }
