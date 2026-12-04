@@ -222,7 +222,14 @@ export interface DEntryAccountDocument {
   readonly vmId: string;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
-  observeBrowserPresence?(connection: AbortSignal): void;
+  browserPresence?: {
+    assertEligible(context: RequestContext, signal: AbortSignal): Promise<void>;
+    track(
+      connection: AbortSignal,
+      checking: AbortSignal,
+      proof: Promise<unknown>,
+    ): Promise<void>;
+  };
   retire?(): Promise<void>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   directory(
@@ -513,6 +520,10 @@ export function createDEntryAccountWorkbenchHandlers(
     async function current(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
+      assertEligible?: (
+        context: RequestContext,
+        signal: AbortSignal,
+      ) => Promise<void>,
     ) {
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
@@ -530,7 +541,8 @@ export function createDEntryAccountWorkbenchHandlers(
         current.actor.id !== document!.personId
       )
         throw denied();
-      await document!.assertCurrent(current, check);
+      if (assertEligible) await assertEligible(current, check);
+      else await document!.assertCurrent(current, check);
       check.throwIfAborted();
       return current;
     }
@@ -1048,9 +1060,9 @@ export function createDEntryAccountWorkbenchHandlers(
       // VM start. Rechecks belong to this socket, including when notified from
       // that finished operation's async context.
       const check = AsyncResource.bind(admission.current);
-      const current: typeof check = (caller, options) =>
+      const current: typeof check = (caller, options, assertEligible) =>
         awaitAccountAuthorityRead(AbortSignal.any([active, caller]), () =>
-          check(caller, options),
+          check(caller, options, assertEligible),
         );
       document = admission.document;
       if (
@@ -1116,12 +1128,13 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       const presenceStop = new AbortController();
       const presence = AbortSignal.any([active, presenceStop.signal]);
+      const browserPresence = admitted.browserPresence;
       let checkingPresence: Promise<void> | undefined;
       const onPing = (payload: Buffer) => {
         if (
           presence.aborted ||
           checkingPresence ||
-          !admitted.observeBrowserPresence ||
+          !browserPresence ||
           payload.toString() !== accountBrowserPresencePing
         )
           return;
@@ -1129,11 +1142,13 @@ export function createDEntryAccountWorkbenchHandlers(
           presence,
           AbortSignal.timeout(5_000),
         ]);
-        checkingPresence = current(checking, { observe: true })
-          .then(() => {
-            checking.throwIfAborted();
-            admitted.observeBrowserPresence?.(presence);
-          })
+        const proof = current(
+          checking,
+          { observe: true },
+          browserPresence.assertEligible,
+        );
+        checkingPresence = browserPresence
+          .track(presence, checking, proof)
           .catch((error: unknown) => {
             if (checking.aborted) return;
             const { status } = dEntryHttpProblem(error);
@@ -1171,7 +1186,7 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       })();
       service.addEventListener('abort', onStop, { once: true });
-      if (admitted.observeBrowserPresence) ws.on('ping', onPing);
+      if (browserPresence) ws.on('ping', onPing);
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {

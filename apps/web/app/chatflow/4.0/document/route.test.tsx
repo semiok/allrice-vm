@@ -227,7 +227,7 @@ it.each(['first-entry', 'bootstrap'] as const)(
       const operation = req.url?.split('/').at(-1) ?? '';
       operations.push(operation);
       req.resume();
-      if (operation === 'rpc') return res.writeHead(410).end();
+      if (operation === 'rpc') return res.end('{}');
       const result =
         operation === 'first-entry'
           ? { state: 'created', selection }
@@ -497,11 +497,42 @@ it.each(['dark', 'system', '<script>bad-preference</script>'])(
         "matchMedia('(prefers-color-scheme: dark)').matches",
       );
     } else {
-      expect(html).not.toContain('data-ds-theme-source');
+      expect(html).not.toContain('data-ds-theme-source="');
+      expect(html).not.toContain('<meta name="color-scheme"');
       expect(html).not.toContain('bad-preference');
     }
   },
 );
+
+it('returns to preparation if the appearance read finds the document retired', async () => {
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(Response.json(admission()))
+    .mockResolvedValueOnce(
+      Response.json(
+        { state: 'renew' },
+        {
+          status: 409,
+          headers: { 'x-allrice-account-renew': '1' },
+        },
+      ),
+    );
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+  expect(await response.text()).toBe('');
+});
+
+it('does not serve a document when its appearance probe reports withdrawal', async () => {
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(Response.json(admission()))
+    .mockResolvedValueOnce(new Response(null, { status: 410 }));
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toContain('openError=denied');
+  expect(await response.text()).toBe('');
+});
 
 it('retains the authenticated headless native metadata response', async () => {
   const original = new Request(

@@ -1,11 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBrowserPresenceMs,
+  accountBrowserPresencePing,
   type DEntryAccountHostKey,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  dEntryReleasePolicyKey,
 } from '@allrice/database';
 import {
   PERSON_VM_IDLE_MS,
@@ -13,9 +20,16 @@ import {
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import { describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
+import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
+import {
+  createDEntryAccountWorkbenchHandlers,
+  type DEntryAccountDocument,
+} from '../d-entry/account-workbench-http.js';
+import { assertAccountBrowserRelease } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
 import {
   AccountWorkbenchHostLost,
@@ -36,11 +50,9 @@ suite('production account idle ownership', () => {
     const { db } = fixture;
     const mockedDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const signal = new AbortController().signal;
-    const browsers = [
-      new AbortController(),
-      new AbortController(),
-      new AbortController(),
-    ];
+    const browsers = [new AbortController(), new AbortController()];
+    const finishHeartbeat = deferred();
+    let closeBrowser: (() => Promise<void>) | undefined;
     const real = Date.now();
     let ms = 0;
     const now = () => new Date(real + ms);
@@ -304,20 +316,68 @@ suite('production account idle ownership', () => {
       const withoutPage = ms + 1;
       await at(withoutPage);
       await at(withoutPage + idleMs / 2);
-      // A final heartbeat can race the verifier under its physical lease.
-      // Even a short-lived second page invalidates the previous idle window.
-      const beforeStop = native.readIdleSample.getMockImplementation()!;
-      const transient = browsers[2]!;
-      native.readIdleSample.mockImplementation(async (key, signal, frozen) => {
-        if (frozen?.stopId && !transient.signal.aborted) {
-          idle.observeBrowserPresence(host, transient.signal);
-          transient.abort();
-        }
-        return beforeStop(key, signal, frozen);
+      // The real Worker mux receives a Pong just as the idle verifier owns
+      // the physical lease. Its login and rollout read must finish first.
+      const policy = {
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [
+          { organizationId: host.organizationId, personId: host.personId },
+        ],
+      };
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json(policy)})`;
+      const readingHeartbeat = vi.fn();
+      const socket = await openBrowser({
+        host,
+        signal,
+        idle,
+        async assertCurrent() {
+          if ((await store.read(host.personId))?.leaseOwner)
+            throw new AccountAuthorityLeaseBusy();
+        },
+        async assertEligible(context, active) {
+          readingHeartbeat();
+          await finishHeartbeat.promise;
+          await assertAccountBrowserRelease(context, active);
+        },
+        unexpected,
       });
-      await at(withoutPage + idleMs);
-      expect(transient.signal.aborted).toBe(true);
+      closeBrowser = socket.close;
+      const beforeStop = native.readIdleSample.getMockImplementation()!;
+      native.readIdleSample.mockImplementation(async (key, active, frozen) => {
+        if (frozen?.stopId) {
+          native.readIdleSample.mockImplementation(beforeStop);
+          socket.peer.ping(accountBrowserPresencePing);
+          await vi.waitFor(() =>
+            expect(readingHeartbeat).toHaveBeenCalledOnce(),
+          );
+        }
+        return beforeStop(key, active, frozen);
+      });
+      const stopping = at(withoutPage + idleMs);
+      await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
+      expect((await store.read(host.personId))?.leaseOwner).toBeTruthy();
+      expect(
+        await Promise.race([
+          stopping.then(() => 'settled'),
+          delay(100, 'checking'),
+        ]),
+      ).toBe('checking');
+      finishHeartbeat.resolve();
+      await stopping;
       expect(stopped).not.toHaveBeenCalled();
+      expect(socket.peer.readyState).toBe(WebSocket.OPEN);
+      await db`update allrice_settings
+        set value=${db.json({ ...policy, revision: randomUUID(), selections: [] })}
+        where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+      const closed = once(socket.peer, 'close', {
+        signal: AbortSignal.timeout(5_000),
+      });
+      socket.peer.ping(accountBrowserPresencePing);
+      expect((await closed)[0]).toBe(4403);
+      await socket.close();
+      closeBrowser = undefined;
 
       // Losing pongs without closing the TCP peer also expires its evidence.
       const abandoned = new AbortController();
@@ -357,9 +417,105 @@ suite('production account idle ownership', () => {
       expect((await store.read(host.personId))?.leaseOwner).toBeNull();
       expect(idle.stopping()).toBe(false);
     } finally {
+      finishHeartbeat.resolve();
+      await closeBrowser?.();
       for (const browser of browsers) browser.abort();
       mockedDb.mockRestore();
       await fixture.close();
     }
   }
 });
+
+async function openBrowser(input: {
+  host: DEntryAccountHostKey;
+  signal: AbortSignal;
+  idle: ReturnType<typeof createProductionAccountIdle>;
+  assertCurrent: DEntryAccountDocument['assertCurrent'];
+  assertEligible: NonNullable<
+    DEntryAccountDocument['browserPresence']
+  >['assertEligible'];
+  unexpected: () => Promise<never>;
+}) {
+  const { host } = input;
+  const scope = {
+    accountId: randomUUID(),
+    organizationId: host.organizationId,
+    workspaceId: randomUUID(),
+  };
+  const login: RequestContext = {
+    requestId: randomUUID(),
+    sessionId: randomUUID(),
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    actor: { type: 'user', id: host.personId },
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  const token = 'idle_fixture_browser_login';
+  const document: DEntryAccountDocument = {
+    scope,
+    personId: host.personId,
+    loginSessionId: login.sessionId,
+    vmId: host.vmId,
+    revoked: input.signal,
+    assertCurrent: input.assertCurrent,
+    browserPresence: {
+      assertEligible: input.assertEligible,
+      track: (connection, checking, proof) =>
+        input.idle.trackBrowserPresence(host, connection, checking, proof),
+    },
+    directory: async () => ({
+      revision: 1,
+      workspace: {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        viewerId: host.personId,
+        employees: [],
+        sessions: [],
+      },
+      roots: [],
+    }),
+    async mux({ incoming }) {
+      for await (const _ of incoming) throw Error('unexpected RPC');
+    },
+    bundle: input.unexpected,
+    rpc: input.unexpected,
+    select: input.unexpected,
+  };
+  const owner = {
+    lookup: (id: string) => (id === scope.accountId ? document : undefined),
+    bootstrap: input.unexpected,
+  };
+  const worker = createDEntryAccountWorkbenchHandlers(input.signal, {
+    owner: () => owner,
+    authenticate: async (presented) => (presented === token ? login : null),
+    assertOpen: async () => {},
+  });
+  const server = createServer();
+  server.on('upgrade', (request, socket, head) => {
+    void worker.upgrade(request, socket, head);
+  });
+  const listening = once(server, 'listening');
+  server.listen(0, '127.0.0.1');
+  await listening;
+  const { port } = server.address() as AddressInfo;
+  const peer = new WebSocket(
+    'ws://127.0.0.1:' +
+      port +
+      '/internal/d-entry/account/mux?' +
+      new URLSearchParams(scope),
+    { headers: { authorization: 'Bearer ' + token } },
+  );
+  const close = async () => {
+    peer.terminate();
+    await worker.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  try {
+    await once(peer, 'message', { signal: AbortSignal.timeout(5_000) });
+    return { peer, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

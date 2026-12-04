@@ -78,6 +78,7 @@ async function fixture(t: {
   });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const observeBrowserPresence = vi.fn<(connection: AbortSignal) => void>();
+  const assertBrowserEligible = vi.fn(async () => {});
   const retire = vi.fn(async () => revoke.abort());
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
@@ -92,7 +93,14 @@ async function fixture(t: {
     vmId: randomUUID(),
     revoked: revoke.signal,
     setConnected,
-    observeBrowserPresence,
+    browserPresence: {
+      assertEligible: assertBrowserEligible,
+      async track(connection, checking, proof) {
+        await proof;
+        checking.throwIfAborted();
+        observeBrowserPresence(connection);
+      },
+    },
     retire,
     assertCurrent,
     directory: readDirectory,
@@ -207,6 +215,7 @@ async function fixture(t: {
     connect,
     setConnected,
     observeBrowserPresence,
+    assertBrowserEligible,
     retire,
     freeze: () => {
       cutover = false;
@@ -430,7 +439,7 @@ it.each(['disconnect', 'logout', 'revoke'] as const)(
     // A transient authority failure issues no proof and leaves the carrier
     // open for its normal recovery and the next authenticated heartbeat.
     const checked = deferred();
-    f.assertCurrent.mockImplementationOnce(async () => {
+    f.assertBrowserEligible.mockImplementationOnce(async () => {
       checked.resolve();
       throw Error('fixture authority read unavailable');
     });

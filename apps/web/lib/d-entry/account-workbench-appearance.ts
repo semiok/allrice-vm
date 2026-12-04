@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AppearanceSchema, type Appearance } from '@allrice/contracts';
 import { z } from 'zod';
+import { accountWorkbenchAppearance } from '../theme/account-workbench-appearance';
 
 const settingsReply = z.object({
   type: z.literal('server-response'),
@@ -44,14 +45,36 @@ export async function readAccountWorkbenchAppearance(
     .data?.preference;
 }
 
-export function accountWorkbenchAppearanceMarkup(appearance?: Appearance) {
+function projectAccountAppearance(
+  viewerId: string,
+  read: typeof accountWorkbenchAppearance,
+) {
+  const choice = read(viewerId);
+  if (!choice) return;
+  const dark =
+    choice === 'dark' ||
+    (choice === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.dsThemeSource = choice;
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+  document.body.toggleAttribute('data-ds-dark-theme', dark);
+}
+
+export function accountWorkbenchAppearanceMarkup(
+  appearance: Appearance | undefined,
+  viewerId: string,
+) {
+  const fallback = `<script>(${projectAccountAppearance.toString()})(${JSON.stringify(viewerId).replaceAll('<', '\\u003c')},${accountWorkbenchAppearance.toString()})</script>`;
   return {
     root: appearance ? ` data-ds-theme-source="${appearance}"` : '',
-    head: `<meta name="color-scheme" content="${appearance === 'system' ? 'light dark' : (appearance ?? 'light')}">`,
+    head: appearance
+      ? `<meta name="color-scheme" content="${appearance === 'system' ? 'light dark' : appearance}">`
+      : '',
     body: appearance === 'dark' ? ' data-ds-dark-theme' : '',
     beforeApp:
       appearance === 'system'
         ? `<script>document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches)</script>`
-        : '',
+        : appearance
+          ? ''
+          : fallback,
   };
 }

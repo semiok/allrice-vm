@@ -2,6 +2,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  hasDEntryPersonRelease,
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
@@ -19,6 +20,7 @@ import {
   isDEntryFirstEmployee,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
+  readDEntryReleasePolicy,
   readDEntryDelegationTeam,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
@@ -91,6 +93,23 @@ export function routeDEntryAccountWorkbenchRpc(
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
 
+/** The socket's exact Host was admitted during upgrade. An observation can
+ * interrupt idle without acquiring a writer or granting any native RPC. */
+export async function assertAccountBrowserRelease(
+  context: RequestContext,
+  signal: AbortSignal,
+) {
+  if (
+    context.actor.type !== 'user' ||
+    !hasDEntryPersonRelease(await readDEntryReleasePolicy(), {
+      organizationId: context.organizationId,
+      personId: context.actor.id,
+    })
+  )
+    throw denied();
+  signal.throwIfAborted();
+}
+
 function accountHostNeedsPreparation(error: unknown) {
   return (
     accountNeedsPreparation(error) ||
@@ -122,10 +141,12 @@ export function createStageAAccountWorkbenchOwner(input: {
   ) => Promise<boolean>;
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
-  observeBrowserPresence?(
+  trackBrowserPresence?(
     host: DEntryAccountHostKey,
     connection: AbortSignal,
-  ): void;
+    checking: AbortSignal,
+    proof: Promise<unknown>,
+  ): Promise<void>;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -620,9 +641,17 @@ export function createStageAAccountWorkbenchOwner(input: {
           vmId: binding.vmId,
           revoked,
           setConnected,
-          ...(input.observeBrowserPresence && {
-            observeBrowserPresence: (connection: AbortSignal) =>
-              input.observeBrowserPresence?.(control.host, connection),
+          ...(input.trackBrowserPresence && {
+            browserPresence: {
+              assertEligible: assertAccountBrowserRelease,
+              track: (connection, checking, proof) =>
+                input.trackBrowserPresence!(
+                  control.host,
+                  connection,
+                  checking,
+                  proof,
+                ),
+            },
           }),
           retire,
           assertCurrent,

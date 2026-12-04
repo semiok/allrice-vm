@@ -908,7 +908,7 @@ export function createAccountWorkbenchBrowser(
         };
         window.addEventListener('error', check);
         try {
-          appendAccountBundle(script, signal);
+          appendAccountBundle(script, signal, viewerId);
           if (failed) throw Error('Native bundle execution failed');
         } finally {
           script.remove();

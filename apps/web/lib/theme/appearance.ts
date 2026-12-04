@@ -4,6 +4,7 @@
 // pages keep their surface default. Settings, the preferences read and a page
 // coming back to the foreground update it here, and the theme follows.
 import type { Appearance } from '@allrice/contracts';
+import { accountWorkbenchAppearance } from './account-workbench-appearance';
 import { applyTheme, themeConfig, themeFor } from './theme';
 
 const attribute = 'data-appearance';
@@ -44,6 +45,14 @@ export function subscribeAppearance(listener: () => void) {
 export async function reloadAppearance() {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
   if (viewer === null) return;
+  const native =
+    location.pathname === '/chatflow/4.0' && viewer
+      ? accountWorkbenchAppearance(viewer)
+      : null;
+  if (native) {
+    setAppearance(native);
+    return;
+  }
   version += 1;
   const started = version;
   try {

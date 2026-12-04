@@ -60,6 +60,7 @@ export async function expectStableLightReload(
   editor: Locator,
   artifacts?: string,
 ) {
+  await page.emulateMedia({ colorScheme: 'dark' });
   await page.addInitScript(() => {
     const dark: number[] = [];
     Object.assign(window, { accountThemeDarkMarks: dark });
@@ -87,10 +88,19 @@ export async function expectStableLightReload(
   const pending = deferred();
   const release = deferred();
   const rpc = '**/api/v1/d-entry/account/rpc';
+  let attempts = 0;
   const hold = async (route: Route) => {
-    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
+    if (
+      route.request().postDataJSON()?.endpoint === 'settings/describe' &&
+      ++attempts === 1
+    ) {
       pending.resolve();
       await release.promise;
+      await route.fulfill({
+        status: 503,
+        json: { error: 'temporary fixture failure' },
+      });
+      return;
     }
     await route.fallback();
   };
@@ -133,9 +143,18 @@ export async function expectStableLightReload(
       await page.screenshot({
         path: join(artifacts, 'light-reload-settings-pending.png'),
       });
-    const reply = await accountReply(page, 'settings/describe', async () =>
-      release.resolve(),
-    );
+    const answer = (status: number) =>
+      page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === '/api/v1/d-entry/account/rpc' &&
+          response.request().postDataJSON()?.endpoint === 'settings/describe' &&
+          response.status() === status,
+      );
+    const failed = answer(503);
+    const recovered = answer(200);
+    release.resolve();
+    const responses = await Promise.all([failed, recovered]);
+    const reply = await responses[1].json();
     expect(reply).toMatchObject({
       result: {
         value: {
@@ -151,6 +170,7 @@ export async function expectStableLightReload(
     await editor.waitFor();
     const after = await probe();
     expect(after).toEqual(before);
+    expect(attempts).toBe(2);
     if (artifacts)
       await page.screenshot({
         path: join(artifacts, 'light-reload-editor-ready.png'),
@@ -158,7 +178,15 @@ export async function expectStableLightReload(
     if (artifacts)
       await writeFile(
         join(artifacts, 'light-reload-observation.json'),
-        JSON.stringify({ before, after }, null, 2),
+        JSON.stringify(
+          {
+            before,
+            after,
+            status: responses.map((response) => response.status()),
+          },
+          null,
+          2,
+        ),
       );
   } finally {
     release.resolve();

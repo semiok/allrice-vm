@@ -65,6 +65,10 @@ export function createProductionAccountIdle(input: {
     forget(): void;
   };
   const browsers = new Map<string, Map<AbortSignal, BrowserPresence>>();
+  const pending = new Set<{
+    host: DEntryAccountHostKey;
+    settled: Promise<void>;
+  }>();
   const queue = createDEntryTaskQueue(undefined, input.account, {
     requireCutover: true,
   });
@@ -111,6 +115,31 @@ export function createProductionAccountIdle(input: {
       else if (sameDEntryAccountHost(entry.host, host)) present = true;
     }
     return present;
+  }
+
+  function trackBrowserPresence(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+    checking: AbortSignal,
+    proof: Promise<unknown>,
+  ) {
+    const verified = proof.then(() => {
+      checking.throwIfAborted();
+      observeBrowserPresence(host, connection);
+    });
+    const settled = new Promise<void>((resolve) => {
+      if (checking.aborted) return resolve();
+      const finish = () => {
+        checking.removeEventListener('abort', finish);
+        resolve();
+      };
+      checking.addEventListener('abort', finish, { once: true });
+      void verified.then(finish, finish);
+    });
+    const entry = { host, settled };
+    pending.add(entry);
+    void settled.then(() => pending.delete(entry));
+    return verified;
   }
 
   const withIdleFence: DEntryAccountHostProcessPort['withIdleFence'] = async (
@@ -233,6 +262,14 @@ export function createProductionAccountIdle(input: {
                   (await hasUnfinishedDEntryHostToolOperations(host))
                 )
                   throw unavailable();
+                // A newly echoed Pong may be reading login and rollout. These
+                // checks do not acquire this lease. Only a confirmed proof can
+                // interrupt the idle window.
+                await Promise.all(
+                  [...pending]
+                    .filter((proof) => sameDEntryAccountHost(proof.host, host))
+                    .map((proof) => proof.settled),
+                );
                 checking.throwIfAborted();
                 if (
                   !native.idleSampleCurrent?.(host, window.revision) ||
@@ -295,6 +332,7 @@ export function createProductionAccountIdle(input: {
   return {
     withIdleFence,
     observeBrowserPresence,
+    trackBrowserPresence,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };

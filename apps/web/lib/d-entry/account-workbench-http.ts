@@ -92,6 +92,8 @@ function renewedDocument(upstream: Response) {
   );
 }
 
+class AccountAppearanceDocumentLost extends Error {}
+
 const privateHeaders = {
   'cache-control': 'private, no-store',
   'referrer-policy': 'no-referrer',
@@ -464,7 +466,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     stage = 'sealed-assets';
     const appearanceProbe = AbortSignal.timeout(1_000);
     const appearanceSignal = AbortSignal.any([input.signal, appearanceProbe]);
-    const [assets, appearance] = await Promise.all([
+    const resolved = await Promise.all([
       readReleasedProfileAssets(
         bootstrap.profile.manifestSha256,
         undefined,
@@ -476,18 +478,29 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           'rpc',
           { ...rpc, workspaceId: selection.workspaceId },
         );
+        if (accountRenewal(upstream)) {
+          await upstream.body?.cancel();
+          throw new AccountAppearanceDocumentLost();
+        }
         if (!upstream.ok) {
           await upstream.body?.cancel();
+          if (upstream.status === 410)
+            throw new DataAccessError('authorization_denied');
           return;
         }
         return readDEntryWorkerJson(upstream, (reply) => reply);
       }).catch((error: unknown) => {
         input.signal.throwIfAborted();
-        if (appearanceProbe.aborted || accountDocumentCanWait(error))
-          return undefined;
+        if (accountDocumentCanWait(error)) return undefined;
         throw error;
       }),
-    ]);
+    ]).catch((error: unknown) => {
+      if (error instanceof AccountAppearanceDocumentLost) return undefined;
+      throw error;
+    });
+    request.signal.throwIfAborted();
+    if (!resolved) return waiting();
+    const [assets, appearance] = resolved;
     const required = [
       'native/assets/index-BxpfOGf3.css',
       'native/assets/vendor-DV2921Zo.css',
@@ -509,7 +522,10 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       .map((url) => `<link rel="modulepreload" href="${url}">`)
       .join('');
     request.signal.throwIfAborted();
-    const theme = accountWorkbenchAppearanceMarkup(appearance);
+    const theme = accountWorkbenchAppearanceMarkup(
+      appearance,
+      input.context.actor.id,
+    );
     const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
     return reply(
       new Response(html, {
