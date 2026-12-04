@@ -1,0 +1,618 @@
+import { randomUUID } from 'node:crypto';
+import type { TransactionSql } from 'postgres';
+import { UuidSchema } from '@allrice/contracts';
+import {
+  assertDEntryTaskNativeAcceptance,
+  claim,
+  isCurrentDEntryInboxDispatch,
+  matchesCurrentUncertainDispatch,
+  matchesStoredAcceptance,
+  recoverableDelegationAttempt,
+} from './receipts.ts';
+import {
+  advance,
+  countsAgainstQuota,
+  currentStopLease,
+  lockQuota,
+  lockTransitionRow,
+  sqlState,
+  sqlStateList,
+  writeTransitionRow,
+  type TransitionOptions,
+} from './sql.ts';
+import type { QueueTransactions } from './transactions.ts';
+import {
+  active,
+  queueTransitions,
+  type QueueTransition,
+} from './transitions.ts';
+import type {
+  DEntryQueuedNativeAttempt,
+  DEntryTaskCheckpoint,
+  DEntryTaskClaim,
+  DEntryTaskHost,
+  DEntryTaskHostAuthority,
+  DEntryTaskHostWriter,
+  DEntryTaskNativeAcceptance,
+  DEntryTaskNoAcceptance,
+  Row,
+} from './types.ts';
+
+import { stageDEntryTaskWake } from './wakeups.ts';
+
+export function createExecutionMethods(
+  { transaction, hostTransaction }: QueueTransactions,
+  authority: DEntryTaskHostAuthority | undefined,
+) {
+  function change(
+    host: DEntryTaskHost,
+    ticket: DEntryTaskClaim,
+    { from, to }: QueueTransition,
+    options: TransitionOptions = {},
+  ) {
+    return hostTransaction(host, async (writer) => {
+      const { tx } = writer;
+      const release = !active.some((state) => state === to);
+      const previous = await lockTransitionRow(tx, host, ticket, from, options);
+      if (!previous) return null;
+      // Delegation recovers its original receipt under its own witness checks.
+      // The ordinary prompt path still requires a current dispatch attempt.
+      if (
+        options.delegationAcceptance &&
+        (previous.source !== 'delegation' ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
+      if (
+        previous.state === 'uncertain' &&
+        to === 'running' &&
+        !options.delegationAcceptance &&
+        !matchesCurrentUncertainDispatch(previous, host)
+      )
+        return null;
+      if (options.confirmExternalEffects) {
+        const [
+          { hasUnsettledDEntryRootEffects },
+          { hasUnfinishedDEntryTaskWrites },
+        ] = await Promise.all([
+          import('../d-entry-business-authority.ts'),
+          import('../d-entry-a2-write-revocation.ts'),
+        ]);
+        const current = claim(previous);
+        // A witnessed rejection before the inbox could accept this input
+        // owns no namespace work. Preserve the existing failure settlement
+        // even while the same Session independently has an open page PTY.
+        const rejectedBeforeAcceptance =
+          to === 'failed' &&
+          !options.acceptance &&
+          previous.native_message_id === null &&
+          current.noAcceptance?.retryable === false &&
+          current.noAcceptance.receiptId === options.receiptId;
+        if (
+          (await hasUnsettledDEntryRootEffects(
+            tx,
+            current,
+            to === 'succeeded' &&
+              (previous.source === 'prompt' ||
+                previous.source === 'delegation') &&
+              previous.state === 'running',
+          )) ||
+          (!rejectedBeforeAcceptance &&
+            (await hasUnfinishedDEntryTaskWrites(
+              tx,
+              host,
+              current,
+              isCurrentDEntryInboxDispatch(host, current),
+            )))
+        )
+          return null;
+      }
+      if (
+        options.acceptance &&
+        !matchesStoredAcceptance(previous, options.acceptance)
+      )
+        throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      const row = await writeTransitionRow(
+        tx,
+        host,
+        previous,
+        to,
+        options,
+        release,
+      );
+      await advance(
+        writer,
+        previous,
+        row,
+        options.notAcceptedReceiptId,
+        options.acceptance,
+      );
+      const acknowledged =
+        options.acceptance && previous.native_message_id === null;
+      const becameUncertain =
+        to === 'uncertain' && previous.state !== 'uncertain';
+      // Watch the first prompt intake even if both ACK and uncertainty
+      // writes fail. Resume keeps its existing observation backoff.
+      if (options.arm === 'dispatch' && row.source === 'prompt')
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'observe',
+          taskId: row.id,
+        });
+      else if (release || acknowledged || becameUncertain)
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: release
+            ? 'settled'
+            : row.source === 'delegation' &&
+                row.native_operation === 'resume' &&
+                row.no_acceptance_retryable
+              ? 'retry'
+              : row.source === 'prompt'
+                ? 'receipt'
+                : 'observe',
+          taskId: row.id,
+        });
+      return row;
+    });
+  }
+
+  async function reserve(
+    host: DEntryTaskHost,
+    { tx }: DEntryTaskHostWriter,
+    limit: number,
+  ) {
+    // Under A3's exact current VM fence, an old VM identifier cannot
+    // write on this account. Retire only work that never reached intake.
+    const retired =
+      await tx`update allrice_d_entry_task_queue set state=${queueTransitions.retireReplacedVm.to},
+      claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
+      updated_at=clock_timestamp()
+      where person_id=${host.personId} and organization_id=${host.organizationId}
+        and vm_id<>${host.vmId} and source<>'goal'
+        and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)}`;
+    if (retired.count)
+      await stageDEntryTaskWake(tx, {
+        personId: host.personId,
+        kind: 'settled',
+      });
+    const [count] = await tx<
+      { used: number }[]
+    >`select count(*)::integer as used
+      from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
+        and ${countsAgainstQuota(tx, host)}`;
+    const newClaim = randomUUID();
+    if (count && count.used < limit) {
+      const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
+        state=${queueTransitions.reserve.to}, claim_id=${newClaim}, claim_instance_id=${host.instanceId},
+        claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
+        updated_at=clock_timestamp()
+        where state=${sqlState(tx, queueTransitions.reserve.from[0])} and id=(
+          select q.id from allrice_d_entry_task_queue q
+          where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+            and q.vm_id=${host.vmId} and q.source<>'goal'
+            and q.state=${sqlState(tx, queueTransitions.reserve.from[0])} and q.eligible_at<=clock_timestamp()
+            and not exists (select 1 from allrice_d_entry_task_queue incoming
+              where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
+                and (incoming.state in ${tx(active)}
+                  or (incoming.state='queued' and incoming.position<q.position
+                    and (incoming.source<>'goal' or incoming.native_message_id is not null
+                      or incoming.checkpoint is not null))))
+          order by q.dispatch_position limit 1
+        ) returning *`;
+      if (next) return claim(next);
+    }
+    // The old ticket can no longer arm after this CAS. No native call can
+    // have started while the exclusive row is still reserved.
+    const [reserved] = await tx<Row[]>`update allrice_d_entry_task_queue
+      set claim_id=${newClaim},updated_at=clock_timestamp()
+      where id=(select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and source<>'goal'
+          and claim_generation=${host.generation} and state=${sqlState(tx, queueTransitions.refreshReservation.from[0])}
+        order by position limit 1) returning *`;
+    return reserved ? claim(reserved) : null;
+  }
+
+  async function dispatchEvidence(tx: TransactionSql, host: DEntryTaskHost) {
+    const [result] = await tx<
+      { unaccepted: Row | null; retry_after_ms: number | null }[]
+    >`
+      select (
+        select row_to_json(q) from allrice_d_entry_task_queue q
+        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+          and q.vm_id=${host.vmId} and q.claim_generation=${host.generation}
+          and q.source<>'goal' and q.state in ('dispatching','recovering','uncertain')
+          and q.native_operation='dispatch' and q.no_acceptance_retryable is not null
+        order by q.dispatch_position limit 1
+      ) as unaccepted, (
+        select ceil(extract(epoch from (min(q.eligible_at)-statement_timestamp()))*1000)::float8
+        from allrice_d_entry_task_queue q
+        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+          and q.vm_id=${host.vmId} and q.source<>'goal' and q.state='queued'
+          and q.eligible_at>statement_timestamp()
+      ) as retry_after_ms`;
+    return {
+      unaccepted: result?.unaccepted ? claim(result.unaccepted) : null,
+      retryAfterMs: result?.retry_after_ms ?? null,
+    };
+  }
+
+  return {
+    reserve(host: DEntryTaskHost) {
+      return hostTransaction(host, (writer, limit) =>
+        reserve(host, writer, limit),
+      );
+    },
+
+    /** Read positive no-intake evidence and reserve under one A3/quota
+     * transaction. A delayed retry uses the same scan as the evidence. */
+    prepareDispatch(host: DEntryTaskHost) {
+      return hostTransaction(
+        host,
+        async (writer, limit) => {
+          const { unaccepted, retryAfterMs } = await dispatchEvidence(
+            writer.tx,
+            host,
+          );
+          if (unaccepted)
+            return { kind: 'unaccepted', task: unaccepted } as const;
+          const task = await reserve(host, writer, limit);
+          if (task) return { kind: 'reserved', task } as const;
+          return { kind: 'idle', retryAfterMs } as const;
+        },
+        { shouldTouch: (result) => result.kind !== 'idle' },
+      );
+    },
+
+    /** Record positive no-intake evidence without changing any authority,
+     * queue state or quota. The task stays active until the A3 writer can
+     * settle it. This CAS can run while the physical VM lease is frozen. */
+    async noteNoAcceptance(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      proof: DEntryTaskNoAcceptance,
+      signal?: AbortSignal,
+    ) {
+      if (
+        typeof proof.retryable !== 'boolean' ||
+        (proof.receiptId !== null &&
+          (typeof proof.receiptId !== 'string' ||
+            !proof.receiptId ||
+            proof.receiptId.length > 256))
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      if (!ticket.attempt) throw Error('D_ENTRY_TASK_INVALID_ATTEMPT');
+      const attempt = ticket.attempt.attemptId;
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      try {
+        return await authority.withEvidenceWriter(
+          host,
+          async (tx) => {
+            if ((await lockQuota(tx, host.personId)) === null) return false;
+            signal?.throwIfAborted();
+            const [result] = await tx`update allrice_d_entry_task_queue
+          set no_acceptance_retryable=${proof.retryable},no_acceptance_receipt=${proof.receiptId},
+            updated_at=clock_timestamp()
+          where id=${ticket.id} and person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}
+            and claim_generation=${host.generation} and claim_id=${ticket.claimId}
+            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
+            and native_message_id is null and no_acceptance_retryable is null
+          returning id`;
+            if (result)
+              await stageDEntryTaskWake(tx, {
+                personId: host.personId,
+                kind:
+                  ticket.source === 'delegation' &&
+                  ticket.attempt?.operation === 'resume' &&
+                  proof.retryable
+                    ? 'retry'
+                    : 'observe',
+                taskId: ticket.id,
+              });
+            return Boolean(result);
+          },
+          signal,
+        );
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
+        )
+          return false;
+        throw error;
+      }
+    },
+
+    readUnacceptedDispatch(host: DEntryTaskHost) {
+      return hostTransaction(
+        host,
+        async ({ tx }) => (await dispatchEvidence(tx, host)).unaccepted,
+      );
+    },
+
+    async arm(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      operation: DEntryQueuedNativeAttempt['operation'],
+      checkpoint?: DEntryTaskCheckpoint,
+      notAcceptedReceiptId?: string,
+    ) {
+      if ((operation === 'resume') !== Boolean(checkpoint))
+        throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+      const recoveredDelegation =
+        operation === 'resume' &&
+        ticket.source === 'delegation' &&
+        ticket.attempt?.operation === 'dispatch' &&
+        ticket.attempt.generation !== host.generation &&
+        ticket.attempt.messageId === null;
+      const transition = recoveredDelegation
+        ? queueTransitions.resumeDelegation
+        : operation === 'dispatch'
+          ? queueTransitions.dispatch
+          : queueTransitions.resume;
+      const row = await change(host, ticket, transition, {
+        arm: operation,
+        checkpoint,
+        notAcceptedReceiptId,
+        ...(recoveredDelegation && { missingAcceptance: true }),
+      });
+      return row ? claim(row) : null;
+    },
+
+    async accepted(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      acceptance: DEntryTaskNativeAcceptance,
+    ) {
+      assertDEntryTaskNativeAcceptance(acceptance);
+      return Boolean(
+        await change(host, ticket, queueTransitions.accept, {
+          acceptance,
+          receiptId: acceptance.receiptId,
+          clearCheckpoint: true,
+        }),
+      );
+    },
+
+    async recoverDelegationAcceptance(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      acceptance: DEntryTaskNativeAcceptance,
+      proof: { terminal: boolean; claimed?: boolean },
+    ) {
+      assertDEntryTaskNativeAcceptance(acceptance);
+      const attempt = recoverableDelegationAttempt(ticket, acceptance, proof);
+      if (!attempt) return null;
+      const transition =
+        attempt.generation !== host.generation && !proof.terminal
+          ? queueTransitions.observeDelegation
+          : queueTransitions.acceptDelegation;
+      const row = await change(host, ticket, transition, {
+        acceptance,
+        receiptId: acceptance.receiptId,
+        missingAcceptance: true,
+        delegationAcceptance: true,
+        clearCheckpoint: true,
+      });
+      return row ? claim(row) : null;
+    },
+
+    async uncertain(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      notAcceptedReceiptId?: string,
+    ) {
+      return Boolean(
+        await change(host, ticket, queueTransitions.uncertain, {
+          notAcceptedReceiptId,
+        }),
+      );
+    },
+
+    /** Only the owner with positive proof of no native acceptance calls this. */
+    async unsent(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      retry: boolean,
+      notAcceptedReceiptId?: string,
+    ) {
+      if (
+        notAcceptedReceiptId !== undefined &&
+        (!notAcceptedReceiptId || notAcceptedReceiptId.length > 256)
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      return Boolean(
+        await change(
+          host,
+          ticket,
+          retry ? queueTransitions.retryUnsent : queueTransitions.failUnsent,
+          {
+            resetAttempt: retry ? true : undefined,
+            postpone: retry ? true : undefined,
+            notAcceptedReceiptId,
+          },
+        ),
+      );
+    },
+
+    async terminal(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      outcome: 'succeeded' | 'failed',
+      receiptId: string,
+      acceptance?: DEntryTaskNativeAcceptance,
+    ) {
+      if (!ticket.attempt || !receiptId || receiptId.length > 256)
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      if (acceptance) assertDEntryTaskNativeAcceptance(acceptance);
+      return Boolean(
+        await change(host, ticket, queueTransitions[outcome], {
+          receiptId,
+          acceptance,
+          matchAttemptOnly: true,
+          confirmExternalEffects: true,
+          clearCheckpoint: true,
+        }),
+      );
+    },
+
+    /** A3 has fenced the predecessor before publishing this Host generation.
+     * Pure reservations have never entered the inbox. */
+    recoverNext(host: DEntryTaskHost) {
+      return hostTransaction(host, async (writer) => {
+        const { tx } = writer;
+        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and state in ${tx([
+              ...queueTransitions.releaseReservation.from,
+              ...queueTransitions.adoptPredecessor.from,
+            ])} and claim_generation<>${host.generation}
+            and source<>'goal'
+          order by position limit 1`;
+        if (!row) return null;
+        if (row.state === queueTransitions.releaseReservation.from[0]) {
+          await tx`update allrice_d_entry_task_queue set state=${queueTransitions.releaseReservation.to}, claim_id=null,
+            claim_instance_id=null, claim_epoch=null, claim_generation=null, updated_at=clock_timestamp() where id=${row.id}`;
+          await stageDEntryTaskWake(tx, {
+            personId: host.personId,
+            kind: 'ready',
+            taskId: row.id,
+          });
+          return { kind: 'requeued', id: row.id } as const;
+        }
+        const [adopted] = await tx<Row[]>`update allrice_d_entry_task_queue
+          set state=${queueTransitions.adoptPredecessor.to}, claim_id=${randomUUID()}, claim_instance_id=${host.instanceId},
+            claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
+        if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
+        await advance(writer, row, adopted);
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'observe',
+          taskId: adopted.id,
+        });
+        return { kind: 'reconcile', task: claim(adopted) } as const;
+      });
+    },
+
+    /** Supervisors can rebuild observers after joining the previous Worker.
+     * Listing an attempt only identifies it. It grants no replay permission. */
+    async readActiveAttempts(
+      host: DEntryTaskHost,
+      evidenceSignal?: AbortSignal,
+      filter?: { ticket: DEntryTaskClaim } | { ids: readonly string[] },
+    ) {
+      const ticket = filter && 'ticket' in filter ? filter.ticket : undefined;
+      const wantedIds = filter && 'ids' in filter ? filter.ids : undefined;
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      async function read(tx: TransactionSql) {
+        const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and claim_generation=${host.generation}
+            and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
+            ${
+              ticket
+                ? tx`and id=${ticket.id} and claim_id=${ticket.claimId}
+              and native_attempt_id=${ticket.attempt?.attemptId ?? null}`
+                : tx``
+            }
+            ${wantedIds ? tx`and id in ${tx(wantedIds)}` : tx``}
+          order by position`;
+        return rows.map(claim);
+      }
+      return evidenceSignal
+        ? authority.withEvidenceWriter(host, read, evidenceSignal)
+        : authority.withWriter(host, ({ tx }) => read(tx));
+    },
+
+    /** Discard a late observation after another writer moved its ticket.
+     * This short snapshot grants no A3 authority. Each applied transition
+     * still acquires the real writer, then rechecks the claim and attempt. */
+    async readObservationAttempt(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      return transaction(async (tx) => {
+        await tx`select set_config('lock_timeout', '500ms', true),
+          set_config('statement_timeout', '1500ms', true)`;
+        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where id=${ticket.id} and person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}
+            and claim_generation=${host.generation} and claim_epoch=${host.leaseEpoch}
+            and claim_instance_id=${host.instanceId} and claim_id=${ticket.claimId}
+            and native_attempt_id=${ticket.attempt?.attemptId ?? null}
+            and source<>'goal' and state in ${tx(active)}`;
+        signal.throwIfAborted();
+        return row ? claim(row) : null;
+      });
+    },
+
+    reconcileUncertain(
+      host: DEntryTaskHost,
+      id: string,
+      joined?: DEntryTaskClaim,
+    ) {
+      const taskId = UuidSchema.parse(id);
+      const [dispatching, running, recovering, uncertain] =
+        queueTransitions.reconcile.from;
+      return hostTransaction(host, async (writer) => {
+        const { tx } = writer;
+        const [previous] = await tx<
+          Row[]
+        >`select * from allrice_d_entry_task_queue
+          where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
+            and claim_generation=${host.generation} and source<>'goal'
+            and (state=${sqlState(tx, uncertain)}
+              or (state in ${sqlStateList(tx, [dispatching, recovering])} and no_acceptance_retryable is not null)
+              ${
+                joined
+                  ? tx`or (state in ${sqlStateList(tx, [dispatching, running, recovering])} and claim_id=${joined.claimId}
+                and native_attempt_id=${joined.attempt?.attemptId ?? null})`
+                  : tx``
+              })
+          for update`;
+        if (!previous) return null;
+        const [row] = await tx<Row[]>`update allrice_d_entry_task_queue
+          set state=${queueTransitions.reconcile.to}, claim_id=${randomUUID()}, updated_at=clock_timestamp()
+          where id=${previous.id} returning *`;
+        if (!row) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
+        await advance(writer, previous, row);
+        return claim(row);
+      });
+    },
+
+    /** Idle inspection normally uses the live A3 writer fence. During the
+     * physical idle-stop callback, pass its exact private freeze owner token. */
+    readHostActivity(host: DEntryTaskHost, freezeOwner?: string) {
+      async function counts(tx: TransactionSql) {
+        const [row] = await tx<
+          { queued: number; active: number; uncertain: number }[]
+        >`
+          select (count(*) filter (where state='queued'
+              and (source<>'goal' or native_attempt_id is not null
+                or native_message_id is not null or checkpoint is not null)))::integer as queued,
+            (count(*) filter (where state in ${tx(active)}))::integer as active,
+            (count(*) filter (where state='uncertain'))::integer as uncertain
+          from allrice_d_entry_task_queue where person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}`;
+        await tx`set local statement_timeout = '1500ms'`;
+        const { readDEntryTeamReturns } =
+          await import('../d-entry-team-returns.ts');
+        const pendingReturn =
+          (await readDEntryTeamReturns(tx, host)).length > 0;
+        return { ...row!, queued: row!.queued + Number(pendingReturn) };
+      }
+      if (!freezeOwner) {
+        if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+        return authority.withWriter(host, ({ tx }) => counts(tx));
+      }
+      return transaction(async (tx) =>
+        (await currentStopLease(tx, host, freezeOwner)) ? counts(tx) : null,
+      );
+    },
+  };
+}

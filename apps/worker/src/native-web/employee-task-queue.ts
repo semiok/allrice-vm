@@ -34,6 +34,7 @@ import {
   nativePromptPreparationMs,
 } from './employee-session-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
+import { ZodError } from 'zod';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
 import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
@@ -402,10 +403,16 @@ export function createEmployeeTaskDispatcher(input: {
       if (signal.aborted) throw error;
       // A temporary read error cannot revoke the recovery decision already
       // fenced by A3. A later observation must still be able to use it.
+      const attempt = task.attempt;
       if (
-        task.source === 'delegation' &&
         task.state === 'recovering' &&
-        task.attempt?.generation !== host.generation
+        attempt?.generation !== host.generation &&
+        (task.source === 'delegation' ||
+          (task.source === 'prompt' &&
+            attempt?.messageId &&
+            attempt.cursor !== null &&
+            !(error instanceof ZodError) &&
+            !isDenied(error)))
       )
         return null;
       // A failed read proves no native outcome. Keep the attempt active so
@@ -439,12 +446,7 @@ export function createEmployeeTaskDispatcher(input: {
     if (!(await queue.noteNoAcceptance(host, ticket, proof, signal))) {
       // A missing CAS can mean rollback, another generation, or a
       // temporarily frozen writer. Only discard after a current read.
-      const same = (await queue.readActiveAttempts(host, signal)).find(
-        (row) =>
-          row.id === ticket.id &&
-          row.claimId === ticket.claimId &&
-          row.attempt?.attemptId === ticket.attempt?.attemptId,
-      );
+      const [same] = await queue.readActiveAttempts(host, signal, { ticket });
       if (same && !same.noAcceptance && !same.attempt?.messageId) return false;
     }
     unoffered.delete(ticket.id);
@@ -466,6 +468,10 @@ export function createEmployeeTaskDispatcher(input: {
         notAcceptedReceiptId,
       )
       .catch((error: unknown) => {
+        const code = databaseErrorCode(error);
+        // A server-side arm rollback happened before any native resume. The
+        // original A3 recovery decision must remain available for the retry.
+        if (checkpoint && (code === '55P03' || code === '57014')) return null;
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
         if (!checkpoint || task.source === 'delegation')
@@ -631,9 +637,17 @@ export function createEmployeeTaskDispatcher(input: {
           await settleUnacceptedDispatch(armed, proof);
         }
       } catch (settlementError) {
+        const invalidResumeReceipt =
+          checkpoint &&
+          invoked &&
+          (error instanceof ZodError ||
+            (error instanceof Error &&
+              (error.message === 'D_ENTRY_TASK_RECEIPT_MISMATCH' ||
+                error.message === 'D_ENTRY_TASK_INVALID_RECEIPT')));
         if (
           unoffered.has(armed.id) ||
-          accountTaskDatabaseUnavailable(settlementError)
+          (accountTaskDatabaseUnavailable(settlementError) &&
+            !invalidResumeReceipt)
         )
           throw settlementError;
         throw new AggregateError(
@@ -806,18 +820,59 @@ export function createEmployeeTaskDispatcher(input: {
     }
   }
 
+  async function applyObservation(
+    task: DEntryTaskClaim,
+    observed: DEntryTaskRecoveryObservation,
+    active: AbortSignal,
+  ) {
+    if (
+      task.state === 'recovering' ||
+      observed.kind === 'team-return-pending'
+    ) {
+      await reconcile(task, active, observed);
+      return;
+    }
+    if (observed.kind === 'delegation-receipt') {
+      await recoverDelegation(task, observed, active);
+      return;
+    }
+    if (
+      (task.state === 'uncertain' || task.state === 'dispatching') &&
+      observed.kind === 'accepted'
+    ) {
+      assertWitness(task, observed);
+      await queue.accepted(host, task, observed);
+      return;
+    }
+    if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
+    assertWitness(task, observed);
+    assertDEntryTaskNativeAcceptance(observed.acceptance);
+    await queue.terminal(
+      host,
+      task,
+      observed.kind,
+      observed.receiptId,
+      observed.acceptance,
+    );
+  }
+
   return {
-    async dispatchOne(signal: AbortSignal) {
+    async dispatchOne(
+      signal: AbortSignal,
+      deferUntil?: (deadline: number) => void,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
       for (const { ticket, proof } of unoffered.values())
         if (!(await persistUnoffered(ticket, proof))) return false;
-      const unaccepted = await queue.readUnacceptedDispatch(host);
-      if (unaccepted?.noAcceptance)
-        return settleUnacceptedDispatch(unaccepted, unaccepted.noAcceptance);
-      const next = await queue.reserve(host);
-      if (!next) return false;
-      return dispatch(next, active);
+      const started = performance.now();
+      const scan = await queue.prepareDispatch(host);
+      if (!scan) return false;
+      if (scan.kind === 'unaccepted')
+        return settleUnacceptedDispatch(scan.task, scan.task.noAcceptance!);
+      if (scan.kind === 'reserved') return dispatch(scan.task, active);
+      if (scan.retryAfterMs !== null) deferUntil?.(started + scan.retryAfterMs);
+      return false;
     },
     async flushDelegationEvidence(signal: AbortSignal) {
       for (const { ticket, proof } of unoffered.values())
@@ -827,23 +882,39 @@ export function createEmployeeTaskDispatcher(input: {
         )
           throw Error('D_ENTRY_DELEGATION_EVIDENCE_UNCONFIRMED');
     },
-    async recoverOne(signal: AbortSignal) {
+    async recoverOne(
+      signal: AbortSignal,
+      observeLater?: (executionId: string) => void,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
       const recovered = await queue.recoverNext(host);
       if (!recovered) return false;
-      if (recovered.kind === 'reconcile')
-        await reconcile(recovered.task, active);
+      if (recovered.kind === 'reconcile') {
+        if (observeLater) observeLater(recovered.task.id);
+        else await reconcile(recovered.task, active);
+      }
       return true;
     },
     /** The native log owns terminal status, including an already delivered
      * schedule admitted at model ingress. A missing read does not release
      * the account or Session slot. A native terminal may precede the A5
      * disposition, including after recovery; observe until both settle. */
-    async observeRunning(signal: AbortSignal) {
+    async observeRunning(
+      signal: AbortSignal,
+      wantedIds?: readonly string[],
+      commit?: (operation: () => Promise<void>) => Promise<void>,
+      start?: (taskId: string, observe: () => Promise<void>) => void,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
-      const observedAttempts = (await queue.readActiveAttempts(host)).filter(
+      const observedAttempts = (
+        await queue.readActiveAttempts(
+          host,
+          undefined,
+          wantedIds ? { ids: wantedIds } : undefined,
+        )
+      ).filter(
         (task) =>
           task.source !== 'goal' &&
           !unoffered.has(task.id) &&
@@ -856,65 +927,67 @@ export function createEmployeeTaskDispatcher(input: {
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
-      const observations = observedAttempts.map(async (task) => {
-        if (
+      async function observe(task: DEntryTaskClaim) {
+        const retryResume =
           task.source === 'delegation' &&
           task.input.teamReturnToLead !== true &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&
-          task.checkpoint
-        ) {
-          const retry =
-            task.state === 'recovering'
-              ? task
-              : await queue.reconcileUncertain(host, task.id);
-          if (retry) await reconcile(retry, active);
-          return;
-        }
-        const observed = await observeInbox(task, active);
-        if (!observed) return;
-        if (observed.kind === 'team-return-pending') {
-          await reconcile(task, active, observed);
-          return;
-        }
+          task.checkpoint;
+        const observed = retryResume ? null : await observeInbox(task, active);
         if (
-          task.source === 'delegation' &&
-          task.state === 'recovering' &&
-          (observed.kind === 'checkpoint' || observed.kind === 'unknown')
-        ) {
-          await reconcile(task, active, observed);
+          !retryResume &&
+          (!observed ||
+            (observed.kind === 'unknown' && task.state !== 'recovering'))
+        )
           return;
-        }
-        if (observed.kind === 'delegation-receipt') {
-          await recoverDelegation(task, observed, active);
-          return;
-        }
-        if (
-          (task.state === 'uncertain' || task.state === 'dispatching') &&
-          observed.kind === 'accepted'
-        ) {
-          assertWitness(task, observed);
-          await queue.accepted(host, task, observed);
-          return;
-        }
-        if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
-        assertWitness(task, observed);
-        assertDEntryTaskNativeAcceptance(observed.acceptance);
-        await queue.terminal(
-          host,
-          task,
-          observed.kind,
-          observed.receiptId,
-          observed.acceptance,
-        );
-      });
-      try {
-        await Promise.all(observations);
-      } catch (error) {
-        // Join sibling reads and settlements before reporting a failed loop.
-        await Promise.allSettled(observations);
-        throw error;
+        const apply = async () => {
+          active.throwIfAborted();
+          if (commit) {
+            // The Guest read can overlap a dispatch on this Host. A late
+            // read does not apply again after its claim or evidence moved.
+            const current = await queue.readObservationAttempt(
+              host,
+              task,
+              active,
+            );
+            if (
+              !current ||
+              current.state !== task.state ||
+              current.attempt?.messageId !== task.attempt?.messageId ||
+              current.noAcceptance?.receiptId !==
+                task.noAcceptance?.receiptId ||
+              current.noAcceptance?.retryable !== task.noAcceptance?.retryable
+            )
+              return;
+          }
+          if (retryResume) {
+            const retry =
+              task.state === 'recovering'
+                ? task
+                : await queue.reconcileUncertain(host, task.id);
+            if (retry) await reconcile(retry, active);
+          } else if (observed) {
+            await applyObservation(task, observed, active);
+          }
+        };
+        await (commit ? commit(apply) : apply());
       }
+      if (start) {
+        for (const task of observedAttempts)
+          start(task.id, () => observe(task));
+        return observedAttempts.length > 0 || unoffered.size > 0;
+      }
+      // Join every read and settlement. One transient read must not hide
+      // an independent native receipt violation in the same batch.
+      const outcomes = await Promise.allSettled(observedAttempts.map(observe));
+      const failures = outcomes.flatMap((outcome) =>
+        outcome.status === 'rejected' ? [outcome.reason as unknown] : [],
+      );
+      if (failures.length === 1) throw failures[0];
+      if (failures.length)
+        throw new AggregateError(failures, 'D_ENTRY_TASK_OBSERVATION_FAILED');
+      return observedAttempts.length > 0 || unoffered.size > 0;
     },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
