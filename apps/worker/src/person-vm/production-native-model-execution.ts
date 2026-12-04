@@ -1,4 +1,5 @@
 import {
+  AccountAuthorityLeaseBusy,
   accountAuthorityTemporarilyUnavailable,
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
@@ -3694,7 +3695,12 @@ export function createProductionNativeModelExecution(
             canDispatch() {
               return entry.canDispatchDelivery?.() ?? false;
             },
-            retryBeforeDispatch: accountAuthorityTemporarilyUnavailable,
+            retryBeforeDispatch(error) {
+              return error instanceof AccountAuthorityLeaseBusy &&
+                error.retryBudget
+                ? error.retryBudget
+                : accountAuthorityTemporarilyUnavailable(error);
+            },
             async deliver(active, write) {
               if (!entry.deliveryAuthority) return reject();
               const proof = await waitForPromptFact(

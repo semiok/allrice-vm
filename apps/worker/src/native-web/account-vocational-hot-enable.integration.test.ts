@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationToolName,
   DEntryDelegationToolInputSchema,
@@ -310,6 +311,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         reply?: (messages: unknown) => string | Promise<string>;
       };
       const turns = new Map<string, Turn>();
+      let delayedGrant:
+        | {
+            command: 'read-ant-collab-grant' | 'read-subagent-grant';
+            delayMs: number;
+            disconnect?: true;
+            reads: number;
+            aborted: boolean;
+          }
+        | undefined;
       const issued = new Map<string, ModelCallBinding | null>();
       const server = createServer((request, response) => {
         void (async () => {
@@ -443,6 +453,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                 ),
               );
+            }
+            const fault = delayedGrant;
+            if (
+              fault &&
+              body.command === fault.command &&
+              (body.command === 'read-subagent-grant' ||
+                body.args.forExecution) &&
+              ++fault.reads === 2
+            ) {
+              response.once('close', () => {
+                fault.aborted = !response.writableEnded;
+              });
+              await delay(fault.delayMs, undefined, { signal });
+              if (fault.disconnect) {
+                response.destroy();
+                return;
+              }
+              if (response.destroyed) return;
             }
             if (body.command === 'read-ant-collab-grant') {
               const origin = await readCurrentAccountGuestSessionOrigin(
@@ -809,7 +837,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         provider: 'openai-codex' as const,
         capability: randomBytes(32).toString('base64url'),
         vocationalTools,
-        modelInfo: { provider: 'openai-codex', id: model, name: model },
+        modelInfo: {
+          provider: 'openai-codex',
+          id: model,
+          name: model,
+          toolUpdate: 'in-history' as const,
+        },
       };
       const fixture = await setupNativeWebFixture(
         join(dirname(installed), 'lib/bin.js'),
@@ -825,6 +858,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             secondColleagueProfile,
           ],
           nativeMemoryEnabled: true,
+          timeContextRefreshMs: 0,
           identity,
           loginSessionId,
           startupTimeoutMs: 20_000,
@@ -1306,9 +1340,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             firstError.promise,
           ]),
         ).resolves.toBe('ended');
-        expect(turn.frames).toBe(
-          turn.expected ? 2 : turn.nativeCalls.length + 1,
-        );
+        const expectedFrames = turn.expected ? 2 : turn.nativeCalls.length + 1;
+        if (delayedGrant || turn.frames !== expectedFrames) {
+          const facts = await fixtureControl(
+            'fixture-turn-facts',
+            { id: root.nativeSessionId },
+            signal,
+          );
+          const [rows] = await db`
+            select (select count(*)::int from allrice_model_gateway_calls
+                      where binding->'execution'->>'runId'=${armed.id}) as calls,
+                   (select count(*)::int from allrice_run_events
+                      where run_id=${armed.id}) as events`;
+          console.info(
+            'Native plugin pre-dispatch grant recovery',
+            JSON.stringify({
+              ...delayedGrant,
+              referenceReached: turn.accepted === true,
+              gatewayFrames: turn.frames,
+              pg: rows,
+              facts,
+            }),
+          );
+        }
+        expect(turn.frames).toBe(expectedFrames);
 
         const journalOwner = {
           ...binding,
@@ -1583,6 +1638,50 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).resolves.toMatchObject({ enabled: true, revision: 1 });
       teamEnabled = true;
       await readTeamStatus();
+      const listColleagues = {
+        name: DEntryDelegationToolName,
+        args: {
+          operation: 'list',
+          employeeInstanceId: null,
+          instructions: null,
+        },
+      };
+      const returnedToOldRoom = await prompt(false, false, listColleagues, {
+        prompt: '先看看有哪些同事可以帮忙。',
+      });
+      const nativeWithTime = await fixtureControl(
+        'fixture-turn-facts',
+        { id: sessionId },
+        signal,
+      );
+      console.info('Team origin after native time snapshot', {
+        facts: nativeWithTime,
+        result: returnedToOldRoom.result,
+      });
+      expect(nativeWithTime).toMatchObject({
+        sources: expect.arrayContaining(['user', 'time-context']),
+        tools: [DEntryDelegationToolName],
+      });
+      expect(returnedToOldRoom.result).toMatchObject({ isError: false });
+      for (const interruption of [
+        { command: 'read-ant-collab-grant', delayMs: 1_250 },
+        { command: 'read-subagent-grant', delayMs: 2_250 },
+        { command: 'read-ant-collab-grant', delayMs: 45, disconnect: true },
+      ] as const) {
+        const fault = { ...interruption, reads: 0, aborted: false };
+        delayedGrant = fault;
+        try {
+          const retried = await prompt(false, false, listColleagues, {
+            prompt: '再看看同事名单。',
+          });
+          expect(retried.terminal.reason).toBe('completed');
+          expect(retried.result).toMatchObject({ isError: false });
+        } finally {
+          delayedGrant = undefined;
+        }
+        expect(fault).toMatchObject({ aborted: true });
+        expect(fault.reads).toBeGreaterThanOrEqual(3);
+      }
       const instruction = '请独立报一个整数。';
       const delegate = (employeeInstanceId: string) => ({
         name: DEntryDelegationToolName,
@@ -1592,23 +1691,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           instructions: instruction,
         },
       });
-      const issuedDelegation = await prompt(
-        false,
-        false,
-        {
-          name: DEntryDelegationToolName,
-          args: {
-            operation: 'list',
-            employeeInstanceId: null,
-            instructions: null,
-          },
-        },
-        {
-          prompt: '请小蓝哥和小红妹各报一个数，再把结果相加。',
-          moreCalls: [delegate(colleague.id), delegate(secondColleague.id)],
-          reply: () => '已请两位同事各报一个数。',
-        },
-      );
+      const issuedDelegation = await prompt(false, false, listColleagues, {
+        prompt: '请小蓝哥和小红妹各报一个数，再把结果相加。',
+        moreCalls: [delegate(colleague.id), delegate(secondColleague.id)],
+        reply: () => '已请两位同事各报一个数。',
+      });
       const roster = JSON.parse(issuedDelegation.results[0]!.text);
       expect(roster.colleagues).toEqual(
         expect.arrayContaining([

@@ -444,6 +444,7 @@ it.each([
   'account-employee-tool-prompt-v6',
   'account-employee-tool-prompt-v7',
   'account-employee-tool-prompt-v8',
+  'account-employee-tool-prompt-v9',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {

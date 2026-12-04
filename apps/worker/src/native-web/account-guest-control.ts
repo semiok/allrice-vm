@@ -28,6 +28,7 @@ import type { NativeWebModelAdapter } from './launch.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   accountEmployeePresetTools,
+  accountEmployeeDispatchTools,
   accountEmployeeToolPromptProof,
   accountWebSearchProof,
   createAccountSubagentAuthority,
@@ -474,9 +475,13 @@ export function nativeDelegationIssuer(
       // These rc.2 projections can follow the actual inbox message in the
       // same step. A direct message or a subagent input still ends this scan.
       if (
-        ['runtime-context', 'skill-catalog', 'skill-invocation'].includes(
-          source.kind,
-        )
+        (source.kind === 'model-selection' && source.form === 'notice') ||
+        [
+          'runtime-context',
+          'skill-catalog',
+          'skill-invocation',
+          'time-context',
+        ].includes(source.kind)
       )
         continue;
       return source?.kind === 'user' &&
@@ -736,8 +741,9 @@ export function createAccountVocationalTools(
         const names = new Set([...catalog.values()].map(({ name }) => name));
         if (!names.size) return request;
         const scopes = request.sessionId && ctx.agents.get(request.sessionId);
-        const announced =
-          request.tools?.filter(({ name }) => names.has(name)) ?? [];
+        const announced = accountEmployeeDispatchTools(request).filter(
+          ({ name }) => names.has(name),
+        );
         if (announced.length && !request.purpose && eligible) {
           if (!scopes || !request.signal)
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -840,6 +846,89 @@ function postAccountGuestControl(
   });
 }
 
+function isAccountGuestWriteFrozen(response: Response) {
+  return (
+    response.status === 503 &&
+    response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
+  );
+}
+
+function waitForAccountGuestWriteDrain(signal: AbortSignal) {
+  return delay(100, undefined, { signal, ref: false }).catch(
+    (error: unknown) => {
+      signal.throwIfAborted();
+      throw error;
+    },
+  );
+}
+
+function accountGuestReadTransportFailed(error: unknown) {
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return (
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (cause instanceof Error &&
+      'code' in cause &&
+      typeof cause.code === 'string' &&
+      [
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'EPIPE',
+        'ETIMEDOUT',
+        'UND_ERR_CONNECT_TIMEOUT',
+        'UND_ERR_SOCKET',
+      ].includes(cause.code))
+  );
+}
+
+async function readAccountGuestToolGrant(
+  config: AccountGuestReverse,
+  command: 'read-ant-collab-grant' | 'read-subagent-grant',
+  args: { id: string; forExecution?: true },
+  caller: AbortSignal,
+  firstTimeoutMs = 1_000,
+) {
+  const read = async (deadline: AbortSignal) => {
+    const signal = AbortSignal.any([caller, deadline]);
+    for (;;) {
+      const response = await postAccountGuestControl(
+        config,
+        command,
+        args,
+        signal,
+      );
+      if (response.ok) {
+        const value: unknown = await response.json();
+        signal.throwIfAborted();
+        return { ok: true as const, value };
+      }
+      await response.body?.cancel().catch(() => {});
+      caller.throwIfAborted();
+      if (!isAccountGuestWriteFrozen(response))
+        return { ok: false as const, status: response.status };
+      await waitForAccountGuestWriteDrain(signal);
+    }
+  };
+  const first = AbortSignal.timeout(firstTimeoutMs);
+  try {
+    const result = await read(first);
+    // Egress can lose its admission read before returning a grant. A fresh
+    // authenticated read is still required after its generic 502 response.
+    if (result.ok || result.status !== 502) return result;
+  } catch (error) {
+    caller.throwIfAborted();
+    if (
+      !(first.aborted && error === first.reason) &&
+      !accountGuestReadTransportFailed(error)
+    )
+      throw error;
+  }
+  caller.throwIfAborted();
+  return read(AbortSignal.timeout(1_000)).catch((error: unknown) => {
+    caller.throwIfAborted();
+    throw error;
+  });
+}
+
 export async function readAccountGuestTeamGrant(
   config: AccountGuestReverse,
   lifetime: AbortSignal,
@@ -848,19 +937,15 @@ export async function readAccountGuestTeamGrant(
   z: typeof Zod,
   forExecution?: true,
 ) {
-  const signal = AbortSignal.any([
-    caller,
-    lifetime,
-    AbortSignal.timeout(1_000),
-  ]);
-  const response = await postAccountGuestControl(
+  const active = AbortSignal.any([caller, lifetime]);
+  const response = await readAccountGuestToolGrant(
     config,
     'read-ant-collab-grant',
     { id, forExecution },
-    signal,
+    active,
   );
+  active.throwIfAborted();
   if (!response.ok) {
-    await response.body?.cancel();
     if (response.status === 403 || response.status === 404) return null;
     throw Error('ANT_COLLAB_ADMISSION_REFUSED');
   }
@@ -869,8 +954,7 @@ export async function readAccountGuestTeamGrant(
       epoch: z.uuid().nullable(),
       delegationActive: z.literal(true).optional(),
     })
-    .parse(await response.json());
-  signal.throwIfAborted();
+    .parse(response.value);
   return delegationActive ? undefined : epoch;
 }
 
@@ -879,22 +963,25 @@ export async function readAccountGuestSubagentGrant(
   id: string,
   caller: AbortSignal,
   z: typeof Zod,
+  forExecution?: true,
 ) {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(1_000)]);
-  const response = await postAccountGuestControl(
+  const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
     { id },
-    signal,
+    caller,
+    // A live tool keeps its existing, shorter authority lease. Let a healthy
+    // read finish within that lease, even if little time remains for retry.
+    forExecution ? 1_000 : 2_000,
   );
+  caller.throwIfAborted();
   if (!response.ok) {
-    await response.body?.cancel();
+    if (response.status === 403 || response.status === 404) return null;
     throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_UNAVAILABLE');
   }
   const { epoch } = z
     .strictObject({ epoch: z.uuid().nullable() })
-    .parse(await response.json());
-  signal.throwIfAborted();
+    .parse(response.value);
   return epoch;
 }
 
@@ -1035,53 +1122,59 @@ export async function readAccountGuestSessionBinding(
   signal.addEventListener('abort', cancel, { once: true });
   revoked.addEventListener('abort', revoke, { once: true });
   try {
-    const read = () =>
-      postAccountGuestControl(
-        config,
-        'read-session',
-        { id, peers, vocational },
-        active.signal,
-      );
-    let response = await read();
-    while (
-      response.status === 503 &&
-      response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
-    ) {
-      await response.body?.cancel();
-      // A drain keeps this original read pending. Only the exact Host
-      // response can open it once the matching write authority returns.
-      await delay(100, undefined, { signal: active.signal, ref: false }).catch(
-        (error: unknown) => {
+    let retried = false;
+    for (;;) {
+      try {
+        const response = await postAccountGuestControl(
+          config,
+          'read-session',
+          { id, peers, vocational },
+          active.signal,
+        );
+        active.signal.throwIfAborted();
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
           active.signal.throwIfAborted();
-          throw error;
-        },
-      );
-      response = await read();
+          if (isAccountGuestWriteFrozen(response)) {
+            await waitForAccountGuestWriteDrain(active.signal);
+            continue;
+          }
+          if (response.status === 502 && !retried) {
+            retried = true;
+            continue;
+          }
+          if (response.status === 404) return null;
+          if (response.status >= 500)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+        const {
+          binding,
+          peerEmployeeIds,
+          vocational: tools,
+        } = (await response.json()) as {
+          binding?: DEntryEmployeeSessionBinding;
+          peerEmployeeIds?: unknown;
+          vocational?: unknown;
+        };
+        active.signal.throwIfAborted();
+        if (
+          binding?.nativeSessionId !== id ||
+          !Array.isArray(peerEmployeeIds) ||
+          !peerEmployeeIds.every(
+            (peer: unknown) =>
+              typeof peer === 'string' &&
+              /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        return { binding, peerEmployeeIds, revoked, tools };
+      } catch (error) {
+        active.signal.throwIfAborted();
+        if (retried || !accountGuestReadTransportFailed(error)) throw error;
+        retried = true;
+      }
     }
-    active.signal.throwIfAborted();
-    if (response.status === 404) return null;
-    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const {
-      binding,
-      peerEmployeeIds,
-      vocational: tools,
-    } = (await response.json()) as {
-      binding?: DEntryEmployeeSessionBinding;
-      peerEmployeeIds?: unknown;
-      vocational?: unknown;
-    };
-    active.signal.throwIfAborted();
-    if (
-      binding?.nativeSessionId !== id ||
-      !Array.isArray(peerEmployeeIds) ||
-      !peerEmployeeIds.every(
-        (peer: unknown) =>
-          typeof peer === 'string' &&
-          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
-      )
-    )
-      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    return { binding, peerEmployeeIds, revoked, tools };
   } finally {
     signal.removeEventListener('abort', cancel);
     revoked.removeEventListener('abort', revoke);
@@ -1343,13 +1436,16 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
-  const subagentAuthority = createAccountSubagentAuthority(ctx, (id, signal) =>
-    readAccountGuestSubagentGrant(
-      config,
-      id,
-      AbortSignal.any([signal, closing.signal]),
-      z,
-    ),
+  const subagentAuthority = createAccountSubagentAuthority(
+    ctx,
+    (id, signal, forExecution) =>
+      readAccountGuestSubagentGrant(
+        config,
+        id,
+        AbortSignal.any([signal, closing.signal]),
+        z,
+        forExecution,
+      ),
   );
   const guest = await createStageAAccountGuest(ctx, {
     binding: host,

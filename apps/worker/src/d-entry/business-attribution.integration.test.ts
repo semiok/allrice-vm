@@ -9,6 +9,7 @@ import {
   type DEntryGoalModelReceipt,
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   createPostgresModelGatewayStore,
   type ModelCallBinding,
@@ -48,6 +49,7 @@ import {
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
+import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -1026,7 +1028,34 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         authenticate: authenticateSession,
         assertOpen: async () => {},
       });
-      const server = createServer((req, res) => void handlers.handle(req, res));
+      const reverseCompleted = vi.fn();
+      const readWarnings = vi.spyOn(console, 'warn');
+      const server = createServer((req, res) => {
+        if (req.url !== '/v1/account-control') {
+          void handlers.handle(req, res);
+          return;
+        }
+        const disconnected = new AbortController();
+        res.once('close', () => disconnected.abort());
+        const active = AbortSignal.any([stop.signal, disconnected.signal]);
+        void account.service
+          .resolve(req, f.host, active, () => {})
+          .then(async (resolved) => {
+            await resolved.assertCurrent(active);
+            await resolved.dispatch(res, active);
+            reverseCompleted();
+          })
+          .catch((error: unknown) => {
+            if (!res.headersSent && !res.destroyed)
+              res
+                .writeHead(
+                  error instanceof EgressError && error.code === 'DENIED'
+                    ? 403
+                    : 502,
+                )
+                .end();
+          });
+      });
       try {
         await account.control.recoverRetained!(
           host,
@@ -1055,6 +1084,232 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         const address = server.address();
         if (!address || typeof address === 'string')
           throw Error('Fixture did not listen');
+        const epoch = randomUUID();
+        const setting = teamTaskPluginSettingKey(host);
+        await db`insert into allrice_settings (scope_type,scope_id,key,value)
+          values ('user', ${host.personId}, ${setting}, ${db.json({
+            schemaVersion: 1,
+            revision: 1,
+            installed: true,
+            grants: [
+              {
+                workspaceId: f.a.address.workspaceId,
+                employeeInstanceId: f.a.address.employeeInstanceId,
+                epoch,
+              },
+            ],
+          })})`;
+        const readVm = vmStore.read.bind(vmStore);
+        let requests = 0;
+        for (const scenario of ['grant', 'revoked', 'session'] as const) {
+          const leaseOwner = randomUUID();
+          const releaseLease = () => db`update person_virtual_machines
+            set lease_owner=null, lease_expires_at=null where person_id=${host.personId}
+              and lease_owner=${leaseOwner}`;
+          let checks = 0;
+          const observe = vi
+            .spyOn(vmStore, 'read')
+            .mockImplementation(async (personId) => {
+              ++checks;
+              if (checks === 4 && scenario === 'grant') await releaseLease();
+              if (checks !== (scenario === 'session' ? 4 : 3))
+                return readVm(personId);
+              if (scenario === 'revoked') {
+                const current = await readVm(personId);
+                await db`delete from allrice_settings where scope_type='user'
+                    and scope_id=${personId} and key=${setting}`;
+                return current;
+              }
+              const current = await readVm(personId);
+              await db`update person_virtual_machines set lease_owner=${leaseOwner},
+              lease_expires_at=clock_timestamp() + interval '10 seconds'
+              where person_id=${personId}`;
+              // Acquire the lease after the outer Host check samples this
+              // row. The protected grant read must see the later lease.
+              if (scenario === 'grant') return current;
+              try {
+                return await readVm(personId);
+              } finally {
+                await releaseLease();
+              }
+            });
+          const active = AbortSignal.any([
+            stop.signal,
+            AbortSignal.timeout(3_000),
+          ]);
+          try {
+            const response = await fetch(
+              `http://127.0.0.1:${address.port}/v1/account-control`,
+              {
+                method: 'POST',
+                headers: { 'x-allrice-account-control': '1'.repeat(64) },
+                body: JSON.stringify({
+                  generation: host.generation,
+                  ...(scenario === 'session'
+                    ? {
+                        command: 'read-session',
+                        args: { id: f.a.address.nativeSessionId },
+                      }
+                    : {
+                        command: 'read-ant-collab-grant',
+                        args: {
+                          id: f.a.address.nativeSessionId,
+                          forExecution: true,
+                        },
+                      }),
+                }),
+                signal: active,
+              },
+            );
+            expect(response.status).toBe(200);
+            if (scenario === 'session') {
+              await expect(response.json()).resolves.toMatchObject({
+                binding: { nativeSessionId: f.a.address.nativeSessionId },
+              });
+              expect(checks).toBeGreaterThanOrEqual(6);
+              expect(readWarnings).not.toHaveBeenCalledWith(
+                '[person-vm] account Guest session read failed',
+                expect.anything(),
+              );
+            } else {
+              await expect(response.json()).resolves.toEqual({
+                epoch: scenario === 'revoked' ? null : epoch,
+              });
+              expect(checks).toBeGreaterThanOrEqual(
+                scenario === 'revoked' ? 3 : 4,
+              );
+            }
+            const completed = ++requests;
+            await vi.waitFor(() =>
+              expect(reverseCompleted).toHaveBeenCalledTimes(completed),
+            );
+          } finally {
+            observe.mockRestore();
+            await releaseLease();
+          }
+        }
+        const readGrant = (
+          id: string,
+          command:
+            'read-session' | 'read-ant-collab-grant' = 'read-ant-collab-grant',
+        ) =>
+          fetch(`http://127.0.0.1:${address.port}/v1/account-control`, {
+            method: 'POST',
+            headers: { 'x-allrice-account-control': '1'.repeat(64) },
+            body: JSON.stringify({
+              generation: host.generation,
+              command,
+              args: {
+                id,
+                ...(command === 'read-ant-collab-grant' && {
+                  forExecution: true,
+                }),
+              },
+            }),
+            signal: stop.signal,
+          });
+        const idleStopId = randomUUID();
+        const restoreHost = () => db`update allrice_d_entry_account_hosts
+          set phase='running', stop_reason=null, stop_id=null, stop_freeze_owner=null
+          where person_id=${host.personId} and stop_id=${idleStopId}`;
+        const readHost = store.read.bind(store);
+        let hostReads = 0;
+        const idle = vi
+          .spyOn(store, 'read')
+          .mockImplementation(async (personId) => {
+            if (++hostReads === 4) await restoreHost();
+            const current = await readHost(personId);
+            if (hostReads === 3) {
+              // The outer reader has sampled a running Host. The shared reader
+              // sees the exact same job during an abandoned idle stop.
+              await db`update allrice_d_entry_account_hosts
+              set phase='stopping', stop_reason='idle',
+                stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
+              where person_id=${personId}`;
+            }
+            return current;
+          });
+        try {
+          const resumed = await readGrant(f.a.address.nativeSessionId);
+          expect(resumed.status).toBe(200);
+          await expect(resumed.json()).resolves.toEqual({ epoch: null });
+          expect(hostReads).toBeGreaterThanOrEqual(4);
+        } finally {
+          idle.mockRestore();
+          await restoreHost();
+        }
+        const missingOrigin = await readGrant(randomUUID());
+        expect(missingOrigin.status).toBe(403);
+        await missingOrigin.text();
+        const missingBinding = await readGrant(randomUUID(), 'read-session');
+        expect(missingBinding.status).toBe(403);
+        await missingBinding.text();
+        const replacedVm = vi
+          .spyOn(vmStore, 'read')
+          .mockImplementationOnce(async (personId) => {
+            const current = await readVm(personId);
+            return current ? { ...current, instanceId: randomUUID() } : current;
+          });
+        try {
+          const deniedVm = await readGrant(f.a.address.nativeSessionId);
+          expect(deniedVm.status).toBe(403);
+          await deniedVm.text();
+        } finally {
+          replacedVm.mockRestore();
+        }
+        expect(readWarnings).toHaveBeenCalledWith(
+          '[person-vm] account Guest session read failed',
+          expect.objectContaining({
+            stage: 'root-origin',
+            errorCode: 'AUTHORIZATION_DENIED',
+          }),
+        );
+        let archiveChecks = 0;
+        const archived = vi
+          .spyOn(store, 'read')
+          .mockImplementation(async (personId) => {
+            const current = await readHost(personId);
+            if (++archiveChecks === 3)
+              await db`update allrice_chat_sessions set archived_at=clock_timestamp()
+              where id=${f.a.address.threadId}`;
+            return current;
+          });
+        try {
+          const deniedBinding = await readGrant(
+            f.a.address.nativeSessionId,
+            'read-session',
+          );
+          expect(deniedBinding.status).toBe(403);
+          await deniedBinding.text();
+          expect(readWarnings).toHaveBeenCalledWith(
+            '[person-vm] account Guest session read failed',
+            expect.objectContaining({
+              stage: 'projection',
+              errorCode: 'AUTHORIZATION_DENIED',
+            }),
+          );
+        } finally {
+          archived.mockRestore();
+          await db`update allrice_chat_sessions set archived_at=null
+            where id=${f.a.address.threadId}`;
+        }
+        const { organizationId, workspaceId, employeeInstanceId } = f.a.address;
+        await db`insert into allrice_d_entry_a2_revocation_freezes
+          (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values (${organizationId},'instance',${workspaceId},${employeeInstanceId},1,
+            clock_timestamp()+interval '1 minute')`;
+        try {
+          const frozen = await readGrant(f.a.address.nativeSessionId);
+          expect(frozen.status).toBe(503);
+          expect(frozen.headers.get('x-allrice-account-retry')).toBe(
+            'a2-write-frozen',
+          );
+          await frozen.text();
+        } finally {
+          await db`delete from allrice_d_entry_a2_revocation_freezes
+            where organization_id=${organizationId} and scope_kind='instance'
+            and workspace_id=${workspaceId} and subject_id=${employeeInstanceId}`;
+        }
         const prepare = async () => {
           const response = await fetch(
             `http://127.0.0.1:${address.port}/internal/d-entry/account/prepare`,
@@ -1106,6 +1361,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           await runtime.close();
           await account.close();
         } finally {
+          readWarnings.mockRestore();
           open.mockRestore();
           if (server.listening)
             await new Promise<void>((resolve, reject) =>

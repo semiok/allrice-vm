@@ -51,10 +51,26 @@ type VocationalRegistration = {
   refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
 };
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v9';
+export const accountEmployeeToolPromptProof =
+  'account-employee-tool-prompt-v10';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const modelDispatchTools = new WeakMap<
+  AbortSignal,
+  { sessionId: string; tools: readonly ToolSchema[] }
+>();
+
+export function accountEmployeeDispatchTools(request: GenerateOptions) {
+  const snapshot =
+    !request.purpose &&
+    request.signal &&
+    modelDispatchTools.get(request.signal);
+  return snapshot && snapshot.sessionId === request.sessionId
+    ? snapshot.tools
+    : (request.tools ?? []);
+}
+
 const scheduleTools = [
   'schedule_create',
   'schedule_list',
@@ -159,7 +175,11 @@ export async function loadAccountEmployeeToolModules(
  * of the exact live native child. Team mounts have their own authority. */
 export function createAccountSubagentAuthority(
   ctx: Context,
-  readGrant: (id: string, signal: AbortSignal) => Promise<string | null>,
+  readGrant: (
+    id: string,
+    signal: AbortSignal,
+    forExecution?: true,
+  ) => Promise<string | null>,
 ) {
   const parentCall = new AsyncLocalStorage<{ id: string; epoch: string }>();
   const children = new Map<string, { runId: string; epoch: string }>();
@@ -788,10 +808,20 @@ export function installAccountEmployeeToolGuard(
         scope === agent &&
         !goalRound(agent) &&
         (!delegated || childEpoch)
-          ? await subagents.readGrant(agent.id, signal).catch(() => {
-              signal.throwIfAborted();
-              return null;
-            })
+          ? await subagents
+              .readGrant(agent.id, signal)
+              .catch((error: unknown) => {
+                signal.throwIfAborted();
+                ctx.logger.warn('Account subagent grant read failed', {
+                  stage: 'prompt-assembly',
+                  reason:
+                    error instanceof DOMException &&
+                    error.name === 'TimeoutError'
+                      ? 'TIMEOUT'
+                      : 'AUTHORITY_UNAVAILABLE',
+                });
+                return null;
+              })
           : null;
       const subagentEpoch =
         !delegated || childEpoch === subagentGrant ? subagentGrant : null;
@@ -870,6 +900,26 @@ export function installAccountEmployeeToolGuard(
       };
     },
     { global: true, prepend: true },
+  );
+  ctx.on(
+    'llm/stream',
+    async function* (request, next) {
+      const { signal, sessionId, tools, purpose } = request;
+      if (!signal || !sessionId || purpose) {
+        yield* next();
+        return;
+      }
+      if (modelDispatchTools.has(signal)) throw Error(unavailable);
+      // The adapter can receive historical declarations with deferLoading.
+      // Keep the exact tools from this admitted native request for the projection.
+      modelDispatchTools.set(signal, { sessionId, tools: tools ?? [] });
+      try {
+        yield* next();
+      } finally {
+        modelDispatchTools.delete(signal);
+      }
+    },
+    { prepend: true },
   );
   if (options.antCollab) {
     const team = options.antCollab;
@@ -1015,7 +1065,8 @@ export function installAccountEmployeeToolGuard(
           epoch &&
           ((childEpoch &&
             authority?.childEpoch(access.agent.id) !== childEpoch) ||
-            (await authority?.readGrant(access.agent.id, readSignal)) !== epoch)
+            (await authority?.readGrant(access.agent.id, readSignal, true)) !==
+              epoch)
         )
           throw Error(unavailable);
         if (access.ant) {
@@ -1166,7 +1217,7 @@ export function installAccountEmployeeToolGuard(
       subagentAssembly &&
       subagentAssembly.agent.id === request.sessionId &&
       subagentEpoch === subagentAssembly.epoch
-        ? (request.tools ?? []).filter((schema) => {
+        ? accountEmployeeDispatchTools(request).filter((schema) => {
             const definition = ordinarySubagentDefinition(
               subagentAssembly.agent,
               schema.name,

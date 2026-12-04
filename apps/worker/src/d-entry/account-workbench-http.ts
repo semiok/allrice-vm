@@ -43,6 +43,7 @@ import {
   EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
+  DEntryA2WriteFrozenError,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
@@ -60,6 +61,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
@@ -569,7 +571,17 @@ export function createDEntryAccountWorkbenchHandlers(
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
-    const close = () => stop.abort();
+    let teamRead:
+      { began: number; phase: 'document' | 'delivery' | undefined } | undefined;
+    const close = () => {
+      stop.abort(accountWorkbenchClientDisconnected);
+      if (teamRead?.phase && !response.writableFinished)
+        console.info('[person-vm] account Team read cancelled', {
+          phase: teamRead.phase,
+          elapsedMs: Math.round(performance.now() - teamRead.began),
+          reason: 'CLIENT_DISCONNECTED',
+        });
+    };
     response.once('close', close);
     const signal = AbortSignal.any([service, stop.signal]);
     const cancelBody = () => {
@@ -822,6 +834,8 @@ export function createDEntryAccountWorkbenchHandlers(
           rpc.endpoint
       )
         throw denied();
+      if (rpc?.endpoint === 'allrice-ant-collab/read')
+        teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
         operation === 'session-change' ||
@@ -940,7 +954,10 @@ export function createDEntryAccountWorkbenchHandlers(
         active.throwIfAborted();
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
+        // The Team control records its own phases while it owns the request.
+        if (teamRead) teamRead.phase = undefined;
         const reply = await document.rpc(login, rpc, active);
+        if (teamRead) teamRead.phase = 'delivery';
         const guard = accountResponseGuard.get(reply);
         let writing = false;
         const release = () => {
@@ -1042,6 +1059,8 @@ export function createDEntryAccountWorkbenchHandlers(
         response.setHeader('x-allrice-account-renew', '1');
         json(response, { state: 'renew' }, 409);
       } else if (!attachmentRequestId) {
+        if (teamRead && failure instanceof DEntryA2WriteFrozenError)
+          failure = unavailable();
         sendDEntryHttpProblem(response, failure);
       } else {
         if (!request.complete && !response.headersSent)

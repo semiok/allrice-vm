@@ -510,43 +510,111 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
     expect(f.authority.allow).not.toHaveBeenCalled();
   });
 
-  it('reports an original managed binding failure before dispatch and closes the resolution', async () => {
-    const failure = new EgressError('STALE_BINDING');
-    const report = vi.fn();
-    const dispatch = vi.fn();
-    const close = vi.fn(async () => {});
+  it('treats a valid retained credential as temporarily unavailable until the listener is claimed', async () => {
+    const restored = { ...binding, vmId: 'vm-retained' };
+    const port = await freePort();
+    const access = {
+      origin: `http://127.0.0.1:${port}`,
+      capability: 'retained-credential-fixture',
+    };
+    let entered!: () => void;
+    const listening = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let releaseClaim!: () => void;
+    const claim = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
     const f = await fixture({
-      vm: {
-        async assertAdmissionBinding() {
-          throw failure;
+      vm: { async assertAdmissionBinding() {} },
+      provisioner: {
+        async endpoint(_vm, gatewayPorts) {
+          const chosen = gatewayPorts[0] ?? 0;
+          return {
+            host: '127.0.0.1',
+            port: chosen,
+            guestOrigin: `http://127.0.0.1:${chosen}`,
+          };
         },
+        async install() {},
+        async readRetained() {
+          return { access, claim: () => claim, abandon() {} };
+        },
+        async remove() {},
       },
-      services: [
+    });
+    const restoring = f.gateway.restore(
+      {
+        binding: restored,
+        gatewayPorts: [port],
+        bindingId: 'retained-binding',
+      },
+      f.mount,
+      signal(),
+      async () => entered(),
+    );
+    const read = (capability = access.capability) =>
+      fetch(
+        access.origin + '/market/okx/candles?symbol=ETH-USDT&bar=4H&limit=10',
         {
-          id: 'managed-search',
-          path: '/managed-search',
-          method: 'POST',
-          admissionOwner: 'service',
-          async resolve() {
-            return {
-              context: {} as RequestContext,
-              onAuthorizationFailure: report,
-              close,
-              dispatch,
-            };
+          headers: { authorization: 'Bearer ' + capability },
+        },
+      );
+    try {
+      await listening;
+      expect((await read()).status).toBe(502);
+      expect((await read('wrong-credential')).status).toBe(403);
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      releaseClaim();
+      const receipt = await restoring;
+      cleanup.push(() => f.gateway.revoke(receipt, 'stop', signal()));
+    }
+    expect((await read()).status).toBe(200);
+  });
+
+  it.each([false, true])(
+    'keeps an explicit managed admission denial and joins the resolution (service classified %s)',
+    async (translate) => {
+      const failure = translate
+        ? Error('Explicit binding denial')
+        : new EgressError('STALE_BINDING');
+      const report = vi.fn(() => (translate ? ('DENIED' as const) : undefined));
+      const dispatch = vi.fn();
+      const close = vi.fn(async () => {});
+      const f = await fixture({
+        vm: {
+          async assertAdmissionBinding() {
+            throw failure;
           },
         },
-      ],
-    });
-    const response = await f.read('/managed-search', { method: 'POST' });
-    expect(response.status).toBe(403);
-    expect(report).toHaveBeenCalledExactlyOnceWith(
-      failure,
-      expect.any(AbortSignal),
-    );
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(close).toHaveBeenCalledOnce();
-  });
+        services: [
+          {
+            id: 'managed-search',
+            path: '/managed-search',
+            method: 'POST',
+            admissionOwner: 'service',
+            async resolve() {
+              return {
+                context: {} as RequestContext,
+                onAuthorizationFailure: report,
+                close,
+                dispatch,
+              };
+            },
+          },
+        ],
+      });
+      const response = await f.read('/managed-search', { method: 'POST' });
+      expect(response.status).toBe(403);
+      expect(report).toHaveBeenCalledExactlyOnceWith(
+        failure,
+        expect.any(AbortSignal),
+      );
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+    },
+  );
 
   it('terminates a failed native stream without writing a second response or hanging drain', async () => {
     let cancelled!: () => void;

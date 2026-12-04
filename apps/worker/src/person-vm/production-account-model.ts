@@ -31,7 +31,10 @@ import {
   lockTeamTaskEmployee,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
-import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
+import {
+  readSubagentPluginGrant,
+  SubagentPluginReadBusy,
+} from '@allrice/database/subagent-plugin';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
@@ -39,7 +42,9 @@ import {
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import {
   ModelGatewayError,
+  registerModelDispatchRetryBudget,
   type ModelCallBinding,
+  type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
 import type { PersonVmBinding } from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -625,6 +630,7 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -661,13 +667,44 @@ export function createProductionAccountModel(
         signal.throwIfAborted();
       }
       if (wanted.subagentGrantEpoch) {
-        const grant = tx
-          ? await readSubagentPluginGrant(tx, teamEmployee, true)
-          : await getDatabase().begin((read) =>
-              readSubagentPluginGrant(read, teamEmployee),
-            );
-        if (grant !== wanted.subagentGrantEpoch) return denied();
         signal.throwIfAborted();
+        // The transport may have slept since the last contended attempt.
+        subagentGrantRetry?.assertCurrent();
+        const grant = await (
+          tx
+            ? readSubagentPluginGrant(tx, teamEmployee, true)
+            : getDatabase().begin((read) =>
+                readSubagentPluginGrant(read, teamEmployee),
+              )
+        ).catch((error: unknown) => {
+          signal.throwIfAborted();
+          if (error instanceof SubagentPluginReadBusy) {
+            if (!subagentGrantRetry) {
+              const stop = new AbortController();
+              const unavailable = Error(
+                'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+                {
+                  cause: error,
+                },
+              );
+              const expiresAt = performance.now() + 1_500;
+              subagentGrantRetry = {
+                signal: stop.signal,
+                assertCurrent() {
+                  if (performance.now() >= expiresAt) throw unavailable;
+                },
+              };
+              setTimeout(() => stop.abort(unavailable), 1_500).unref();
+            }
+            registerModelDispatchRetryBudget(subagentGrantRetry);
+            subagentGrantRetry.assertCurrent();
+            throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
+          }
+          throw error;
+        });
+        signal.throwIfAborted();
+        if (grant !== wanted.subagentGrantEpoch) return denied();
+        subagentGrantRetry?.assertCurrent();
       }
       await assertTeamGrant(signal, tx);
       if (teamReturnTask && tx) {

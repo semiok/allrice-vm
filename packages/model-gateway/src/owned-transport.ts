@@ -23,8 +23,9 @@ export function createOwnedModelTransport(ownerId: string) {
         localAddress: options.localAddress ?? undefined,
       });
       let pending: typeof callback | undefined = callback;
+      let connectFailure: Error | undefined;
       const timer = setTimeout(
-        () => socket.destroy(new errors.ConnectTimeoutError()),
+        () => fail(new errors.ConnectTimeoutError()),
         10_000,
       ).unref();
       function settle(...result: Parameters<typeof callback>) {
@@ -34,14 +35,24 @@ export function createOwnedModelTransport(ownerId: string) {
         if (complete) complete(...result);
         else result[1]?.destroy();
       }
-      socket.on('error', (error) => settle(error, null));
+      function fail(error: Error) {
+        if (!pending) return;
+        connectFailure ??= error;
+        // Before sendHeaders, the attempt has no native close observer.
+        // Report a connector failure only after joining this owned TCP socket.
+        socket.destroy();
+      }
+      socket.on('error', fail);
       sockets.set(
         socket,
         new Promise<void>((resolve) => {
           socket.once('close', () => {
             sockets.delete(socket);
             resolve();
-            settle(new ModelGatewayError('ADMISSION_CLOSED'), null);
+            settle(
+              connectFailure ?? new ModelGatewayError('ADMISSION_CLOSED'),
+              null,
+            );
           });
         }),
       );
@@ -58,13 +69,16 @@ export function createOwnedModelTransport(ownerId: string) {
         // Node may replace the TCP handle during address fallback. Wrap only
         // the winning connection, with Undici's original TLS validation/cache.
         try {
-          establishTls({ ...options, httpSocket: socket }, settle);
-        } catch (error) {
-          socket.destroy();
-          settle(
-            error instanceof Error ? error : new Error('TLS setup failed'),
-            null,
+          establishTls(
+            { ...options, httpSocket: socket },
+            (error, secureSocket) => {
+              if (error) fail(error);
+              else if (connectFailure || closing) secureSocket.destroy();
+              else settle(null, secureSocket);
+            },
           );
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error('TLS setup failed'));
         }
       });
     },
@@ -83,12 +97,14 @@ export function createOwnedModelTransport(ownerId: string) {
     fetchOwned,
     close() {
       return (closing ??= Promise.resolve().then(async () => {
-        const dispatched = dispatcher.destroy();
         const joined = [...sockets].map(([socket, closed]) => {
           socket.destroy();
           return closed;
         });
-        await Promise.all([dispatched, ...joined]);
+        // Destroying the dispatcher first can reject queued Fetch calls
+        // before their preheaders TCP sockets actually close.
+        await Promise.all(joined);
+        await dispatcher.destroy();
         evidence = `undici-owner-stopped:${ownerId}:${randomUUID()}`;
       }));
     },

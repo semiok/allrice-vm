@@ -1159,9 +1159,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             };
             const lifetime = new AbortController();
             const employees = [
-              { id: target.employeeInstanceId, name: '产品策划' },
-              { id: other, name: '运营助理' },
-            ].map(({ id, name }) => ({
+              {
+                id: target.employeeInstanceId,
+                name: '产品策划',
+                accentColor: 'blue',
+              },
+              { id: other, name: '运营助理', accentColor: 'orange' },
+            ].map(({ id, name, accentColor }) => ({
               id,
               instanceId: id,
               employeeId: id,
@@ -1169,7 +1173,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               versions: [],
               currentVersion: {
                 id,
-                manifest: { name, appearance: { accentColor: 'amber' } },
+                manifest: { name, appearance: { accentColor } },
               },
             }));
             const directory = {
@@ -1634,7 +1638,57 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('switch', { name: `产品策划 · ${title}`, exact: true })
             .waitFor();
         }
+        const otherEmployee = shelf.getByRole('button', {
+          name: '运营助理',
+          exact: true,
+        });
+        async function expectExpanded(selected: boolean, other: boolean) {
+          expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+            String(selected),
+          );
+          expect(await otherEmployee.getAttribute('aria-expanded')).toBe(
+            String(other),
+          );
+        }
+        const cardHeight = (header: Locator) =>
+          header
+            .locator('..')
+            .evaluate((card) => card.getBoundingClientRect().height);
+        await expectExpanded(true, false);
+        const collapsedHeight = await cardHeight(otherEmployee);
+        expect(collapsedHeight).toBeLessThan(
+          await cardHeight(selectedEmployee),
+        );
+
+        await otherEmployee.click();
+        await expectExpanded(true, true);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await expectExpanded(true, true);
+        for (const [header, glyph, background] of [
+          [selectedEmployee, '产', 'rgb(59, 130, 246)'],
+          [otherEmployee, '运', 'rgb(249, 115, 22)'],
+        ] as const) {
+          const avatar = header.locator('span[aria-hidden="true"]');
+          expect(await avatar.textContent()).toBe(glyph);
+          expect(
+            await avatar.evaluate(
+              (element) => getComputedStyle(element).backgroundColor,
+            ),
+          ).toBe(background);
+        }
         await capture('employee-toggles', shelf);
+
+        await selectedEmployee.click();
+        await expectExpanded(false, true);
+        await otherEmployee.click();
+        await expectExpanded(false, false);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await expectExpanded(false, false);
+        await selectedEmployee.click();
+        await expectExpanded(true, false);
+        expect(await cardHeight(otherEmployee)).toBe(collapsedHeight);
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
         expect(await filters.getByRole('tab').allTextContents()).toEqual([
@@ -5506,9 +5560,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.keyboard.press('Escape');
           await settings.waitFor({ state: 'hidden' });
           phase = 'plugin';
-          await page
-            .getByRole('button', { name: '职业技能', exact: true })
-            .click();
+          const vocationalNavigation = page.getByRole('button', {
+            name: '职业技能',
+            exact: true,
+          });
+          await vocationalNavigation.click();
           const pluginShelf = page.getByRole('region', { name: '职业技能' });
           await pluginShelf
             .getByRole('tab', { name: '应用插件 3', exact: true })
@@ -5580,8 +5636,45 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (await editor(roots[0]!).isVisible())
               await editor(roots[0]!).fill(previousDraft);
           }
+          await vocationalNavigation.click();
+          const employeeToggles = pluginShelf.getByRole('tab', {
+            name: /^员工启停 /u,
+          });
+          await employeeToggles.click();
+          const plannerCard = pluginShelf.getByRole('button', {
+            name: '产品策划',
+            exact: true,
+          });
+          const analystCard = pluginShelf.getByRole('button', {
+            name: '数据分析',
+            exact: true,
+          });
+          if ((await analystCard.getAttribute('aria-expanded')) === 'true')
+            await analystCard.click();
+          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await pluginShelf.waitFor({ state: 'hidden' });
+          await editor(roots[1]!).waitFor();
+          await vocationalNavigation.click();
+          await employeeToggles.click();
+          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
+          // Switch away and back with the vocational panel unmounted.
+          await analystCard.click();
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
+          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await pluginShelf.waitFor({ state: 'hidden' });
+          await editor(roots[0]!).waitFor();
           await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
           await editor(roots[1]!).waitFor();
+          await vocationalNavigation.click();
+          await employeeToggles.click();
+          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
+          await pluginShelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
           await openModelChoices();
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
@@ -6993,14 +7086,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '职业技能类型',
               });
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
-              await catalog
-                .getByRole('button', { name: '产品策划', exact: true })
-                .click();
-              await catalog
+              const planner = catalog.getByRole('button', {
+                name: '产品策划',
+                exact: true,
+              });
+              if ((await planner.getAttribute('aria-expanded')) === 'false')
+                await planner.click();
+              const plannerCard = planner.locator('..');
+              await plannerCard
                 .getByRole('listitem')
                 .getByText('catalog-weekly', { exact: true })
                 .waitFor();
-              await catalog
+              await plannerCard
                 .getByRole('switch', {
                   name: '产品策划 · catalog-weekly',
                   exact: true,
@@ -7165,7 +7262,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'true',
               );
               const groups = (name: string) =>
-                catalog.getByRole('region', { name, exact: true });
+                employeeStatus
+                  .locator('..')
+                  .getByRole('region', { name, exact: true });
               await groups('工作流程')
                 .getByRole('switch', {
                   name: '数据分析 · 品牌选题',
@@ -7201,6 +7300,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'false',
               );
               expect(await groups('应用插件').count()).toBe(0);
+              await plannerCard
+                .getByRole('region', { name: '应用插件', exact: true })
+                .waitFor();
               await typeTabs
                 .getByRole('tab', { name: '应用插件 3', exact: true })
                 .click();
