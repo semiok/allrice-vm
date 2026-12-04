@@ -79,12 +79,18 @@ export function EmployeeCreateDialog({
         workspace.employees[0]
       )?.id;
   const canCreate = personal === true || Boolean(assignmentId);
-  const popup = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<{ payload: string; id: string } | null>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(() => {
+    // Capture the trigger before the portaled form focuses its name field.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused !== document.body)
+      opener.current = focused;
+  }, []);
   useLayoutEffect(() => {
     if (!busy) return;
     const workbench = document.querySelector<HTMLElement>('[data-slot="root"]');
@@ -185,11 +191,11 @@ export function EmployeeCreateDialog({
       >
         <DialogContent
           aria-modal="true"
-          ref={popup}
-          initialFocus={() =>
-            popup.current?.querySelector<HTMLElement>('[data-employee-name]') ??
-            true
-          }
+          initialFocus={false}
+          finalFocus={() => {
+            if (active.current) return false;
+            return opener.current?.isConnected ? opener.current : null;
+          }}
         >
           <DialogHeader className={createCss.header}>
             <div>
@@ -206,6 +212,7 @@ export function EmployeeCreateDialog({
           </DialogHeader>
           <EmployeeProfileForm
             mode="create"
+            focusNameOnMount
             initialValue={defaultEmployeeProfileFormValues}
             busy={busy}
             disabled={!canCreate}
