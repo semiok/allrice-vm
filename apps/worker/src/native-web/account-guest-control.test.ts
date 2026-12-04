@@ -1,8 +1,8 @@
 import { getEventListeners } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
@@ -40,9 +40,10 @@ it('loads the sealed account Guest with the staged files and no Worker packages'
   try {
     const files = await readStageAAccountGuestFiles(directory);
     await Promise.all(
-      files.map(({ path, contents, mode }) =>
-        writeFile(path, contents, { mode }),
-      ),
+      files.map(async ({ path, contents, mode }) => {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, contents, { mode });
+      }),
     );
     execFileSync(process.execPath, [
       '--input-type=module',

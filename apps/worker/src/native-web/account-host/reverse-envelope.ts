@@ -1,0 +1,354 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import type { ServerResponse } from 'node:http';
+import { sameDEntryAccountVm, type RequestContext } from '@allrice/contracts';
+import {
+  DataAccessError,
+  EmployeeInstanceError,
+  DEntryA2WriteFrozenError,
+  DEntryAccountHostFenceError,
+} from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
+import { PersonVmError, type PersonVmManagedJob } from '@allrice/person-vm';
+import type { z } from 'zod';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  awaitAccountAuthorityRead,
+} from '../../d-entry/account-stream-authority.js';
+import type { ProductionAccountControlService } from '../../person-vm/production-account-model.js';
+import { accountControlDiagnostic } from '../startup-diagnostic.js';
+import type { AccountHostNative } from './native.js';
+import { currentOrigin } from './sessions.js';
+import { denied, unavailable, type Entry } from './state.js';
+import { reverseRequest, type AccountHostReverseCommand } from './wire.js';
+
+const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
+
+export type BrandMediaReadStage =
+  | 'guest-generation'
+  | 'resolve-authority'
+  | 'root-origin'
+  | 'egress-admission'
+  | 'host-pin'
+  | 'accepted-prompt'
+  | 'business-authority'
+  | 'records'
+  | 'delivery';
+
+export function logBrandMediaReadFailure(
+  stage: BrandMediaReadStage,
+  error?: unknown,
+) {
+  const code = error instanceof Error && 'code' in error ? error.code : null;
+  console.warn(brandMediaReadRejected, {
+    stage,
+    ...(error !== undefined && {
+      code:
+        code === 'authorization_denied' ||
+        code === 'source_unavailable' ||
+        code === '55P03' ||
+        code === '57014' ||
+        code === 'AUTHORIZATION_DENIED' ||
+        code === 'LEASE_LOST' ||
+        code === 'LEASE_CONFLICT'
+          ? code
+          : 'unavailable',
+    }),
+  });
+}
+
+const brandMediaReadSchemaPaths = new Set([
+  'command',
+  'generation',
+  'args',
+  'args.id',
+  'args.requestId',
+  'args.messageId',
+  'args.cursor',
+  'args.read',
+  'args.read.grant',
+  'args.read.input',
+  'args.read.input.view',
+  'args.read.input.articleId',
+  'args.read.input.month',
+  'args.read.input.timezone',
+  'args.read.input.cursor',
+  'args.read.input.cursor.createdAt',
+  'args.read.input.cursor.id',
+]);
+
+function logBrandMediaReadSchemaFailure(error: z.ZodError) {
+  const issue = error.issues[0];
+  const path = issue?.path.map(String).join('.') ?? '';
+  console.warn(brandMediaReadRejected, {
+    stage: 'request-schema',
+    zodPath: brandMediaReadSchemaPaths.has(path) ? path : '$',
+    issueCode: issue?.code ?? 'unknown',
+  });
+}
+
+export type AccountHostReverseCall = {
+  entry: Entry;
+  job: PersonVmManagedJob;
+  body: AccountHostReverseCommand;
+  origin: Awaited<ReturnType<typeof currentOrigin>>;
+  context: RequestContext;
+  id: string;
+  personId: string;
+  organizationId: string;
+  pluginGrantRead: boolean;
+  readWithCurrentHost<T>(
+    active: AbortSignal,
+    read: (checking: AbortSignal) => Promise<T>,
+  ): Promise<T>;
+  logGuestReadFailure(
+    stage:
+      | 'exact-host'
+      | 'root-origin'
+      | 'egress-admission'
+      | 'projection'
+      | 'delivery',
+    error: unknown,
+    active: AbortSignal,
+    transaction?: { elapsedMs: number; deadlineMs: number },
+  ): void;
+  guestReadFailure(error: unknown): unknown;
+  verify(active: AbortSignal): Promise<void>;
+};
+
+export type AccountHostCapabilityHandler = (
+  request: AccountHostReverseCall,
+  response: ServerResponse,
+  active: AbortSignal,
+) => Promise<void>;
+
+export function createAccountHostReverseService(
+  entries: ReadonlyMap<string, Entry>,
+  { assertExact }: Pick<AccountHostNative, 'assertExact'>,
+  dispatchCapability: AccountHostCapabilityHandler,
+): ProductionAccountControlService {
+  return {
+    id: 'account-control',
+    path: '/v1/account-control',
+    method: 'POST',
+    admissionOwner: 'service',
+    async resolve(request, binding, signal) {
+      const entry = entries.get(binding.personId);
+      const secret = request.headers['x-allrice-account-control'];
+      if (
+        !entry ||
+        entry.unpublished ||
+        !sameDEntryAccountVm(binding, entry.host) ||
+        typeof secret !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(secret) ||
+        !timingSafeEqual(Buffer.from(secret), Buffer.from(entry.secret))
+      )
+        throw denied();
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const raw of request.iterator({ destroyOnReturn: false })) {
+        signal.throwIfAborted();
+        const chunk = Buffer.from(raw as Uint8Array);
+        bytes += chunk.byteLength;
+        if (bytes > 256 * 1024) throw denied();
+        chunks.push(chunk);
+      }
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const parsed = reverseRequest.safeParse(raw);
+      if (!parsed.success) {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          'command' in raw &&
+          raw.command === 'brand-media'
+        )
+          logBrandMediaReadSchemaFailure(parsed.error);
+        throw parsed.error;
+      }
+      const body = parsed.data;
+      if (
+        bytes > 4096 &&
+        !(
+          body.command === 'brand-media-ai' ||
+          (body.command === 'authorize-goal' && bytes <= 16384)
+        )
+      )
+        throw denied();
+      const job = entry.job;
+      const brandRead = body.command === 'brand-media';
+      const sessionRead = body.command === 'read-session';
+      const pluginGrantRead =
+        body.command === 'read-ant-collab-grant' ||
+        body.command === 'read-subagent-grant';
+      const waitsForReadAuthority = pluginGrantRead || sessionRead;
+      const received = performance.now();
+      function logGuestReadFailure(
+        stage:
+          | 'exact-host'
+          | 'root-origin'
+          | 'egress-admission'
+          | 'projection'
+          | 'delivery',
+        error: unknown,
+        active: AbortSignal,
+        transaction?: { elapsedMs: number; deadlineMs: number },
+      ) {
+        if (!waitsForReadAuthority) return;
+        console.warn(
+          sessionRead
+            ? '[person-vm] account Guest session read failed'
+            : '[person-vm] account Guest plugin grant read failed',
+          {
+            stage,
+            command: body.command,
+            elapsedMs: Math.round(performance.now() - received),
+            ...accountControlDiagnostic(error, active),
+            ...(transaction && { transaction }),
+          },
+        );
+      }
+      function rejectGuestRead(stage: 'exact-host' | 'root-origin') {
+        logGuestReadFailure(
+          stage,
+          new PersonVmError('AUTHORIZATION_DENIED'),
+          signal,
+        );
+        return new EgressError('DENIED');
+      }
+      function guestReadFailure(error: unknown) {
+        if (
+          (error instanceof PersonVmError &&
+            error.code === 'AUTHORIZATION_DENIED') ||
+          (error instanceof DataAccessError &&
+            !(error instanceof DEntryA2WriteFrozenError) &&
+            error.code === 'authorization_denied') ||
+          (error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived') ||
+          (error instanceof DEntryAccountHostFenceError &&
+            !accountAuthorityTemporarilyUnavailable(error))
+        )
+          return new EgressError('DENIED');
+        return error;
+      }
+      if (body.generation !== entry.host.generation) {
+        if (brandRead) logBrandMediaReadFailure('guest-generation');
+        if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
+        throw denied();
+      }
+      if (!job) {
+        if (brandRead) logBrandMediaReadFailure('guest-generation');
+        if (waitsForReadAuthority) {
+          const failure = unavailable();
+          logGuestReadFailure('exact-host', failure, signal);
+          throw failure;
+        }
+        throw denied();
+      }
+      const finishing =
+        body.command === 'finish-a2-write' ||
+        body.command === 'finish-ant-collab' ||
+        body.command === 'discard-terminal-a2-write' ||
+        body.command === 'finish-attachment' ||
+        body.command === 'record-goal-mutation';
+      const readWithCurrentHost = <T>(
+        active: AbortSignal,
+        read: (checking: AbortSignal) => Promise<T>,
+      ) => {
+        const checking = AbortSignal.any([active, entry.stop.signal]);
+        return awaitAccountAuthorityRead(checking, () => read(checking));
+      };
+      const verify = async (active: AbortSignal) => {
+        if (waitsForReadAuthority)
+          return readWithCurrentHost(active, (checking) =>
+            assertExact(entry, checking, true, job.jobId),
+          ).catch((error: unknown) => {
+            logGuestReadFailure('exact-host', error, active);
+            throw guestReadFailure(error);
+          });
+        if (!finishing) return assertExact(entry, active, true);
+        // Receipt-only access survives business freeze and Host retirement
+        // while the original Guest can still reach its authenticated egress.
+        active.throwIfAborted();
+        if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+          throw denied();
+      };
+      try {
+        await verify(signal);
+      } catch (error) {
+        if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+        throw error;
+      }
+      const id =
+        'scope' in body.args
+          ? body.args.scope.nativeSessionId
+          : body.command === 'register-child'
+            ? body.args.parent
+            : body.args.id;
+      const { personId, organizationId } = entry.host;
+      const lookupOrigin = () => currentOrigin(entry, id);
+      const origin = finishing
+        ? null
+        : await (
+            waitsForReadAuthority
+              ? readWithCurrentHost(signal, lookupOrigin)
+              : lookupOrigin()
+          ).catch((error: unknown) => {
+            logGuestReadFailure('root-origin', error, signal);
+            throw waitsForReadAuthority ? guestReadFailure(error) : error;
+          });
+      if (!finishing && !origin) {
+        if (brandRead) logBrandMediaReadFailure('root-origin');
+        if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
+        throw denied();
+      }
+      const context: RequestContext = {
+        requestId: randomUUID(),
+        sessionId: randomUUID(),
+        actor: { type: 'user', id: personId },
+        organizationId,
+        workspaceId: origin?.binding.workspaceId ?? null,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      return {
+        context,
+        assertCurrent: verify,
+        ...((brandRead || waitsForReadAuthority) && {
+          onAuthorizationFailure(
+            error: unknown,
+            active: AbortSignal,
+          ): 'DENIED' | void {
+            if (brandRead) logBrandMediaReadFailure('egress-admission', error);
+            logGuestReadFailure('egress-admission', error, active);
+            if (
+              waitsForReadAuthority &&
+              error instanceof PersonVmError &&
+              error.code === 'AUTHORIZATION_DENIED'
+            )
+              return 'DENIED';
+          },
+        }),
+        dispatch(response, active) {
+          return dispatchCapability(
+            {
+              entry,
+              job,
+              body,
+              origin,
+              context,
+              id,
+              personId,
+              organizationId,
+              pluginGrantRead,
+              readWithCurrentHost,
+              logGuestReadFailure,
+              guestReadFailure,
+              verify,
+            },
+            response,
+            active,
+          );
+        },
+      };
+    },
+  };
+}

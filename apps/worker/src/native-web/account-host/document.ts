@@ -1,0 +1,436 @@
+import { runAccountTeamTaskControl } from '../account-team-task-control.js';
+import type {
+  DEntryGoalMutation,
+  accountAntCollabStateSchema,
+  DEntryAccountHostKey,
+  RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryA2WriteOpen,
+  readCurrentPersonVmWakeEmployee,
+} from '@allrice/database';
+import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
+import type { z } from 'zod';
+import type { StageAAccountControlPort } from '../account-runtime.js';
+import {
+  accountPreviewPath,
+  assertAccountPreviewBaseFile,
+  type AccountPreviewRequest,
+} from '../account-workspace-preview.js';
+import type { AccountAttachmentBody } from '../attachment-diagnostics.js';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
+import {
+  accountDirectoryReply,
+  accountDirectoryPath,
+} from '../account-workspace-sidebar.js';
+import { delegationStatus } from './delegation.js';
+import type { AccountHostInbox } from './inbox.js';
+import type { AccountHostNative } from './native.js';
+import { currentOrigin } from './sessions.js';
+import {
+  denied,
+  unavailable,
+  type AccountHostInput,
+  type AccountHostUploads,
+  type Entry,
+} from './state.js';
+
+export function createAccountHostDocument(
+  input: AccountHostInput,
+  {
+    entries,
+    uploads,
+  }: { entries: ReadonlyMap<string, Entry>; uploads: AccountHostUploads },
+  native: AccountHostNative,
+  { taskRuntime }: Pick<AccountHostInbox, 'taskRuntime'>,
+  control: StageAAccountControlPort,
+) {
+  const {
+    assertCarrier,
+    withAccountSessionAuthority,
+    goalRuntime,
+    call,
+    assertExact,
+  } = native;
+
+  return async function openNativeDocument(args: {
+    host: DEntryAccountHostKey;
+    jobId: string;
+    context: RequestContext;
+    workspaceId: string;
+    signal: AbortSignal;
+  }) {
+    const entry = entries.get(args.host.personId);
+    const guest = await control.get(args.host, args.jobId, args.signal);
+    if (!entry?.owner || !guest?.revoked) throw unavailable();
+    const owner = entry.owner;
+    const assertCurrent = async (
+      context: RequestContext,
+      signal: AbortSignal,
+    ) => {
+      if (
+        context.actor.type !== 'user' ||
+        context.actor.id !== entry.host.personId ||
+        context.organizationId !== entry.host.organizationId ||
+        context.sessionId !== args.context.sessionId ||
+        context.workspaceId !== args.workspaceId
+      )
+        throw denied();
+      await assertCarrier(entry, owner, signal);
+    };
+    const authorizePreview = async (
+      context: RequestContext,
+      rootSessionId: string,
+      request: AccountPreviewRequest,
+      signal: AbortSignal,
+    ): Promise<ReturnType<typeof accountPreviewPath>> => {
+      await assertCurrent(context, signal);
+      const path = await withAccountSessionAuthority(
+        entry,
+        context,
+        rootSessionId,
+        signal,
+        async ({ origin }, tx) => {
+          await assertDEntryA2WriteOpen(tx, origin.session);
+          const result = accountPreviewPath(
+            origin.session.cwd,
+            request.path,
+            request.baseFile,
+          );
+          const employeeId = result.relative.split('/')[0]!;
+          const recipient = await readCurrentPersonVmWakeEmployee(
+            tx,
+            entry.host,
+            employeeId,
+          );
+          if (!recipient) throw denied();
+          return result;
+        },
+      );
+      await assertCurrent(context, signal);
+      return path;
+    };
+    await assertCurrent(args.context, args.signal);
+    const goalBinding = async (
+      context: RequestContext,
+      id: string,
+      signal: AbortSignal,
+    ) => {
+      await assertCurrent(context, signal);
+      const origin = await currentOrigin(entry, id);
+      if (
+        !origin ||
+        origin.binding.parentNativeSessionId !== null ||
+        origin.binding.workspaceId !== args.workspaceId
+      )
+        throw denied();
+      await createDEntryEmployeeSessionGate(guest.sessions).assertPreset(
+        origin.binding,
+        signal,
+      );
+      await withAccountSessionAuthority(
+        entry,
+        context,
+        id,
+        signal,
+        async () => undefined,
+      );
+      await assertCurrent(context, signal);
+      return origin.binding;
+    };
+    return {
+      authorizePreview,
+      ...(entry.goalAvailable &&
+        input.configuration.nativeGoalEnabled && {
+          goal: {
+            async mutate(
+              context: RequestContext,
+              id: string,
+              requestId: string,
+              mutation: DEntryGoalMutation,
+              signal: AbortSignal,
+              line?: string,
+              approve?: (value: JsonValue) => void,
+            ) {
+              const binding = await goalBinding(context, id, signal);
+              return goalRuntime(entry, owner).mutate(
+                context,
+                binding,
+                requestId,
+                mutation,
+                signal,
+                line,
+                approve,
+              );
+            },
+            async pause(
+              context: RequestContext,
+              id: string,
+              expected: { id: string; revision: number },
+              signal: AbortSignal,
+              line?: string,
+              selection?: AbortSignal,
+            ) {
+              const binding = await goalBinding(context, id, signal);
+              return goalRuntime(entry, owner).pause(
+                context,
+                binding,
+                expected,
+                signal,
+                line,
+                selection,
+              );
+            },
+            async clear(
+              context: RequestContext,
+              id: string,
+              expected: { id: string; revision: number },
+              line: string,
+              signal: AbortSignal,
+              selection: AbortSignal,
+            ) {
+              const binding = await goalBinding(context, id, signal);
+              const result = await withAccountSessionAuthority(
+                entry,
+                context,
+                id,
+                signal,
+                async ({ origin }, tx, active) => {
+                  await assertDEntryA2WriteOpen(tx, origin.session);
+                  return goalRuntime(entry, owner).clear(
+                    binding,
+                    expected,
+                    line,
+                    active,
+                    tx,
+                    selection,
+                  );
+                },
+              );
+              await goalBinding(context, id, signal);
+              return result;
+            },
+            async command(
+              context: RequestContext,
+              id: string,
+              line: string,
+              signal: AbortSignal,
+              phase: 'plan' | 'readonly',
+            ) {
+              await goalBinding(context, id, signal);
+              const result = await call(
+                entry,
+                phase === 'plan'
+                  ? 'goal-command-plan'
+                  : 'goal-command-readonly',
+                { id, line },
+                signal,
+                owner,
+              );
+              await goalBinding(context, id, signal);
+              return result;
+            },
+            async get(
+              context: RequestContext,
+              id: string,
+              signal: AbortSignal,
+            ) {
+              await goalBinding(context, id, signal);
+              const result = await call(
+                entry,
+                'goal-read',
+                { id },
+                signal,
+                owner,
+              );
+              await goalBinding(context, id, signal);
+              return result;
+            },
+          },
+        }),
+      host: entry.host,
+      jobId: args.jobId,
+      binding: entry.host,
+      owner,
+      adapter: entry.adapter,
+      revoked: guest.revoked,
+      sessions: guest.sessions,
+      employeeWorkspace: guest.employeeWorkspace,
+      async antCollab(
+        context: RequestContext,
+        rootSessionId: string,
+        state: z.infer<typeof accountAntCollabStateSchema> | undefined,
+        signal: AbortSignal,
+      ) {
+        return runAccountTeamTaskControl({
+          host: entry.host,
+          store: input.store,
+          context,
+          rootSessionId,
+          state,
+          signal,
+          assertCurrent: () => assertCurrent(context, signal),
+          invoke: (command, args) => call(entry, command, args, signal, owner),
+        });
+      },
+      async listWorkspaceDirectory(
+        context: RequestContext,
+        rootSessionId: string,
+        path: string,
+        signal: AbortSignal,
+      ) {
+        await assertCurrent(context, signal);
+        const authorizePath = () =>
+          withAccountSessionAuthority(
+            entry,
+            context,
+            rootSessionId,
+            signal,
+            async ({ origin }, tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.session);
+              return accountDirectoryPath(origin.session.cwd, path);
+            },
+          );
+        const relative = await authorizePath();
+        const listing = accountDirectoryReply.parse(
+          await call(
+            entry,
+            'list-workspace-files',
+            { id: rootSessionId, path: relative },
+            signal,
+            owner,
+          ),
+        );
+        if (
+          ('path' in listing && listing.path !== relative) ||
+          (await authorizePath()) !== relative
+        )
+          throw denied();
+        await assertCurrent(context, signal);
+        return listing;
+      },
+      async readWorkspacePreview(
+        context: RequestContext,
+        rootSessionId: string,
+        request: AccountPreviewRequest,
+        signal: AbortSignal,
+      ) {
+        const path = await authorizePreview(
+          context,
+          rootSessionId,
+          request,
+          signal,
+        );
+        const read = (
+          relative: string,
+          mode: AccountPreviewRequest['mode'],
+          offset: number,
+          length: number,
+        ) =>
+          owner.readAccountPreview(
+            entry.secret,
+            JSON.stringify({
+              generation: entry.host.generation,
+              id: rootSessionId,
+              path: relative,
+              mode,
+              offset,
+              length,
+            }),
+            (active) => assertExact(entry, active),
+            signal,
+          );
+        if (path.baseRelative)
+          assertAccountPreviewBaseFile(
+            await read(path.baseRelative, 'stat', 0, 1),
+            request.baseFile ?? path.baseRelative,
+          );
+        const data = await read(
+          path.relative,
+          request.mode,
+          request.offset,
+          request.length,
+        );
+        if (
+          (await authorizePreview(context, rootSessionId, request, signal))
+            .absolute !== path.absolute
+        )
+          throw denied();
+        return data === null ? null : { absolutePath: path.absolute, data };
+      },
+      async assertAttachmentAccess(
+        context: RequestContext,
+        rootSessionId: string,
+        signal: AbortSignal,
+      ) {
+        await assertCurrent(context, signal);
+        await withAccountSessionAuthority(
+          entry,
+          context,
+          rootSessionId,
+          signal,
+          async ({ origin }, tx) => {
+            await assertDEntryA2WriteOpen(tx, origin.session);
+          },
+        );
+        await assertCurrent(context, signal);
+      },
+      async uploadAttachment(
+        context: RequestContext,
+        request: { sessionId: string; name?: string | undefined },
+        body: AccountAttachmentBody,
+        signal: AbortSignal,
+      ) {
+        await assertCurrent(context, signal);
+        // The account HTTP route mints this ID after ignoring caller
+        // headers. The same ID follows the Guest's exact A2 write receipt.
+        const operationId = context.requestId;
+        const grant: NonNullable<ReturnType<typeof uploads.get>> = {
+          entry,
+          context,
+          sessionId: request.sessionId,
+          lifetime: AbortSignal.any([signal, owner.revoked]),
+          settling: false,
+        };
+        uploads.set(operationId, grant);
+        try {
+          const receipt = await owner.uploadAccountAttachment(
+            entry.secret,
+            { ...request, operationId },
+            body,
+            (active) => assertCarrier(entry, owner, active),
+            AbortSignal.any([signal, owner.revoked]),
+          );
+          if (!grant.begin || !grant.published || !grant.finished)
+            throw unavailable();
+          return receipt;
+        } finally {
+          grant.settling = true;
+          // Keep the grant until registration commits or fails. A receipt
+          // can race the original caller losing its HTTP connection.
+          if (grant.begin) await Promise.allSettled([grant.begin]);
+          else uploads.delete(operationId);
+        }
+      },
+      async delegationStatus(
+        context: RequestContext,
+        id: string,
+        signal: AbortSignal,
+      ) {
+        await assertCurrent(context, signal);
+        const status = await delegationStatus(
+          native,
+          entry,
+          owner,
+          context,
+          id,
+          signal,
+        );
+        await assertCurrent(context, signal);
+        return status;
+      },
+      task: taskRuntime(entry, guest, owner),
+      assertCurrent,
+    };
+  };
+}

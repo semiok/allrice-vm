@@ -1,0 +1,916 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { accountModelAdapterForGuest } from '../account-model-selection.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
+  type DEntryAccountHostStop,
+} from '@allrice/contracts';
+import {
+  getDatabase,
+  hasUnsettledDEntryRootEffects,
+  readCurrentPersonVmWakeRoster,
+  readDEntryEmployeeSessionOrigin,
+} from '@allrice/database';
+import {
+  PersonVmAccountAttestationFailed,
+  PersonVmError,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
+import { z } from 'zod';
+import {
+  readReleasedGuestProfile,
+  readWorkerEmployeeWebSeal,
+} from '../../d-entry/released-profile.js';
+import type { ProductionAccountModelOwner } from '../../person-vm/production-account-model.js';
+import type { StageAAccountControlPort } from '../account-runtime.js';
+import type { DEntryAccountHostProcessPort } from '../account-host-supervisor.js';
+import { accountControlDiagnostic } from '../startup-diagnostic.js';
+import { readAccountRecoveryPrompt } from '../production-account-recovery.js';
+import { nativeWebLaunchOnGuest, prepareNativeWebLaunch } from '../launch.js';
+import { openNativeWebOwner } from '../owner.js';
+import { accountGuestProviderProof } from '../account-terminal-provider.js';
+import {
+  accountEmployeeToolPromptProof,
+  accountWebSearchProof,
+} from '../account-employee-tool-guard.js';
+import { waitForPromptFact } from '../prompt-observation.js';
+import type { AccountHostInbox } from './inbox.js';
+import type { AccountHostNative } from './native.js';
+import { currentOrigin } from './sessions.js';
+import {
+  address,
+  denied,
+  unavailable,
+  type AccountHostInput,
+  type AccountHostUploads,
+  type Entry,
+} from './state.js';
+
+const home = '/var/lib/allrice/host-private/dsh';
+
+class AccountGuestIdentityMismatch extends PersonVmError {
+  constructor() {
+    super('AUTHORIZATION_DENIED');
+  }
+}
+class AccountGuestProviderRetired extends PersonVmError {
+  constructor() {
+    super('RUNTIME_NOT_READY');
+  }
+}
+
+export async function requireAccountGuestProviders(
+  evidence: object,
+  stopExactJob: () => Promise<unknown>,
+  active: AbortSignal,
+  requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
+  webSearchEnabled?: boolean,
+) {
+  const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
+  if (
+    'providers' in evidence &&
+    evidence.providers === accountGuestProviderProof &&
+    (requiredToolPrompt === undefined ||
+      ('toolPrompt' in evidence &&
+        evidence.toolPrompt === requiredToolPrompt)) &&
+    (webSearchEnabled === undefined ||
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
+  )
+    return;
+  // A retained Host may precede this Worker. Join only the authenticated
+  // managed job, so A3 can replace it without reusing incompatible controls.
+  await stopExactJob();
+  active.throwIfAborted();
+  throw new AccountGuestProviderRetired();
+}
+
+export function createAccountHostLifecycle(
+  input: AccountHostInput,
+  entries: Map<string, Entry>,
+  uploads: AccountHostUploads,
+  native: AccountHostNative,
+  inbox: AccountHostInbox,
+) {
+  const {
+    assertExact,
+    assertCarrier,
+    call,
+    readStoredTeamPreference,
+    antActivity,
+    readInbox,
+    goalRuntime,
+  } = native;
+  const { guestControl, taskRuntime } = inbox;
+  const previousOwners = new Map<
+    string,
+    {
+      host: DEntryAccountHostKey;
+      jobId: string;
+      recovery: Promise<Extract<
+        DEntryAccountHostStop,
+        { kind: 'job-joined' }
+      > | void>;
+    }
+  >();
+
+  async function openControl(
+    entry: Entry,
+    job: PersonVmManagedJob,
+    active: AbortSignal,
+  ) {
+    const host = entry.host;
+    const exact = () => assertExact(entry, active, true);
+    const owner = await openNativeWebOwner({
+      account: true,
+      retainedAccountJob: true,
+      scope: {
+        binding: host,
+        signal: active,
+        assertCurrent: exact,
+        async launch(_command, _dispatch, own) {
+          await exact();
+          own?.(job);
+          return job;
+        },
+        readNativeWebGuestAddress: entry.web.readNativeWebGuestAddress,
+        readNativeWebAuth: entry.web.readNativeWebAuth,
+      },
+      launch: entry.launch,
+      vm: {
+        async assertCurrentBinding(context, binding, current) {
+          if (
+            !sameDEntryAccountVm(binding, host) ||
+            context.organizationId !== host.organizationId ||
+            context.actor.type !== 'user' ||
+            context.actor.id !== host.personId
+          )
+            throw denied();
+          await assertExact(entry, current);
+        },
+      },
+      cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+      lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
+    });
+    try {
+      const evidence = await call(entry, 'prove', {}, active, owner);
+      if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
+        throw unavailable();
+      if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
+        throw new AccountGuestIdentityMismatch();
+      await exact();
+      await requireAccountGuestProviders(
+        evidence,
+        () => job.cancelAndWait(active),
+        active,
+        accountEmployeeToolPromptProof,
+        input.accountWebSearchEnabled?.() ??
+          entry.adapter?.webSearchEnabled ??
+          false,
+      );
+      const goalAvailable = z
+        .object({ goalEnabled: z.literal(true) })
+        .safeParse(evidence).success;
+      if (entry.goalExpected === true && !goalAvailable) throw unavailable();
+      entry.goalAvailable = goalAvailable;
+      entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
+    } catch (error) {
+      await owner.releaseUnpublishedAccountCarrier(host);
+      throw error;
+    }
+    if (entry.owner && entry.owner !== owner)
+      entry.activityOffset =
+        (entry.activityOffset ?? 0) + entry.owner.nativeActivityRevision() + 1;
+    entry.owner = owner;
+    entry.goals = undefined;
+    entry.guest = guestControl(entry, job, owner);
+    entry.unpublished = undefined;
+    entry.model = {
+      key: host,
+      guest: owner,
+      sessions: entry.guest.sessions,
+      readTeamReturnPreference: readStoredTeamPreference(entry, owner),
+      openAiSolHigh: entry.adapter?.accountModelSelection?.openAiSolHigh,
+      ...(entry.goalAvailable &&
+        input.configuration.nativeGoalEnabled && {
+          async readGoalAttempt(id, fact, signal) {
+            if (fact.nativeInstanceId !== job.jobId) throw denied();
+            await assertCarrier(entry, owner, signal);
+            const receipt = await goalRuntime(entry, owner).readRound(
+              id,
+              fact,
+              signal,
+            );
+            await assertCarrier(entry, owner, signal);
+            return receipt;
+          },
+        }),
+      async readAcceptedMessage(id, messageId, signal) {
+        if (!(await currentOrigin(entry, id))) throw denied();
+        return readInbox(
+          entry,
+          id,
+          { messageId, source: 'schedule' },
+          signal,
+          owner,
+        );
+      },
+      async readAcceptedPrompt(prompt, signal) {
+        if (!(await currentOrigin(entry, prompt.sessionId))) throw denied();
+        return readInbox(
+          entry,
+          prompt.sessionId,
+          {
+            messageId: prompt.messageId,
+            requestId: prompt.requestId,
+            scopeId: prompt.scopeId,
+            source: 'prompt',
+          },
+          signal,
+          owner,
+        );
+      },
+    };
+  }
+
+  function closeAccountTasks(entry: Entry, signal: AbortSignal) {
+    return entry.tasks?.close(
+      AbortSignal.any([
+        signal,
+        AbortSignal.timeout(input.configuration.cleanupTimeoutMs),
+      ]),
+    );
+  }
+
+  function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
+    if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
+    const oldOwner = entry.owner;
+    if (
+      oldOwner &&
+      (!entry.guest?.revoked?.aborted || oldOwner.jobExited.aborted)
+    )
+      return;
+    const active = AbortSignal.any([
+      input.lifetime,
+      entry.stop.signal,
+      AbortSignal.timeout(input.configuration.startupTimeoutMs),
+    ]);
+    let stage = 'verify-host';
+    const attempt = Promise.resolve().then(async () => {
+      await assertExact(entry, active, true);
+      if (oldOwner) {
+        stage = 'close-account-tasks';
+        await closeAccountTasks(entry, active);
+        stage = 'release-old-carrier';
+        await oldOwner.releaseLostAccountCarrier(entry.host);
+        await assertExact(entry, active, true);
+        entry.tasks = undefined;
+      }
+      stage = 'open-account-carrier';
+      await openControl(entry, job, active);
+    });
+    entry.reattaching = attempt;
+    void attempt
+      .catch((error: unknown) => {
+        if (
+          error instanceof AccountGuestIdentityMismatch ||
+          (stage !== 'close-account-tasks' &&
+            error instanceof PersonVmError &&
+            error.code === 'CLEANUP_INCOMPLETE')
+        )
+          entry.failure = error;
+        entry.nextAttachAt = Date.now() + 1_000;
+        console.warn(
+          '[person-vm] account Host carrier reattachment unconfirmed',
+          { stage, ...accountControlDiagnostic(error, active) },
+        );
+      })
+      .finally(() => {
+        if (entry.reattaching === attempt) entry.reattaching = undefined;
+      });
+  }
+
+  async function retire(
+    entry: Entry,
+    reason: 'shutdown' | 'job-joined' | 'vm-stopped',
+    signal: AbortSignal,
+  ) {
+    // Both callers verify the original binding and an exact native exit
+    // before handing it to retirement. Normal Worker shutdown is not proof.
+    if (reason !== 'shutdown')
+      (entry.exactStop ??= new AbortController()).abort();
+    if (!entry.retiring) {
+      entry.retiring = (async () => {
+        entry.stop.abort(new PersonVmError('LEASE_LOST'));
+        await entry.opening;
+        await Promise.allSettled([entry.reattaching]);
+        const owner = entry.owner;
+        const settled = await Promise.allSettled([
+          closeAccountTasks(entry, signal),
+          (async () => {
+            if (!owner) {
+              if (reason === 'shutdown' && entry.job)
+                await entry.job.cancelAndWait(signal);
+              return;
+            }
+            if (reason === 'vm-stopped')
+              return owner.retireAfterNativeStop(entry.host, signal);
+            if (reason === 'job-joined' && entry.job)
+              return owner.retireAfterConfirmedJobExit(
+                entry.host,
+                entry.job.jobId,
+                signal,
+              );
+            if (owner.releasedAccountCarrier() && entry.job) {
+              await entry.job.cancelAndWait(signal);
+              return owner.retireAfterConfirmedJobExit(
+                entry.host,
+                entry.job.jobId,
+                signal,
+              );
+            }
+            const joined = owner.retireAfterJobExit(entry.host);
+            if (joined) return joined;
+            try {
+              await owner.close();
+            } catch (cause) {
+              const exitedDuringClose = owner.retireAfterJobExit(entry.host);
+              if (!exitedDuringClose) throw cause;
+              await exitedDuringClose;
+            }
+          })(),
+        ]);
+        const failures = settled.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : [],
+        );
+        if (failures.length)
+          throw new AggregateError(failures, 'D_ENTRY_ACCOUNT_GUEST_UNJOINED');
+        if (entries.get(entry.host.personId) === entry)
+          entries.delete(entry.host.personId);
+        for (const [id, grant] of uploads)
+          if (grant.entry === entry) uploads.delete(id);
+      })();
+    }
+    const retiring = entry.retiring;
+    try {
+      await retiring;
+    } catch (error) {
+      // Keep custody, but let a subsequent exact job/VM proof retry the join.
+      if (entry.retiring === retiring) entry.retiring = undefined;
+      throw error;
+    }
+  }
+
+  const control: StageAAccountControlPort = {
+    async command(host, signal, guest) {
+      if (!guest) throw unavailable();
+      if (entries.has(host.personId)) throw unavailable();
+      const { configuration } = input;
+      if (
+        configuration.cliPath !==
+        '/opt/allrice/dsh/' +
+          guest.seal.runtimeDigest +
+          '/node_modules/@deepseek-ai/dsh/lib/bin.js'
+      )
+        throw unavailable();
+      const web = await input.native.openAccountWebGuest(
+        guest.scope,
+        guest.attachedMount,
+      );
+      const roster = await getDatabase().begin((tx) =>
+        readCurrentPersonVmWakeRoster(
+          tx,
+          host,
+          signal,
+          web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+        ),
+      );
+      const current = roster?.entries[0];
+      const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
+      if (!roster || !port) throw unavailable();
+      if (!current) {
+        if (!guest.authorizeEmptyAccount) throw denied();
+        await guest.authorizeEmptyAccount(signal);
+      }
+      const presets = await getDatabase()<
+        {
+          agentPreset: string;
+          employeeRevision: number;
+          employeeVersionId: string;
+          instructions: string;
+        }[]
+      >`
+        select distinct p.id as "agentPreset",p.employee_revision as "employeeRevision",
+          p.employee_version_id as "employeeVersionId",p.instructions
+        from allrice_d_entry_employee_presets p
+        join allrice_d_entry_employee_sessions s on s.preset_id=p.id
+        join allrice_chat_sessions t on t.id=s.thread_id and t.archived_at is null
+        where s.vm_id=${host.vmId} and s.person_id=${host.personId}
+          and s.organization_id=${host.organizationId} and s.employee_instance_id=any(
+            ${roster.entries.map(({ employeeInstanceId }) => employeeInstanceId)}::uuid[])
+        order by "agentPreset"`;
+      const secret = randomBytes(32).toString('hex');
+      const adapter = await input.prepareGuestModelAdapter(host, signal);
+      const profile = await readReleasedGuestProfile(
+        await readWorkerEmployeeWebSeal(signal, 'account'),
+        signal,
+      );
+      const launch = nativeWebLaunchOnGuest(
+        await prepareNativeWebLaunch(
+          {
+            origin: `http://127.0.0.1:${port.hostPort}/`,
+            publicUrl: configuration.publicOrigin,
+            guestPort: port.guestPort,
+            dshHome: home,
+            agentsHome: '/var/lib/allrice/host-private/agents',
+            workdir: current
+              ? '/work/employees/' + current.employeeInstanceId
+              : home,
+            cliPath: configuration.cliPath,
+            startupTimeoutMs: configuration.startupTimeoutMs,
+            terminalEnabled: configuration.terminalEnabled,
+            nativeMemoryEnabled: configuration.nativeMemoryEnabled,
+            ...(current ? {} : { deferWorkspace: true }),
+            account: {
+              host,
+              profiles: roster.entries,
+              presets,
+              seal: {
+                runtimeDigest: guest.seal.runtimeDigest,
+                bwrapSha256: guest.seal.bwrapSha256,
+              },
+              secret,
+              ...(configuration.nativeGoalEnabled && { goalEnabled: true }),
+            },
+          },
+          host,
+          profile,
+          undefined,
+          adapter,
+        ),
+        await web.readNativeWebGuestAddress(signal),
+      );
+      await web.stage(launch.files);
+      await guest.scope.assertCurrent();
+      entries.set(host.personId, {
+        host,
+        web,
+        launch,
+        adapter,
+        secret,
+        goalExpected: configuration.nativeGoalEnabled === true,
+        stop: new AbortController(),
+        profiles: new Map(
+          roster.entries.map((profile) => [
+            profile.employeeInstanceId,
+            profile,
+          ]),
+        ),
+      });
+      return { ...launch.command, workdir: home };
+    },
+    adopt(host, job) {
+      const entry = entries.get(host.personId);
+      if (
+        !entry ||
+        !sameDEntryAccountHost(host, entry.host) ||
+        !sameDEntryAccountVm(job.binding, host) ||
+        entry.job
+      )
+        throw unavailable();
+      entry.job = job;
+      requestAttachment(entry, job);
+    },
+    async recoverRetained(host, jobId, signal, read) {
+      if (entries.has(host.personId)) return;
+      const pending = previousOwners.get(host.personId);
+      if (pending) {
+        if (
+          !sameDEntryAccountHost(pending.host, host) ||
+          pending.jobId !== jobId
+        )
+          throw unavailable();
+        return waitForPromptFact(pending.recovery, signal);
+      }
+      const active = AbortSignal.any([
+        signal,
+        input.lifetime,
+        AbortSignal.timeout(input.configuration.startupTimeoutMs),
+      ]);
+      const recover = (async () => {
+        const { scope, mount, job } = await read(active);
+        if (!sameDEntryAccountVm(job.binding, host) || job.jobId !== jobId)
+          throw unavailable();
+        const web = await input.native.openAccountWebGuest(
+          scope,
+          mount,
+          active,
+        );
+        const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
+        if (!port) throw unavailable();
+        const origin = `http://127.0.0.1:${port.hostPort}/`;
+        const recovered = z
+          .strictObject({
+            host: z.strictObject({
+              personId: z.uuid(),
+              organizationId: z.uuid(),
+              vmId: z.uuid(),
+              instanceId: z.uuid(),
+              leaseEpoch: z.number().int().nonnegative(),
+              generation: z.uuid(),
+            }),
+            egressOrigin: z.string(),
+            egressDigest: z.string().regex(/^[0-9a-f]{64}$/),
+            secret: z.string().regex(/^[0-9a-f]{64}$/),
+            nonce: z.uuid(),
+            modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
+            modelSelection: z.literal(true).optional(),
+            vocationalTools: z.literal(true).optional(),
+            origin: z.literal(origin),
+          })
+          .safeParse(await web.readRetainedControl(active));
+        if (!recovered.success) throw unavailable();
+        if (!sameDEntryAccountHost(host, recovered.data.host))
+          throw new AccountGuestIdentityMismatch();
+        const access = await input.readEgress(host, active);
+        const digest = createHash('sha256')
+          .update(access.capability)
+          .digest('hex');
+        if (
+          recovered.data.egressOrigin !== access.origin ||
+          !timingSafeEqual(
+            Buffer.from(recovered.data.egressDigest),
+            Buffer.from(digest),
+          )
+        )
+          throw new PersonVmAccountAttestationFailed();
+        const roster = await getDatabase().begin((tx) =>
+          readCurrentPersonVmWakeRoster(
+            tx,
+            host,
+            active,
+            web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+          ),
+        );
+        // A previous Guest can still be adopted without a refreshed model
+        // catalog. Only a Guest launched with model sync needs this adapter.
+        const adapter =
+          recovered.data.modelSelection || recovered.data.vocationalTools
+            ? await input.prepareGuestModelAdapter(host, active)
+            : undefined;
+        if (!roster || entries.has(host.personId)) throw unavailable();
+        const entry: Entry = {
+          unpublished: true,
+          host,
+          web,
+          job,
+          adapter,
+          secret: recovered.data.secret,
+          stop: new AbortController(),
+          profiles: new Map(
+            roster.entries.map((profile) => [
+              profile.employeeInstanceId,
+              profile,
+            ]),
+          ),
+          launch: {
+            binding: host,
+            auth: {
+              dshHome: home,
+              nonce: recovered.data.nonce,
+              modelAdapterId: recovered.data.modelAdapterId,
+              origin,
+              timeoutMs: input.configuration.startupTimeoutMs,
+            },
+            command: {
+              executable: 'node',
+              args: [input.configuration.cliPath],
+              workdir: home,
+            },
+            files: [],
+          },
+        };
+        active.throwIfAborted();
+        entries.set(host.personId, entry);
+        const opening = openControl(entry, job, active);
+        entry.opening = opening.catch((error: unknown) => {
+          if (
+            entries.get(host.personId) === entry &&
+            !entry.stop.signal.aborted &&
+            !(
+              error instanceof PersonVmError &&
+              error.code === 'CLEANUP_INCOMPLETE'
+            )
+          )
+            entries.delete(host.personId);
+          else entry.failure = error;
+        });
+        try {
+          await opening;
+        } catch (error) {
+          if (!(error instanceof AccountGuestProviderRetired)) throw error;
+          active.throwIfAborted();
+          return { kind: 'job-joined', host, jobId, receiptId: jobId } as const;
+        } finally {
+          entry.opening = undefined;
+        }
+      })();
+      const previous = { host, jobId, recovery: recover };
+      previousOwners.set(host.personId, previous);
+      try {
+        return await recover;
+      } finally {
+        if (previousOwners.get(host.personId) === previous)
+          previousOwners.delete(host.personId);
+      }
+    },
+    async get(host, jobId, signal) {
+      const entry = entries.get(host.personId);
+      if (
+        !entry ||
+        !sameDEntryAccountHost(host, entry.host) ||
+        entry.job?.jobId !== jobId
+      )
+        return null;
+      if (entry.failure) throw entry.failure;
+      if (!entry.guest || entry.guest.revoked?.aborted) {
+        if (!entry.stop.signal.aborted && !entry.opening)
+          requestAttachment(entry, entry.job);
+        return null;
+      }
+      await assertExact(entry, signal, true);
+      return entry.guest;
+    },
+    async readIdleSample(host, signal, frozen) {
+      const entry = entries.get(host.personId);
+      const owner = entry?.owner;
+      if (!entry || !owner || !sameDEntryAccountHost(entry.host, host))
+        throw unavailable();
+      const current = async (active: AbortSignal) => {
+        if (!frozen) return assertExact(entry, active);
+        owner.revoked.throwIfAborted();
+        const [vm, row] = await Promise.all([
+          input.vmStore.read(host.personId),
+          input.store.read(host.personId),
+        ]);
+        if (
+          entries.get(host.personId) !== entry ||
+          !vm?.instanceId ||
+          !vm.nativeCreated ||
+          !vm.diskRetained ||
+          vm.phase !== 'running' ||
+          vm.leaseOwner !== frozen.owner ||
+          !sameDEntryAccountVm(host, { ...vm, instanceId: vm.instanceId }) ||
+          !row ||
+          !sameDEntryAccountHost(row.key, host) ||
+          row.jobId !== entry.job?.jobId ||
+          (frozen.stopId
+            ? row.phase !== 'stopping' || row.stopId !== frozen.stopId
+            : row.phase !== 'running')
+        )
+          throw unavailable();
+        active.throwIfAborted();
+      };
+      const offset = entry.activityOffset ?? 0;
+      const revision = offset + owner.nativeActivityRevision();
+      const teamBefore = await antActivity(
+        entry,
+        owner,
+        signal,
+        undefined,
+        current,
+      );
+      const activity = await owner.readNativeActivity(current, signal);
+      const catalog = await owner.readScheduleCatalog(current, signal);
+      const teamAfter = await antActivity(
+        entry,
+        owner,
+        signal,
+        undefined,
+        current,
+      );
+      signal.throwIfAborted();
+      return {
+        revision,
+        quiet:
+          activity.complete &&
+          !activity.work.size &&
+          !teamBefore.busy &&
+          !teamAfter.busy &&
+          teamBefore.revision === teamAfter.revision &&
+          !catalog.some(({ status }) => status === 'active') &&
+          entry.owner === owner &&
+          offset + owner.nativeActivityRevision() === revision,
+      };
+    },
+    idleSampleCurrent(host, revision) {
+      const entry = entries.get(host.personId);
+      return Boolean(
+        entry?.owner &&
+        sameDEntryAccountHost(host, entry.host) &&
+        !entry.owner.revoked.aborted &&
+        (entry.activityOffset ?? 0) + entry.owner.nativeActivityRevision() ===
+          revision,
+      );
+    },
+    abandonUnlaunched(host) {
+      const entry = entries.get(host.personId);
+      if (entry && !entry.job && sameDEntryAccountHost(entry.host, host)) {
+        entry.stop.abort();
+        entries.delete(host.personId);
+      }
+    },
+    async retireAfterJobJoin(host, jobId, signal) {
+      const entry = entries.get(host.personId);
+      if (
+        entry &&
+        sameDEntryAccountHost(host, entry.host) &&
+        entry.job?.jobId === jobId
+      )
+        await retire(entry, 'job-joined', signal);
+    },
+    async retireAfterPhysicalStop(binding, signal) {
+      const entry = entries.get(binding.personId);
+      if (entry && sameDEntryAccountVm(binding, entry.host))
+        await retire(entry, 'vm-stopped', signal);
+    },
+  };
+
+  const currentModel: ProductionAccountModelOwner['currentModel'] = async (
+    binding,
+    signal,
+  ) => {
+    const entry = entries.get(binding.personId);
+    if (!entry || !sameDEntryAccountVm(entry.host, binding)) throw denied();
+    const active = AbortSignal.any([
+      entry.stop.signal,
+      signal,
+      AbortSignal.timeout(20_000),
+    ]);
+    for (;;) {
+      await assertExact(entry, active, true);
+      if (entry.failure || entry.owner?.revoked.aborted) throw denied();
+      const current = await input.store.read(binding.personId);
+      if (entry.model && current?.phase === 'running') {
+        const { guest, owner } = entry;
+        if (!guest || !owner) throw denied();
+        await assertExact(entry, active);
+        // A scheduled turn may reach the gateway without ever opening a
+        // page. Its accepted task needs a live owner for terminal release.
+        taskRuntime(entry, guest, owner).revoked.throwIfAborted();
+        return entry.model;
+      }
+      await delay(25, undefined, { signal: active, ref: false });
+    }
+  };
+
+  const runJournalOwners: ProductionAccountModelOwner['runJournalOwners'] =
+    () =>
+      [...entries.values()].flatMap((entry) => {
+        const owner = entry.owner;
+        if (!owner || !entry.guest || owner.revoked.aborted) return [];
+        return [...entry.profiles.values()].map((endpoint) => ({
+          owner,
+          receipt: { binding: entry.host },
+          endpoint,
+          revoked: owner.revoked,
+        }));
+      });
+
+  const recover: DEntryAccountHostProcessPort['recover'] = async (
+    host,
+    prior,
+    signal,
+  ) => {
+    const entry = entries.get(host.personId);
+    const owner = entry?.owner;
+    if (
+      !entry ||
+      !owner ||
+      !sameDEntryAccountHost(entry.host, host) ||
+      prior.vmId !== host.vmId ||
+      prior.cursor === null ||
+      !prior.messageId
+    )
+      return null;
+    const origin = await readDEntryEmployeeSessionOrigin(
+      address(entry, prior.nativeSessionId),
+    );
+    if (!origin || origin.binding.parentNativeSessionId !== null) return null;
+    const recoveryInput = await readAccountRecoveryPrompt(
+      origin.binding,
+      prior,
+      signal,
+    );
+    if (recoveryInput) {
+      const proof = z
+        .object({ checkpointId: z.hex().length(64) })
+        .nullable()
+        .parse(
+          await call(
+            entry,
+            'read-resume',
+            {
+              binding: origin.binding,
+              nativeSessionId: prior.nativeSessionId,
+              ...recoveryInput,
+              messageId: prior.messageId,
+              cursor: prior.cursor,
+            },
+            signal,
+            owner,
+          ),
+        );
+      if (proof)
+        return {
+          executionId: prior.executionId,
+          predecessor: prior.generation,
+          sessionId: prior.nativeSessionId,
+          messageId: prior.messageId,
+          cursor: prior.cursor,
+          disposition: 'native-resumable',
+        };
+    }
+    const fact = await readInbox(
+      entry,
+      prior.nativeSessionId,
+      {
+        messageId: prior.messageId,
+        source: 'recovery',
+      },
+      signal,
+      owner,
+    );
+    if (
+      fact?.terminal !== 'succeeded' ||
+      fact.cursor !== prior.cursor ||
+      fact.observedCursor < prior.cursor
+    )
+      return null;
+    const ensure = (active: AbortSignal) =>
+      assertExact(entry, AbortSignal.any([active, owner.revoked]), true);
+    const teamBefore = await antActivity(
+      entry,
+      owner,
+      signal,
+      prior.nativeSessionId,
+      ensure,
+    );
+    if (teamBefore.busy) return null;
+    const native = await owner.readNativeActivity(
+      ensure,
+      signal,
+      prior.nativeSessionId,
+    );
+    const teamAfter = await antActivity(
+      entry,
+      owner,
+      signal,
+      prior.nativeSessionId,
+      ensure,
+    );
+    if (
+      !native.complete ||
+      native.work.size ||
+      teamAfter.busy ||
+      teamBefore.revision !== teamAfter.revision
+    )
+      return null;
+    // Terminal native state does not reconcile effects recorded elsewhere.
+    // A5 must have settled the original Run and every related gateway attempt.
+    const pending = await getDatabase().begin((tx) =>
+      hasUnsettledDEntryRootEffects(tx, origin.binding),
+    );
+    if (pending) return null;
+    await ensure(signal);
+    return {
+      executionId: prior.executionId,
+      predecessor: prior.generation,
+      sessionId: prior.nativeSessionId,
+      messageId: prior.messageId,
+      cursor: fact.observedCursor,
+      disposition: 'finished',
+    };
+  };
+
+  async function close() {
+    await Promise.allSettled(
+      [...previousOwners.values()].map(({ recovery }) => recovery),
+    );
+    const cleanup = AbortSignal.timeout(input.configuration.cleanupTimeoutMs);
+    const settled = await Promise.allSettled(
+      [...entries.values()].map((entry) => retire(entry, 'shutdown', cleanup)),
+    );
+    const failures = settled.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length)
+      throw new AggregateError(
+        failures,
+        'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNJOINED',
+      );
+  }
+
+  return { control, currentModel, runJournalOwners, recover, close };
+}

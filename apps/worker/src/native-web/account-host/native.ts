@@ -1,0 +1,233 @@
+import {
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  createDEntryTaskQueue,
+  withDEntryBusinessAuthority,
+} from '@allrice/database';
+import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
+import { z } from 'zod';
+import { nativeSessionActiveFailure } from '../../d-entry/session-change.js';
+import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
+import type { NativeInboxLookup } from '../account-guest-control.js';
+import { createAccountGoalRuntime } from '../account-goal-runtime.js';
+import type { NativeWebOwner } from '../owner.js';
+import { waitForPromptFact } from '../prompt-observation.js';
+import {
+  unavailable,
+  address,
+  type AccountHostInput,
+  type Entry,
+} from './state.js';
+import { inboxFacts } from './wire.js';
+
+export function createAccountHostNative(
+  input: AccountHostInput,
+  entries: ReadonlyMap<string, Entry>,
+) {
+  async function assertPhysical(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    guestRead = false,
+  ) {
+    signal.throwIfAborted();
+    const vm = await waitForPromptFact(
+      input.vmStore.read(binding.personId),
+      signal,
+    );
+    const sameVm =
+      vm?.instanceId &&
+      sameDEntryAccountVm(binding, { ...vm, instanceId: vm.instanceId });
+    if (guestRead && vm?.instanceId && !sameVm)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    if (
+      !vm?.instanceId ||
+      !sameVm ||
+      vm.phase !== 'running' ||
+      !vm.diskRetained ||
+      !vm.nativeCreated
+    )
+      throw new PersonVmError('LEASE_LOST');
+    if (vm.leaseOwner) {
+      if (
+        vm.egressReceipt &&
+        vm.leaseExpiresAt &&
+        Date.parse(vm.leaseExpiresAt) > Date.now()
+      )
+        throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('LEASE_LOST');
+    }
+    signal.throwIfAborted();
+  }
+
+  async function assertExact(
+    entry: Entry,
+    signal: AbortSignal,
+    allowStarting = false,
+    guestReadJobId?: string,
+  ) {
+    entry.stop.signal.throwIfAborted();
+    let busy: AccountAuthorityLeaseBusy | undefined;
+    try {
+      await assertPhysical(entry.host, signal, guestReadJobId !== undefined);
+    } catch (error) {
+      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+      busy = error;
+    }
+    const row = await waitForPromptFact(
+      input.store.read(entry.host.personId),
+      signal,
+    );
+    const stopping =
+      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+    if (
+      entries.get(entry.host.personId) !== entry ||
+      !entry.job ||
+      !row ||
+      !sameDEntryAccountHost(entry.host, row.key) ||
+      row.jobId !== entry.job.jobId ||
+      (guestReadJobId !== undefined && row.jobId !== guestReadJobId) ||
+      (row.phase !== 'running' &&
+        !(allowStarting && row.phase === 'starting') &&
+        !stopping)
+    ) {
+      if (guestReadJobId !== undefined)
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      throw unavailable();
+    }
+    signal.throwIfAborted();
+    if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
+  }
+
+  function withAccountSessionAuthority<T>(
+    entry: Entry,
+    context: RequestContext,
+    sessionId: string,
+    signal: AbortSignal,
+    apply: Parameters<typeof withDEntryBusinessAuthority<T>>[2],
+  ) {
+    return withDEntryBusinessAuthority(
+      {
+        address: address(entry, sessionId),
+        host: entry.host,
+        source: { kind: 'human', context },
+      },
+      signal,
+      apply,
+      (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
+    );
+  }
+
+  async function call(
+    entry: Entry,
+    command: string,
+    args: object,
+    signal: AbortSignal,
+    owner: NativeWebOwner,
+    assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
+    beforeSend?: () => void,
+  ): Promise<unknown> {
+    const raw = await owner.readAccountControl(
+      entry.secret,
+      JSON.stringify({ generation: entry.host.generation, command, args }),
+      assertCurrent,
+      AbortSignal.any([signal, owner.revoked]),
+      beforeSend,
+    );
+    const active = nativeSessionActiveFailure.safeParse(raw);
+    if (active.success) throw active.data;
+    if (
+      z.object({ code: z.literal('session/not-found') }).safeParse(raw).success
+    )
+      throw new ApiSessionNotFound();
+    return z.strictObject({ value: z.unknown() }).parse(raw).value;
+  }
+
+  function readStoredTeamPreference(entry: Entry, owner: NativeWebOwner) {
+    return (id: string, grantEpoch: string, signal: AbortSignal) =>
+      call(
+        entry,
+        'read-ant-collab-preference',
+        { id, grantEpoch, storedOnly: true },
+        signal,
+        owner,
+        async (active) => {
+          // The caller either pins the Host in PG or separately rechecks it
+          // when enqueuing a return. Do not reenter the pool under that pin.
+          active.throwIfAborted();
+          entry.stop.signal.throwIfAborted();
+          owner.revoked.throwIfAborted();
+          if (
+            entries.get(entry.host.personId) !== entry ||
+            entry.owner !== owner
+          )
+            throw unavailable();
+        },
+      );
+  }
+
+  async function antActivity(
+    entry: Entry,
+    owner: NativeWebOwner,
+    signal: AbortSignal,
+    lead?: string,
+    assertCurrent?: (active: AbortSignal) => Promise<void>,
+  ) {
+    return z
+      .strictObject({ busy: z.boolean(), revision: z.int().nonnegative() })
+      .parse(
+        await call(entry, 'ant-busy', { lead }, signal, owner, assertCurrent),
+      );
+  }
+
+  function readInbox(
+    entry: Entry,
+    id: string,
+    wanted: NativeInboxLookup,
+    signal: AbortSignal,
+    owner: NativeWebOwner,
+  ) {
+    return call(entry, 'read-inbox', { id, ...wanted }, signal, owner).then(
+      (raw) => inboxFacts.nullable().parse(raw),
+    );
+  }
+
+  async function assertCarrier(
+    entry: Entry,
+    owner: NativeWebOwner,
+    signal: AbortSignal,
+  ) {
+    owner.revoked.throwIfAborted();
+    await assertExact(entry, signal);
+    if (entry.owner !== owner) throw unavailable();
+    owner.revoked.throwIfAborted();
+  }
+
+  function goalRuntime(entry: Entry, owner: NativeWebOwner) {
+    return (entry.goals ??= createAccountGoalRuntime({
+      host: entry.host,
+      queue: createDEntryTaskQueue(undefined, input.store, {
+        requireCutover: true,
+      }),
+      lifetime: owner.revoked,
+      invoke: (command, args, signal) =>
+        call(entry, command, args, signal, owner),
+    }));
+  }
+
+  return {
+    assertExact,
+    assertCarrier,
+    call,
+    readStoredTeamPreference,
+    antActivity,
+    readInbox,
+    goalRuntime,
+    withAccountSessionAuthority,
+  };
+}
+
+export type AccountHostNative = ReturnType<typeof createAccountHostNative>;
