@@ -11,7 +11,6 @@ import {
   hasUnfinishedDEntryA2Writes,
   hasUnfinishedDEntryHostToolOperations,
   requireCurrentPlatformAdmin,
-  runDEntryCutoverWrite,
   withOwnedPersonVmAuthorityTransaction,
   type DEntryAccountHostStore,
 } from '@allrice/database';
@@ -202,37 +201,49 @@ export function stopAccountForUpgrade(input: {
   const requestId = randomUUID();
   return input.withBrowserFence(input.binding, () =>
     trackAccountUpgradeStop(input.binding, requestId, () =>
-      runDEntryCutoverWrite('account', input.signal, (assertRelease) =>
-        input.vm.stopRunningForUpgrade(
-          input.binding,
-          requestId,
-          input.signal,
-          async (active) => {
-            await input.authorize(active);
-            await assertRelease(active);
-          },
-          async (request, signal) => {
-            await request.assertStopCurrent(signal);
-            return {
-              // The final Account Host sample must prove there are no enabled
-              // schedules. A committed legacy wake still belongs to its owner.
-              nextWakeAt: null,
-              scheduleFingerprints: [],
-              async dispatch(physical, stop) {
-                const checking = AbortSignal.any([physical, signal]);
-                await input.assertNoCommittedWake(checking);
-                await request.assertStopCurrent(checking);
-                await enterAccountUpgradePhysicalCleanup();
-                await input.withDispatchAuthority(checking, async (locked) => {
-                  locked.throwIfAborted();
-                  // The caller can cancel until dispatch. After that, the physical
-                  // stop owns the join, egress retirement and disk detach receipt.
-                  await stop(physical);
-                });
-              },
-            };
-          },
-        ),
+      withOwnedPersonVmAuthorityTransaction(
+        getDatabase(),
+        'isolation level read committed',
+        input.signal,
+        async (tx, active) => {
+          await tx`set local statement_timeout = '2000ms'`;
+          await assertDEntryCutoverAdmission(tx, 'account');
+          return input.vm.stopRunningForUpgrade(
+            input.binding,
+            requestId,
+            active,
+            async (checking) => {
+              await input.authorize(checking);
+              checking.throwIfAborted();
+              await tx`select 1`;
+              checking.throwIfAborted();
+            },
+            async (request, signal) => {
+              await request.assertStopCurrent(signal);
+              return {
+                // The final Account Host sample must prove there are no enabled
+                // schedules. A committed legacy wake still belongs to its owner.
+                nextWakeAt: null,
+                scheduleFingerprints: [],
+                async dispatch(physical, stop) {
+                  const checking = AbortSignal.any([physical, signal]);
+                  await input.assertNoCommittedWake(checking);
+                  await request.assertStopCurrent(checking);
+                  await enterAccountUpgradePhysicalCleanup();
+                  await input.withDispatchAuthority(
+                    checking,
+                    async (locked) => {
+                      locked.throwIfAborted();
+                      // The caller can cancel until dispatch. After that, the
+                      // physical stop owns join, egress retirement and detach.
+                      await stop(physical);
+                    },
+                  );
+                },
+              };
+            },
+          );
+        },
       ),
     ),
   );

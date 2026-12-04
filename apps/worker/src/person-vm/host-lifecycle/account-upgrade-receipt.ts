@@ -312,7 +312,8 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
           } finally {
             if (!lease.signal.aborted) {
               await client`select set_config('lock_timeout', '0', false),
-                set_config('statement_timeout', '5s', false),
+                set_config('statement_timeout', '0', false),
+                set_config('client_connection_check_interval', '100ms', false),
                 set_config('application_name', ${releaseName}, false)`;
               // The physical callback has joined. If the release stalls, join
               // just this SQL backend, including its server-side advisory lock.

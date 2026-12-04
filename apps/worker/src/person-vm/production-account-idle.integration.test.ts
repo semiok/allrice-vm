@@ -1305,6 +1305,28 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     }
   });
 
+  it('declines a locked cutover settings read before taking the physical lease', async () => {
+    const f = await setup();
+    const held = deferred();
+    const release = deferred();
+    const lock = f.db.begin(async (tx) => {
+      await tx`lock table allrice_settings in access exclusive mode`;
+      held.resolve();
+      await release.promise;
+    });
+    void lock.catch(held.reject);
+    try {
+      await held.promise;
+      await expect(f.drain()).rejects.toMatchObject({ code: '55P03' });
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      expect(f.h.log).not.toContain('native:stop');
+    } finally {
+      release.resolve();
+      await lock;
+    }
+    await expect(f.drain()).resolves.toBeUndefined();
+  });
+
   it('declines a blocked physical claim without dispatching or leaving an owner token', async () => {
     const f = await setup();
     const locked = deferred();
