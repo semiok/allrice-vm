@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
@@ -131,7 +132,7 @@ type VmLeaseOptions = {
   ): void;
 };
 export interface PersonVmStore {
-  read(personId: string): Promise<VmRecord | null>;
+  read(personId: string, signal?: AbortSignal): Promise<VmRecord | null>;
   auditStartupFailure?(
     row: VmRecord,
     event: VmAudit,
@@ -242,8 +243,22 @@ function isConnectionFailure(error: unknown): boolean {
   );
 }
 
-/** Return a NEW, unopened, exclusive max:1 client on every call. The store owns end(). */
-export type PersonVmSqlFactory = () => postgres.Sql;
+type ShortRead = <T>(
+  signal: AbortSignal,
+  read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+) => Promise<T>;
+
+type ProofReadScope = {
+  personId: string;
+  signal: AbortSignal | undefined;
+};
+const proofRead = new AsyncLocalStorage<ProofReadScope>();
+
+/** Return a NEW, unopened, exclusive max:1 client on every call. The store owns
+ * end(). A separately owned short-read port may be carried by this client. */
+export type PersonVmSqlFactory = () => postgres.Sql & {
+  readonly shortRead?: ShortRead;
+};
 
 const usedClients = new WeakSet<postgres.Sql>();
 function lostConnection() {
@@ -502,6 +517,27 @@ export class PostgresPersonVmStore implements PersonVmStore {
   // own callback/commands have settled.
   private readonly settledOrphans = new Map<string, string>();
   private readonly activeRecoveries = new Map<string, string>();
+  private shortRead?: ShortRead;
+  /** Scope cancellation to physical reads during the model Host check.
+   * A task observer initialized by that check can outlive it. */
+  static async withProofReadSignal<T>(
+    personId: string,
+    signal: AbortSignal,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const done = new AbortController();
+    const scope: ProofReadScope = {
+      personId,
+      signal: AbortSignal.any([signal, done.signal]),
+    };
+    try {
+      return await proofRead.run(scope, read);
+    } finally {
+      scope.signal = undefined;
+      done.abort();
+    }
+  }
   constructor(
     private readonly openSql: PersonVmSqlFactory,
     private readonly fence?: PersonVmLeaseFencePort,
@@ -629,14 +665,34 @@ export class PostgresPersonVmStore implements PersonVmStore {
       },
     };
   }
-  async read(personId: string) {
-    const session = new VmSqlSession(this.openSql());
-    try {
-      const [row] = await session.query(
-        () =>
-          session.client`select * from person_virtual_machines where person_id=${personId}`,
-      );
+  async read(personId: string, signal?: AbortSignal) {
+    const scope = proofRead.getStore();
+    const active =
+      signal ?? (scope?.personId === personId ? scope.signal : undefined);
+    active?.throwIfAborted();
+    const find = async (sql: postgres.Sql | postgres.TransactionSql) => {
+      const [row] =
+        await sql`select * from person_virtual_machines where person_id=${personId}`;
       return row ? fromRow(row) : null;
+    };
+    // Model proof reads borrow this port. Capacity, upgrade, and lifecycle
+    // reads keep their existing independent connection ownership.
+    if (active && this.shortRead) return this.shortRead(active, find);
+
+    const sql = this.openSql();
+    const session = new VmSqlSession(sql);
+    if (active && sql.shortRead) {
+      // The lease factory returned an unopened client. Remember only its
+      // reader port and dispose of the unused exclusive handle.
+      await session.end();
+      this.shortRead = sql.shortRead;
+      return this.shortRead(active, find);
+    }
+
+    try {
+      const row = await session.query(() => find(session.client));
+      active?.throwIfAborted();
+      return row;
     } finally {
       await session.end();
     }

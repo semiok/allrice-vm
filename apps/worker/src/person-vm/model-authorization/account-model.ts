@@ -25,6 +25,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
+  withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
@@ -43,7 +44,10 @@ import {
   type ModelCallBinding,
   type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { NativeModelAttemptKind } from '../../native-web/owner.js';
@@ -86,7 +90,6 @@ export function createProductionAccountModel(
   const queue = createDEntryTaskQueue(undefined, store, {
     requireCutover: true,
   });
-
   return async function authorize(
     binding: PersonVmBinding,
     wanted: {
@@ -101,6 +104,16 @@ export function createProductionAccountModel(
     caller: AbortSignal,
     markStage?: (stage: AccountModelAdmissionStage) => void,
   ) {
+    function readProof<T>(signal: AbortSignal, read: () => Promise<T>) {
+      return PostgresPersonVmStore.withProofReadSignal(
+        binding.personId,
+        signal,
+        read,
+      );
+    }
+    const currentModel = (signal: AbortSignal) =>
+      readProof(signal, () => owner.currentModel(binding, signal));
+
     markStage?.('account_host');
     const {
       key,
@@ -111,7 +124,7 @@ export function createProductionAccountModel(
       readAcceptedMessage,
       readAcceptedPrompt,
       readGoalAttempt,
-    } = await owner.currentModel(binding, caller);
+    } = await currentModel(caller);
     if (
       !sameDEntryAccountVm(key, binding) ||
       guest.modelAdapterId !== wanted.adapterId
@@ -119,22 +132,38 @@ export function createProductionAccountModel(
       return denied();
     const active = AbortSignal.any([caller, guest.revoked]);
     active.throwIfAborted();
+    const proofSessions: typeof sessions = {
+      ...sessions,
+      inspect(id, workspaceId, signal) {
+        return readProof(signal, () =>
+          sessions.inspect(id, workspaceId, signal),
+        );
+      },
+    };
     markStage?.('account_session');
-    const a1 = await readDEntryEmployeeSessionOrigin({
-      organizationId: key.organizationId,
-      personId: key.personId,
-      vmId: key.vmId,
-      nativeSessionId: wanted.sessionId,
-    });
-    if (!a1) return denied();
-    const session = a1.binding;
-    const parent = session.parentNativeSessionId;
-    const root = parent
-      ? await getDatabase().begin((tx) =>
-          readDEntryEmployeeSessionRoot(tx, session),
-        )
-      : a1;
-    if (!root || (parent && kind === 'session-title')) return denied();
+    const { session, parent, root } = await withDatabaseShortRead(
+      active,
+      async (tx) => {
+        const a1 = await readDEntryEmployeeSessionOrigin(
+          {
+            organizationId: key.organizationId,
+            personId: key.personId,
+            vmId: key.vmId,
+            nativeSessionId: wanted.sessionId,
+          },
+          tx,
+        );
+        if (!a1) return denied();
+        const session = a1.binding;
+        const parent = session.parentNativeSessionId;
+        const root = parent
+          ? await readDEntryEmployeeSessionRoot(tx, session)
+          : a1;
+        if (!root || (parent && kind === 'session-title')) return denied();
+        return { session, parent, root };
+      },
+      getDatabase(),
+    );
     const address: SessionAddress = parent
       ? {
           kind: 'subagent',
@@ -167,7 +196,7 @@ export function createProductionAccountModel(
         // with transactions waiting for a second connection to resolve it.
         await assertDEntryAccountHostWriter(tx, key, true);
       } else {
-        const now = await owner.currentModel(binding, signal);
+        const now = await currentModel(signal);
         if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
           return denied();
       }
@@ -283,7 +312,9 @@ export function createProductionAccountModel(
         nativeInstanceId: guest.nativeInstanceId,
       };
       const proved = DEntryGoalModelReceiptSchema.safeParse(
-        await readGoalAttempt(session.nativeSessionId, fact, active),
+        await readProof(active, () =>
+          readGoalAttempt(session.nativeSessionId, fact, active),
+        ),
       );
       if (!proved.success) return denied();
       const receipt = proved.data;
@@ -318,7 +349,7 @@ export function createProductionAccountModel(
     let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
       markStage?.('schedule_receipt');
-      await createDEntryEmployeeSessionGate(sessions).assertPreset(
+      await createDEntryEmployeeSessionGate(proofSessions).assertPreset(
         session,
         active,
       );
@@ -333,10 +364,12 @@ export function createProductionAccountModel(
       const evidence = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
       const accepted: DEntryTaskScheduleTurn['messages'][number][] = [];
       for (const message of messages) {
-        const native = await readAcceptedMessage(
-          session.nativeSessionId,
-          message.messageId,
-          evidence,
+        const native = await readProof(evidence, () =>
+          readAcceptedMessage(
+            session.nativeSessionId,
+            message.messageId,
+            evidence,
+          ),
         );
         if (
           !native ||
@@ -375,7 +408,9 @@ export function createProductionAccountModel(
     let acceptedCursor: number = attempt.cursor;
     if (parent && subagentEpoch) {
       const accepted =
-        prompted && (await readAcceptedPrompt?.(prompted, active));
+        prompted &&
+        readAcceptedPrompt &&
+        (await readProof(active, () => readAcceptedPrompt(prompted, active)));
       if (
         !accepted ||
         accepted.messageId !== messageId ||
@@ -586,56 +621,64 @@ export function createProductionAccountModel(
             ),
           );
       }
-      if (wanted.brandMediaGrant) {
-        const grant = tx
-          ? await readAccountBrandMediaGrant(tx, teamEmployee, true)
-          : await getDatabase().begin((read) =>
-              readAccountBrandMediaGrant(read, teamEmployee),
-            );
-        if (grant !== wanted.brandMediaGrant) return denied();
-        signal.throwIfAborted();
-      }
-      if (wanted.subagentGrantEpoch) {
-        signal.throwIfAborted();
-        // The transport may have slept since the last contended attempt.
-        subagentGrantRetry?.assertCurrent();
-        const grant = await (
-          tx
-            ? readSubagentPluginGrant(tx, teamEmployee, true)
-            : getDatabase().begin((read) =>
-                readSubagentPluginGrant(read, teamEmployee),
-              )
-        ).catch((error: unknown) => {
-          signal.throwIfAborted();
-          if (error instanceof SubagentPluginReadBusy) {
-            if (!subagentGrantRetry) {
-              const stop = new AbortController();
-              const unavailable = Error(
-                'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
-                {
-                  cause: error,
-                },
-              );
-              const expiresAt = performance.now() + 1_500;
-              subagentGrantRetry = {
-                signal: stop.signal,
-                assertCurrent() {
-                  if (performance.now() >= expiresAt) throw unavailable;
-                },
-              };
-              setTimeout(() => stop.abort(unavailable), 1_500).unref();
+      const readGrants = async (
+        sql: BusinessTransaction,
+        active: AbortSignal,
+      ) => {
+        if (wanted.brandMediaGrant) {
+          const grant = await readAccountBrandMediaGrant(
+            sql,
+            teamEmployee,
+            tx !== undefined,
+          );
+          if (grant !== wanted.brandMediaGrant) return denied();
+          active.throwIfAborted();
+        }
+        if (wanted.subagentGrantEpoch) {
+          active.throwIfAborted();
+          // The transport may have slept since the last contended attempt.
+          subagentGrantRetry?.assertCurrent();
+          const grant = await readSubagentPluginGrant(
+            sql,
+            teamEmployee,
+            tx !== undefined,
+          ).catch((error: unknown) => {
+            active.throwIfAborted();
+            if (error instanceof SubagentPluginReadBusy) {
+              if (!subagentGrantRetry) {
+                const stop = new AbortController();
+                const unavailable = Error(
+                  'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+                  { cause: error },
+                );
+                const expiresAt = performance.now() + 1_500;
+                subagentGrantRetry = {
+                  signal: stop.signal,
+                  assertCurrent() {
+                    if (performance.now() >= expiresAt) throw unavailable;
+                  },
+                };
+                setTimeout(() => stop.abort(unavailable), 1_500).unref();
+              }
+              registerModelDispatchRetryBudget(subagentGrantRetry);
+              subagentGrantRetry.assertCurrent();
+              throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
             }
-            registerModelDispatchRetryBudget(subagentGrantRetry);
-            subagentGrantRetry.assertCurrent();
-            throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
-          }
-          throw error;
-        });
-        signal.throwIfAborted();
-        if (grant !== wanted.subagentGrantEpoch) return denied();
-        subagentGrantRetry?.assertCurrent();
-      }
-      await assertTeamGrant(signal, tx);
+            throw error;
+          });
+          active.throwIfAborted();
+          if (grant !== wanted.subagentGrantEpoch) return denied();
+          subagentGrantRetry?.assertCurrent();
+        }
+        await assertTeamGrant(active, sql, tx);
+      };
+      if (tx) await readGrants(tx, signal);
+      else if (
+        wanted.brandMediaGrant ||
+        wanted.subagentGrantEpoch ||
+        wanted.teamGrantEpoch
+      )
+        await withDatabaseShortRead(signal, readGrants, getDatabase());
       if (teamReturnTask && tx) {
         try {
           await assertAccountTeamReturn(
@@ -682,14 +725,15 @@ export function createProductionAccountModel(
     }
     async function assertTeamGrant(
       signal: AbortSignal,
+      sql: BusinessTransaction,
       tx?: BusinessTransaction,
     ) {
       if (!wanted.teamGrantEpoch) return;
-      const grant = tx
-        ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
-        : await getDatabase().begin((read) =>
-            readTeamTaskPluginGrant(read, teamEmployee),
-          );
+      const grant = await readTeamTaskPluginGrant(
+        sql,
+        teamEmployee,
+        tx !== undefined,
+      );
       if (grant !== wanted.teamGrantEpoch) return denied();
       if (tx) {
         if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
@@ -735,7 +779,7 @@ export function createProductionAccountModel(
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
-      session: sessions,
+      session: proofSessions,
       assertHostCurrent: assertAdmission,
       withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
       proof: {
