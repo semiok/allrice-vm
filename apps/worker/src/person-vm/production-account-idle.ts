@@ -72,9 +72,8 @@ export function createProductionAccountIdle(input: {
     settled: Promise<void>;
   };
   const pending = new Set<PendingBrowserCheck>();
-  const queue = createDEntryTaskQueue(undefined, input.account, {
-    requireCutover: true,
-  });
+  const browserCarriers = new Set<{ host: DEntryAccountHostKey }>();
+  let taskQueue: ReturnType<typeof createDEntryTaskQueue> | undefined;
 
   function observeBrowserPresence(
     host: DEntryAccountHostKey,
@@ -121,7 +120,13 @@ export function createProductionAccountIdle(input: {
   }
 
   function assertBrowserQuiet(host: DEntryAccountHostKey) {
-    if (hasBrowserPresence(host)) throw new PersonVmError('VM_ACTIVE');
+    if (
+      hasBrowserPresence(host) ||
+      [...browserCarriers].some(({ host: connected }) =>
+        sameDEntryAccountHost(connected, host),
+      )
+    )
+      throw new PersonVmError('VM_ACTIVE');
     if (
       [...pending].some(
         ({ host: checkingHost, checking }) =>
@@ -129,6 +134,21 @@ export function createProductionAccountIdle(input: {
       )
     )
       throw unavailable();
+  }
+
+  /** Count the authenticated mux until it joins, including before its first
+   * keepalive. The ordinary 20-minute idle policy still uses presence proofs. */
+  async function withBrowserCarrier<T>(
+    host: DEntryAccountHostKey,
+    work: () => Promise<T>,
+  ) {
+    const connection = { host };
+    browserCarriers.add(connection);
+    try {
+      return await work();
+    } finally {
+      browserCarriers.delete(connection);
+    }
   }
 
   function trackBrowserPresence(
@@ -199,6 +219,13 @@ export function createProductionAccountIdle(input: {
     let offered = false;
     let retainIdleWindow = false;
     try {
+      const queue = (taskQueue ??= createDEntryTaskQueue(
+        undefined,
+        input.account,
+        {
+          requireCutover: true,
+        },
+      ));
       const started = monotonic();
       const [scope, physical] = await Promise.all([
         input.account.read(personId),
@@ -399,6 +426,7 @@ export function createProductionAccountIdle(input: {
     observeBrowserPresence,
     trackBrowserPresence,
     assertBrowserQuiet,
+    withBrowserCarrier,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };

@@ -267,7 +267,14 @@ export function createProductionAccountWorkbench(input: {
   }
   const workbench = createStageAAccountWorkbenchOwner({
     runtime,
-    openCarrier: input.openCarrier,
+    async openCarrier(opening) {
+      const carrier = await input.openCarrier(opening);
+      return {
+        ...carrier,
+        mux: (request) =>
+          idle.withBrowserCarrier(opening.host, () => carrier.mux(request)),
+      };
+    },
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
     trackBrowserPresence: idle.trackBrowserPresence,
