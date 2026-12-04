@@ -187,9 +187,20 @@ export async function workbenchOriginFileAccess(
       owner_id: string;
       workspace_id: string;
       visibility: 'private' | 'workspace' | 'organization';
+      brand_media: { ticket: unknown } | null;
     }[]
   >`
-    select o.id,o.owner_id,o.workspace_id,o.visibility from allrice_storage_objects o
+    select o.id,o.owner_id,o.workspace_id,o.visibility,(
+      select jsonb_build_object('ticket',q.input->'brandMediaAi')
+      from allrice_deliverable_versions v
+      join allrice_workbench_artifacts a on a.version_id=v.id
+        and a.organization_id=v.organization_id and a.workspace_id=v.workspace_id and a.owner_id=v.owner_id
+      left join allrice_d_entry_task_queue q on q.id=a.run_id and q.source='prompt'
+        and q.organization_id=a.organization_id and q.workspace_id=a.workspace_id and q.person_id=a.owner_id
+      where v.object_id=o.id and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
+        and v.owner_id=o.owner_id and a.request_id like 'brand-media:ai-delivery:%'
+      limit 1
+    ) as brand_media from allrice_storage_objects o
     join allrice_workspaces w on w.id=o.workspace_id and w.archived_at is null
     where o.id=${originObjectId} and o.organization_id=${context.organizationId}
       and o.state='ready' and o.deleted_at is null
@@ -197,6 +208,21 @@ export async function workbenchOriginFileAccess(
     ${lockForWrite ? sql`for share of o,w` : sql``}
   `;
   if (!origin) return denied;
+  if (origin.brand_media) {
+    const { canReadBrandMediaDelivery } =
+      await import('./brand-media/delivery-access.ts');
+    const verify = (tx: TransactionSql) =>
+      canReadBrandMediaDelivery(
+        tx,
+        context,
+        origin.id,
+        origin.brand_media!.ticket,
+        lockForWrite,
+      );
+    const permitted =
+      'savepoint' in sql ? await verify(sql) : await sql.begin(verify);
+    if (!permitted) return denied;
+  }
   if (current) {
     const principal = await readContentPrincipal(
       { ...context, workspaceId: origin.workspace_id },

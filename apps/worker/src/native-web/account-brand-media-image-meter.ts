@@ -1,9 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { BrandMediaAiTicket } from '@allrice/contracts';
 import {
+  BrandMediaAiTicketSchema,
+  type BrandMediaAiTicket,
+  type DEntryAccountHostKey,
+} from '@allrice/contracts';
+import {
+  assertDEntryAccountHostWriter,
   brandMediaAiThread,
   DataAccessError,
   getDatabase,
+  lockBrandMediaAiSettlement,
+  recordBrandMediaAiUnknown,
+  type DEntryTaskClaim,
   type readPlatformModelSettings,
 } from '@allrice/database';
 import {
@@ -13,6 +21,104 @@ import {
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import { HandlerError } from '../errors.js';
+
+export const brandMediaImageBeforeSend = 'IMAGE_SEND_NOT_STARTED';
+
+/** A4 adoption proves that the old attempt cannot begin a new send. A
+ * previous send still needs its real transport receipt or stop evidence. */
+export async function reconcileAdoptedBrandMediaImage(
+  host: DEntryAccountHostKey,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+) {
+  const previous = task.attempt;
+  if (
+    !previous ||
+    previous.generation === host.generation ||
+    (task.state !== 'recovering' && task.state !== 'uncertain')
+  )
+    return;
+  const ticket = BrandMediaAiTicketSchema.parse(task.input.brandMediaAi);
+  if (ticket.input.operation !== 'image') return;
+  const db = getDatabase();
+  await db.begin(async (tx) => {
+    await assertDEntryAccountHostWriter(tx, host, true);
+    const [adopted] = await tx`select id from allrice_d_entry_task_queue
+      where id=${task.id} and claim_id=${task.claimId}
+        and claim_generation=${host.generation}
+        and native_attempt_id=${previous.attemptId}
+        and native_generation=${previous.generation}
+        and person_id=${host.personId} and organization_id=${host.organizationId}
+        and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
+        and state in ('recovering','uncertain') for share`;
+    if (!adopted) return;
+    await lockBrandMediaAiSettlement(tx, task.id);
+    const [operation] = await tx<
+      {
+        id: string;
+        error_code: string | null;
+        gateway_call: string | null;
+        attempt_id: string | null;
+        owner_id: string | null;
+        receipt: ModelAttemptReceipt | null;
+      }[]
+    >`select i.id,i.error_code,c.id as gateway_call,a.id as attempt_id,
+               a.owner_id,a.receipt from allrice_image_operations i
+      left join allrice_model_gateway_calls c on c.organization_id=i.organization_id and c.person_id=i.owner_id
+        and c.binding#>>'{native,callId}'=i.id::text
+        and c.binding#>>'{execution,runId}'=i.run_id::text
+        and c.binding->>'allriceThreadRef'=i.session_id::text
+        and c.binding#>>'{vm,vmId}'=${host.vmId}
+        and c.binding#>>'{vm,instanceId}'=${previous.instanceId}
+        and c.binding#>>'{vm,leaseEpoch}'=${String(previous.leaseEpoch)}
+      left join allrice_model_gateway_attempts a on a.call_id=c.id and a.person_id=c.person_id
+      where i.run_id=${task.id} and i.session_id=${task.threadId}
+        and i.organization_id=${host.organizationId} and i.owner_id=${host.personId}
+        and i.workspace_id=${task.workspaceId} and i.call_id='brand-media:ai-image'
+        and i.status='running' for update of i`;
+    if (!operation) return;
+    signal.throwIfAborted();
+    const knownUnsent =
+      operation.receipt?.dispatchObserved === false ||
+      (!operation.receipt &&
+        (operation.error_code === brandMediaImageBeforeSend ||
+          !operation.gateway_call));
+    if (
+      knownUnsent &&
+      !operation.receipt &&
+      operation.attempt_id &&
+      operation.gateway_call &&
+      operation.owner_id
+    ) {
+      const store = createPostgresModelGatewayStore(db, undefined, tx);
+      await store.finishAttempt({
+        id: operation.attempt_id,
+        callId: operation.gateway_call,
+        personId: host.personId,
+        ownerId: operation.owner_id,
+        kind: 'model',
+        protocol: 'openai-responses',
+        dispatchObserved: false,
+        httpStatus: null,
+        terminal: null,
+        outcome: 'failed',
+        usage: {
+          inputTokens: null,
+          outputTokens: null,
+          totalTokens: null,
+          cachedInputTokens: null,
+          usageComplete: false,
+          cacheUsageKnown: false,
+        },
+      });
+    }
+    await tx`update allrice_image_operations
+      set status=${knownUnsent ? 'failed' : 'unknown'},completed_at=now(),
+        error_code=${knownUnsent ? brandMediaImageBeforeSend : 'IMAGE_RESULT_UNKNOWN'}
+      where id=${operation.id} and status='running'`;
+    if (!knownUnsent) await recordBrandMediaAiUnknown(tx, ticket, task.id);
+  });
+}
 
 /** The completed assistant attempt chose the route. The delivery tool cannot
  * choose a provider, credential or accounting principal. */
@@ -60,8 +166,14 @@ export async function openBrandMediaImageMeter(
   model: string,
   description: string,
   signal: AbortSignal,
+  transaction: Parameters<typeof assertDEntryAccountHostWriter>[0],
 ) {
   const store = createPostgresModelGatewayStore(getDatabase());
+  const reservation = createPostgresModelGatewayStore(
+    getDatabase(),
+    undefined,
+    transaction,
+  );
   const { native } = source;
   const binding: ModelCallBinding = {
     ...source,
@@ -76,7 +188,7 @@ export async function openBrandMediaImageMeter(
     },
   };
   signal.throwIfAborted();
-  const callId = await store.claimCall(
+  const callId = await reservation.claimCall(
     binding,
     createHash('sha256')
       .update(JSON.stringify([model, description]))
@@ -90,7 +202,7 @@ export async function openBrandMediaImageMeter(
     kind: 'model',
     protocol: 'openai-responses',
   };
-  if (!(await store.tryStartAttempt(attempt)))
+  if (!(await reservation.tryStartAttempt(attempt)))
     throw new HandlerError(
       'IMAGE_RATE_LIMITED',
       '当前模型调用名额已满，请稍后重试。',

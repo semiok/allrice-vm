@@ -37,6 +37,7 @@ import {
   commandBrandMediaUser,
   readBrandMedia,
   readBrandMediaAiRuns,
+  readWorkbenchFile,
   cancelBrandMediaAiRun,
   brandMediaAiThread,
   createChatSession,
@@ -5834,6 +5835,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         { draft: { title: '冬日慢茶', text: '冬天，客人们走进店里取暖。' } },
       );
       const articleId = draft.receipt.articleId!;
+      await expect(
+        readBrandMediaAiRuns(context, access, {
+          articleId,
+          draftReceipt: true,
+        }),
+      ).resolves.toMatchObject([{ id: draft.receipt.id, state: 'succeeded' }]);
       async function article() {
         const record = await readBrandMedia(
           context,
@@ -5886,6 +5893,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       const sourceId = original.body?.objectId;
       if (!sourceId) throw Error('Missing original BrandMedia draft file');
+      const [derived] = await db<{ object_id: string }[]>`
+        select v.object_id from allrice_workbench_artifacts a
+        join allrice_deliverable_versions v on v.id=a.version_id
+        where a.run_id=${rewrite.receipt.id}`;
+      if (!derived) throw Error('Missing BrandMedia conflict file');
+      await expect(
+        readWorkbenchFile(context, derived.object_id, db),
+      ).resolves.toMatchObject({ object: { id: derived.object_id } });
+      const imageInput = {
+        operation: 'image',
+        articleId,
+        expectedRevision: original.revision + 1,
+        description: '冬季门店画面',
+        requestId: randomUUID(),
+      } satisfies BrandMediaAiInput;
       await db`update allrice_storage_objects set retention_until=clock_timestamp()-interval '1 second' where id=${sourceId}`;
       try {
         const expired = (await readBrandMediaAiRuns(context, access)).find(
@@ -5896,16 +5918,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           readBrandMediaAiRuns(context, access, { articleId }),
         ).rejects.toMatchObject({ code: 'source_unavailable' });
+        await expect(
+          readWorkbenchFile(context, derived.object_id, db),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        await expect(enqueue(imageInput)).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
       } finally {
         await db`update allrice_storage_objects set retention_until=null where id=${sourceId}`;
       }
-      const imageInput = {
-        operation: 'image',
-        articleId,
-        expectedRevision: original.revision + 1,
-        description: '冬季门店画面',
-        requestId: randomUUID(),
-      } satisfies BrandMediaAiInput;
       await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','false') where singleton`;
       await expect(enqueue(imageInput)).rejects.toMatchObject({
         code: 'image_channel_unavailable',

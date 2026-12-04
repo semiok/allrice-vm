@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ServerResponse } from 'node:http';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { deliverAccountBrandMedia } from './account-brand-media-result.js';
+import { reconcileAdoptedBrandMediaImage } from './account-brand-media-image-meter.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryDelegationStatusSchema,
@@ -2389,6 +2390,8 @@ export function createProductionStageAAccountControl(input: {
     });
     async function observeTask(task: DEntryTaskClaim, signal: AbortSignal) {
       const attempt = task.attempt;
+      if (task.input.brandMediaAi)
+        await reconcileAdoptedBrandMediaImage(entry.host, task, signal);
       if (
         task.source === 'delegation' &&
         (task.state === 'uncertain' ||

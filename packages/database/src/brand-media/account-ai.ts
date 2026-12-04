@@ -27,6 +27,7 @@ import {
   writeDEntryToolStorage,
 } from '../d-entry-tool-storage.ts';
 import { allocateWorkbenchFileName } from '../workbench-file-name.ts';
+import { readWorkbenchFilePolicy } from '../workbench-file-access.ts';
 import { DataAccessError } from '../data.ts';
 import { assertBrandContentFile } from '../brand-content/authority.ts';
 import {
@@ -34,7 +35,7 @@ import {
   brandContentDigest,
 } from '../brand-content/rules.ts';
 import {
-  ReferenceSelectionUnavailableError,
+  ReferenceRuntimeError,
   readReferenceSelection,
   retrieveReferenceKnowledgeInTransaction,
 } from '../reference-runtime.ts';
@@ -196,11 +197,7 @@ export async function assertBrandMediaAiTicket(
   );
   await requireCapabilities(tx, ticket);
   if (runId) {
-    if (
-      !ticket.sources &&
-      (ticket.input.operation === 'draft' ||
-        ticket.input.operation === 'rewrite')
-    )
+    if (!ticket.sources && ticket.input.operation !== 'topics')
       throw new BrandMediaError('source_reference_invalid');
     if (
       (await readBrandMediaAiReceipt(tx, scope, runId))?.state === 'cancelled'
@@ -229,12 +226,34 @@ export async function readBrandMediaAiSourceDeadline(
   if (!objects.length && !revisions.length) return;
   const started = performance.now();
   const [remaining] = await tx<{ ms: number | null }[]>`
-    select extract(epoch from (min(retention_until)-clock_timestamp()))::float8 * 1000 as ms
-    from allrice_storage_objects
-    where id=any(${objects}::uuid[]) or id in (
-      select file_object_id from allrice_knowledge_revisions
-      where id=any(${revisions}::uuid[])
-    )`;
+    with recursive source_objects(id) as (
+      (select unnest(${objects}::uuid[])
+       union select r.file_object_id from allrice_knowledge_revisions r
+         where r.id=any(${revisions}::uuid[])
+       union select b.origin_object_id from allrice_knowledge_revisions r
+         join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
+         where r.id=any(${revisions}::uuid[]))
+      union
+      select child.id from source_objects s
+        join allrice_deliverable_versions v on v.object_id=s.id
+        join allrice_workbench_artifacts a on a.version_id=v.id
+          and a.request_id like 'brand-media:ai-delivery:%'
+        join allrice_d_entry_task_queue q on q.id=a.run_id
+        cross join lateral (
+          select (q.input#>>'{brandMediaAi,sources,body,objectId}')::uuid as id
+          union select (pin->'file'->>'objectId')::uuid
+            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
+          union select r.file_object_id
+            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
+            join allrice_knowledge_revisions r on r.id=(pin->>'revisionId')::uuid
+          union select b.origin_object_id
+            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
+            join allrice_knowledge_revisions r on r.id=(pin->>'revisionId')::uuid
+            join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
+        ) child where child.id is not null
+    )
+    select extract(epoch from (min(o.retention_until)-clock_timestamp()))::float8 * 1000 as ms
+    from source_objects s join allrice_storage_objects o on o.id=s.id`;
   if (remaining?.ms == null) return;
   const deadline = started + remaining.ms;
   return () => {
@@ -320,7 +339,18 @@ async function writingMaterial(
     sources,
     body,
     excerpts,
-    files: references.flatMap(({ file }) => (file ? [file] : [])),
+    files: await Promise.all(
+      references.flatMap(({ file }) =>
+        file
+          ? [
+              readWorkbenchFilePolicy(file.object.id, tx).then((policy) => ({
+                ...file,
+                fileName: policy?.file_name,
+              })),
+            ]
+          : [],
+      ),
+    ),
   };
 }
 
@@ -342,6 +372,19 @@ async function readArticle(
   );
   if (record.view !== 'article') throw new BrandMediaError('not_found');
   return record.article;
+}
+
+export async function assertBrandMediaImageArticle(
+  tx: TransactionSql,
+  context: RequestContext,
+  ticket: BrandMediaAiTicket,
+) {
+  if (ticket.input.operation !== 'image')
+    throw new BrandMediaError('source_reference_invalid');
+  const scope = brandMediaAiScope(ticket);
+  const article = await readArticle(tx, scope, ticket.input.articleId);
+  await assertArticle(tx, context, scope, article);
+  return article;
 }
 
 function assertRevision(actual: number, expected: number) {
@@ -396,11 +439,18 @@ export async function prepareBrandMediaAiInput(
       ),
     };
   }
-  const article = await readArticle(tx, scope, input.articleId);
+  const article =
+    input.operation === 'image'
+      ? await assertBrandMediaImageArticle(tx, context, ticket)
+      : await readArticle(tx, scope, input.articleId);
   assertRevision(article.revision, input.expectedRevision);
   if (article.publication.state === 'published')
     throw new BrandMediaError('invalid_state');
-  if (input.operation === 'image') return { brief: { title: article.title } };
+  if (input.operation === 'image')
+    return {
+      brief: { title: article.title },
+      sources: { body: article.body, references: article.references },
+    };
   return {
     brief: {
       ...(await readBrandMediaWritingSource(tx, scope, article.id)),
@@ -543,7 +593,7 @@ async function projectReadable(
     if (
       !(error instanceof BrandContentError) &&
       !(error instanceof DataAccessError) &&
-      !(error instanceof ReferenceSelectionUnavailableError) &&
+      !(error instanceof ReferenceRuntimeError) &&
       !(error instanceof BrandMediaError)
     )
       throw error;
@@ -554,7 +604,7 @@ async function projectReadable(
 export function readBrandMediaAiRuns(
   context: RequestContext,
   access: DEntryBrandMediaAccess,
-  conflicts?: { articleId: string; before?: string },
+  history?: { articleId: string; before?: string; draftReceipt?: boolean },
 ) {
   return getDatabase().begin('isolation level repeatable read', async (tx) => {
     const { identity, bindingRevision } = access;
@@ -562,24 +612,29 @@ export function readBrandMediaAiRuns(
       identity: { ...identity, threadId: identity.threadId! },
     });
     await requireDEntryBrandMediaReadAccess(context, scope, access, tx);
-    if (conflicts) {
-      const article = await readArticle(tx, scope, conflicts.articleId);
+    if (history) {
+      const article = await readArticle(tx, scope, history.articleId);
       await assertArticle(tx, context, scope, article, false);
-      const history = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
-        and ledger.response->>'articleId'=${conflicts.articleId}
-        and ledger.response->>'state'='conflict' and ledger.response ? 'draft'
+      const edits = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
+        and ledger.response->>'articleId'=${history.articleId}
         ${
-          conflicts.before
+          history.draftReceipt
+            ? tx`and ledger.response->>'state'='succeeded'
+              and q.input#>>'{brandMediaAi,input,operation}'='draft'`
+            : tx`and ledger.response->>'state'='conflict' and ledger.response ? 'draft'`
+        }
+        ${
+          history.before
             ? tx`and q.position < (
-          select position from allrice_d_entry_task_queue prior where prior.id=${conflicts.before}
+          select position from allrice_d_entry_task_queue prior where prior.id=${history.before}
             and prior.person_id=q.person_id and prior.organization_id=q.organization_id
             and prior.workspace_id=q.workspace_id and prior.employee_instance_id=q.employee_instance_id
         )`
             : tx``
         }
-        order by q.position desc limit 10`;
+        order by q.position desc limit ${history.draftReceipt ? 1 : 10}`;
       const result = await Promise.all(
-        history.map((row) => projectReadable(tx, context, scope, row)),
+        edits.map((row) => projectReadable(tx, context, scope, row)),
       );
       access.signal.throwIfAborted();
       return result;
@@ -647,10 +702,10 @@ export async function guardBrandMediaAiEnqueue(
   if (input.operation !== 'topics') {
     // Recheck the frozen version before creating the A4 ticket, after root setup.
     const current = await prepareBrandMediaAiInput(tx, context, ticket, signal);
+    const sources = current.material?.sources ?? current.sources;
     if (
-      current.material &&
-      brandContentDigest(current.material.sources) !==
-        brandContentDigest(ticket.sources ?? null)
+      sources &&
+      brandContentDigest(sources) !== brandContentDigest(ticket.sources ?? null)
     )
       throw new BrandMediaError('source_changed');
   }

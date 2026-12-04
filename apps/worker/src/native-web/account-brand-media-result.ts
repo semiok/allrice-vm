@@ -7,6 +7,7 @@ import {
   type CodexImageReceipt,
 } from '@allrice/contracts';
 import {
+  assertBrandMediaImageArticle,
   BrandMediaError,
   brandMediaAiScope,
   brandMediaAiThread,
@@ -17,6 +18,7 @@ import {
   prepareBrandMediaAiInput,
   publishBrandMediaAiFile,
   readBrandMediaAiReceipt,
+  readBrandMediaAiSourceDeadline,
   readDEntryAccountModelSelection,
   readPlatformModelSettings,
   recordBrandMediaAiUnknown,
@@ -34,6 +36,7 @@ import { decodeGeneratedPng } from '../tool-broker/handlers/image.js';
 import {
   openBrandMediaImageMeter,
   readBrandMediaImageModel,
+  brandMediaImageBeforeSend,
 } from './account-brand-media-image-meter.js';
 import type { RequestContext } from '@allrice/contracts';
 
@@ -127,12 +130,20 @@ export async function deliverAccountBrandMedia(
       const id = randomUUID();
       const imageModel = resolveImageModel(configuration, {});
       await tx`insert into allrice_image_operations
-      (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status)
+      (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status,error_code)
       values (${id},${scope.organizationId},${scope.workspaceId},${scope.ownerId},${runId},
         ${brandMediaAiThread(ticket)},'brand-media:ai-image',${'sha256:' + createHash('sha256').update(description).digest('hex')},
-        'generate',${model.model},${imageModel},'running')`;
+        'generate',${model.model},${imageModel},'running',${brandMediaImageBeforeSend})`;
       return {
         id,
+        meter: await openBrandMediaImageMeter(
+          model,
+          id,
+          imageModel,
+          description,
+          signal,
+          tx,
+        ),
         configuration: PlatformModelConfigurationSchema.parse({
           ...configuration,
           workModel: model.model,
@@ -145,8 +156,7 @@ export async function deliverAccountBrandMedia(
     }),
   );
   if (!claim) return { state: 'uncertain' };
-  let settleMeter:
-    Awaited<ReturnType<typeof openBrandMediaImageMeter>> | undefined;
+  let settleMeter: typeof claim.meter | undefined = claim.meter;
   let dispatchObserved: boolean | null = false;
   type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;
   let providerResult: ProviderReceipt | undefined;
@@ -161,22 +171,30 @@ export async function deliverAccountBrandMedia(
   }
 
   try {
-    settleMeter = await openBrandMediaImageMeter(
-      claim.model,
-      claim.id,
-      claim.configuration.imageModel,
-      description,
-      signal,
-    );
     const result = await generateImage({
       configuration: claim.configuration,
       prompt: description,
       subscriptionSlot: claim.codex.slot,
       signal,
-      dispatchBrandMedia: (send) =>
-        db.begin((tx) =>
+      dispatchBrandMedia: async (send) => {
+        // This marker is committed before dispatch. It cannot roll back after
+        // an upstream write if the Worker loses its database connection.
+        await db.begin((tx) =>
+          current(tx, async () => {
+            const [reserved] =
+              await tx`update allrice_image_operations set error_code=null
+              where id=${claim.id} and run_id=${runId} and status='running'
+                and error_code=${brandMediaImageBeforeSend} returning id`;
+            if (!reserved) throw new DataAccessError('authorization_denied');
+          }),
+        );
+        await db.begin((tx) =>
           current(tx, async (context) => {
             await prepareBrandMediaAiInput(tx, context, ticket, signal);
+            const assertSourcesCurrent = await readBrandMediaAiSourceDeadline(
+              tx,
+              ticket,
+            );
             await lockDEntryAccountModelSelection(tx, ticket.identity);
             const saved = await readDEntryAccountModelSelection(
               ticket.identity,
@@ -209,9 +227,11 @@ export async function deliverAccountBrandMedia(
                   { ...ticket.identity, codex: claim.codex },
                   signal,
                   async (assertLoginCurrent) => {
-                    assertLoginCurrent?.();
-                    dispatchObserved = null;
-                    await send();
+                    await send(() => {
+                      assertLoginCurrent?.();
+                      assertSourcesCurrent?.();
+                      dispatchObserved = null;
+                    });
                     dispatchObserved = true;
                   },
                   locked,
@@ -219,7 +239,8 @@ export async function deliverAccountBrandMedia(
               tx,
             );
           }),
-        ),
+        );
+      },
     });
     providerResult = result;
     await settleMeter({
@@ -236,7 +257,8 @@ export async function deliverAccountBrandMedia(
       'png',
     );
     const receipt = await db.begin((tx) =>
-      current(tx, async () => {
+      current(tx, async (context) => {
+        await assertBrandMediaImageArticle(tx, context, ticket);
         await tx`update allrice_image_operations set status='succeeded',completed_at=now(),
         result=${tx.json({ modelContent: JSON.stringify(file), summary: '已生成配图' })}
         where id=${claim.id} and run_id=${runId} and status='running'`;
@@ -270,7 +292,7 @@ export async function deliverAccountBrandMedia(
       terminal: providerResult ? 'completed' : failure ? 'failed' : null,
       outcome: providerResult
         ? 'closed'
-        : known && joined
+        : known && (joined || dispatchObserved === false)
           ? 'failed'
           : 'unknown',
       relayJoined: joined,

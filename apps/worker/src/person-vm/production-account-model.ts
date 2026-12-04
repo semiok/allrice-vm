@@ -12,6 +12,7 @@ import {
 import {
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
+  lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
@@ -639,6 +640,7 @@ export function createProductionAccountModel(
       let assertSourcesCurrent: (() => void) | undefined;
       if (brandMediaAi) {
         if (tx) {
+          await lockBrandMediaAiSettlement(tx, exactTaskId);
           const ticket = await assertBrandMediaAiTicket(
             tx,
             context,

@@ -336,10 +336,25 @@ function ArticleDetail({
   const [rewriting, setRewriting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [fileError, setFileError] = useState('');
+  const [draftReceipt, setDraftReceipt] = useState<BrandMediaAiRun>();
+  const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
+  useEffect(() => {
+    if (!aiEnabled || loadedDraft) return;
+    let active = true;
+    void client.aiDraftReceipt(article.id).then(
+      (receipt) => {
+        if (active) setDraftReceipt(receipt);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [aiEnabled, article.id, client, loadedDraft]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
     if (!article.body) return;
@@ -501,7 +516,10 @@ function ArticleDetail({
         </form>
       )}
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
-      {aiStatus(aiRuns.find(({ input }) => input.operation === 'draft'))}
+      {aiStatus(
+        loadedDraft ??
+          (draftReceipt?.articleId === article.id ? draftReceipt : undefined),
+      )}
       {aiEnabled && (
         <BrandMediaAiHistory articleId={article.id} client={client} />
       )}

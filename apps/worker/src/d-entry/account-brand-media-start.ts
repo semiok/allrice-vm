@@ -64,11 +64,12 @@ export async function startAccountBrandMedia(
   const { brief } = initial.prompt;
   const material =
     'material' in initial.prompt ? initial.prompt.material : undefined;
+  const sources = material?.sources ?? initial.prompt.sources;
   const frozen: BrandMediaAiTicket = {
     identity: ticket.identity,
     bindingRevision: ticket.bindingRevision,
     input: ticket.input,
-    ...(material && { sources: material.sources }),
+    ...(sources && { sources }),
   };
   const storage = accountBrandMediaStorage();
   let previousText: string | undefined;
@@ -91,7 +92,7 @@ export async function startAccountBrandMedia(
     const textFile =
       file.object.mediaType.startsWith('text/') ||
       file.object.mediaType === 'application/json';
-    const label = '参考资料 ' + (index + 1);
+    const label = file.fileName ?? '参考资料 ' + (index + 1);
     let content: string;
     try {
       content = textFile

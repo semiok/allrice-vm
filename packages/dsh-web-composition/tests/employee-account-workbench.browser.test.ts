@@ -7778,6 +7778,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { cause },
             );
           });
+          await aiRunner.close();
+          brandAi = undefined;
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
@@ -8131,13 +8133,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.url() === selectUrl &&
             typeof request.postDataJSON()?.operationId === 'string';
           const focusDispatched = Promise.withResolvers<void>();
+          const creationPersisted = Promise.withResolvers<void>();
+          void creationPersisted.promise.catch(() => {});
           const holdCreation = async (route: Route) => {
             if (!isCreation(route.request())) return route.fallback();
-            const reply = await route.fetch();
-            // The carrier has chosen the new root. Keep Chromium on the old
-            // root across at least one background renewal.
-            await Promise.all([delay(2_200), focusDispatched.promise]);
-            await route.fulfill({ response: reply });
+            try {
+              const reply = await route.fetch();
+              if (!reply.ok())
+                throw Error(
+                  `Fixture new-session selection failed ${reply.status()} ${await reply.text()}`,
+                );
+              creationPersisted.resolve();
+              // Keep Chromium on the old root across at least one renewal.
+              await Promise.all([delay(2_200), focusDispatched.promise]);
+              await route.fulfill({ response: reply });
+            } catch (error) {
+              creationPersisted.reject(error);
+              await route.abort().catch(() => {});
+            }
           };
           await page.route(selectUrl, holdCreation);
           const selectionReceipt = page.waitForResponse((reply) =>
@@ -8239,7 +8252,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .getByRole('button', { name: /和 产品策划 开新会话/ })
               .click();
-            await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
+            await waitForAccountFixture(
+              'new-session creation',
+              creationPersisted.promise,
+            );
+            expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
             expect(created.employeeInstanceId).toBe(employeeInstanceId);
             expect(created.threadId).not.toBe(threadId);

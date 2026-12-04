@@ -151,14 +151,15 @@ export async function employeeBrandMediaAi(
       const query = new URL(request.url).searchParams;
       const articleId = query.get('articleId');
       const before = query.get('before');
-      const conflicts = articleId
+      const history = articleId
         ? {
             articleId: UuidSchema.parse(articleId),
             ...(before && { before: UuidSchema.parse(before) }),
+            draftReceipt: query.get('receipt') === 'draft',
           }
         : undefined;
       return Response.json(
-        await readBrandMediaAiRuns(context, access, conflicts),
+        await readBrandMediaAiRuns(context, access, history),
         {
           headers: workbenchFileHeaders,
         },
