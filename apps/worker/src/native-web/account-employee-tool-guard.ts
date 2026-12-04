@@ -52,7 +52,7 @@ type VocationalRegistration = {
 };
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v10';
+  'account-employee-tool-prompt-v11';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -1192,23 +1192,43 @@ export function installAccountEmployeeToolGuard(
     const subagentAssembly =
       request.signal && subagentAssemblies.get(request.signal);
     const subagents = options.subagents?.authority;
-    const subagentEpoch =
-      nativeSubagent &&
-      (nativeSubagent.epoch ||
-        (nativeSubagent.tools && subagentAssembly
-          ? subagentAssembly.epoch
-          : undefined));
-    const assertSubagent = async (signal: AbortSignal) => {
+    const requiredSubagentEpoch = nativeSubagent?.epoch;
+    let subagentEpoch =
+      requiredSubagentEpoch ??
+      (nativeSubagent?.tools ? subagentAssembly?.epoch : undefined);
+    const assertSubagent = async (epoch: string, signal: AbortSignal) => {
       if (
-        subagentEpoch &&
-        (!request.sessionId ||
-          !subagents ||
-          (await subagents.readGrant(request.sessionId, signal)) !==
-            subagentEpoch)
+        !request.sessionId ||
+        !subagents ||
+        (await subagents.readGrant(request.sessionId, signal)) !== epoch
       )
         throw Error('D_ENTRY_ACCOUNT_SUBAGENT_GRANT_REVOKED');
     };
-    await assertSubagent(request.signal ?? options.lifetime);
+    if (subagentEpoch) {
+      const signal = request.signal ?? options.lifetime;
+      try {
+        await assertSubagent(subagentEpoch, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        options.lifetime.throwIfAborted();
+        const agent = subagentAssembly?.agent;
+        if (
+          requiredSubagentEpoch ||
+          !agent ||
+          agent.id !== request.sessionId ||
+          options.delegationDepthOf(agent) !== 0 ||
+          !(error instanceof DOMException && error.name === 'TimeoutError')
+        )
+          throw error;
+        // A root reply can continue with the optional subagent tools omitted.
+        // Their schemas, policy and epoch are projected out before the reference.
+        subagentEpoch = undefined;
+        ctx.logger.warn('Account subagent grant read failed', {
+          stage: 'model-preparation',
+          reason: 'TIMEOUT',
+        });
+      }
+    }
     const subagentSchemas =
       nativeSubagent?.tools &&
       !request.purpose &&
@@ -1251,7 +1271,7 @@ export function installAccountEmployeeToolGuard(
       }),
       ...((proof || subagentEpoch) && {
         async assertCurrent(signal: AbortSignal) {
-          await assertSubagent(signal);
+          if (subagentEpoch) await assertSubagent(subagentEpoch, signal);
           if (!proof) return;
           const current = await options.antCollab!.liveGrant(
             proof.agent,

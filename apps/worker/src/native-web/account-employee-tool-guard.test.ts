@@ -413,6 +413,104 @@ it('rejects a late managed tool from a revoked subagent even after reinstall', a
   }
 });
 
+it('clears an optional tool dispatch after timeout and preserves strict model grant failures', async () => {
+  const { ctx } = await createToolRuntime();
+  const lifetime = new AbortController();
+  const caller = new AbortController();
+  const agent = { id: randomUUID() } as Agent;
+  const epoch = randomUUID();
+  const timeout = new DOMException('Grant read timed out', 'TimeoutError');
+  const cancellation = new DOMException('Turn cancelled', 'AbortError');
+  const readGrant = vi.fn<() => Promise<string | null>>(async () => epoch);
+  const readCurrent = vi.fn();
+  const execute = vi.fn(async () => 'listed');
+  ctx.tools.register(
+    defineTool({
+      name: 'list_agents',
+      description: 'List child sessions.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      execute,
+    }),
+  );
+  try {
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      joinContextSections: () => '',
+      readCurrent,
+      subagents: {
+        authority: {
+          readGrant,
+          childEpoch: () => undefined,
+          spawningEpoch: () => undefined,
+          execute: (_agent, _epoch, run) => run(),
+        },
+        definitions: new Map([['list_agents', ctx.tools.get('list_agents')!]]),
+      },
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    })!;
+    const signal = caller.signal;
+    const { tools } = await ctx.systemPrompt.assemble({
+      scope: agent,
+      agent,
+      signal,
+    });
+    expect(readGrant).toHaveBeenCalledOnce();
+    const request = {
+      provider: 'openai-codex',
+      model: 'fixture',
+      sessionId: agent.id,
+      messages: [],
+      signal,
+      tools,
+    };
+    const origin = { tools: true };
+    const admitted = await prepare(request, undefined, origin);
+    expect(admitted?.subagentGrantEpoch).toBe(epoch);
+    expect(admitted?.request.tools?.map(({ name }) => name)).toContain(
+      'list_agents',
+    );
+    readGrant.mockRejectedValueOnce(timeout);
+    const reduced = await prepare(request, undefined, origin);
+    expect(reduced?.subagentGrantEpoch).toBeUndefined();
+    expect(reduced?.request.tools).toEqual([]);
+    await expect(
+      ctx.tools.execute({
+        agent,
+        name: 'list_agents',
+        arguments: {},
+        callId: randomUUID() as ToolExecutionInput['callId'],
+        signal,
+      }),
+    ).resolves.toMatchObject({ isError: true });
+    expect(readCurrent).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    readGrant.mockRejectedValueOnce(timeout);
+    await expect(
+      prepare(request, undefined, { tools: true, epoch }),
+    ).rejects.toBe(timeout);
+    readGrant.mockResolvedValueOnce(null);
+    await expect(prepare(request, undefined, { tools: true })).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_SUBAGENT_GRANT_REVOKED',
+    );
+    readGrant.mockImplementationOnce(async () => {
+      caller.abort(cancellation);
+      throw timeout;
+    });
+    await expect(prepare(request, undefined, { tools: true })).rejects.toBe(
+      cancellation,
+    );
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
 it('keeps native file references without mounting preset filesystem tools or their prompt sections', () => {
   const plugins = accountEmployeePresetTools([
     { name: '@deepseek-ai/dsh-file-reference-local' },
@@ -445,6 +543,7 @@ it.each([
   'account-employee-tool-prompt-v7',
   'account-employee-tool-prompt-v8',
   'account-employee-tool-prompt-v9',
+  'account-employee-tool-prompt-v10',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
