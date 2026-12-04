@@ -7423,25 +7423,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await publishDirectory(browserDirectory());
               }
 
-              const stableSelection = await delayHostSelection(
-                pendingB.threadId,
+              await waitForFocusedRoot(pendingB);
+              const stableOpening = await holdBrandPanelOpening(
+                pendingB.employeeInstanceId,
               );
+              let stableSelects = 0;
+              const countStableSelect = (request: PlaywrightRequest) => {
+                if (request.method() === 'POST' && request.url() === selectUrl)
+                  stableSelects++;
+              };
+              page.on('request', countStableSelect);
               try {
                 await openDetails('数据分析');
                 await brandShortcut.click();
                 await waitForAccountFixture(
-                  'the same employee reselection',
-                  stableSelection.requested,
+                  'the same employee opening with its current Host receipt',
+                  stableOpening.requested,
                 );
+                expect(stableSelects).toBe(0);
                 expect(await brandWorkspace.isVisible()).toBe(false);
-                stableSelection.resume();
+                await draft.waitFor();
+                await stableOpening.release();
                 await brandWorkspace.waitFor();
+                expect(stableSelects).toBe(0);
                 await brandWorkspace
                   .getByRole('button', { name: '返回聊天' })
                   .click();
                 await draft.waitFor();
               } finally {
-                await stableSelection.close();
+                page.off('request', countStableSelect);
+                await stableOpening.release();
               }
 
               await page.setViewportSize({ width: 390, height: 900 });

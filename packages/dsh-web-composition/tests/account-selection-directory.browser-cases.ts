@@ -14,11 +14,11 @@ import {
   accountFramePrefix,
   type AccountBootstrap,
   type AccountDirectory,
-} from '../../../lib/d-entry/account-workbench-wire';
-import { createBrowserArtifacts } from '../../../../../packages/dsh-web-composition/tests/browser-artifacts';
-import { startInstalledProfile } from '../../../../../packages/dsh-web-composition/tests/installed-profile';
-import { buildF0BrowserFixture } from '../../../../../packages/dsh-web-composition/tests/fixtures/account-selection-directory-browser';
-import { employeeDetailsFixture } from '../../../test/employee-details-fixture';
+} from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import { createBrowserArtifacts } from './browser-artifacts';
+import { startInstalledProfile } from './installed-profile';
+import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
+import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
 
 type NativeRoot = {
   employee: 'a' | 'b';
@@ -198,13 +198,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
 
     beforeAll(async () => {
       host = await startInstalledProfile(
-        new URL('./account-selection-directory-client.js', import.meta.url),
+        new URL(
+          './fixtures/account-selection-directory-client.js',
+          import.meta.url,
+        ),
         {
           expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
-              '../../../../../packages/dsh-web-composition/tests/fixtures/account-workbench-host.js',
+              './fixtures/account-workbench-host.js',
               import.meta.url,
             ),
             patch: [
