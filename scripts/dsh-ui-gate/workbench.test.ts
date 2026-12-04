@@ -88,10 +88,16 @@ describe('workbench style policy', () => {
           return <Button {...props}>保存</Button>;
         }
         export function Cancel({style, className, ...props}) {
-          return <Button {...props} disabled={props.disabled}>取消</Button>;
+          const {disabled} = props;
+          return <Button {...(props)} disabled={disabled}>取消</Button>;
+        }
+        export function Wait({style, className, ...props}) {
+          (props.beforeRun)();
+          return <Button {...props}>等待</Button>;
         }`,
     });
     expect(issues).toEqual([
+      expect.objectContaining({ rule: 'ui-control-style' }),
       expect.objectContaining({ rule: 'ui-control-style' }),
     ]);
   });

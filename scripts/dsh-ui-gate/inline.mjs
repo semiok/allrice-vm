@@ -5,11 +5,19 @@ export function unwrapped(node) {
     node &&
     (ts.isParenthesizedExpression(node) ||
       ts.isAsExpression(node) ||
-      ts.isSatisfiesExpression(node))
+      ts.isSatisfiesExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isTypeAssertionExpression(node))
   ) {
     node = node.expression;
   }
   return node;
+}
+
+function outerExpression(node) {
+  let expression = node;
+  while (unwrapped(expression.parent) === node) expression = expression.parent;
+  return expression;
 }
 
 export function literal(node) {
@@ -209,15 +217,25 @@ export function staticExpressions(source) {
         node.text === declaration.name.text &&
         declarationOf(node) === declaration
       ) {
-        const use = node.parent;
+        const reference = outerExpression(node);
+        const use = reference.parent;
         if (ts.isJsxSpreadAttribute(use) || ts.isSpreadAssignment(use)) return;
+        if (
+          ts.isVariableDeclaration(use) &&
+          ts.isObjectBindingPattern(use.name)
+        )
+          return;
         const [target, key] = member(use);
         // Passing the object to a call or alias can put removed keys back.
         // Non-style property reads do not expose the rest object itself.
+        const memberUse = outerExpression(use);
         const invokesMember =
-          ts.isCallExpression(use.parent) && use.parent.expression === use;
+          (ts.isCallExpression(memberUse.parent) &&
+            memberUse.parent.expression === memberUse) ||
+          (ts.isTaggedTemplateExpression(memberUse.parent) &&
+            memberUse.parent.tag === memberUse);
         if (
-          target !== node ||
+          target !== reference ||
           !key ||
           key === 'style' ||
           key === 'className' ||
