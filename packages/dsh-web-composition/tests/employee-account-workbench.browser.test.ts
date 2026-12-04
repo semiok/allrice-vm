@@ -5365,15 +5365,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   enabled: true,
                   revision: 3,
                 });
-                // Install the fault after the write is already in flight.
-                // While its reply is held, the composer suppresses renewals.
-                recovery = await holdTeamRpc(
-                  (request) =>
-                    request.method() === 'POST' &&
-                    request.postDataJSON()?.endpoint ===
-                      'allrice-ant-collab/read',
-                  'unavailable',
+                const isTeamRead = (request: PlaywrightRequest) =>
+                  request.url() === teamRpcUrl &&
+                  request.method() === 'POST' &&
+                  request.postDataJSON()?.endpoint ===
+                    'allrice-ant-collab/read';
+                // The held write prevents new renewals. Join any read already
+                // on the wire before delivering the lost write reply.
+                await Promise.all(
+                  (await page.requests())
+                    .filter(isTeamRead)
+                    .map(async (request) => {
+                      await (await request.response())?.finished();
+                    }),
                 );
+                recovery = await holdTeamRpc(isTeamRead, 'unavailable');
                 alternating.release();
                 const recoveryRequest = await recovery.entered;
                 await clickComposerFirstFrame(true);
