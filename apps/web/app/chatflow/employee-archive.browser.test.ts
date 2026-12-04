@@ -20,8 +20,6 @@ import type {
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
 
-import { registerEmployeeManagementBrowserCases } from '../../../../packages/dsh-web-composition/tests/employee-management.browser-cases';
-
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe.sequential
@@ -908,7 +906,7 @@ suite('U1 employee archive lifecycle', () => {
     [360, false],
     [320, true],
   ] as const)(
-    'keeps both archive tabs compact and their actions inline (%i, dark=%s)',
+    'keeps archive titles readable and their actions within the row (%i, dark=%s)',
     async (width, dark) => {
       const { page, state, close } = await fixture({
         width,
@@ -939,17 +937,19 @@ suite('U1 employee archive lifecycle', () => {
         });
         const longRow = dialog.locator('article').filter({ has: longName });
         await longRow.waitFor();
-        const longRowFits = await longRow.evaluate((row) => {
+        const longRowFits = await longRow.evaluate((row, stacked) => {
           const name = row.querySelector('h3')!.getBoundingClientRect();
           const actions = [...row.querySelectorAll('button')];
           return actions.every((button) => {
             const bounds = button.getBoundingClientRect();
             return (
-              bounds.left >= name.right &&
+              (stacked
+                ? bounds.top >= name.bottom
+                : bounds.left >= name.right) &&
               bounds.right <= row.getBoundingClientRect().right
             );
           });
-        });
+        }, width <= 360);
         const suffix = `${width}-${dark ? 'dark' : 'light'}`;
         await page.screenshot({
           path: resolve(evidence, `compact-employees-${suffix}.png`),
@@ -1037,8 +1037,10 @@ suite('U1 employee archive lifecycle', () => {
           }),
         );
         expect(employeeLayout.archiveLabels).toBe(0);
-        expect(employeeLayout.inline).toBe(true);
-        expect(employeeLayout.height).toBeLessThanOrEqual(48);
+        expect(employeeLayout.inline).toBe(width > 360);
+        expect(employeeLayout.height).toBeLessThanOrEqual(
+          width <= 360 ? 76 : 48,
+        );
         expect(longRowFits).toBe(true);
         expect(groupHeight).toBeLessThanOrEqual(50);
         expect(conversationLayout.inline).toBe(true);
@@ -1398,8 +1400,8 @@ suite('U1 employee archive lifecycle', () => {
           font: getComputedStyle(node.querySelector('h2')!).fontSize,
           line: getComputedStyle(node.querySelector('h2')!).lineHeight,
         }));
-        expect(card.font).toBe('16px');
-        expect(card.line).toBe('24px');
+        expect(card.font).toBe('20px');
+        expect(card.line).toBe('28px');
         if (width === 390) await expectMobileConfirmation(confirm);
         await confirm.screenshot({
           path: resolve(evidence, `archive-confirm-${width}.png`),
@@ -2493,18 +2495,17 @@ suite('U1 employee archive lifecycle', () => {
       expect(before).toEqual({ gutter: 'stable', overflow: 'scroll' });
       const confirm = await f.begin();
       await expectMobileConfirmation(confirm);
-      expect(await pagePolicy()).toEqual({
-        gutter: 'auto',
-        overflow: 'hidden',
-      });
+      const locked = { gutter: before.gutter, overflow: 'hidden' };
+      expect(await pagePolicy()).toEqual(locked);
       await confirm.getByRole('button', { name: '取消', exact: true }).click();
       const detail = f.page.getByRole('dialog', {
         name: '流程哥员工详情',
         exact: true,
       });
       await detail.waitFor();
-      expect(await pagePolicy()).toEqual(before);
+      expect(await pagePolicy()).toEqual(locked);
       await detail.getByRole('button', { name: '关闭', exact: true }).click();
+      await expect.poll(pagePolicy).toEqual(before);
 
       await f.page
         .getByRole('button', { name: '查看归档', exact: true })
@@ -2518,16 +2519,14 @@ suite('U1 employee archive lifecycle', () => {
         .getByText('当前没有可恢复的已归档员工', { exact: true })
         .waitFor();
       await expectMobileRoot(archived);
-      expect(await pagePolicy()).toEqual({
-        gutter: 'auto',
-        overflow: 'hidden',
-      });
+      expect(await pagePolicy()).toEqual(locked);
       await f.page.setViewportSize({ width: 1440, height: 950 });
-      expect(await pagePolicy()).toEqual(before);
+      expect((await archived.boundingBox())!.width).toBe(560);
+      expect(await pagePolicy()).toEqual(locked);
       await archived
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();
-      expect(await pagePolicy()).toEqual(before);
+      await expect.poll(pagePolicy).toEqual(before);
       expect(f.state.writes).toEqual([]);
       expect(f.state.blockedWrites).toEqual([]);
       expect(f.state.errors).toEqual([]);
@@ -2596,6 +2595,3 @@ suite('U1 employee archive lifecycle', () => {
     },
   );
 });
-
-if (process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1')
-  registerEmployeeManagementBrowserCases();

@@ -229,12 +229,17 @@ export function EmployeeArchiveDialog({
         disablePointerDismissal={busy || sessionArchive.dialogOpen}
         onOpenChange={(open, event) => {
           if (open) return;
-          const menuOwnsEscape =
+          // The native row menu portals to the document and may leave focus on
+          // its trigger. Let that menu consume Escape before closing the list.
+          if (
             event.reason === 'escape-key' &&
-            event.event.target instanceof Element &&
-            event.event.target.closest('[role="menu"]');
-          if (busy || sessionArchive.dialogOpen || menuOwnsEscape)
+            listRoot.current?.ownerDocument.querySelector('[role="menu"]')
+          ) {
             event.cancel();
+            event.allowPropagation();
+            return;
+          }
+          if (busy || sessionArchive.dialogOpen) event.cancel();
           else close();
         }}
       >

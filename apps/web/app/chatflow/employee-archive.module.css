@@ -171,7 +171,14 @@
 }
 @media (max-width: 360px) {
   .employee {
+    grid-template-columns: 28px minmax(0, 1fr);
     gap: var(--ar-space-1);
     padding-inline: var(--ar-space-2);
+  }
+
+  .employeeActions {
+    grid-column: 2;
+    justify-content: flex-start;
+    flex-wrap: wrap;
   }
 }

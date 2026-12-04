@@ -1063,9 +1063,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
         // The shared dialog retains focus and its pinned footer as the fields scroll.
         await f.page.setViewportSize({ width, height: 480 });
         await paint(editor);
-        const fields = editor
-            .locator('form > div')
-            .filter({ has: editor.locator('fieldset') }),
+        const fields = editor.locator('form > div:has(> fieldset)'),
           footer = editor.locator('footer'),
           saveButton = editor.getByRole('button', {
             name: '保存',

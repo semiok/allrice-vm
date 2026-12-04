@@ -18,12 +18,14 @@ import { startInstalledProfile } from './installed-profile';
 const id = (n: number) =>
   `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const time = '2026-11-05T00:00:00.000Z';
-type TestWindow = Window & {
-  __u3EmployeeManagement: {
-    open(): void;
-    theme(mode: 'light' | 'dark'): void;
-  };
-};
+declare global {
+  interface Window {
+    __u3EmployeeManagement?: {
+      open(): void;
+      theme(mode: 'light' | 'dark'): void;
+    };
+  }
+}
 
 async function startEmployeeProfile() {
   const directory = await mkdtemp(join(tmpdir(), 'employee-u3-'));
@@ -98,6 +100,7 @@ async function routeDirectory(page: Page) {
     workspaceId: id(4),
     ownerId: id(5),
     source: details.profile.source,
+    creationSource: { kind: 'tenant_version', employeeVersionId: id(8) },
     kind: 'general',
     revision: 2,
     profile: {},
@@ -124,41 +127,44 @@ async function routeDirectory(page: Page) {
     id: id(18),
     profile: { ...archived.profile, name: '不可恢复员工' },
   };
-  await page.route('**/api/v1/employee-instances**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path.endsWith('/content')) return route.fulfill({ json: details });
-    if (path.endsWith('/modules'))
-      return route.fulfill({
-        json: {
-          modules: [
-            {
-              descriptor: brandMediaModule,
-              binding: {
-                organizationId: id(3),
-                ownerId: id(5),
-                workspaceId: id(4),
-                instanceId: id(7),
-                release: brandMediaRelease,
-                revision: 1,
-                enabledAt: time,
-                revokedAt: null,
+  await page.route(
+    (url) => url.pathname.startsWith('/api/v1/employee-instances'),
+    async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith('/content')) return route.fulfill({ json: details });
+      if (path.endsWith('/modules'))
+        return route.fulfill({
+          json: {
+            modules: [
+              {
+                descriptor: brandMediaModule,
+                binding: {
+                  organizationId: id(3),
+                  ownerId: id(5),
+                  workspaceId: id(4),
+                  instanceId: id(7),
+                  release: brandMediaRelease,
+                  revision: 1,
+                  enabledAt: time,
+                  revokedAt: null,
+                },
+                available: true,
+                enabled: true,
               },
-              available: true,
-              enabled: true,
-            },
-          ],
-        },
-      });
-    if (path.endsWith('/employee-instances'))
-      return route.fulfill({
-        json: {
-          instances: [archived, hidden],
-          restorableInstances: [archived],
-          nextBeforeId: null,
-        },
-      });
-    return route.fulfill({ json: { instance } });
-  });
+            ],
+          },
+        });
+      if (path.endsWith('/employee-instances'))
+        return route.fulfill({
+          json: {
+            instances: [archived, hidden],
+            restorableInstances: [archived],
+            nextBeforeId: null,
+          },
+        });
+      return route.fulfill({ json: { instance } });
+    },
+  );
   await page.route('**/api/v1/d-entry/panels/*/team-task-plugin?*', (route) =>
     route.fulfill({
       json: { revision: 1, installed: true, enabledEmployeeIds: [id(7)] },
@@ -198,7 +204,11 @@ async function preset(
 }
 
 export function registerEmployeeManagementBrowserCases() {
-  describe('U3 employee management on the rc.2 AppFrame', () => {
+  const suite =
+    process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+      ? describe
+      : describe.skip;
+  suite('U3 employee management on the rc.2 AppFrame', () => {
     let host: Awaited<ReturnType<typeof startEmployeeProfile>>;
     let browser: Awaited<ReturnType<typeof chromium.launch>>;
     let evidence: string;
@@ -260,11 +270,9 @@ export function registerEmployeeManagementBrowserCases() {
             )
           )
             await proceed.click();
-          await page.waitForFunction(
-            () => !!(window as TestWindow).__u3EmployeeManagement,
-          );
+          await page.waitForFunction(() => !!window.__u3EmployeeManagement);
           await page.evaluate((mode) => {
-            const manager = (window as TestWindow).__u3EmployeeManagement;
+            const manager = window.__u3EmployeeManagement!;
             manager.theme(mode);
             manager.open();
           }, theme);
