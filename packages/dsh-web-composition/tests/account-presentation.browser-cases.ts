@@ -1,5 +1,9 @@
-import type { Page } from 'playwright-core';
+import { join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import type { Locator, Page, Route } from 'playwright-core';
 import { expect } from 'vitest';
+import { deferred } from '../../d-entry-principal/test/host-fixture';
+import { waitForAccountFixture } from './fixtures/account-fixture-wait';
 
 export function accountReply(
   page: Page,
@@ -49,6 +53,117 @@ export async function chooseAccountLightAppearance(page: Page) {
   await expectAccountSurfaceLight(page);
   await page.keyboard.press('Escape');
   await settings.waitFor({ state: 'hidden' });
+}
+
+export async function expectStableLightReload(
+  page: Page,
+  editor: Locator,
+  artifacts?: string,
+) {
+  await page.addInitScript(() => {
+    const dark: number[] = [];
+    Object.assign(window, { accountThemeDarkMarks: dark });
+    const attribute = 'data-ds-dark-theme';
+    new MutationObserver((records) => {
+      for (const record of records) {
+        if (
+          (record.target === document.body &&
+            record.type === 'attributes' &&
+            record.oldValue !== null) ||
+          document.body?.hasAttribute(attribute)
+        ) {
+          dark.push(performance.now());
+          break;
+        }
+      }
+    }).observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeOldValue: true,
+      attributeFilter: [attribute],
+    });
+  });
+  const pending = deferred();
+  const release = deferred();
+  const rpc = '**/api/v1/d-entry/account/rpc';
+  const hold = async (route: Route) => {
+    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
+      pending.resolve();
+      await release.promise;
+    }
+    await route.fallback();
+  };
+  const probe = () =>
+    page.evaluate(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      return {
+        source: document.documentElement.dataset.dsThemeSource,
+        scheme: document
+          .querySelector('meta[name="color-scheme"]')
+          ?.getAttribute('content'),
+        systemDark: matchMedia('(prefers-color-scheme: dark)').matches,
+        darkMarks: (window as Window & { accountThemeDarkMarks: number[] })
+          .accountThemeDarkMarks,
+      };
+    });
+  let before: Awaited<ReturnType<typeof probe>> | undefined;
+  await page.route(rpc, hold);
+  try {
+    await page.reload({ waitUntil: 'commit', timeout: 10_000 });
+    await waitForAccountFixture(
+      'browser theme settings request',
+      pending.promise,
+      10_000,
+    );
+    // Model a live but slow settings response while native layout can paint.
+    await page.evaluate(
+      () => new Promise((resolve) => setTimeout(resolve, 500)),
+    );
+    before = await probe();
+    expect(before).toEqual({
+      source: 'light',
+      scheme: 'light',
+      systemDark: true,
+      darkMarks: [],
+    });
+    if (artifacts)
+      await page.screenshot({
+        path: join(artifacts, 'light-reload-settings-pending.png'),
+      });
+    const reply = await accountReply(page, 'settings/describe', async () =>
+      release.resolve(),
+    );
+    expect(reply).toMatchObject({
+      result: {
+        value: {
+          namespaces: expect.arrayContaining([
+            expect.objectContaining({
+              ns: 'ui-theme',
+              value: expect.objectContaining({ preference: 'light' }),
+            }),
+          ]),
+        },
+      },
+    });
+    await editor.waitFor();
+    const after = await probe();
+    expect(after).toEqual(before);
+    if (artifacts)
+      await page.screenshot({
+        path: join(artifacts, 'light-reload-editor-ready.png'),
+      });
+    if (artifacts)
+      await writeFile(
+        join(artifacts, 'light-reload-observation.json'),
+        JSON.stringify({ before, after }, null, 2),
+      );
+  } finally {
+    release.resolve();
+    await page.unroute(rpc, hold);
+  }
 }
 
 export function expectRenamedAccountSession(page: Page, title: string) {

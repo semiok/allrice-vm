@@ -122,6 +122,10 @@ export function createStageAAccountWorkbenchOwner(input: {
   ) => Promise<boolean>;
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
+  observeBrowserPresence?(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+  ): void;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -616,6 +620,10 @@ export function createStageAAccountWorkbenchOwner(input: {
           vmId: binding.vmId,
           revoked,
           setConnected,
+          ...(input.observeBrowserPresence && {
+            observeBrowserPresence: (connection: AbortSignal) =>
+              input.observeBrowserPresence?.(control.host, connection),
+          }),
           retire,
           assertCurrent,
           directory,

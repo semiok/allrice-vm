@@ -69,6 +69,10 @@ import {
   accountBootstrapSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import {
+  accountWorkbenchAppearanceMarkup,
+  readAccountWorkbenchAppearance,
+} from '../../../apps/web/lib/d-entry/account-workbench-appearance';
 import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-native.mjs';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -93,6 +97,7 @@ import {
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
   expectRenamedAccountSession,
+  expectStableLightReload,
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -3408,8 +3413,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const bootstrap = accountBootstrapSchema.parse(
                   await opened.json(),
                 );
+                const appearance = await readAccountWorkbenchAppearance(
+                  bootstrap.accountId,
+                  async (rpc) => {
+                    const result = await workerPost(
+                      'rpc',
+                      { ...rpc, workspaceId },
+                      session,
+                    );
+                    if (result.ok) return result.json();
+                    await result.body?.cancel();
+                  },
+                );
+                const theme = accountWorkbenchAppearanceMarkup(appearance);
                 return send(
-                  `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
                   'text/html; charset=utf-8',
                 );
               }
@@ -7437,9 +7455,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           authorityStatus = 200;
           holdReconnect = false;
           phase = 'refresh';
-          await page.reload();
-          await editor(roots[1]!).waitFor();
-          await expectAccountSurfaceLight(page);
+          const themeEvidenceLabel = process.env.ALLRICE_RUN_THEME_ARTIFACTS;
+          const themeArtifacts = themeEvidenceLabel
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', themeEvidenceLabel),
+              )
+            : undefined;
+          await expectStableLightReload(
+            page,
+            editor(roots[1]!),
+            themeArtifacts,
+          );
+          if (themeArtifacts)
+            console.info(
+              'Account appearance Chromium evidence:',
+              themeArtifacts,
+              browser.version(),
+            );
           await expectRenamedAccountSession(page, renamedTitle);
           // The first employee proved uninstall. Prepare a fresh grant for
           // the second employee before checking the reconnected header slot.

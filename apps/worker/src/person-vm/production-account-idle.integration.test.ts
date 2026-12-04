@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { DEntryAccountHostKey } from '@allrice/contracts';
+import {
+  accountBrowserPresenceMs,
+  type DEntryAccountHostKey,
+} from '@allrice/contracts';
 import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -33,6 +36,11 @@ suite('production account idle ownership', () => {
     const { db } = fixture;
     const mockedDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const signal = new AbortController().signal;
+    const browsers = [
+      new AbortController(),
+      new AbortController(),
+      new AbortController(),
+    ];
     const real = Date.now();
     let ms = 0;
     const now = () => new Date(real + ms);
@@ -269,9 +277,66 @@ suite('production account idle ownership', () => {
       await db`update allrice_d_entry_a2_write_operations
         set finished_at=clock_timestamp(),completion_kind='guest-joined'
         where operation_id=${unresolved}`;
-      await observe(4_202_000);
-      await observe(4_802_000);
-      await expect(observe(5_402_000)).resolves.toEqual({
+      const at = (elapsed: number) => {
+        ms = elapsed;
+        return supervisor.reconcile(host, signal);
+      };
+      const beforePage = ms + 1;
+      await at(beforePage);
+      await at(beforePage + idleMs / 2);
+      const connected = ms + 1;
+      const heartbeat = 25_000;
+      const lastProof = connected + idleMs + heartbeat * 2;
+      const idleReads = native.readIdleSample.mock.calls.length;
+      for (let time = connected; time <= lastProof; time += heartbeat) {
+        ms = time;
+        idle.observeBrowserPresence(host, browsers[0]!.signal);
+        if (time === connected) {
+          idle.observeBrowserPresence(host, browsers[1]!.signal);
+          browsers[1]!.abort();
+        }
+        await at(time);
+      }
+      expect(native.readIdleSample).toHaveBeenCalledTimes(idleReads);
+      expect(stopped).not.toHaveBeenCalled();
+
+      browsers[0]!.abort();
+      const withoutPage = ms + 1;
+      await at(withoutPage);
+      await at(withoutPage + idleMs / 2);
+      // A final heartbeat can race the verifier under its physical lease.
+      // Even a short-lived second page invalidates the previous idle window.
+      const beforeStop = native.readIdleSample.getMockImplementation()!;
+      const transient = browsers[2]!;
+      native.readIdleSample.mockImplementation(async (key, signal, frozen) => {
+        if (frozen?.stopId && !transient.signal.aborted) {
+          idle.observeBrowserPresence(host, transient.signal);
+          transient.abort();
+        }
+        return beforeStop(key, signal, frozen);
+      });
+      await at(withoutPage + idleMs);
+      expect(transient.signal.aborted).toBe(true);
+      expect(stopped).not.toHaveBeenCalled();
+
+      // Losing pongs without closing the TCP peer also expires its evidence.
+      const abandoned = new AbortController();
+      browsers.push(abandoned);
+      idle.observeBrowserPresence(host, abandoned.signal);
+      await at(ms + accountBrowserPresenceMs - 1);
+      expect(stopped).not.toHaveBeenCalled();
+      const expired = ms + 1;
+      await at(expired);
+      await at(expired + idleMs / 2);
+      // A proof for another Host generation cannot keep this VM alive.
+      const stale = new AbortController();
+      browsers.push(stale);
+      idle.observeBrowserPresence(
+        { ...host, generation: randomUUID() },
+        stale.signal,
+      );
+      expect(abandoned.signal.aborted).toBe(false);
+      await expect(at(expired + idleMs)).resolves.toEqual({
         kind: 'wake-required',
       });
       expect(stopped).toHaveBeenCalledOnce();
@@ -292,6 +357,7 @@ suite('production account idle ownership', () => {
       expect((await store.read(host.personId))?.leaseOwner).toBeNull();
       expect(idle.stopping()).toBe(false);
     } finally {
+      for (const browser of browsers) browser.abort();
       mockedDb.mockRestore();
       await fixture.close();
     }

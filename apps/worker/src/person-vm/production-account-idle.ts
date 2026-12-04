@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import {
+  accountBrowserPresenceMs,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -57,16 +58,69 @@ export function createProductionAccountIdle(input: {
     }
   >();
   const transitions = new Set<string>();
+  type BrowserPresence = {
+    host: DEntryAccountHostKey;
+    expires: number;
+    timer: ReturnType<typeof setTimeout>;
+    forget(): void;
+  };
+  const browsers = new Map<string, Map<AbortSignal, BrowserPresence>>();
   const queue = createDEntryTaskQueue(undefined, input.account, {
     requireCutover: true,
   });
+
+  function observeBrowserPresence(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+  ) {
+    if (connection.aborted || !input.enabled(host)) return;
+    const { personId } = host;
+    const pages =
+      browsers.get(personId) ?? new Map<AbortSignal, BrowserPresence>();
+    const expires = monotonic() + accountBrowserPresenceMs;
+    const existing = pages.get(connection);
+    if (existing) {
+      if (!sameDEntryAccountHost(existing.host, host)) return;
+      existing.expires = expires;
+      existing.timer.refresh();
+    } else {
+      const forget = () => {
+        clearTimeout(timer);
+        connection.removeEventListener('abort', forget);
+        pages.delete(connection);
+        if (!pages.size) browsers.delete(personId);
+      };
+      const timer = setTimeout(forget, accountBrowserPresenceMs).unref();
+      pages.set(connection, { host, expires, timer, forget });
+      browsers.set(personId, pages);
+      connection.addEventListener('abort', forget, { once: true });
+    }
+    // A page that opens and closes between samples also interrupts idle.
+    const candidate = clock.get(personId);
+    if (candidate && sameDEntryAccountHost(candidate.host, host))
+      clock.delete(personId);
+  }
+
+  function hasBrowserPresence(host: DEntryAccountHostKey) {
+    const pages = browsers.get(host.personId);
+    if (!pages) return false;
+    const sampled = monotonic();
+    let present = false;
+    for (const entry of pages.values()) {
+      if (entry.expires <= sampled) entry.forget();
+      else if (sameDEntryAccountHost(entry.host, host)) present = true;
+    }
+    return present;
+  }
+
   const withIdleFence: DEntryAccountHostProcessPort['withIdleFence'] = async (
     host,
     signal,
     operation,
   ) => {
     const { personId } = host;
-    if (!readNative || !input.enabled(host) || transitions.has(personId)) {
+    if (transitions.has(personId)) return operation(null);
+    if (!readNative || !input.enabled(host) || hasBrowserPresence(host)) {
       clock.delete(personId);
       return operation(null);
     }
@@ -99,12 +153,13 @@ export function createProductionAccountIdle(input: {
         return operation(null);
       }
       const sample = await readNative(host, signal);
-      if (
-        !sample.quiet ||
-        !quietQueue(await queue.readHostActivity(host)) ||
-        (await hasUnfinishedDEntryA2Writes(host)) ||
-        (await hasUnfinishedDEntryHostToolOperations(host))
-      ) {
+      const quiet =
+        sample.quiet &&
+        quietQueue(await queue.readHostActivity(host)) &&
+        !(await hasUnfinishedDEntryA2Writes(host)) &&
+        !(await hasUnfinishedDEntryHostToolOperations(host));
+      if (transitions.has(personId)) return operation(null);
+      if (!quiet || hasBrowserPresence(host)) {
         clock.delete(personId);
         return operation(null);
       }
@@ -158,7 +213,12 @@ export function createProductionAccountIdle(input: {
               const active = AbortSignal.any([signal, lease.signal]);
               const verify = async (probe: AbortSignal, stopId?: string) => {
                 const checking = AbortSignal.any([probe, active]);
-                if (!input.enabled(host)) throw unavailable();
+                if (
+                  !input.enabled(host) ||
+                  hasBrowserPresence(host) ||
+                  clock.get(personId) !== window
+                )
+                  throw unavailable();
                 await assertRelease(checking);
                 await lease.guard();
                 const sample = await readNative(host, checking, {
@@ -174,7 +234,11 @@ export function createProductionAccountIdle(input: {
                 )
                   throw unavailable();
                 checking.throwIfAborted();
-                if (!native.idleSampleCurrent?.(host, window.revision))
+                if (
+                  !native.idleSampleCurrent?.(host, window.revision) ||
+                  hasBrowserPresence(host) ||
+                  clock.get(personId) !== window
+                )
                   throw unavailable();
               };
               await verify(active);
@@ -230,6 +294,7 @@ export function createProductionAccountIdle(input: {
   };
   return {
     withIdleFence,
+    observeBrowserPresence,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };

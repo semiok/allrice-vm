@@ -15,6 +15,7 @@ import {
   accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
+  accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
   accountFirstEntryRequest,
@@ -221,6 +222,7 @@ export interface DEntryAccountDocument {
   readonly vmId: string;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
+  observeBrowserPresence?(connection: AbortSignal): void;
   retire?(): Promise<void>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   directory(
@@ -1112,6 +1114,40 @@ export function createDEntryAccountWorkbenchHandlers(
           throw error;
         }
       }
+      const presenceStop = new AbortController();
+      const presence = AbortSignal.any([active, presenceStop.signal]);
+      let checkingPresence: Promise<void> | undefined;
+      const onPing = (payload: Buffer) => {
+        if (
+          presence.aborted ||
+          checkingPresence ||
+          !admitted.observeBrowserPresence ||
+          payload.toString() !== accountBrowserPresencePing
+        )
+          return;
+        const checking = AbortSignal.any([
+          presence,
+          AbortSignal.timeout(5_000),
+        ]);
+        checkingPresence = current(checking, { observe: true })
+          .then(() => {
+            checking.throwIfAborted();
+            admitted.observeBrowserPresence?.(presence);
+          })
+          .catch((error: unknown) => {
+            if (checking.aborted) return;
+            const { status } = dEntryHttpProblem(error);
+            // An uncertain read cannot renew presence. Leave recovery of the
+            // native connection to its existing owner.
+            if (status === 401 || status === 404) {
+              closePeer(ws, status, admitted.revoked);
+              stop.abort(error);
+            }
+          })
+          .finally(() => {
+            checkingPresence = undefined;
+          });
+      };
       function send(value: string) {
         return new Promise<void>((resolve, reject) =>
           ws.send(value, (error) => (error ? reject(error) : resolve())),
@@ -1135,6 +1171,7 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       })();
       service.addEventListener('abort', onStop, { once: true });
+      if (admitted.observeBrowserPresence) ws.on('ping', onPing);
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {
@@ -1170,8 +1207,11 @@ export function createDEntryAccountWorkbenchHandlers(
           },
         });
       } finally {
+        ws.off('ping', onPing);
+        presenceStop.abort();
         service.removeEventListener('abort', onStop);
         admitted.revoked.removeEventListener('abort', onRevoke);
+        await checkingPresence;
         await stream.return?.();
       }
     } catch (error) {

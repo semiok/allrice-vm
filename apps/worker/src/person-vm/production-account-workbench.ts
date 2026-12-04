@@ -262,6 +262,7 @@ export function createProductionAccountWorkbench(input: {
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
+    observeBrowserPresence: idle?.observeBrowserPresence,
     startFirstVm: startFirstAccount,
     async resumeRunningVm(context, signal, identity) {
       if (!input.restoreEgress) return false;

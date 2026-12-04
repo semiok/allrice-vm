@@ -10,6 +10,7 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
+import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
 import type { AccountDocumentTransport } from './account-workbench-transport';
 import {
   createAccountDirectory,
@@ -907,7 +908,7 @@ export function createAccountWorkbenchBrowser(
         };
         window.addEventListener('error', check);
         try {
-          document.head.append(script);
+          appendAccountBundle(script, signal);
           if (failed) throw Error('Native bundle execution failed');
         } finally {
           script.remove();
