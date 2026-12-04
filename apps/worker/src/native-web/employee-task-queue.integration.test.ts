@@ -171,7 +171,10 @@ import { openBrandMediaControlFixture } from '../../test/account-brand-media-con
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { enqueueBrandMediaFixture } from '../../test/account-brand-media-ai.fixture.js';
 import { openBrandMediaImageFixture } from '../../test/account-brand-media-image.fixture.js';
-import { publishBrandMediaReference } from '../../test/account-brand-media-reference.fixture.js';
+import {
+  publishBrandMediaReference,
+  saveLegacyBrandMediaReference,
+} from '../../test/account-brand-media-reference.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import type { NativeWebOwner } from './owner.js';
@@ -5728,6 +5731,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       fileName: '另一项活动资料.txt',
       text: '从未选中的企业资料：鹦鹉螺展品移交清单。',
     });
+    const legacy = await saveLegacyBrandMediaReference(isolated, context);
     async function enqueue(input: BrandMediaAiInput) {
       const ticket = BrandMediaAiTicketSchema.parse({
         identity,
@@ -5797,8 +5801,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               exclude:
                 input.operation === 'image' ||
                 (input.operation === 'draft' && input.references?.length === 0)
-                  ? [enterprise.text, unselected.text]
-                  : [unselected.text],
+                  ? [enterprise.text, unselected.text, legacy.text]
+                  : [unselected.text, legacy.text],
             },
           },
         );
@@ -6147,13 +6151,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       expect(imageProvider.provider).not.toHaveBeenCalled();
       await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
-      // A record written before publication kinds were introduced still
-      // contributes its access rules when making a picture from the brief.
-      await db`update allrice_knowledge_sources set publication_kind=null where id=${enterprise.pin.sourceId}`;
-      const image = await submit(imageInput, { image: true }).finally(
-        async () => {
-          await db`update allrice_knowledge_sources set publication_kind='upload' where id=${enterprise.pin.sourceId}`;
+      const selected = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'article.references',
+          articleId,
+          expectedRevision: imageInput.expectedRevision,
+          references: [...original.references, legacy.pin],
+          requestId: randomUUID(),
         },
+        db,
+        access,
+      );
+      if (selected.result.kind !== 'article')
+        throw Error('Missing legacy reference fixture');
+      const image = await submit(
+        { ...imageInput, expectedRevision: selected.result.article.revision },
+        { image: true },
       );
       expect(image.receipt.state).toBe('succeeded');
       expect((await article()).images).toHaveLength(1);
