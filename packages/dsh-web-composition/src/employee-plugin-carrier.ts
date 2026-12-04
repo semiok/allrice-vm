@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import { createElement, useSyncExternalStore, type ComponentType } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { brandMediaModule } from '@allrice/contracts';
-import { Button, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
+import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { EmployeeAccountQueryBinding } from './employee-account-workbench';
 import {
   EmployeePluginUnavailableError,
@@ -113,7 +113,6 @@ export function bindEmployeePluginCarrier(
             use: Use;
             moduleId: string;
             dialog?: Element | null;
-            cancel(): void;
           }
         | undefined;
       const openingListeners = new Set<() => void>();
@@ -134,7 +133,7 @@ export function bindEmployeePluginCarrier(
           {
             className: css.surface,
             'data-allrice-plugin-pending': state.moduleId,
-            style: { blockSize: 'auto', pointerEvents: 'auto' },
+            style: { blockSize: 'auto', pointerEvents: 'none' },
           },
           createElement(
             'header',
@@ -149,11 +148,6 @@ export function bindEmployeePluginCarrier(
                     ? '正在加载品牌自媒体…'
                     : '正在加载工作区…',
               }),
-            ),
-            createElement(
-              Button,
-              { size: 'sm', onClick: state.cancel },
-              '取消',
             ),
           ),
         );
@@ -361,11 +355,6 @@ export function bindEmployeePluginCarrier(
                 use: attempt,
                 moduleId,
                 dialog: launcher?.closest('[role="dialog"]'),
-                cancel() {
-                  abort.abort();
-                  if (launcher instanceof HTMLElement && launcher.isConnected)
-                    launcher.focus();
-                },
               });
             }
             assertOpening();
@@ -397,7 +386,11 @@ export function bindEmployeePluginCarrier(
                 abort.abort(),
               );
             assertOpening();
-            const queries = owner.openQueries?.(selection, grant, signal);
+            // A directory read authorizes the open. Scoped caching also
+            // needs the module's live withdrawal observer.
+            const queries = registration.observeGrant
+              ? owner.openQueries?.(selection, grant, signal)
+              : undefined;
             queries?.scope.signal.throwIfAborted();
             queries?.scope.signal.addEventListener('abort', interrupt, {
               once: true,

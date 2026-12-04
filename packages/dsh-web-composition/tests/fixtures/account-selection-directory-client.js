@@ -15,8 +15,13 @@ window.__ModuleLoader__.load({
       const reads = [];
       const settled = [];
       const moduleId = 'f0-fixture';
+      let revokeModule;
       const remove = carrier.register({
         moduleId,
+        async observeGrant(_target, opening, revoke) {
+          opening.throwIfAborted();
+          revokeModule = revoke;
+        },
         Panel({ queries }) {
           const [data, setData] = React.useState();
           React.useEffect(() => {
@@ -61,6 +66,7 @@ window.__ModuleLoader__.load({
           }),
           releaseLate: () =>
             reads.forEach((read) => read.release('迟到业务资料')),
+          withdrawModule: () => revokeModule(),
           theme: (mode) => ctx.theme.setTheme(mode),
           closePanel: () => ctx.layout.selectPanel(null),
         };

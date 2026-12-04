@@ -11,6 +11,10 @@ import {
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
+import {
+  employeeChoice,
+  sessionEmployeeKey,
+} from '../../app/chatflow/employee-instances';
 import type { AccountDocumentTransport } from './account-workbench-transport';
 import {
   createAccountDirectory,
@@ -26,6 +30,7 @@ import {
   accountDirectorySchema,
   accountSelectReceiptSchema,
   type AccountBootstrap,
+  type AccountDirectory,
 } from './account-workbench-wire';
 import {
   dEntryNativeRequestEnvelope,
@@ -87,6 +92,7 @@ export function createAccountWorkbenchBrowser(
   let reconnectCheck: AbortController | undefined;
   let businessReads = new AbortController();
   let selectOrder = 0;
+  let publishingRevision = -1;
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let openingThread: Promise<void> | undefined;
@@ -121,6 +127,16 @@ export function createAccountWorkbenchBrowser(
   function hostOwns(selection: DEntrySelectionInput) {
     const root = knownRoot(selection);
     return !!root && hostRoot === root;
+  }
+
+  function publishDirectory(snapshot: AccountDirectory) {
+    const previous = publishingRevision;
+    publishingRevision = snapshot.revision;
+    try {
+      return directory.publish(snapshot);
+    } finally {
+      publishingRevision = previous;
+    }
   }
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
@@ -169,7 +185,7 @@ export function createAccountWorkbenchBrowser(
     const current = accountDirectorySchema.parse(await reply.json());
     signal.throwIfAborted();
     caller?.throwIfAborted();
-    return directory.publish(current);
+    return publishDirectory(current);
   }
 
   async function revalidate() {
@@ -254,29 +270,46 @@ export function createAccountWorkbenchBrowser(
       if (order !== selectOrder)
         throw new DOMException('Selection superseded', 'AbortError');
     };
-    const firstGrant = new Map<string, AccountWorkbenchRoot>();
+    const firstGrant = new Map<
+      string,
+      { root: AccountWorkbenchRoot; absentThrough: number }
+    >();
+    let previousProjection = -1;
+    const seenThreads = new Set<string>();
     const withdrawn = new Set<string>();
+    let employeeSeen = false;
+    let employeeWithdrawn = false;
     function remember() {
-      // Roots first disclosed by the feed still get continuity checks. A
-      // subsequently re-admitted native address has a different lifetime.
-      for (const [id, root] of firstGrant) {
-        if (!withdrawn.has(id) && knownRoot(root.target) !== root)
-          withdrawn.add(id);
+      const workspace = directory.getDirectory()?.workspace;
+      const employee =
+        workspace && employeeChoice(workspace, selection.employeeInstanceId);
+      if (employee) employeeSeen = true;
+      else if (employeeSeen) employeeWithdrawn = true;
+      const visible = new Set<string>();
+      for (const row of workspace && employee ? workspace.sessions : []) {
+        if (
+          (threadId && row.id !== threadId) ||
+          sessionEmployeeKey(row) !== selection.employeeInstanceId ||
+          row.ownerId !== viewerId ||
+          row.visibility !== 'private'
+        )
+          continue;
+        if (row.archivedAt) {
+          withdrawn.add(row.id);
+          continue;
+        }
+        visible.add(row.id);
+        seenThreads.add(row.id);
+        const root = knownRoot({ ...selection, threadId: row.id });
+        const first = firstGrant.get(row.id);
+        if (first && first.root !== root) withdrawn.add(row.id);
+        else if (root && !first)
+          firstGrant.set(row.id, { root, absentThrough: previousProjection });
       }
-      const ids = threadId
-        ? [threadId]
-        : directory
-            .getDirectory()
-            ?.roots.filter(
-              ({ target }) =>
-                target.employeeInstanceId === selection.employeeInstanceId,
-            )
-            .map(({ target }) => target.threadId);
-      for (const id of ids ?? []) {
-        if (firstGrant.has(id)) continue;
-        const root = knownRoot({ ...selection, threadId: id });
-        if (root) firstGrant.set(id, root);
-      }
+      // An archived session disappears even when its native address has not
+      // been disclosed yet. A later restore cannot validate the old receipt.
+      for (const id of seenThreads) if (!visible.has(id)) withdrawn.add(id);
+      previousProjection = Math.max(previousProjection, publishingRevision);
     }
     assertCurrent();
     remember();
@@ -311,19 +344,23 @@ export function createAccountWorkbenchBrowser(
         throw Error('Session unavailable');
       const prior = firstGrant.get(receipt.threadId);
       if (
+        employeeWithdrawn ||
         withdrawn.has(receipt.threadId) ||
-        (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
+        (prior &&
+          (receipt.directory.revision <= prior.absentThrough ||
+            !sameAccountWorkbenchRoot(prior.root.target, confirmed)))
       )
         throw Error('Session unavailable');
       // Ignore an overtaken catalog snapshot, while accepting the completed
       // selection when the newest catalog still confirms the same live root.
-      directory.publish(receipt.directory);
+      publishDirectory(receipt.directory);
       assertCurrent();
       const current = knownRoot(confirmed);
       if (
         !current ||
+        employeeWithdrawn ||
         withdrawn.has(receipt.threadId) ||
-        firstGrant.get(receipt.threadId) !== current ||
+        firstGrant.get(receipt.threadId)?.root !== current ||
         !sameAccountWorkbenchRoot(current.target, confirmed)
       )
         throw Error('Session unavailable');
@@ -416,14 +453,20 @@ export function createAccountWorkbenchBrowser(
     return catalogFocus;
   }
 
-  function focusSelection(selection: DEntrySelectionInput) {
+  function focusSelection(
+    selection: DEntrySelectionInput,
+    onFocused?: () => void,
+  ) {
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
-      const confirmation = waitForCatalogFocus(syncCatalogSelection());
+      const confirmation = waitForCatalogFocus(syncCatalogSelection()).then(
+        onFocused,
+      );
       void confirmation.catch(() => {});
       return confirmation;
     }
+    onFocused?.();
   }
 
   async function waitForAcknowledgement(
@@ -737,22 +780,20 @@ export function createAccountWorkbenchBrowser(
       if (!root) return Promise.reject(Error('Session unavailable'));
       const { workspaceId, employeeInstanceId, threadId } = root.target;
       const target = { workspaceId, employeeInstanceId, threadId };
-      const confirmed = focusSelection(target);
-      if (
-        signal.aborted ||
-        catalogSelection !== target ||
-        root !== knownRoot(target)
-      )
-        return confirmed;
       initialRestoration = false;
-      saveAccountSelection(organizationId, viewerId, target);
-      const url = new URL(location.href);
-      url.search = new URLSearchParams(target).toString();
-      if (location.href !== url.href) {
-        if (replace) history.replaceState(history.state, '', url);
-        else history.pushState(history.state, '', url);
-      }
-      return confirmed;
+      return focusSelection(target, () => {
+        signal.throwIfAborted();
+        if (catalogSelection !== target) return;
+        if (root !== knownRoot(target) || !hostOwns(target))
+          throw Error('Session unavailable');
+        saveAccountSelection(organizationId, viewerId, target);
+        const url = new URL(location.href);
+        url.search = new URLSearchParams(target).toString();
+        if (location.href !== url.href) {
+          if (replace) history.replaceState(history.state, '', url);
+          else history.pushState(history.state, '', url);
+        }
+      });
     },
   };
 
@@ -939,7 +980,7 @@ export function createAccountWorkbenchBrowser(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
             if (frame.type === 'revoked') cancel('denied');
-            else if (directory.publish(frame.directory)) {
+            else if (publishDirectory(frame.directory)) {
               reconnectCheck?.abort();
               restoreVisibility?.();
             }

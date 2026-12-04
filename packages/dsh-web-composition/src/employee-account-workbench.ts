@@ -625,7 +625,7 @@ export function bindEmployeeAccountWorkbench(
                   if (signal.aborted) return;
                   if (!allowed) return failed();
                   refreshed = true;
-                  open(root.target);
+                  open(root, true);
                 })
                 .catch(failed);
             }
@@ -684,12 +684,17 @@ export function bindEmployeeAccountWorkbench(
           publish();
         };
         let unsubscribeOpen: (() => void) | undefined;
-        function open(target: DEntrySelectionInput) {
+        function open(admitted: AccountWorkbenchRoot, checkHost = false) {
           unsubscribeOpen?.();
           const tryOpen = () => {
             if (signal.aborted || committing || rechecking) return;
-            const root = rootFor(target);
-            if (!root) return failed();
+            const root = rootFor(admitted.target);
+            if (
+              root !== admitted ||
+              (checkHost &&
+                port.isHostSelectionCurrent?.(root.target) === false)
+            )
+              return failed();
             // Retaining a native root can synchronously publish the catalog.
             // The same listener must never retain again during that call.
             try {
@@ -722,7 +727,7 @@ export function bindEmployeeAccountWorkbench(
             }
             // Bootstrap already authorized the initial root.
             if (initial) {
-              open(selection);
+              open(root);
               return completion;
             }
             // Select on the Host so it republishes this root's catalog entries.
@@ -739,12 +744,15 @@ export function bindEmployeeAccountWorkbench(
               resolveCreation?.(threadId);
               if (signal.aborted) return;
               const target = { ...selection, threadId };
+              const root = rootFor(target);
               if (
                 (selection.threadId && threadId !== selection.threadId) ||
-                !rootFor(target)
+                !root
               )
                 return failed();
-              open(target);
+              // The wire receipt returns a business thread ID. Carry the
+              // admitted root object through waits for both native lists.
+              open(root, true);
             })
             .catch(failed);
         } catch {

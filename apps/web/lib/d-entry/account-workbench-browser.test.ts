@@ -256,8 +256,18 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
         { workspaceId, employeeInstanceId },
         { create: true, signal },
       ),
-    async publishDirectory(roots: AccountBootstrap['directory']['roots']) {
+    async publishDirectory(
+      roots: AccountBootstrap['directory']['roots'],
+      hiddenThread?: string,
+    ) {
       latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
+      if (hiddenThread)
+        latestDirectory.workspace.sessions =
+          latestDirectory.workspace.sessions.filter(
+            ({ id }) => id !== hiddenThread,
+          );
+      const notified = Promise.withResolvers<void>();
+      const off = workbench.subscribeDirectory(notified.resolve);
       workbench.sidebar.management!.onSessionChanged({
         id: next.threadId,
         ownerId: viewerId,
@@ -268,11 +278,16 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
         updatedAt: new Date().toISOString(),
         archivedAt: null,
       });
-      await vi.waitFor(() =>
-        expect(
-          workbench.getDirectory()?.roots.map(({ target }) => target),
-        ).toEqual(roots),
-      );
+      try {
+        await notified.promise;
+        const now = workbench.getDirectory();
+        expect(now?.roots.map(({ target }) => target)).toEqual(roots);
+        expect(now?.workspace.sessions).toEqual(
+          latestDirectory.workspace.sessions,
+        );
+      } finally {
+        off();
+      }
     },
     directoryRoots: () =>
       workbench.getDirectory()?.roots.map(({ target }) => target),
@@ -640,6 +655,37 @@ describe('account workbench browser focus', () => {
     expect(history.pushState).toHaveBeenCalledOnce();
   });
 
+  it('leaves history and the saved selection untouched until the Host confirms', async () => {
+    const { first, next, pending, commit } = fixture();
+    const cookie = document.cookie;
+    const rejected = expect(commit(next)).rejects.toThrow(
+      'Session unavailable',
+    );
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookie);
+    pending[0]!.acknowledge(first.threadId);
+    await rejected;
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookie);
+  });
+
+  it('rejects a previous selection after archive and restore before its first native projection', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const denied = expect(open(next, navigation.signal, false)).rejects.toThrow(
+      'Session unavailable',
+    );
+    await publishDirectory([first], next.threadId);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
+    await denied;
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    navigation.abort();
+  });
+
   it('does not credit an unseen root with an acknowledgement from before withdrawal', async () => {
     const { first, next, pending, workbench, open, publishDirectory } = fixture(
       true,
@@ -654,6 +700,23 @@ describe('account workbench browser focus', () => {
       ?.roots.find(({ target }) => target.threadId === next.threadId);
     await publishDirectory([first]);
     expect(granted?.signal.aborted).toBe(true);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
+    await denied;
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    navigation.abort();
+  });
+
+  it('requires a newer receipt when first seeing a native grant after a projection missing it', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const denied = expect(open(next, navigation.signal, false)).rejects.toThrow(
+      'Session unavailable',
+    );
+    await publishDirectory([first]);
     await publishDirectory([first, next]);
     pending[0]!.acknowledge(next.threadId, 2, [first, next]);
     await denied;

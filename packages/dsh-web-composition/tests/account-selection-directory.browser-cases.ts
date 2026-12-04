@@ -35,7 +35,7 @@ declare global {
   interface Window {
     __f0Document: {
       publish(directory: AccountDirectory): void;
-      withdraw(reason: 'revoked' | 'sign-in'): void;
+      withdraw(reason: 'revoked' | 'sign-in' | 'retired'): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
     };
@@ -44,6 +44,7 @@ declare global {
       selection(): { native?: string; thread?: string };
       queryStatus(): { pending: number; aborted: number; settled: string[] };
       releaseLate(): void;
+      withdrawModule(): void;
     };
     __f0ClickAt: number;
     __f0FeedbackAt?: number;
@@ -287,6 +288,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           calls.push(route.request().postDataJSON().selection);
           return select(route);
         });
+        await page.route('**' + controls + 'retire', (route) =>
+          route.fulfill({ status: 204 }),
+        );
         const modules = (route: Route) => {
           const instanceId = new URL(route.request().url()).pathname
             .split('/')
@@ -536,10 +540,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             expect(sample.selection.highlighted).toBe(true);
             expect(sample.focusedEmployeeSelects).toBe(0);
             expect(shell.visible).toBe(true);
-            await detail
-              .locator(pendingPlugin)
-              .getByRole('button', { name: '取消', exact: true })
-              .click({ trial: true, timeout: 3_000 });
+            expect(await detail.locator(pendingPlugin).isVisible()).toBe(true);
             expect(
               await page.locator('[data-employee-brand-media]').count(),
             ).toBe(0);
@@ -560,7 +561,53 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       },
     );
 
-    it.each(['revoked', 'sign-in'] as const)(
+    it('keeps an acknowledged root exact while waiting for the native lists', async () => {
+      const { page, bootstrap, first, next, interceptSelect } = await open();
+      const acknowledged = {
+        ...next.root,
+        nativeSessionId: 'pending-native-session',
+      };
+      const accepted = {
+        ...bootstrap.directory,
+        revision: 2,
+        roots: [first.root, acknowledged],
+      };
+      try {
+        interceptSelect((route) =>
+          route.fulfill({
+            json: { threadId: acknowledged.threadId, directory: accepted },
+          }),
+        );
+        const group = page.locator('#chat-sidebar').getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        await group.getByText(name.b, { exact: true }).click();
+        await group.getByRole('treeitem').filter({ hasText: title.b }).click();
+        await page.waitForFunction(
+          (root) =>
+            window.__ALLRICE_ACCOUNT_WORKBENCH__?.isHostSelectionCurrent?.(
+              root,
+            ),
+          acknowledged,
+        );
+        await page.evaluate(
+          (snapshot) => window.__f0Document.publish(snapshot),
+          { ...accepted, revision: 3, roots: [first.root, next.root] },
+        );
+        await page.getByText('暂时无法打开会话。', { exact: true }).waitFor();
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          first.root.threadId,
+        );
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          first.root.threadId,
+        );
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each(['revoked', 'sign-in', 'retired', 'module'] as const)(
       'hides admitted query data and retires a late read on %s',
       { timeout: 30_000 },
       async (reason) => {
@@ -573,13 +620,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             () => window.__f0.queryStatus().pending === 1,
           );
           const immediate = await page.evaluate((cause) => {
-            window.__f0Document.withdraw(cause);
+            if (cause === 'module') window.__f0.withdrawModule();
+            else window.__f0Document.withdraw(cause);
             const authority = window.__f0Document.hasAuthority();
             const { aborted } = window.__f0.queryStatus();
             window.__f0.releaseLate();
             return { authority, aborted };
           }, reason);
-          expect(immediate).toEqual({ authority: false, aborted: 1 });
+          expect(immediate).toEqual({
+            authority: reason === 'module',
+            aborted: 1,
+          });
           await content.waitFor({ state: 'detached' });
           await expect
             .poll(() => page.evaluate(() => window.__f0.queryStatus()))

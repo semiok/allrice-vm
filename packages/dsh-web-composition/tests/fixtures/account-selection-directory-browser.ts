@@ -11,7 +11,7 @@ export async function buildF0BrowserFixture() {
       contents: `
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
         window.installF0 = (bootstrap, prefix) => {
-          const { workbench, profileTransport } = createAccountWorkbenchBrowser(
+          const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, crypto.randomUUID(), { root: '', bundles: [] }
           );
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
@@ -41,9 +41,11 @@ export async function buildF0BrowserFixture() {
           );
           window.__f0Document = {
             publish: (directory) => frame({type: 'directory', directory}),
-            withdraw: (reason) => reason === 'revoked'
-              ? frame({type: 'revoked'})
-              : account.close(4401),
+            withdraw(reason) {
+              if (reason === 'revoked') frame({type: 'revoked'});
+              else if (reason === 'retired') retire();
+              else account.close(4401);
+            },
             currentTitle: (id) => workbench.getDirectory()?.workspace.sessions
               .find(({id: threadId}) => threadId === id)?.title,
             hasAuthority: () => !workbench.signal.aborted,

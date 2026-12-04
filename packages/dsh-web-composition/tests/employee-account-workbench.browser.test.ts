@@ -3246,7 +3246,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   employeeInstanceId: target.employeeInstanceId,
                   title: '新会话',
                 },
-                { executionGeneration: '4.0' },
+                { executionGeneration: '4.0', sessionId: operationId },
               );
               const root = {
                 ...target,
