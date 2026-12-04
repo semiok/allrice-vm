@@ -187,6 +187,7 @@ type CaptureAccountBrandMedia = (
     | 'topics-ai-complete'
     | 'article-ai-running'
     | 'article-ai-complete'
+    | 'images-ai-running'
     | 'images-ai-complete'
     | 'calendar-ai'
     | 'vocational'
@@ -582,7 +583,9 @@ export async function exerciseAccountBrandMedia({
   const draft = await startAi(
     () =>
       startDialog(
-        workspace.getByRole('button', { name: 'AI 撰稿', exact: true }),
+        workspace
+          .getByRole('article', { name: '冬季门店里的暖意' })
+          .getByRole('button', { name: 'AI 撰稿', exact: true }),
       ),
     'draft',
   );
@@ -621,6 +624,7 @@ export async function exerciseAccountBrandMedia({
       ),
     'image',
   );
+  await capture('images-ai-running');
   await finishAi(image.run.id);
   await workspace.getByRole('img', { name: '封面图' }).waitFor();
   await capture('images-ai-complete');
@@ -644,7 +648,7 @@ export async function exerciseAccountBrandMedia({
   await workspace.getByText(/已有更新，未覆盖当前版本/u).waitFor();
   await workspace.getByText('查看保留的 AI 稿', { exact: true }).click();
   await workspace.getByText(/冬日活动已调整。/u).waitFor();
-  expect(await workspace.getByText(/天冷了，店里见。/u).count()).toBe(1);
+  await workspace.getByText(/天冷了，店里见。/u).waitFor();
   await workspace.getByRole('tab', { name: '排期表' }).click();
   await workspace.getByRole('button', { name: '这一年，谢谢你常来' }).waitFor();
   await capture('calendar-ai');

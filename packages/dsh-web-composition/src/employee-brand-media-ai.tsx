@@ -54,7 +54,7 @@ export function useBrandMediaAiRuns(
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
-  const revision = useRef(0);
+  const version = useRef(0);
   const request = useRef(false);
   const failure = useCallback(
     (cause: unknown) => {
@@ -68,10 +68,10 @@ export function useBrandMediaAiRuns(
     [signal, unavailable],
   );
   const refresh = useCallback(async () => {
-    const before = revision.current;
+    const before = ++version.current;
     try {
       const result = await client.aiRuns();
-      if (signal.aborted || before !== revision.current) return;
+      if (signal.aborted || before !== version.current) return;
       if (
         result.some(
           (run) =>
@@ -86,7 +86,7 @@ export function useBrandMediaAiRuns(
       setRuns(result);
       setReadError('');
     } catch (cause) {
-      failure(cause);
+      if (before === version.current) failure(cause);
     }
   }, [client, failure, reload, signal]);
 
@@ -114,7 +114,7 @@ export function useBrandMediaAiRuns(
     try {
       const run = await action();
       signal.throwIfAborted();
-      revision.current += 1;
+      version.current += 1;
       const result = [
         run,
         ...currentRuns.current.filter((prior) => prior.id !== run.id),

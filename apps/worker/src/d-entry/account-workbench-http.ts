@@ -625,11 +625,15 @@ export function createDEntryAccountWorkbenchHandlers(
         }
         return true;
       }
+      // A bounded BrandMedia instruction can use more bytes than the
+      // default account RPC, particularly after UTF-8 or JSON escaping.
       const body = await readBody(
         request,
         operation === 'rpc'
           ? 2 * accountPromptMaxEnvelopeBytes + 4096
-          : 16384 + 4096,
+          : operation === 'brand-media-ai'
+            ? 64 * 1024
+            : 16384 + 4096,
         signal,
       );
       const owner = dependencies.owner();

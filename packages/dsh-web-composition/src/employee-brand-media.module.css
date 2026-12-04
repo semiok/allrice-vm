@@ -279,7 +279,7 @@
 }
 .image-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(152px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
   gap: 9px;
 }
 .image-card {
@@ -385,6 +385,9 @@
 }
 .ai-status {
   border: 1px solid var(--dsw-alias-border-l2);
+}
+.article-detail > .ai-status {
+  margin-inline: 0;
 }
 .ai-status[data-state='succeeded'] {
   color: var(--dsw-alias-state-success-primary);

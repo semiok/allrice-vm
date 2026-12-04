@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   Button,
@@ -313,6 +314,7 @@ function ArticleDetail({
   rewrite,
   aiRuns,
   aiEnabled,
+  aiStatus,
 }: {
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
@@ -324,6 +326,7 @@ function ArticleDetail({
   rewrite: (instructions: string) => Promise<boolean>;
   aiRuns: BrandMediaAiRun[];
   aiEnabled: boolean;
+  aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
 }) {
   const body = useBrandMediaAsset(client, article.body);
   const [instructions, setInstructions] = useState('');
@@ -404,6 +407,7 @@ function ArticleDetail({
           </span>
         )}
       </div>
+      {aiStatus(aiRuns.find(({ input }) => input.operation === 'image'))}
       <BrandMediaFiles article={article} client={client} panel={panel} />
       {writable && (
         <div className={css['reference-actions']}>
@@ -458,6 +462,7 @@ function ArticleDetail({
           </Button>
         </form>
       )}
+      {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
     </article>
   );
 }
@@ -913,6 +918,39 @@ export function EmployeeBrandMediaWorkspace({
       )}
     </div>
   );
+  const latestAiRuns = Array.from(
+    ai.runs.reduce((latest, run) => {
+      const { input } = run;
+      const target =
+        'articleId' in input
+          ? input.articleId
+          : 'topicId' in input
+            ? input.topicId
+            : '';
+      const key = input.operation + ':' + target;
+      if (!latest.has(key)) latest.set(key, run);
+      return latest;
+    }, new Map<string, BrandMediaAiRun>()),
+    ([, run]) => run,
+  );
+  function aiStatus(run: BrandMediaAiRun | undefined) {
+    if (!run) return null;
+    return (
+      <BrandMediaAiStatus
+        key={run.id}
+        run={run}
+        cancel={() => void ai.cancel(run.id)}
+        retry={() =>
+          void ai.start({ ...run.input, requestId: crypto.randomUUID() })
+        }
+        open={
+          run.articleId && run.input.operation === 'draft'
+            ? () => openArticle(run.articleId!)
+            : undefined
+        }
+      />
+    );
+  }
 
   return (
     <main
@@ -967,42 +1005,14 @@ export function EmployeeBrandMediaWorkspace({
         {ai.error && !operation && (
           <BrandMediaReadError message={ai.error} retry={ai.refresh} />
         )}
-        {ai.runs
-          .filter((run, index, all) => {
-            const key = (item: BrandMediaAiRun) => {
-              const input = item.input;
-              return 'articleId' in input
-                ? input.operation + input.articleId
-                : 'topicId' in input
-                  ? input.operation + input.topicId
-                  : input.operation;
-            };
-            return (
-              all.findIndex((item) => key(item) === key(run)) === index &&
-              (tab === 'topics'
-                ? run.input.operation === 'topics' ||
-                  run.input.operation === 'draft'
-                : tab === 'articles' &&
-                  (run.input.operation === 'draft' ||
-                    ('articleId' in run.input &&
-                      run.input.articleId === selected)))
-            );
-          })
-          .map((run) => (
-            <BrandMediaAiStatus
-              key={run.id}
-              run={run}
-              cancel={() => void ai.cancel(run.id)}
-              retry={() =>
-                void ai.start({ ...run.input, requestId: crypto.randomUUID() })
-              }
-              open={
-                run.articleId && run.input.operation === 'draft'
-                  ? () => openArticle(run.articleId!)
-                  : undefined
-              }
-            />
-          ))}
+        {latestAiRuns
+          .filter(
+            ({ input }) =>
+              (tab === 'topics' && input.operation === 'topics') ||
+              ((tab === 'topics' || (tab === 'articles' && !selected)) &&
+                input.operation === 'draft'),
+          )
+          .map(aiStatus)}
         {(context?.error || collection?.error) && (
           <BrandMediaReadError
             message={context?.error ?? collection?.error ?? ''}
@@ -1034,8 +1044,9 @@ export function EmployeeBrandMediaWorkspace({
           <>
             {topics.length ? (
               topics.map((topic) => (
-                <div
+                <article
                   key={topic.id}
+                  aria-label={topic.candidate.title}
                   className={`${css['topic-row']} ${css['section-bar']}`}
                 >
                   <div>
@@ -1092,7 +1103,7 @@ export function EmployeeBrandMediaWorkspace({
                       创建稿件
                     </Button>
                   </span>
-                </div>
+                </article>
               ))
             ) : (
               <div className={`${css.empty} ${css['topic-empty']}`}>
@@ -1214,11 +1225,12 @@ export function EmployeeBrandMediaWorkspace({
                 client={client}
                 panel={panel}
                 aiEnabled={Boolean(loginSessionId)}
-                aiRuns={ai.runs.filter(
+                aiRuns={latestAiRuns.filter(
                   (run) =>
                     'articleId' in run.input &&
                     run.input.articleId === article.id,
                 )}
+                aiStatus={aiStatus}
                 rewrite={(instructions) =>
                   ai.start({
                     operation: 'rewrite',

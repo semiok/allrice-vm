@@ -87,6 +87,14 @@ export async function openBrandMediaAiBrowserRunner(input: {
               title: '冬季门店里的暖意',
               summary: '用茶饮、邻里和冬日通勤串起一组真实场景。',
             },
+            {
+              title: '一杯热茶的制作日记',
+              summary: '以吧台日常为线索，记录从备料到出杯的细节。',
+            },
+            {
+              title: '老顾客最惦记的冬日小事',
+              summary: '从三段真实回忆里寻找读者愿意分享的内容。',
+            },
           ],
         },
         draft: {
