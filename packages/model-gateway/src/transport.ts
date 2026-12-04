@@ -686,9 +686,9 @@ export function createMeteredTransport(options: {
               wireSignal.throwIfAborted();
               retryBudget?.assertCurrent();
               retryBudget?.signal.throwIfAborted();
-              // The connector must publish its socket before a bounded
-              // reconnect can be canceled and joined to the attempt.
-              const connecting = retryBudget ? stopWire.signal : wireSignal;
+              // A zero-byte reconnect must publish its socket before it can
+              // be canceled and joined to the attempt.
+              const connecting = retriedWire ? stopWire.signal : wireSignal;
               sending = send({ ...dispatchInit, signal: connecting, body });
               void sending.then(
                 () => {
@@ -707,12 +707,13 @@ export function createMeteredTransport(options: {
                   throw error;
                 },
               );
-              if (retryBudget) {
+              if (retriedWire) {
                 forwardReconnectAbort = addAbortListener(requestSignal, () =>
                   stopWire.abort(requestSignal.reason),
                 );
-                observeRetryBudget(retryBudget);
+                requestSignal.throwIfAborted();
               }
+              if (retryBudget) observeRetryBudget(retryBudget);
               const writeFirst = async (
                 active: AbortSignal,
                 assertLoginCurrent?: () => void,

@@ -360,6 +360,7 @@ it.each([
   'reconnect',
   'handshake',
   'handshake-cancel',
+  'handshake-follow-cancel',
   'acquired',
 ] as const)(
   'bounds predispatch recovery without canceling an authorized write (%s)',
@@ -393,8 +394,9 @@ it.each([
     let grants = 0;
     let observedRetry = false;
     let ownsProvider = provider;
-    const handshaking =
-      expires === 'handshake' || expires === 'handshake-cancel';
+    const followOnly = expires === 'handshake-follow-cancel';
+    const cancelingHandshake = expires === 'handshake-cancel' || followOnly;
+    const handshaking = expires === 'handshake' || cancelingHandshake;
     const finalized = deferred();
     if (handshaking) {
       const connect = buildConnector({ allowH2: false });
@@ -415,8 +417,8 @@ it.each([
             socket!.once('close', () => {
               retrySocketClosed = true;
             });
-            budget.abort(expired);
-            if (expires === 'handshake-cancel')
+            if (!followOnly) budget.abort(expired);
+            if (cancelingHandshake)
               caller.abort(Error('fixture caller canceled'));
             setTimeout(() => callback(null, socket), 25);
           });
@@ -434,8 +436,7 @@ it.each([
       vi.spyOn(store, 'finishAttempt').mockImplementation(async (receipt) => {
         try {
           expect(retrySocketClosed).toBe(true);
-          if (expires === 'handshake-cancel')
-            expect(receipt.outcome).toBe('canceled');
+          if (cancelingHandshake) expect(receipt.outcome).toBe('canceled');
           await finishAttempt(receipt);
         } finally {
           finalized.resolve();
@@ -474,7 +475,7 @@ it.each([
           _effort,
           write,
         ) {
-          if (++grants === 1) {
+          if (++grants === 1 && !followOnly) {
             if (expires === 'backoff')
               setTimeout(() => budget.abort(expired), 5);
             if (expires === 'rollback') {
@@ -524,7 +525,12 @@ it.each([
         reason: { kind: completed ? 'stop' : 'error' },
       });
     expect(grants).toBe(
-      completed || expires === 'grant' || handshaking || elapsed ? 2 : 1,
+      completed ||
+        expires === 'grant' ||
+        (handshaking && !followOnly) ||
+        elapsed
+        ? 2
+        : 1,
     );
     expect(upstream.requests).toHaveLength(completed ? 1 : 0);
     if (expires === 'reconnect') expect(connections).toBe(1);

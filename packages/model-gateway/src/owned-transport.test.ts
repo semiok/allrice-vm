@@ -135,40 +135,54 @@ it('cancels and joins the actual socket while TLS has not negotiated', async () 
   }
 });
 
-it('joins the owned TCP socket before reporting a failed TLS handshake', async () => {
-  const server = createTcpServer((socket) => {
-    socket.on('error', () => {});
-    socket.once('data', () => {
-      socket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+it.each(['handshake refusal', 'transport close'] as const)(
+  'joins the owned TCP socket before reporting a failed TLS handshake (%s)',
+  async (failure) => {
+    const clientHello = deferred();
+    const server = createTcpServer((socket) => {
+      socket.on('error', () => {});
+      socket.once('data', () => {
+        clientHello.resolve();
+        if (failure === 'handshake refusal')
+          socket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+      });
     });
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  if (!address || typeof address === 'string')
-    throw Error('fixture_listener_missing');
-  const endpoint = new URL(`https://127.0.0.1:${address.port}`);
-  const owner = createOwnedModelTransport('tls-rejection-fixture');
-  let clientClosed = false;
-  fixture.onConnect = (socket) => {
-    socket.once('close', () => {
-      clientClosed = true;
-    });
-  };
-  try {
-    await expect(
-      owner.fetchOwned(fetch, new Request(endpoint), {}),
-    ).rejects.toMatchObject({
-      cause: { code: 'ERR_SSL_WRONG_VERSION_NUMBER' },
-    });
-    expect(clientClosed).toBe(true);
-  } finally {
-    fixture.onConnect = undefined;
-    await owner.close();
-    await new Promise<void>((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve())),
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
     );
-  }
-});
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw Error('fixture_listener_missing');
+    const endpoint = new URL(`https://127.0.0.1:${address.port}`);
+    const owner = createOwnedModelTransport('tls-rejection-fixture');
+    let clientClosed = false;
+    fixture.onConnect = (socket) => {
+      socket.once('close', () => {
+        clientClosed = true;
+      });
+    };
+    try {
+      const sending = owner.fetchOwned(fetch, new Request(endpoint), {});
+      void sending.catch(() => {});
+      if (failure === 'transport close') {
+        await clientHello.promise;
+        void owner.close().catch(() => {});
+      }
+      if (failure === 'handshake refusal')
+        await expect(sending).rejects.toMatchObject({
+          cause: { code: 'ERR_SSL_WRONG_VERSION_NUMBER' },
+        });
+      else await expect(sending).rejects.toBeInstanceOf(Error);
+      expect(clientClosed).toBe(true);
+    } finally {
+      fixture.onConnect = undefined;
+      await owner.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  },
+);
 
 it('completes validated TLS after the first of two candidate addresses fails', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'allrice-owned-transport-'));

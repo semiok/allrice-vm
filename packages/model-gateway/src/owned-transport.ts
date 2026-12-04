@@ -97,12 +97,14 @@ export function createOwnedModelTransport(ownerId: string) {
     fetchOwned,
     close() {
       return (closing ??= Promise.resolve().then(async () => {
-        const dispatched = dispatcher.destroy();
         const joined = [...sockets].map(([socket, closed]) => {
           socket.destroy();
           return closed;
         });
-        await Promise.all([dispatched, ...joined]);
+        // Destroying the dispatcher first can reject queued Fetch calls
+        // before their preheaders TCP sockets actually close.
+        await Promise.all(joined);
+        await dispatcher.destroy();
         evidence = `undici-owner-stopped:${ownerId}:${randomUUID()}`;
       }));
     },
