@@ -2,7 +2,9 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {
+  PropsRenderFactories,
   PropsRenderSlots,
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
@@ -24,6 +26,16 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
   }
 }
 
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotMap {
+    'allrice.team.conversation': {
+      kind: 'single';
+      scope: 'session';
+      owner: object;
+    };
+  }
+}
+
 const tabKind = 'allrice-team-conversation';
 const resourcePrefix = 'dsh-resource://allrice-team-conversation/';
 
@@ -36,7 +48,7 @@ function Conversation({
   reference,
   SessionProvider,
   renderSlot,
-}: PropsRenderSlots<'conversation.view'> & {
+}: PropsRenderSlots<'allrice.team.conversation'> & {
   reference: SessionReference;
 }) {
   const session = reference.binding.session;
@@ -53,17 +65,20 @@ function Conversation({
     );
   return (
     <SessionProvider session={reference}>
-      {renderSlot(
-        'conversation.view',
-        {
-          viewRequest: null,
-          inspectCall: undefined,
-          openView() {},
-          completeViewRequest() {},
-        },
-        { only: 'chat' },
-      )}
+      {renderSlot('allrice.team.conversation', {})}
     </SessionProvider>
+  );
+}
+
+function ChatView({ renderSlot }: ConversationViewsProps) {
+  return renderSlot('conversation.session', { view: 'chat' });
+}
+
+function EmbeddedConversation({ renderFactorySlot }: PropsRenderFactories) {
+  return renderFactorySlot(
+    'conversation.content',
+    { variant: 'embedded', phase: 'active', hero: false },
+    { slots: { views: ChatView } },
   );
 }
 
@@ -118,7 +133,6 @@ export function bindEmployeeDelegationSidebar(
     ctx.sidebarRightTabs.register({
       id: tabKind,
       kind: tabKind,
-      patterns: [resourcePrefix + '**'],
       canOpen: (address) => !!resolve(address),
       title(address) {
         const target = resolve(address)?.target;
@@ -138,14 +152,14 @@ export function bindEmployeeDelegationSidebar(
         name: 'sidebar.right.pane.tab',
         key: tabKind,
         children: {
-          'conversation.view': { kind: 'list', scope: 'session' },
+          'allrice.team.conversation': { kind: 'single', scope: 'session' },
         },
       },
       function DelegationTab({
         useTabInfo,
         ...slots
       }: PropsRuntime<'sidebar.right.pane.tab'> &
-        PropsRenderSlots<'conversation.view'>) {
+        PropsRenderSlots<'allrice.team.conversation'>) {
         const { tab } = useTabInfo();
         const root = useSyncExternalStore(subscribe, () =>
           resolve(tab.contentId),
@@ -188,15 +202,38 @@ export function bindEmployeeDelegationSidebar(
         if (!root || failed) return <p role="status">暂时无法查看这段会话。</p>;
         return (
           <div className={css.transcript} data-team-conversation="">
-            <p className={css.readOnly} role="status">
-              只读会话
-            </p>
             {held?.root === root && !held.signal.aborted && (
               <Conversation {...slots} reference={held.reference} />
             )}
           </div>
         );
       },
+    ),
+  );
+  ctx.slots.inject('allrice.team.conversation', () =>
+    ctx.slots.register(
+      { name: 'allrice.team.conversation' },
+      EmbeddedConversation,
+    ),
+  );
+  ctx.slots.inject('conversation.composer', () =>
+    ctx.slots.register(
+      {
+        name: 'conversation.composer',
+        priority: -300,
+        select: ({ sessionId }) =>
+          sessionId &&
+          sessionId !== selected()?.root.target.nativeSessionId &&
+          ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy
+            .allriceTeamConversation
+            ? {}
+            : null,
+      },
+      () => (
+        <p className={css.readOnly} role="status">
+          只读会话
+        </p>
+      ),
     ),
   );
 

@@ -262,9 +262,12 @@ async function assertTeamSidebar(
     expect(page.url()).toBe(main);
     expect(await leadEditor.textContent()).toBe(draft);
     expect(await leadEditor.isVisible()).toBe(true);
-    expect(await pane.locator('[data-composer-input], textarea').count()).toBe(
-      0,
-    );
+    await pane.getByRole('status').filter({ hasText: '只读会话' }).waitFor();
+    expect(
+      await pane
+        .locator('[data-composer-input]:visible, textarea:visible')
+        .count(),
+    ).toBe(0);
   };
 
   await show();
