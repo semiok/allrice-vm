@@ -38,6 +38,7 @@ import {
   readBrandMedia,
   readBrandMediaAiRuns,
   cancelBrandMediaAiRun,
+  brandMediaAiThread,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -5778,6 +5779,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return { receipt: receipt!, binding };
     }
     try {
+      const collision: BrandMediaAiInput = {
+        operation: 'topics',
+        direction: '冲突 ID 验证',
+        requestId: randomUUID(),
+      };
+      const threadId = brandMediaAiThread({
+        identity: { ...identity, threadId: root.threadId },
+        bindingRevision: installed.revision,
+        input: collision,
+      });
+      await openDEntryAccountThread(
+        context,
+        {
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+        },
+        threadId,
+        signal,
+      );
+      await expect(enqueue(collision)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(
+        (await listChatSessions(context, root.workspaceId)).sessions,
+      ).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: threadId })]),
+      );
       const topics = await submit(
         {
           operation: 'topics',
@@ -5887,12 +5915,41 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           usage: { inputTokens: 12, cachedInputTokens: null, outputTokens: 21 },
         },
       ]);
+      expect(
+        await db`select a.receipt->'usage' as usage from allrice_model_gateway_attempts a
+          join allrice_model_gateway_calls c on c.id=a.call_id
+          where c.binding#>>'{execution,runId}'=${image.receipt.id}
+            and c.binding->>'model'='gpt-image-2.5-flare'`,
+      ).toEqual([
+        {
+          usage: {
+            inputTokens: 12,
+            outputTokens: 21,
+            totalTokens: 33,
+            cachedInputTokens: null,
+            usageComplete: true,
+            cacheUsageKnown: false,
+          },
+        },
+      ]);
       expect(model).toHaveBeenCalledTimes(1);
       const pending = await enqueue({
         operation: 'topics',
         direction: '取消',
         requestId: randomUUID(),
       });
+      expect(
+        await enqueue({ ...pending.task.input, requestId: randomUUID() }),
+      ).toMatchObject({
+        task: { id: pending.task.id },
+      });
+      await expect(
+        enqueue({
+          operation: 'topics',
+          direction: '第二个不同选题同时提交',
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: 'generation_busy' });
       const stopped = await cancelBrandMediaAiRun(
         context,
         access,

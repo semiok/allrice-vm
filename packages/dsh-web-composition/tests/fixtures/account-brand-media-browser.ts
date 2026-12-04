@@ -612,6 +612,22 @@ export async function exerciseAccountBrandMedia({
     .waitFor();
   await workspace.getByText(/天冷了，店里见。/u).waitFor();
   await capture('article-ai-complete');
+  await page.setViewportSize({ width: 1280, height: 640 });
+  const rewriteAction = workspace.getByRole('button', {
+    name: 'AI 改稿',
+    exact: true,
+  });
+  await rewriteAction.scrollIntoViewIfNeeded();
+  expect(
+    await rewriteAction.evaluate((button) => {
+      const { top, bottom } = button.getBoundingClientRect();
+      return top >= 0 && bottom <= window.innerHeight;
+    }),
+  ).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    1280,
+  );
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   const image = await startAi(
     () =>
