@@ -131,7 +131,15 @@ export function createExecutionMethods(
         options.acceptance && previous.native_message_id === null;
       const becameUncertain =
         to === 'uncertain' && previous.state !== 'uncertain';
-      if (release || acknowledged || becameUncertain)
+      // Start watching this attempt even if later ACK and uncertainty
+      // writes both fail. The arm remains the committed intake fence.
+      if (options.arm)
+        await stageDEntryTaskWake(tx, {
+          personId: host.personId,
+          kind: 'observe',
+          taskId: row.id,
+        });
+      else if (release || acknowledged || becameUncertain)
         await stageDEntryTaskWake(tx, {
           personId: host.personId,
           kind: release
