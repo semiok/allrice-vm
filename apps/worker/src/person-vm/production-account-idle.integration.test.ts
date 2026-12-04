@@ -1580,7 +1580,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
 
-  it.each(['local', 'successor', 'released'] as const)(
+  it.each(['local', 'successor', 'released', 'cancelled'] as const)(
     'recovers two interrupted terminal saves through %s ownership',
     async (lane) => {
       const f = await setup();
@@ -1663,9 +1663,36 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           await expire(first);
           events = f.h.log.length;
           const retry = lane === 'local' ? f.vm : successor;
-          await expect(
-            retry.recoverJoinedIdleStop(f.binding, vmSignal()),
-          ).rejects.toBeDefined();
+          if (lane === 'cancelled') {
+            const controller = new AbortController();
+            const reopen = retry.fenceWorkerStartup();
+            try {
+              await expect(
+                stopAccountForUpgrade({
+                  vm: retry,
+                  binding: f.binding,
+                  signal: controller.signal,
+                  withBrowserFence: f.idle.withUpgradeBrowserFence,
+                  async authorize() {
+                    expect(
+                      (await f.store.read(f.host.personId))?.leaseOwner,
+                    ).not.toBe(first);
+                    controller.abort(new PersonVmError('AUTHORIZATION_DENIED'));
+                    controller.signal.throwIfAborted();
+                  },
+                  withDispatchAuthority: (signal, work) => work(signal),
+                  async assertNoCommittedWake() {},
+                }),
+              ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+            } finally {
+              reopen();
+            }
+            expect(f.h.log).toHaveLength(events);
+          } else {
+            await expect(
+              retry.recoverJoinedIdleStop(f.binding, vmSignal()),
+            ).rejects.toBeDefined();
+          }
           const second = await assertInterrupted();
           expect(second).not.toBe(first);
           await expire(second);
@@ -1678,7 +1705,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         newWorker().recoverJoinedIdleStop(f.binding, vmSignal()),
       ).resolves.toBe(true);
       expect(verifyDetached).toHaveBeenCalledTimes(
-        lane === 'successor' ? 2 : 1,
+        lane === 'successor' || lane === 'cancelled' ? 2 : 1,
       );
       expect(verifyDetached).toHaveBeenLastCalledWith(
         { vmId: f.host.vmId, tier: 'warm' },

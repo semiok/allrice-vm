@@ -32,11 +32,17 @@ const stop = new AsyncLocalStorage<{
 }>();
 type Sql = ReturnType<typeof getDatabase>;
 type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
-const claimingLease = new AsyncLocalStorage<{
+type UpgradeLeaseConnection = {
   client: Sql;
   opened: boolean;
   enterPhysical: () => Promise<void>;
-}>();
+  detachedPredecessor?: {
+    readonly binding: PersonVmBinding;
+    readonly owner: string;
+    readonly tier: PersonDisk['tier'];
+  };
+};
+const claimingLease = new AsyncLocalStorage<UpgradeLeaseConnection>();
 export function openAccountPhysicalSql(database: Sql) {
   const claim = claimingLease.getStore();
   if (!claim || claim.opened)
@@ -148,8 +154,12 @@ export function createAccountUpgradeLeaseFence(
         signal,
         async (tx) => {
           const [row] = await tx<
-            { disk_tier: PersonDisk['tier'] }[]
-          >`select vm.disk_tier
+            {
+              disk_tier: PersonDisk['tier'];
+              instance_id: string | null;
+              organization_id: string;
+            }[]
+          >`select vm.disk_tier, vm.instance_id, vm.organization_id
           from person_virtual_machines vm
           where vm.person_id=${owner.personId} and vm.vm_id=${owner.vmId}
             and vm.lease_epoch=${owner.leaseEpoch} and vm.lease_owner=${owner.ownerToken}
@@ -161,9 +171,22 @@ export function createAccountUpgradeLeaseFence(
           return row;
         },
       );
-      if (!row) throw new PersonVmError('LEASE_CONFLICT');
+      if (!row?.instance_id) throw new PersonVmError('LEASE_CONFLICT');
       await verifyDetached({ vmId: owner.vmId, tier: row.disk_tier }, signal);
       signal.throwIfAborted();
+      const claim = claimingLease.getStore();
+      if (claim)
+        claim.detachedPredecessor = {
+          binding: {
+            personId: owner.personId,
+            vmId: owner.vmId,
+            organizationId: row.organization_id,
+            instanceId: row.instance_id,
+            leaseEpoch: owner.leaseEpoch,
+          },
+          owner: owner.ownerToken,
+          tier: row.disk_tier,
+        };
     },
   };
 }
@@ -243,11 +266,12 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
         { lock: string; statement: string; pid: number; started: string }[]
       >`select
         current_setting('lock_timeout') as lock, current_setting('statement_timeout') as statement,
-        pid, backend_start::text as started from pg_stat_activity where pid=pg_backend_pid()`;
+        pid, extract(epoch from backend_start)::text as started
+        from pg_stat_activity where pid=pg_backend_pid()`;
       if (!defaults) throw new PersonVmError('PROVIDER_FAILED');
       await client`select set_config('lock_timeout', '500ms', false),
         set_config('statement_timeout', '1500ms', false)`;
-      const claim = {
+      const claim: UpgradeLeaseConnection = {
         client,
         opened: false,
         async enterPhysical() {
@@ -268,7 +292,7 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
                 case when application_name=${releaseName}
                   then pg_terminate_backend(pid, 1000) else false end as joined
                 from pg_stat_activity
-                where pid=${defaults.pid} and backend_start=${defaults.started}::timestamptz
+                where pid=${defaults.pid} and extract(epoch from backend_start)::text=${defaults.started}
                   and usename=current_user and datname=current_database()`;
               if (session && !session.joined)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -325,6 +349,23 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     const owner = lease.ownerToken;
     if (!owner || !row?.instanceId) return work(lease);
     const binding = { ...row, instanceId: row.instanceId };
+    const predecessor = claimingLease.getStore()?.detachedPredecessor;
+    if (predecessor) {
+      if (
+        predecessor.owner === owner ||
+        predecessor.tier !== row.diskTier ||
+        !sameVmBinding(predecessor.binding, binding)
+      )
+        throw new PersonVmError('LEASE_LOST');
+      // The predecessor's exact native join and unchanged disk absence were
+      // verified under this advisory lease. Preserve that checkpoint for the
+      // new token before the caller can cancel or the replay can touch disk.
+      await lease.audit(row, {
+        requestId: owner,
+        action: detachAction,
+        result: 'succeeded',
+      });
+    }
     const attempt = await lease.idleStopReceipt?.(binding);
     if (!attempt) {
       if (
