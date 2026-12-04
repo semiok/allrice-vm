@@ -575,19 +575,26 @@ it.skipIf(
         void (async () => {
           const chunks: Buffer[] = [];
           for await (const chunk of request) chunks.push(Buffer.from(chunk));
-          if (request.url === '/fixture/brand-media-grant') {
-            const { id } = z
-              .object({ id: z.string() })
+          if (request.headers.authorization !== 'Bearer ' + capability)
+            throw Error('Fixture capability mismatch');
+          if (request.url === '/v1/account-control') {
+            const {
+              args: { id },
+            } = z
+              .object({
+                command: z.literal('read-brand-media-grant'),
+                args: z.object({ id: z.string() }),
+              })
               .parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
             const grant = !!recall.current && id === recall.current.sessionId;
             if (grant) recallBrandGrantReads++;
-            response
-              .writeHead(200, { 'content-type': 'application/json' })
-              .end(JSON.stringify(grant ? 'sha256:' + '4'.repeat(64) : null));
+            response.writeHead(200, { 'content-type': 'application/json' }).end(
+              JSON.stringify({
+                grant: grant ? 'sha256:' + '4'.repeat(64) : null,
+              }),
+            );
             return;
           }
-          if (request.headers.authorization !== 'Bearer ' + capability)
-            throw Error('Fixture capability mismatch');
           if (
             request.url === '/v1/reference' ||
             request.url === '/v1/reference/session-title'
