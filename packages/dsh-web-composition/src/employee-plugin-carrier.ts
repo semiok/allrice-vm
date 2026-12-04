@@ -1,8 +1,17 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
-import { createElement, type ComponentType } from 'react';
+import { createElement, useSyncExternalStore, type ComponentType } from 'react';
 import { flushSync } from 'react-dom';
+import { brandMediaModule } from '@allrice/contracts';
+import type { EmployeeAccountQueryBinding } from './employee-account-workbench';
+import {
+  Button,
+  IconChevronLeftOutlineRegular,
+  IconInfoOutlineRegular,
+  SegmentedTabs,
+  TextShimmer,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   EmployeePluginUnavailableError,
   sameEmployeePluginGrant,
@@ -16,6 +25,7 @@ import {
   trackEmployeePluginSelection,
   type PluginNativeSessionId,
 } from './employee-plugin-carrier-selection';
+import css from './employee-brand-media.module.css';
 
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
@@ -26,10 +36,16 @@ export interface EmployeePluginCarrierOwner {
     moduleId: string,
     signal: AbortSignal,
   ): Promise<EmployeePluginGrant | null>;
+  openQueries?(
+    selection: EmployeePluginSelection,
+    grant: EmployeePluginGrant,
+    signal: AbortSignal,
+  ): EmployeeAccountQueryBinding;
   subscribe(listener: () => void): () => void;
 }
 
 export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
+  readonly queries?: EmployeeAccountQueryBinding['scope'];
   returnToChat(options?: { restoreFocus?: boolean }): void;
   /** The endpoint must check the supplied grant in its write transaction.
    * Surface an explicit access denial as EmployeePluginUnavailableError. */
@@ -65,6 +81,100 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+const openingTabs = [
+  {
+    value: 'calendar',
+    label: '排期表',
+    id: 'brand-calendar-tab',
+    panelId: 'brand-calendar',
+  },
+  {
+    value: 'topics',
+    label: '选题库',
+    id: 'brand-topics-tab',
+    panelId: 'brand-topics',
+  },
+  {
+    value: 'articles',
+    label: '文章库',
+    id: 'brand-articles-tab',
+    panelId: 'brand-articles',
+  },
+] as const;
+
+function PluginOpening({
+  moduleId,
+  close,
+}: {
+  moduleId: string;
+  close(): void;
+}) {
+  const brand = moduleId === brandMediaModule.id;
+  return createElement(
+    'section',
+    {
+      className: css.surface,
+      'data-allrice-plugin-pending': moduleId,
+    },
+    createElement(
+      'header',
+      { className: css['surface-header'] },
+      createElement(
+        Button,
+        {
+          size: 'sm',
+          icon: createElement(IconChevronLeftOutlineRegular, { size: 16 }),
+          onClick: close,
+        },
+        '返回聊天',
+      ),
+      brand &&
+        createElement(
+          'h1',
+          null,
+          createElement(
+            'span',
+            { className: css['brand-icon'], 'aria-hidden': true },
+            '文',
+          ),
+          brandMediaModule.displayName,
+        ),
+      brand &&
+        createElement(
+          'div',
+          { inert: true, 'aria-hidden': true },
+          createElement(SegmentedTabs, {
+            items: openingTabs,
+            value: 'calendar',
+            onChange: () => undefined,
+            label: '品牌自媒体工作区',
+            className: css.navigation,
+          }),
+        ),
+      brand &&
+        createElement(
+          Button,
+          {
+            size: 'sm',
+            variant: 'outline',
+            className: css.help,
+            icon: createElement(IconInfoOutlineRegular, { size: 16 }),
+            disabled: true,
+          },
+          '使用说明',
+        ),
+    ),
+    createElement(
+      'p',
+      { className: css.empty, role: 'status' },
+      createElement(TextShimmer, {
+        active: true,
+        children: brand ? '正在加载品牌自媒体…' : '正在加载工作区…',
+      }),
+    ),
+  );
+}
+
 export function bindEmployeePluginCarrier(
   ctx: Context,
   owner: EmployeePluginCarrierOwner,
@@ -91,12 +201,25 @@ export function bindEmployeePluginCarrier(
       };
       type Active = Use & {
         readonly key: MainPanelId;
-        readonly grant: EmployeePluginGrant;
-        readonly panel: EmployeePluginPanel;
+        returnToChat: EmployeePluginPanel['returnToChat'];
+      };
+      type View = {
+        readonly use: Active;
+        readonly panel?: EmployeePluginPanel;
+        readonly queries?: EmployeeAccountQueryBinding;
       };
       let pending: (Use & { openSignal: AbortSignal }) | undefined;
-      let active: Active | undefined;
+      let view: View | undefined;
       let bindingNavigation: { signal?: AbortSignal } | undefined;
+      const viewListeners = new Set<() => void>();
+      const subscribeView = (listener: () => void) => {
+        viewListeners.add(listener);
+        return () => viewListeners.delete(listener);
+      };
+      const publishView = (next?: View) => {
+        view = next;
+        viewListeners.forEach((listener) => listener());
+      };
 
       const keyFor = (moduleId: string) =>
         `allrice.employee-plugin.${moduleId}` as MainPanelId;
@@ -104,16 +227,16 @@ export function bindEmployeePluginCarrier(
         native.layout.panelInfo.getSnapshot().activePanelId;
 
       function exit(use: Active, returnToChat: boolean) {
-        if (active !== use) return;
-        active = undefined;
+        if (view?.use !== use) return;
+        publishView();
         use.abort.abort();
-        if (returnToChat && selected() === use.key)
+        if (returnToChat && !view && selected() === use.key)
           native.layout.selectPanel(null);
       }
 
       function checkOwner() {
         if (pending && !pending.current()) pending.abort.abort();
-        if (active && !active.current()) exit(active, true);
+        if (view && !view.use.current()) exit(view.use, true);
       }
 
       const offOwner = owner.subscribe(checkOwner);
@@ -121,9 +244,9 @@ export function bindEmployeePluginCarrier(
       const offLayout = native.layout.panelInfo.subscribe(() => {
         if (bindingNavigation) pending?.abort.abort();
         const key = selected();
-        if (active && key !== active.key) exit(active, false);
+        if (view && key !== view.use.key) exit(view.use, false);
         if (
-          !active &&
+          !view &&
           key &&
           [...registrations.keys()].some((id) => keyFor(id) === key)
         )
@@ -148,38 +271,51 @@ export function bindEmployeePluginCarrier(
             observeGrant: definition.observeGrant,
           };
           const key = keyFor(moduleId);
-          const remove = native.slots.inject('main', () =>
-            native.slots.register({ name: 'main', key }, () => {
-              const use = active;
-              if (use?.registration !== registration || !use.current())
-                return null;
-              return createElement(
-                'div',
-                {
-                  style: { blockSize: '100%', minBlockSize: 0 },
-                  onKeyDown(event: React.KeyboardEvent) {
-                    if (
-                      event.key !== 'Escape' ||
-                      event.defaultPrevented ||
-                      (event.target instanceof Element &&
-                        event.target.closest('[role="dialog"]')) ||
-                      event.nativeEvent.isComposing
-                    )
-                      return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    use.panel.returnToChat();
-                  },
+          const getView = () =>
+            view?.use.registration === registration && view.use.current()
+              ? view
+              : undefined;
+          function Surface({ snapshot }: { snapshot: typeof getView }) {
+            const displayed = useSyncExternalStore(subscribeView, snapshot);
+            if (!displayed) return null;
+            const { use, panel, queries } = displayed;
+            const content = panel
+              ? createElement(Panel, panel)
+              : createElement(PluginOpening, {
+                  moduleId,
+                  close: () => use.returnToChat(),
+                });
+            return createElement(
+              'div',
+              {
+                style: { blockSize: '100%', minBlockSize: 0 },
+                onKeyDown(event: React.KeyboardEvent) {
+                  if (
+                    event.key !== 'Escape' ||
+                    event.defaultPrevented ||
+                    (event.target instanceof Element &&
+                      event.target.closest('[role="dialog"]')) ||
+                    event.nativeEvent.isComposing
+                  )
+                    return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  use.returnToChat();
                 },
-                createElement(Panel, use.panel),
-              );
-            }),
+              },
+              queries ? queries.render(content) : content,
+            );
+          }
+          const remove = native.slots.inject('main', () =>
+            native.slots.register({ name: 'main', key }, () =>
+              getView() ? createElement(Surface, { snapshot: getView }) : null,
+            ),
           );
           registrations.set(moduleId, registration);
           const offAccess = definition.subscribeRevoked?.(() => {
             registration.revision++;
             if (pending?.registration === registration) pending.abort.abort();
-            if (active?.registration === registration) exit(active, true);
+            if (view?.use.registration === registration) exit(view.use, true);
           });
           const dispose = () => {
             if (registrations.get(moduleId) !== registration) return;
@@ -225,6 +361,52 @@ export function bindEmployeePluginCarrier(
             );
           };
           const attempt = { registration, abort, current, openSignal: signal };
+          const retained =
+            view?.panel &&
+            view.use.registration === registration &&
+            view.use.current()
+              ? view
+              : undefined;
+          const use: Active = {
+            registration,
+            abort,
+            current,
+            key: keyFor(moduleId),
+            returnToChat(options) {
+              if (view?.use !== use) return;
+              if (pending?.abort !== abort) pending?.abort.abort();
+              if (options?.restoreFocus === false || !restoreFocus) {
+                exit(use, true);
+                return;
+              }
+              // The remounted native composer focuses itself on commit.
+              flushSync(() => exit(use, true));
+              queueMicrotask(() => {
+                if (
+                  ownerSignal.aborted ||
+                  selection.signal.aborted ||
+                  registrations.get(moduleId) !== registration ||
+                  registration.revision !== revision ||
+                  (pending && !pending.openSignal.aborted) ||
+                  selected() !== null
+                )
+                  return;
+                const next = getScope();
+                if (
+                  next?.signal === selection.signal &&
+                  sameEmployeePluginScope(scope, next.scope)
+                )
+                  restoreFocus();
+              });
+            },
+          };
+          const assertOpening = () => {
+            if (pending !== attempt || !current() || attempt.openSignal.aborted)
+              throw new EmployeePluginUnavailableError();
+          };
+          const openingSignal = (navigation: AbortSignal) =>
+            AbortSignal.any([signal, navigation, ...(caller ? [caller] : [])]);
+          let offOpening: (() => void) | undefined;
           pending = attempt;
           try {
             previous?.abort.abort();
@@ -244,23 +426,41 @@ export function bindEmployeePluginCarrier(
               }
             }
             if (!navigation.signal) throw new EmployeePluginUnavailableError();
-            const openSignal = AbortSignal.any([
-              signal,
-              navigation.signal,
-              ...(caller ? [caller] : []),
-            ]);
-            attempt.openSignal = openSignal;
-            if (pending !== attempt || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
+            attempt.openSignal = openingSignal(navigation.signal);
+            assertOpening();
+            if (!retained) {
+              const previousView = view;
+              publishView({ use });
+              previousView?.use.abort.abort();
+              assertOpening();
+              native.layout.selectPanel(use.key);
+              // selectPanel consumes the previous DSH navigation. The shell's
+              // authority wait belongs to the new navigation inside this panel.
+              if (
+                view?.use !== use ||
+                selected() !== use.key ||
+                pending !== attempt ||
+                caller?.aborted
+              )
+                throw new EmployeePluginUnavailableError();
+              attempt.openSignal = openingSignal(
+                native.layout.beginNavigation(),
+              );
+            }
+            const { openSignal } = attempt;
+            const interrupt = () => abort.abort();
+            openSignal.addEventListener('abort', interrupt, { once: true });
+            offOpening = () =>
+              openSignal.removeEventListener('abort', interrupt);
+            assertOpening();
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
               openSignal,
             );
-            if (pending !== attempt || !current() || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
+            assertOpening();
             if (!grantSnapshot || grantSnapshot.release.moduleId !== moduleId) {
-              if (active?.registration === registration) exit(active, true);
+              if (retained && view === retained) exit(retained.use, true);
               throw new EmployeePluginUnavailableError();
             }
             const grant = Object.freeze({
@@ -270,9 +470,14 @@ export function bindEmployeePluginCarrier(
                 employee: Object.freeze({ ...grantSnapshot.employee }),
               }),
             });
-            if (active?.registration === registration && active.current()) {
-              if (sameEmployeePluginGrant(active.grant, grant)) return;
-              exit(active, true);
+            if (retained?.panel) {
+              if (
+                view === retained &&
+                retained.use.current() &&
+                sameEmployeePluginGrant(retained.panel.grant, grant)
+              )
+                return;
+              if (view === retained) exit(retained.use, true);
               throw new EmployeePluginUnavailableError();
             }
             const target = Object.freeze({ scope, grant, signal });
@@ -280,84 +485,50 @@ export function bindEmployeePluginCarrier(
               await registration.observeGrant(target, openSignal, () =>
                 abort.abort(),
               );
-            const use: Active = {
-              ...attempt,
-              key: keyFor(moduleId),
-              grant,
-              panel: {
-                ...target,
-                returnToChat(options) {
-                  if (active !== use) return;
-                  pending?.abort.abort();
-                  if (options?.restoreFocus === false || !restoreFocus) {
-                    exit(use, true);
-                    return;
-                  }
-                  // The remounted native composer focuses itself on commit.
-                  // Restore the launcher's focus after that effect has run.
-                  flushSync(() => exit(use, true));
-                  queueMicrotask(() => {
-                    if (
-                      ownerSignal.aborted ||
-                      selection.signal.aborted ||
-                      registrations.get(moduleId) !== registration ||
-                      registration.revision !== revision ||
-                      (pending && !pending.openSignal.aborted) ||
-                      selected() !== null
-                    )
-                      return;
-                    const next = getScope();
-                    if (
-                      next?.signal === selection.signal &&
-                      sameEmployeePluginScope(scope, next.scope)
-                    )
-                      restoreFocus();
-                  });
-                },
-                async write(submit) {
-                  if (active !== use || !current())
+            assertOpening();
+            const queries = owner.openQueries?.(selection, grant, signal);
+            queries?.scope.signal.throwIfAborted();
+            queries?.scope.signal.addEventListener('abort', interrupt, {
+              once: true,
+              signal,
+            });
+            assertOpening();
+            const panel: EmployeePluginPanel = {
+              ...target,
+              queries: queries?.scope,
+              returnToChat: use.returnToChat,
+              async write(submit) {
+                if (view?.use !== use || !current())
+                  throw new EmployeePluginUnavailableError();
+                try {
+                  const fresh = await owner.readGrant(scope, moduleId, signal);
+                  if (
+                    !sameEmployeePluginGrant(grant, fresh) ||
+                    view?.use !== use ||
+                    !current()
+                  )
                     throw new EmployeePluginUnavailableError();
-                  try {
-                    const fresh = await owner.readGrant(
-                      scope,
-                      moduleId,
-                      signal,
-                    );
-                    if (
-                      !sameEmployeePluginGrant(grant, fresh) ||
-                      active !== use ||
-                      !current()
-                    )
-                      throw new EmployeePluginUnavailableError();
-                    const result = await submit(target);
-                    if (active !== use || !current())
-                      throw new EmployeePluginUnavailableError();
-                    return result;
-                  } catch (error) {
-                    if (
-                      !current() ||
-                      (error instanceof Error &&
-                        error.name === 'EmployeePluginUnavailableError')
-                    )
-                      exit(use, true);
-                    throw error;
-                  }
-                },
+                  const result = await submit(target);
+                  if (view?.use !== use || !current())
+                    throw new EmployeePluginUnavailableError();
+                  return result;
+                } catch (error) {
+                  if (
+                    !current() ||
+                    (error instanceof Error &&
+                      error.name === 'EmployeePluginUnavailableError')
+                  )
+                    exit(use, true);
+                  throw error;
+                }
               },
             };
-            if (active) exit(active, false);
-            if (pending !== attempt || !current() || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
-            active = use;
-            try {
-              native.layout.selectPanel(use.key);
-            } catch (error) {
-              exit(use, true);
-              throw error;
-            }
+            publishView({ use, panel, queries });
           } finally {
+            offOpening?.();
             if (pending === attempt) pending = undefined;
-            if (active?.abort !== abort) abort.abort();
+            if (view?.use !== use) abort.abort();
+            else if (!view.panel) exit(use, true);
           }
         },
       });

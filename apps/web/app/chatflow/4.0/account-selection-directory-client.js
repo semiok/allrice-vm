@@ -1,0 +1,74 @@
+/* global window */
+window.__ModuleLoader__.load({
+  id: '@allrice/composition-test-fixture',
+  factory: (require) => ({
+    inject: [
+      'layout',
+      'sidebarRight',
+      'allriceEmployeeAccountSelection',
+      'allriceEmployeePluginCarrier',
+    ],
+    apply(ctx) {
+      const React = require('react');
+      const carrier = ctx.allriceEmployeePluginCarrier;
+      const selection = ctx.allriceEmployeeAccountSelection;
+      const reads = [];
+      const settled = [];
+      const moduleId = 'f0-fixture';
+      const remove = carrier.register({
+        moduleId,
+        Panel({ queries }) {
+          const [data, setData] = React.useState();
+          React.useEffect(() => {
+            if (!queries) return;
+            const visible = {
+              resource: 'visible',
+              read: async () => '当前受权业务资料',
+            };
+            void queries.fetch(visible).then(setData, () => {});
+            void queries
+              .fetch({
+                resource: 'pending',
+                read(signal) {
+                  const response = Promise.withResolvers();
+                  reads.push({ signal, release: response.resolve });
+                  return response.promise;
+                },
+              })
+              .then(
+                (value) => settled.push(value),
+                () => settled.push('aborted'),
+              );
+          }, [queries]);
+          return React.createElement(
+            'p',
+            { 'data-f0-query-content': '' },
+            data,
+          );
+        },
+      });
+      ctx.effect(() => {
+        window.__f0 = {
+          openReadScope: () => carrier.open(moduleId),
+          selection: () => ({
+            native: ctx.sidebarRight.mounted.getSnapshot(),
+            thread: selection.getSnapshot()?.root.target.threadId,
+          }),
+          queryStatus: () => ({
+            pending: reads.length,
+            aborted: reads.filter((read) => read.signal.aborted).length,
+            settled: [...settled],
+          }),
+          releaseLate: () =>
+            reads.forEach((read) => read.release('迟到业务资料')),
+          theme: (mode) => ctx.theme.setTheme(mode),
+          closePanel: () => ctx.layout.selectPanel(null),
+        };
+        return () => {
+          remove();
+          delete window.__f0;
+        };
+      });
+    },
+  }),
+});

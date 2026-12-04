@@ -26,6 +26,7 @@ function fixture(hasInitialRoot = true) {
   });
   const first = target('native-first');
   const next = target('native-next');
+  const employeeVersionId = crypto.randomUUID();
   const selection = ({ threadId }: typeof first) => ({
     workspaceId,
     employeeInstanceId,
@@ -59,8 +60,29 @@ function fixture(hasInitialRoot = true) {
         organizationId,
         viewerId,
         workspaceId,
-        employees: [],
-        sessions: [],
+        employees: [
+          {
+            id: employeeInstanceId,
+            instanceId: employeeInstanceId,
+            employeeId: crypto.randomUUID(),
+            isDefault: true,
+            currentVersion: {
+              id: employeeVersionId,
+              manifest: { name: '策划' },
+            },
+            versions: [],
+          },
+        ],
+        sessions: [first, next].map(({ threadId }) => ({
+          id: threadId,
+          title: '会话',
+          ownerId: viewerId,
+          employeeAssignmentId: employeeInstanceId,
+          employeeVersionId,
+          visibility: 'private' as const,
+          archivedAt: null,
+          updatedAt: '2026-12-04T00:00:00Z',
+        })),
       },
       roots: hasInitialRoot ? [first, next] : [next],
     },
@@ -91,7 +113,13 @@ function fixture(hasInitialRoot = true) {
     new URL('https://example.test/chatflow/4.0/account'),
   );
   vi.stubGlobal('history', { replaceState: vi.fn(), pushState: vi.fn() });
-  vi.stubGlobal('document', { cookie: '', baseURI: 'https://example.test/' });
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), {
+      cookie: '',
+      baseURI: 'https://example.test/',
+    }),
+  );
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
@@ -170,6 +198,8 @@ function fixture(hasInitialRoot = true) {
     { root: '', bundles: [] },
   );
   return {
+    workbench,
+    cancel: profileTransport.cancel,
     first,
     next,
     pending,
@@ -516,7 +546,7 @@ describe('account workbench browser focus', () => {
     expect(pending).toEqual([]);
   });
 
-  it('does not use a superseded directory receipt to confirm a plugin root', async () => {
+  it('rejects a selection receipt predating the admitted account directory', async () => {
     const { next, pending, open } = fixture();
     const navigation = new AbortController();
     const plugin = open(next, navigation.signal, false);
@@ -524,6 +554,69 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge(undefined, 0);
     await expect(plugin).rejects.toThrow('Session unavailable');
     navigation.abort();
+  });
+
+  it.each(['current', 'withdrawn', 'replaced'] as const)(
+    'joins the Host receipt against the newer directory with a %s root',
+    async (state) => {
+      const { next, first, pending, open, publishDirectory, directoryRoots } =
+        fixture();
+      const navigation = new AbortController();
+      const selecting = open(next, navigation.signal, false);
+      const outcome =
+        state === 'current'
+          ? expect(selecting).resolves.toBe(next.threadId)
+          : expect(selecting).rejects.toThrow('Session unavailable');
+      const roots =
+        state === 'current'
+          ? [first, next]
+          : state === 'withdrawn'
+            ? [first]
+            : [
+                first,
+                { ...next, nativeSessionId: 'replacement-native-session' },
+              ];
+      await publishDirectory(roots);
+      pending[0]!.acknowledge();
+      await outcome;
+      expect(directoryRoots()).toEqual(roots);
+      navigation.abort();
+    },
+  );
+
+  it('never writes native identifiers or a withdrawn selection into browser history', async () => {
+    const { first, next, pending, workbench, publishDirectory } = fixture();
+    const focused = workbench.onSelectionCommitted!(next, false);
+    pending[0]!.acknowledge();
+    await focused;
+    expect(history.pushState).toHaveBeenCalledWith(
+      undefined,
+      '',
+      expect.objectContaining({
+        search:
+          '?' +
+          new URLSearchParams({
+            workspaceId: next.workspaceId,
+            employeeInstanceId: next.employeeInstanceId,
+            threadId: next.threadId,
+          }),
+      }),
+    );
+    await publishDirectory([first]);
+    await expect(workbench.onSelectionCommitted!(next, false)).rejects.toThrow(
+      'Session unavailable',
+    );
+    expect(history.pushState).toHaveBeenCalledOnce();
+  });
+
+  it('retires the document read lifetime with the account transport', () => {
+    const { workbench, cancel } = fixture();
+    const authorization = workbench.queryReadAuthority!();
+    expect(authorization.aborted).toBe(false);
+    cancel();
+    expect(authorization.aborted).toBe(true);
+    expect(workbench.signal.aborted).toBe(true);
+    expect(workbench.getDirectory()).toBeNull();
   });
 
   it.each(['preserved', 'withdrawn', 'replaced'] as const)(
