@@ -20,6 +20,7 @@ import {
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -84,6 +85,10 @@ type ShelfEmployee = {
   name: string;
   appearance: EmployeeVersion['manifest']['appearance'];
 };
+type EmployeeExpansion = {
+  employeeId: string;
+  ids: ReadonlySet<string>;
+};
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -95,6 +100,8 @@ export function bindEmployeeVocationalSkills(
     string,
     EmployeeApplicationPluginChange
   >();
+  // Sidebar navigation unmounts the panel while keeping this workbench bound.
+  const expansionByWorkspace = new Map<string, EmployeeExpansion>();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -138,15 +145,6 @@ export function bindEmployeeVocationalSkills(
       employees.some(({ id }) => id === workbench.initial.employeeInstanceId)
         ? workbench.initial.employeeInstanceId
         : employees[0]?.id);
-    const [expanded, setExpanded] = useState<ReadonlySet<string>>(
-      () => new Set(employeeId ? [employeeId] : []),
-    );
-    useEffect(() => {
-      if (employeeId)
-        setExpanded((current) =>
-          current.has(employeeId) ? current : new Set(current).add(employeeId),
-        );
-    }, [employeeId]);
     const scope = useMemo(
       () =>
         owned?.root.target ??
@@ -204,8 +202,7 @@ export function bindEmployeeVocationalSkills(
         scope={scope}
         scopeSignal={owned?.signal ?? workbench.signal}
         employees={employees}
-        expanded={expanded}
-        setExpanded={setExpanded}
+        expansionByWorkspace={expansionByWorkspace}
         writes={writes}
         pendingPluginChanges={pendingPluginChanges}
         back={back}
@@ -363,8 +360,7 @@ function VocationalView({
   scope,
   scopeSignal,
   employees,
-  expanded,
-  setExpanded,
+  expansionByWorkspace,
   writes,
   pendingPluginChanges,
   back,
@@ -376,10 +372,7 @@ function VocationalView({
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly ShelfEmployee[];
-  expanded: ReadonlySet<string>;
-  setExpanded(
-    update: (current: ReadonlySet<string>) => ReadonlySet<string>,
-  ): void;
+  expansionByWorkspace: Map<string, EmployeeExpansion>;
   writes: EmployeeSkillWriteStore;
   pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
   back(): void;
@@ -423,6 +416,19 @@ function VocationalView({
   }>();
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState<VocationalSkillWrite[]>();
+  const { workspaceId, employeeInstanceId } = scope;
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
+    const saved = expansionByWorkspace.get(workspaceId);
+    return saved?.employeeId === employeeInstanceId
+      ? saved.ids
+      : new Set(saved?.ids).add(employeeInstanceId);
+  });
+  useLayoutEffect(() => {
+    expansionByWorkspace.set(workspaceId, {
+      employeeId: employeeInstanceId,
+      ids: expanded,
+    });
+  }, [workspaceId, employeeInstanceId, expanded, expansionByWorkspace]);
   const actionInFlight = useRef(false);
   const id = useId();
   const employeeName = employees.find(
