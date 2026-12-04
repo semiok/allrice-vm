@@ -51,7 +51,8 @@ type VocationalRegistration = {
   refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
 };
 
-export const accountEmployeeToolPromptProof = 'account-employee-tool-prompt-v9';
+export const accountEmployeeToolPromptProof =
+  'account-employee-tool-prompt-v10';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';

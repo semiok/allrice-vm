@@ -98,7 +98,10 @@ import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
-import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../d-entry/account-stream-authority.js';
 import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
 import {
   readReleasedGuestProfile,
@@ -3002,7 +3005,21 @@ export function createProductionStageAAccountControl(input: {
         body.command === 'discard-terminal-a2-write' ||
         body.command === 'finish-attachment' ||
         body.command === 'record-goal-mutation';
+      const pluginGrantRead =
+        body.command === 'read-ant-collab-grant' ||
+        body.command === 'read-subagent-grant';
+      const readWithCurrentHost = <T>(
+        active: AbortSignal,
+        read: (checking: AbortSignal) => Promise<T>,
+      ) => {
+        const checking = AbortSignal.any([active, entry.stop.signal]);
+        return awaitAccountAuthorityRead(checking, () => read(checking));
+      };
       const verify = async (active: AbortSignal) => {
+        if (pluginGrantRead)
+          return readWithCurrentHost(active, (checking) =>
+            assertExact(entry, checking, true),
+          );
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
         // while the original Guest can still reach its authenticated egress.
@@ -3053,11 +3070,24 @@ export function createProductionStageAAccountControl(input: {
           },
         }),
         async dispatch(response, active) {
-          await verify(active);
-          if (body.command === 'read-subagent-grant') {
+          if (pluginGrantRead) {
             if (!origin) throw denied();
-            const result = await readAccountGuestSubagentGrant(origin.binding);
-            await verify(active);
+            const result = await readWithCurrentHost(
+              active,
+              async (checking) => {
+                await assertExact(entry, checking, true);
+                const grant =
+                  body.command === 'read-ant-collab-grant'
+                    ? await readAccountGuestTeamGrant(
+                        origin.binding,
+                        body.args.forExecution,
+                      )
+                    : await readAccountGuestSubagentGrant(origin.binding);
+                // A busy Host during the final check requires a new grant read.
+                await assertExact(entry, checking, true);
+                return grant;
+              },
+            );
             response.writeHead(200, {
               'content-type': 'application/json',
               'cache-control': 'no-store',
@@ -3065,6 +3095,7 @@ export function createProductionStageAAccountControl(input: {
             response.end(JSON.stringify(result));
             return;
           }
+          await verify(active);
           if (body.command === 'read-brand-media-grant') {
             if (!origin || origin.binding.parentNativeSessionId !== null)
               throw denied();
@@ -3165,20 +3196,6 @@ export function createProductionStageAAccountControl(input: {
               logBrandMediaReadFailure(stage, error);
               throw error;
             }
-            return;
-          }
-          if (body.command === 'read-ant-collab-grant') {
-            if (!origin) throw denied();
-            const grant = await readAccountGuestTeamGrant(
-              origin.binding,
-              body.args.forExecution,
-            );
-            await verify(active);
-            response.writeHead(200, {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
-            });
-            response.end(JSON.stringify(grant));
             return;
           }
           if (

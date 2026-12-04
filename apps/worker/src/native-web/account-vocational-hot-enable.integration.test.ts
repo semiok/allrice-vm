@@ -828,7 +828,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         provider: 'openai-codex' as const,
         capability: randomBytes(32).toString('base64url'),
         vocationalTools,
-        modelInfo: { provider: 'openai-codex', id: model, name: model },
+        modelInfo: {
+          provider: 'openai-codex',
+          id: model,
+          name: model,
+          toolUpdate: 'in-history' as const,
+        },
       };
       const fixture = await setupNativeWebFixture(
         join(dirname(installed), 'lib/bin.js'),

@@ -584,6 +584,38 @@ it('accepts only the direct native tool call in the current human turn', () => {
   expect(
     nativeDelegationIssuer(log([start, timeContext, nextCall]), callId),
   ).toBeNull();
+  const modelSelection: SessionEvent = {
+    ...snapshot,
+    seq: SessionSeq(4),
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'The model changed' }],
+      source: {
+        kind: 'model-selection',
+        form: 'notice',
+        summary: 'Previous model → New model',
+      },
+    }),
+  };
+  const afterSelection = { ...call, seq: SessionSeq(5) };
+  expect(
+    nativeDelegationIssuer(
+      log([
+        insertion,
+        start,
+        used,
+        timeContext,
+        modelSelection,
+        afterSelection,
+      ]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(
+      log([start, modelSelection, afterSelection]),
+      callId,
+    ),
+  ).toBeNull();
   const catalog: SessionEvent = {
     ...snapshot,
     data: createUserMessage({

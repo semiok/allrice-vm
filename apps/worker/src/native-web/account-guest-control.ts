@@ -474,6 +474,7 @@ export function nativeDelegationIssuer(
       // These rc.2 projections can follow the actual inbox message in the
       // same step. A direct message or a subagent input still ends this scan.
       if (
+        (source.kind === 'model-selection' && source.form === 'notice') ||
         [
           'runtime-context',
           'skill-catalog',

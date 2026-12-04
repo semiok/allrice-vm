@@ -48,6 +48,7 @@ import {
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
+import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -1026,7 +1027,19 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         authenticate: authenticateSession,
         assertOpen: async () => {},
       });
-      const server = createServer((req, res) => void handlers.handle(req, res));
+      const server = createServer((req, res) => {
+        if (req.url !== '/v1/account-control') {
+          void handlers.handle(req, res);
+          return;
+        }
+        void account.service
+          .resolve(req, f.host, stop.signal, () => {})
+          .then(async (resolved) => {
+            await resolved.assertCurrent(stop.signal);
+            await resolved.dispatch(res, stop.signal);
+          })
+          .catch(() => res.writeHead(502).end());
+      });
       try {
         await account.control.recoverRetained!(
           host,
@@ -1055,6 +1068,70 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         const address = server.address();
         if (!address || typeof address === 'string')
           throw Error('Fixture did not listen');
+        const epoch = randomUUID();
+        const setting = teamTaskPluginSettingKey(host);
+        await db`insert into allrice_settings (scope_type,scope_id,key,value)
+          values ('user', ${host.personId}, ${setting}, ${db.json({
+            schemaVersion: 1,
+            revision: 1,
+            installed: true,
+            grants: [
+              {
+                workspaceId: f.a.address.workspaceId,
+                employeeInstanceId: f.a.address.employeeInstanceId,
+                epoch,
+              },
+            ],
+          })})`;
+        const readVm = vmStore.read.bind(vmStore);
+        for (const revoke of [false, true]) {
+          let checks = 0;
+          const observe = vi
+            .spyOn(vmStore, 'read')
+            .mockImplementation(async (personId) => {
+              // The fourth check follows the grant query. A reread must pick up
+              // revocation during this transient lease, before returning any bytes.
+              if (++checks !== 4) return readVm(personId);
+              await db`update person_virtual_machines set lease_owner=${randomUUID()},
+              lease_expires_at=clock_timestamp() + interval '10 seconds'
+              where person_id=${personId}`;
+              try {
+                return await readVm(personId);
+              } finally {
+                if (revoke)
+                  await db`delete from allrice_settings where scope_type='user'
+                and scope_id=${personId} and key=${setting}`;
+                await db`update person_virtual_machines set lease_owner=null,
+                lease_expires_at=null where person_id=${personId}`;
+              }
+            });
+          const active = AbortSignal.any([
+            stop.signal,
+            AbortSignal.timeout(3_000),
+          ]);
+          try {
+            const response = await fetch(
+              `http://127.0.0.1:${address.port}/v1/account-control`,
+              {
+                method: 'POST',
+                headers: { 'x-allrice-account-control': '1'.repeat(64) },
+                body: JSON.stringify({
+                  generation: host.generation,
+                  command: 'read-ant-collab-grant',
+                  args: { id: f.a.address.nativeSessionId, forExecution: true },
+                }),
+                signal: active,
+              },
+            );
+            expect(response.status).toBe(200);
+            await expect(response.json()).resolves.toEqual({
+              epoch: revoke ? null : epoch,
+            });
+            expect(checks).toBeGreaterThanOrEqual(6);
+          } finally {
+            observe.mockRestore();
+          }
+        }
         const prepare = async () => {
           const response = await fetch(
             `http://127.0.0.1:${address.port}/internal/d-entry/account/prepare`,
