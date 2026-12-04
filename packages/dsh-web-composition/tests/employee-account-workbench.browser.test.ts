@@ -9239,13 +9239,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
             ).toBe(200);
             expect(page.url()).toBe(previousUrl);
-            expect(await editor(roots[1]!).isVisible()).toBe(true);
+            expect(await editor(pendingB).isVisible()).toBe(true);
             expect(await editor(created).count()).toBe(0);
             expect(
               await page.evaluate(() => window.__a6Observed?.inspect()),
             ).toMatchObject({
-              active: roots[1]!.nativeSessionId,
-              account: roots[1]!.threadId,
+              active: pendingB.nativeSessionId,
+              account: pendingB.threadId,
             });
             releaseRecheck.resolve();
             await page.waitForURL(
