@@ -20,13 +20,14 @@ import {
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
   withDEntryScheduledRootAuthority,
-  type getDatabase,
+  getDatabase,
   watchDEntryNativeRosterAuthority,
   requireCurrentPlatformAdmin,
   requireDEntryNativeIdentity,
   readDEntryNativeExecution,
   readDEntryLoginDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
 import {
@@ -220,9 +221,12 @@ export function createProductionNativeModelExecution(
         signal.throwIfAborted();
         if (context.actor.type !== 'user' || !context.workspaceId)
           return reject();
-        await requireCurrentWorkspaceWriteAuthority(
-          context,
-          context.workspaceId,
+        const workspaceId = context.workspaceId;
+        await withDatabaseShortRead(
+          signal,
+          (tx) =>
+            requireCurrentWorkspaceWriteAuthority(context, workspaceId, tx),
+          getDatabase(),
         );
         signal.throwIfAborted();
         return {
@@ -1516,9 +1520,15 @@ export function createProductionNativeModelExecution(
           }
           const account = owned.account;
           if (account?.loginSessionId) {
-            await requireCurrentWorkspaceWriteAuthority(
-              account.context,
-              account.identity.workspaceId,
+            await withDatabaseShortRead(
+              active,
+              (tx) =>
+                requireCurrentWorkspaceWriteAuthority(
+                  account.context,
+                  account.identity.workspaceId,
+                  tx,
+                ),
+              getDatabase(),
             );
           }
           active.throwIfAborted();

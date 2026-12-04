@@ -23,6 +23,7 @@ import {
   type PlatformVmDeletionRequest,
   type PlatformVmErasingDisk,
 } from './platform-deletion.ts';
+import { createPostgresShortReadPool } from './postgres-short-read.ts';
 
 export type VmHold = {
   id: string;
@@ -518,6 +519,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
   private readonly settledOrphans = new Map<string, string>();
   private readonly activeRecoveries = new Map<string, string>();
   private shortRead?: ShortRead;
+  private legacyShortReads?: ReturnType<typeof createPostgresShortReadPool>;
   /** Scope cancellation to physical reads during the model Host check.
    * A task observer initialized by that check can outlive it. */
   static async withProofReadSignal<T>(
@@ -537,6 +539,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
       scope.signal = undefined;
       done.abort();
     }
+  }
+
+  static proofReadSignalFor(personId: string) {
+    const scope = proofRead.getStore();
+    return scope?.personId === personId ? scope.signal : undefined;
   }
   constructor(
     private readonly openSql: PersonVmSqlFactory,
@@ -666,13 +673,18 @@ export class PostgresPersonVmStore implements PersonVmStore {
     };
   }
   async read(personId: string, signal?: AbortSignal) {
-    const scope = proofRead.getStore();
-    const active =
-      signal ?? (scope?.personId === personId ? scope.signal : undefined);
+    const active = signal ?? PostgresPersonVmStore.proofReadSignalFor(personId);
     active?.throwIfAborted();
     const find = async (sql: postgres.Sql | postgres.TransactionSql) => {
       const [row] =
         await sql`select * from person_virtual_machines where person_id=${personId}`;
+      return row ? fromRow(row) : null;
+    };
+    const findLegacy = async (tx: postgres.TransactionSql) => {
+      const [row] = await tx`
+        select vm.*, to_jsonb(vm.gateway_ports) as gateway_ports
+        from person_virtual_machines vm where vm.person_id=${personId}
+      `;
       return row ? fromRow(row) : null;
     };
     // Model proof reads borrow this port. Capacity, upgrade, and lifecycle
@@ -689,10 +701,19 @@ export class PostgresPersonVmStore implements PersonVmStore {
       return this.shortRead(active, find);
     }
 
+    if (active) {
+      // Every checkout uses the factory's current configuration and the same
+      // bounded slot, including when an injected database has been rebound.
+      const readers = (this.legacyShortReads ??= createPostgresShortReadPool(
+        sql.options,
+        { max: 1, retain: false },
+      ));
+      await session.end();
+      return readers.read(active, findLegacy, sql.options);
+    }
+
     try {
-      const row = await session.query(() => find(session.client));
-      active?.throwIfAborted();
-      return row;
+      return await session.query(() => find(session.client));
     } finally {
       await session.end();
     }

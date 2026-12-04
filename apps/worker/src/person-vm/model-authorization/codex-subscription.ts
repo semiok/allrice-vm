@@ -1,4 +1,4 @@
-import { createDedicatedDatabase, getDatabase } from '@allrice/database';
+import { getDatabase, withDatabaseShortRead } from '@allrice/database';
 import { ModelGatewayError } from '@allrice/model-gateway';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 
@@ -24,39 +24,11 @@ export async function readSelectedSubscription(
   database?: ReturnType<typeof getDatabase>,
 ) {
   signal.throwIfAborted();
-  const source = database ?? getDatabase();
-  if (source.shortRead) {
-    const [selected] = await source.shortRead(signal, (tx) =>
-      readSubscription(tx, connectionId),
-    );
-    if (!selected) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-    return selected;
-  }
-
-  // An independently supplied client may have no reader port. Its
-  // dedicated lookup still owns its cancellation and disposal.
-  const active = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-  const sql = createDedicatedDatabase(source);
-  let closing: Promise<void> | undefined;
-  const close = () => (closing ??= sql.end({ timeout: 0 }));
-  const cancel = () => void close().catch(() => {});
-  active.addEventListener('abort', cancel, { once: true });
-  try {
-    active.throwIfAborted();
-    const [selected] = await sql.begin('read only', async (tx) => {
-      active.throwIfAborted();
-      await tx`set local statement_timeout = '3000ms'`;
-      active.throwIfAborted();
-      return readSubscription(tx, connectionId);
-    });
-    active.throwIfAborted();
-    if (!selected) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-    return selected;
-  } catch (error) {
-    active.throwIfAborted();
-    throw error;
-  } finally {
-    active.removeEventListener('abort', cancel);
-    await close();
-  }
+  const [selected] = await withDatabaseShortRead(
+    signal,
+    (tx) => readSubscription(tx, connectionId),
+    database ?? getDatabase(),
+  );
+  if (!selected) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+  return selected;
 }

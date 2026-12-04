@@ -491,73 +491,90 @@ export function createProductionAccountModel(
       return denied();
 
     markStage?.('account_authority');
-    const context = task.loginSessionId
-      ? await readCurrentWorkspaceWriteContext(
-          { ...selector, sessionId: task.loginSessionId },
-          session.workspaceId,
-        )
-      : selector;
-    source ??=
-      task.source === 'delegation'
-        ? {
-            kind: 'delegation',
-            issuer: DEntryDelegationOriginSchema.parse(task.input.delegation),
-            loginSessionId: context.sessionId,
-            executionId: task.id,
-          }
-        : { kind: 'human', context };
-    let runId =
-      goal?.runId ??
-      (rootRelay && attempt.delegated
-        ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
-        : task.id);
-    if (parent && prompted) {
-      // The authenticated child carries the exact inherited native input.
-      // Only a persisted A5 parent Run that used that source may authorize it.
-      const parents = await getDatabase()<
-        { run_id: string }[]
-      >`select distinct e.run_id
-        from allrice_run_events e join allrice_d_entry_business_run_origins origin on origin.run_id=e.run_id
-        where e.organization_id=${key.organizationId} and e.workspace_id=${session.workspaceId}
-          and e.event_type='step.started' and e.payload->>'sessionId'=${parent}
-          and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
-          and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
-          and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
-          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
-          and e.payload->'contributingRequestIds' ? ${prompted.requestId}
-          and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
-          and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
-      if (parents.length !== 1) return denied();
-      source = {
-        kind: 'child',
-        parentSessionId: parent,
-        parentRunId: parents[0]!.run_id,
-        inheritedRequestIds: [prompted.requestId],
-      };
-      runId = scheduledRunId([
-        task.id,
-        session.nativeSessionId,
-        attempt.sourceTurn,
-      ]);
-    } else if (!goal && task.attempt?.operation === 'resume') {
-      const [previous] =
-        await getDatabase()`select run_id from allrice_d_entry_business_run_origins where run_id=${task.id}`;
-      if (previous) source = { kind: 'resume', runId: task.id };
-    }
-    const request = { address: session, host: binding, source };
-    const employee = await getEmployeeInstance(
-      {
-        actor: selector.actor,
-        organizationId: selector.organizationId,
-        workspaceId: selector.workspaceId,
-        ...((source.kind === 'human' ||
-          source.kind === 'goal' ||
-          source.kind === 'delegation') && {
-          sessionId: context.sessionId,
-        }),
+    const acceptedTask = task;
+    const { context, origin, runId, employee } = await withDatabaseShortRead(
+      active,
+      async (tx) => {
+        const context = acceptedTask.loginSessionId
+          ? await readCurrentWorkspaceWriteContext(
+              { ...selector, sessionId: acceptedTask.loginSessionId },
+              session.workspaceId,
+              tx,
+            )
+          : selector;
+        let origin: DEntryBusinessRequest['source'] =
+          source ??
+          (acceptedTask.source === 'delegation'
+            ? {
+                kind: 'delegation',
+                issuer: DEntryDelegationOriginSchema.parse(
+                  acceptedTask.input.delegation,
+                ),
+                loginSessionId: context.sessionId,
+                executionId: acceptedTask.id,
+              }
+            : { kind: 'human', context });
+        let runId =
+          goal?.runId ??
+          (rootRelay && attempt.delegated
+            ? scheduledRunId([
+                acceptedTask.id,
+                session.nativeSessionId,
+                attempt.sourceTurn,
+              ])
+            : acceptedTask.id);
+        if (parent && prompted) {
+          // The authenticated child carries the exact inherited native input.
+          // Only a persisted A5 parent Run that used that source may authorize it.
+          const parents = await tx<
+            { run_id: string }[]
+          >`select distinct e.run_id
+            from allrice_run_events e join allrice_d_entry_business_run_origins origin on origin.run_id=e.run_id
+            where e.organization_id=${key.organizationId} and e.workspace_id=${session.workspaceId}
+              and e.event_type='step.started' and e.payload->>'sessionId'=${parent}
+              and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
+              and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
+              and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+              and (${parent !== root.binding.nativeSessionId} or e.run_id=${acceptedTask.id})
+              and e.payload->'contributingRequestIds' ? ${prompted.requestId}
+              and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
+              and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
+          if (parents.length !== 1) return denied();
+          origin = {
+            kind: 'child',
+            parentSessionId: parent,
+            parentRunId: parents[0]!.run_id,
+            inheritedRequestIds: [prompted.requestId],
+          };
+          runId = scheduledRunId([
+            acceptedTask.id,
+            session.nativeSessionId,
+            attempt.sourceTurn,
+          ]);
+        } else if (!goal && acceptedTask.attempt?.operation === 'resume') {
+          const [previous] =
+            await tx`select run_id from allrice_d_entry_business_run_origins where run_id=${acceptedTask.id}`;
+          if (previous) origin = { kind: 'resume', runId: acceptedTask.id };
+        }
+        const employee = await getEmployeeInstance(
+          {
+            actor: selector.actor,
+            organizationId: selector.organizationId,
+            workspaceId: selector.workspaceId,
+            ...((origin.kind === 'human' ||
+              origin.kind === 'goal' ||
+              origin.kind === 'delegation') && {
+              sessionId: context.sessionId,
+            }),
+          },
+          session.employeeInstanceId,
+          tx,
+        );
+        return { context, origin, runId, employee };
       },
-      session.employeeInstanceId,
+      getDatabase(),
     );
+    const request = { address: session, host: binding, source: origin };
     const identity = {
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
@@ -872,7 +889,7 @@ export function createProductionAccountModel(
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
-        source.kind === 'human' &&
+        origin.kind === 'human' &&
         !brandMediaAi &&
         !messages &&
         !rootRelay &&
