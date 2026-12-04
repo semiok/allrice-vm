@@ -292,7 +292,10 @@ describe('account workbench browser focus', () => {
     } = fixture();
     const navigation = new AbortController();
     const opened = open(next, navigation.signal);
-    const stale = expect(read(first)).rejects.toThrow('Session unavailable');
+    await expect(read(first)).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'Session unavailable',
+    });
     const catalog = modelCatalog();
     expect(reads).toEqual([]);
     expect(modelReads).toEqual([]);
@@ -306,7 +309,6 @@ describe('account workbench browser focus', () => {
 
     commit(next);
     navigation.abort();
-    await stale;
     await expect(catalog).resolves.toMatchObject({ status: 200 });
     await read(next);
     expect(modelReads).toHaveLength(1);

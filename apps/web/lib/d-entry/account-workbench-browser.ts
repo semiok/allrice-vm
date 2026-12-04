@@ -293,14 +293,16 @@ export function createAccountWorkbenchBrowser(
       finish = () => resolve();
     }).finally(() => {
       navigation.removeEventListener('abort', finish);
-      if (openingThread === completion) openingThread = undefined;
+      if (openingThread === completion) {
+        openingThread = undefined;
+        if (teamReads.signal.aborted) teamReads = new AbortController();
+      }
     });
     openingThread = completion;
     // Keep the old root fenced until the native selection commits or the
     // navigation is abandoned, including time spent waiting for native lists.
     navigation.addEventListener('abort', finish, { once: true });
-    teamReads.abort();
-    teamReads = new AbortController();
+    teamReads.abort(new DOMException('Session unavailable', 'AbortError'));
   }
   const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
     selection,
@@ -367,6 +369,7 @@ export function createAccountWorkbenchBrowser(
 
   function focusSelection(selection: DEntrySelectionInput) {
     catalogSelection = selection;
+    if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
       const confirmation = waitForCatalogFocus(syncCatalogSelection());
       void confirmation.catch(() => {});
@@ -581,9 +584,14 @@ export function createAccountWorkbenchBrowser(
     onSelectionFocused: focusSelection,
     isHostSelectionCurrent,
     async antCollab(root, state, caller, beforeDispatch) {
+      // Retire reads from the beginning of admission, including the focus
+      // wait. Writes keep their caller signal after dispatch as before.
+      const active = state
+        ? caller
+        : AbortSignal.any([caller, teamReads.signal]);
       const admission = beforeDispatch
-        ? AbortSignal.any([caller, beforeDispatch])
-        : caller;
+        ? AbortSignal.any([active, beforeDispatch])
+        : active;
       admission.throwIfAborted();
       if (!sameSelection(root, catalogSelection))
         throw Error('Session unavailable');
@@ -605,10 +613,6 @@ export function createAccountWorkbenchBrowser(
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
-      // Retire in-flight reads at navigation start. Writes retain their caller signal.
-      const active = state
-        ? caller
-        : AbortSignal.any([caller, teamReads.signal]);
       const rpcId = crypto.randomUUID();
       const reply = await request(
         'rpc',
@@ -628,6 +632,11 @@ export function createAccountWorkbenchBrowser(
         },
         active,
       );
+      if (reply.status === 403 || reply.status === 404)
+        throw new DOMException(
+          'Ant collaboration unavailable',
+          'NotAllowedError',
+        );
       if (!reply.ok) throw Error('Ant collaboration unavailable');
       const wire = await reply.json();
       active.throwIfAborted();

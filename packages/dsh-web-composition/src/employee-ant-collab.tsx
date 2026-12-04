@@ -24,6 +24,7 @@ export interface EmployeeTeamTaskDock {
     root: EmployeeAccountActiveRoot | null;
     installed: boolean;
     granted: boolean;
+    retryable: boolean;
     enabled: boolean | undefined;
     busy: boolean;
   };
@@ -41,11 +42,23 @@ export function bindEmployeeAntCollab(
   readOrWrite: NonNullable<EmployeeAccountWorkbenchPort['antCollab']>,
   selection: EmployeeAccountSelection,
 ): EmployeeTeamTaskDock & NonNullable<NewSessionGuideSources['teamTasks']> {
+  type Preference = Awaited<ReturnType<typeof readOrWrite>>;
+  type Verified = {
+    installed: boolean;
+    granted: boolean;
+    enabled: boolean | undefined;
+  };
+  const employeeViews = new Map<string, Verified>();
+  let workspace: string | undefined;
+  let preferenceEvents: BroadcastChannel | undefined;
+  let preferenceInvalidated = false;
   let current: ReturnType<typeof selection.getSnapshot> = null;
-  let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
+  let composerPreview: Verified | undefined;
+  let state: Preference | undefined;
   let busy = false;
   let granted = false;
   let installed = false;
+  let retryable = false;
   let nextAvailabilityRead = 0;
   let renewing = false;
   let retryEntitlement = false;
@@ -62,11 +75,22 @@ export function bindEmployeeAntCollab(
     enabled: state?.enabled,
     busy,
     granted,
+    retryable,
   });
   let snapshot = snapshotOf();
+  let composerSnapshot = { ...snapshot, preview: composerPreview };
   function publish() {
     snapshot = snapshotOf();
+    composerSnapshot = { ...snapshot, preview: composerPreview };
     listeners.forEach((listener) => listener());
+  }
+
+  function remember(owns: EmployeeAccountActiveRoot) {
+    employeeViews.set(owns.root.target.employeeInstanceId, {
+      installed,
+      granted,
+      enabled: state?.enabled,
+    });
   }
 
   async function load(enabled?: boolean, caller?: AbortSignal) {
@@ -74,6 +98,7 @@ export function bindEmployeeAntCollab(
     const owns = current;
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const target = owns.root.target;
+    const channel = preferenceEvents;
     const wanted =
       enabled !== undefined && state ? { ...state, enabled } : undefined;
     busy = true;
@@ -88,24 +113,53 @@ export function bindEmployeeAntCollab(
       if (signal.aborted) return;
       retryEntitlement = false;
       installed = plugin.installed;
-      granted = hasGrant(plugin, owns);
-      if (!granted) {
+      if (!hasGrant(plugin, owns)) {
+        granted = false;
+        retryable = false;
         state = undefined;
+        composerPreview = undefined;
+        remember(owns);
         return;
       }
       checkedGrant = true;
       // A dismissed guide can cancel an unissued write. Once sent, still
-      // reconcile with the server and publish the authoritative session state.
+      // reconcile with the server and publish the authoritative employee state.
       if (wanted && caller?.aborted) return;
       const response = await readOrWrite(target, wanted, request, caller);
-      if (!signal.aborted) state = response;
-    } catch {
+      if (!signal.aborted) {
+        granted = true;
+        retryable = false;
+        state = response;
+        composerPreview = undefined;
+        remember(owns);
+        if (wanted) channel?.postMessage(target.employeeInstanceId);
+      }
+    } catch (error) {
       if (signal.aborted) return;
+      if (
+        !wanted &&
+        error instanceof DOMException &&
+        error.name === 'AbortError'
+      ) {
+        // Navigation retires the read before publishing the next root.
+        // A cancelled read says nothing about this employee's last proof.
+        composerPreview = employeeViews.get(target.employeeInstanceId);
+        state = undefined;
+        granted = false;
+        retryable = false;
+        retryEntitlement = true;
+        return;
+      }
+      employeeViews.delete(target.employeeInstanceId);
+      composerPreview = undefined;
       state = undefined;
-      granted = checkedGrant;
+      granted = false;
+      retryable =
+        checkedGrant &&
+        !(error instanceof DOMException && error.name === 'NotAllowedError');
       if (!checkedGrant) installed = false;
       retryEntitlement = true;
-      if (wanted && granted) {
+      if (wanted && retryable) {
         const recovery = AbortSignal.any([
           signal,
           AbortSignal.timeout(teamGrantResponseMs),
@@ -113,39 +167,57 @@ export function bindEmployeeAntCollab(
         const restored = await readOrWrite(target, undefined, recovery).catch(
           () => undefined,
         );
-        if (!signal.aborted) state = restored;
+        if (!signal.aborted && restored) {
+          granted = true;
+          retryable = false;
+          state = restored;
+          remember(owns);
+          channel?.postMessage(target.employeeInstanceId);
+        }
       }
     } finally {
       if (!signal.aborted) {
         busy = false;
         publish();
+        if (preferenceInvalidated) void renewGrant();
       }
     }
   }
 
-  function reloadEntitlement() {
+  function reloadEntitlement(cached?: Verified) {
     retryEntitlement = false;
     read?.abort();
     read = new AbortController();
     state = undefined;
     granted = false;
     installed = false;
+    retryable = false;
+    composerPreview = cached;
     busy = false;
-    publish();
-    void load();
+    // Only the composer renders the preview. The dock's grant stays closed
+    // until this root has completed its own authority check.
+    if (current) void load();
+    else publish();
   }
 
   async function renewGrant() {
     if (!current || !read || busy || renewing || document.hidden) return;
+    const invalidated = preferenceInvalidated;
+    preferenceInvalidated = false;
     if (!granted) {
-      if (retryEntitlement || Date.now() >= nextAvailabilityRead) {
+      if (
+        invalidated ||
+        retryEntitlement ||
+        Date.now() >= nextAvailabilityRead
+      ) {
         nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
         void load();
       }
       return;
     }
-    const target = current.root.target;
-    const signal = AbortSignal.any([current.signal, read.signal]);
+    const owns = current;
+    const target = owns.root.target;
+    const signal = AbortSignal.any([owns.signal, read.signal]);
     const previous = state;
     renewing = true;
     try {
@@ -153,22 +225,28 @@ export function bindEmployeeAntCollab(
         signal,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
-      const next = await readOrWrite(target, undefined, lease).catch(
-        () => null,
-      );
+      const next = await readOrWrite(target, undefined, lease);
       if (signal.aborted || busy || state !== previous) return;
-      if (!next) {
-        reloadEntitlement();
-      } else if (
+      const changed =
         previous?.enabled !== next.enabled ||
         previous.revision !== next.revision ||
-        previous.grantEpoch !== next.grantEpoch
-      ) {
-        state = next;
-        publish();
+        previous.grantEpoch !== next.grantEpoch;
+      state = next;
+      remember(owns);
+      if (changed) publish();
+    } catch (error) {
+      if (signal.aborted || busy || state !== previous) return;
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        // While the old root waits for a new selection, read the employee's
+        // directory independently. Its actions stay closed until root RPCs resume.
+        reloadEntitlement(employeeViews.get(target.employeeInstanceId));
+        return;
       }
+      employeeViews.delete(target.employeeInstanceId);
+      reloadEntitlement();
     } finally {
       renewing = false;
+      if (preferenceInvalidated) void renewGrant();
     }
   }
   function onForeground() {
@@ -189,14 +267,51 @@ export function bindEmployeeAntCollab(
     const next = selection.getSnapshot();
     if (current === next && !current?.signal.aborted) return;
     current?.signal.removeEventListener('abort', refresh);
-    stopPluginChanges?.();
+    preferenceInvalidated = false;
     nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
-    stopPluginChanges = current
-      ? watchTeamTaskPluginChanges(current.root.target, reloadEntitlement)
-      : undefined;
-    reloadEntitlement();
+    const target = current?.root.target;
+    if (!target) {
+      reloadEntitlement();
+      return;
+    }
+    const scope = JSON.stringify([
+      target.organizationId,
+      target.personId,
+      target.workspaceId,
+    ]);
+    if (workspace !== scope) {
+      employeeViews.clear();
+      workspace = scope;
+      stopPluginChanges?.();
+      stopPluginChanges = watchTeamTaskPluginChanges(
+        target,
+        (_affectsEmployee, employees) => {
+          if (employees) {
+            for (const id of employees) employeeViews.delete(id);
+          } else employeeViews.clear();
+          const employee = current?.root.target.employeeInstanceId;
+          if (employee && (!employees || employees.includes(employee)))
+            reloadEntitlement();
+        },
+        true,
+      );
+      preferenceEvents?.close();
+      // Other open tabs receive an invalidation, then read their own authorized
+      // root. No preference values, session identifiers or credentials are sent.
+      preferenceEvents = new BroadcastChannel(
+        `allrice.team-task-preference:${scope}`,
+      );
+      preferenceEvents.onmessage = ({ data }) => {
+        if (typeof data !== 'string') return;
+        employeeViews.delete(data);
+        if (data !== current?.root.target.employeeInstanceId) return;
+        preferenceInvalidated = true;
+        void renewGrant();
+      };
+    }
+    reloadEntitlement(employeeViews.get(target.employeeInstanceId));
   }
 
   const stop = selection.subscribe(refresh);
@@ -230,7 +345,7 @@ export function bindEmployeeAntCollab(
     ctx.slots.register(
       { name: composer, id: 'allrice-ant-collab' },
       function TeamStatus({ sessionId }) {
-        const active = useSyncExternalStore(subscribe, () => snapshot);
+        const active = useSyncExternalStore(subscribe, () => composerSnapshot);
         const [failed, setFailed] = useState<{
           root: EmployeeAccountActiveRoot;
           enabled: boolean;
@@ -250,13 +365,22 @@ export function bindEmployeeAntCollab(
         }
         return (
           <>
-            {active.granted && (
-              <label className={styles.toggle} aria-busy={active.busy}>
+            {(active.granted ||
+              active.retryable ||
+              (active.preview?.installed && active.preview.granted)) && (
+              <label
+                className={styles.toggle}
+                aria-busy={active.busy || !!active.preview}
+              >
                 <span>团队任务</span>
                 <Switch
-                  label="当前对话的团队任务"
-                  checked={active.enabled === true}
-                  disabled={active.busy || active.enabled === undefined}
+                  label="当前员工的团队任务"
+                  checked={(active.enabled ?? active.preview?.enabled) === true}
+                  disabled={
+                    !active.granted ||
+                    active.busy ||
+                    active.enabled === undefined
+                  }
                   onChange={(enabled) => void toggle(enabled)}
                 />
               </label>
@@ -283,11 +407,13 @@ export function bindEmployeeAntCollab(
     window.removeEventListener('focus', onForeground);
     document.removeEventListener('visibilitychange', onForeground);
     stopPluginChanges?.();
+    preferenceEvents?.close();
     read?.abort();
     current?.signal.removeEventListener('abort', refresh);
     current = null;
     stopInput();
     stopHeader();
+    employeeViews.clear();
     listeners.clear();
   });
   // Reuse the composer toggle's authenticated read and renewal. Only the
@@ -331,7 +457,7 @@ export function bindEmployeeAntCollab(
         snapshot.root !== root
       )
         return;
-      if (!snapshot.granted) return false;
+      if (!snapshot.granted || !grantEpoch) return false;
       const lifetime = AbortSignal.any([signal, root.signal, owner.signal]);
       const request = AbortSignal.any([
         lifetime,

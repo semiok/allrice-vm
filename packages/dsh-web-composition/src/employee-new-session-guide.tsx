@@ -210,7 +210,7 @@ const brandExample: Example = {
 const teamExample: Example = {
   kind: 'team',
   title: '团队任务',
-  description: '开启当前会话的团队任务后，可以把一项工作交给账号内的同事。',
+  description: '开启当前员工的团队任务后，可以把一项工作交给账号内的同事。',
   example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };
 
