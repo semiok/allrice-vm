@@ -1,0 +1,428 @@
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type * as NativeScope from '@deepseek-ai/dsh-scope';
+import type { ShellExecutor } from '@deepseek-ai/dsh-shell';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { DEntryDelegationToolName } from '../account-delegation-wire.js';
+import type { NativeWebModelAdapter } from '../launch.js';
+import {
+  accountEmployeeDispatchTools,
+  accountEmployeeToolUnavailable as unavailable,
+} from './native-proof.js';
+
+export type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
+export type CordisPlugin = Parameters<Context['plugin']>[0];
+
+export type VocationalRegistration = {
+  definition(agent: Agent, name: string): ToolDefinition | undefined;
+  definitions(agent: Agent): readonly ToolDefinition[];
+  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+};
+
+const scheduleTools = [
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+] as const;
+const nativeTools = [
+  ['@deepseek-ai/dsh-tool-bash', ['bash']],
+  ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
+  ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
+  ['@deepseek-ai/dsh-tool-skill', ['skill']],
+  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
+  ['@deepseek-ai/dsh-tool-web', ['web_search']],
+] as const;
+const subagentTools = [
+  ['@deepseek-ai/dsh-tool-subagent', ['subagent']],
+  [
+    '@deepseek-ai/dsh-tool-subagent-control',
+    ['send_message', 'interrupt_agent'],
+  ],
+  ['@deepseek-ai/dsh-tool-subagent-control/list-agents', ['list_agents']],
+] as const;
+const managedToolPackages = [...nativeTools, ...subagentTools];
+type NativeToolPackage = (typeof managedToolPackages)[number][0];
+export const isSubagentTool = (name: string) =>
+  subagentTools.some(([, names]) => names.some((known) => known === name));
+export const requiresRootAgent = (name: string) =>
+  name === 'web_search' ||
+  name === DEntryDelegationToolName ||
+  scheduleTools.some((tool) => tool === name);
+
+export function accountEmployeePresetTools(
+  plugins: PresetDefinition['plugins'],
+) {
+  // The account composition mounts this audited subset once. A preset may
+  // still provide context and other capabilities, but cannot shadow this set.
+
+  type Group = PresetDefinition['plugins'][number];
+  function hostControls(rows: readonly Group[]): Group[] {
+    return rows
+      .filter(
+        ({ name }) =>
+          !managedToolPackages.some(([pkg]) => name === pkg) &&
+          // The stock file tools use the preset filesystem, and read
+          // registration also directs the model away from managed Bash.
+          name !== '@deepseek-ai/dsh-tool-fs' &&
+          name !== '@deepseek-ai/dsh-tool-fs-search',
+      )
+      .map((row) =>
+        row.name === 'cordis:group' && Array.isArray(row.config)
+          ? { ...row, config: hostControls(row.config) }
+          : row,
+      );
+  }
+  return hostControls(plugins);
+}
+
+export type AccountEmployeeToolModules = {
+  shell: ShellExecutorClass;
+  delegationDepthOf(agent: Agent): number;
+  tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
+};
+
+export async function loadAccountEmployeeToolModules(
+  cliPath: string,
+  webSearchEnabled = false,
+): Promise<AccountEmployeeToolModules> {
+  const cliRequire = createRequire(cliPath);
+  const webRequire = createRequire(
+    cliRequire.resolve('@deepseek-ai/dsh-web-app/package.json'),
+  );
+  const baseRequire = createRequire(
+    cliRequire.resolve('@deepseek-ai/dsh-base/package.json'),
+  );
+  const shellRequire = createRequire(
+    baseRequire.resolve('@deepseek-ai/dsh-bash-sandbox'),
+  );
+  const shell = (
+    await import(
+      pathToFileURL(shellRequire.resolve('@deepseek-ai/dsh-shell')).href
+    )
+  ).default as ShellExecutorClass;
+  const tools = new Map<NativeToolPackage, CordisPlugin>();
+  for (const [name] of managedToolPackages) {
+    if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
+    const pkg = pathToFileURL(webRequire.resolve(name)).href;
+    tools.set(name, (await import(pkg)) as CordisPlugin);
+  }
+  // The copied Guest control module has no DSH packages in its ancestors.
+  // Resolve the exact helper used by the sealed native schedule plugin.
+  const scheduleRequire = createRequire(
+    webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
+  );
+  const { delegationDepthOf } = (await import(
+    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
+  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
+  return { shell, tools, delegationDepthOf };
+}
+
+export function createAccountEmployeeToolRegistry(ctx: Context) {
+  const admitted = new Map<string, ToolDefinition>();
+  const subagentDefinitions = new Map<string, ToolDefinition>();
+  async function mountTools(input: {
+    modules: AccountEmployeeToolModules;
+    plugins: PresetDefinition['plugins'];
+    webSearchEnabled?: boolean;
+    subagents: boolean;
+  }) {
+    async function mount(
+      scope: Context,
+      pkg: NativeToolPackage,
+      names: readonly string[],
+      definitions = admitted,
+    ) {
+      const plugin = input.modules.tools.get(pkg);
+      const source = input.plugins.find(({ name }) => name === pkg);
+      const subagent = subagentTools.some(([name]) => name === pkg);
+      if (
+        !plugin ||
+        (!source && !subagent) ||
+        names.some((name) => ctx.tools.get(name))
+      )
+        throw Error(unavailable);
+      await scope.plugin(
+        plugin,
+        pkg === '@deepseek-ai/dsh-tool-bash'
+          ? {
+              ...source?.config,
+              enableRunInBackground: false,
+              promoteOnTimeout: false,
+            }
+          : pkg === '@deepseek-ai/dsh-tool-web'
+            ? { ...source?.config, search: true, fetch: false }
+            : pkg === '@deepseek-ai/dsh-tool-subagent'
+              ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
+              : source?.config,
+      );
+      for (const name of names) {
+        const actual = ctx.tools.get(name);
+        if (!actual) throw Error(unavailable);
+        definitions.set(name, actual);
+      }
+      scope.effect(() => () => {
+        for (const name of names) definitions.delete(name);
+      });
+    }
+    for (const [pkg, names] of nativeTools) {
+      if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
+        continue;
+      if (pkg === '@deepseek-ai/dsh-tool-schedule') {
+        // Its native service follows account-ready publication. Keep rc.2's
+        // dynamic service subscription so the dependency cannot deadlock startup.
+        ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
+      } else await mount(ctx, pkg, names);
+    }
+    if (input.subagents)
+      for (const [pkg, names] of subagentTools)
+        await mount(ctx, pkg, names, subagentDefinitions);
+  }
+  function admitMemoryTools(tools: readonly ToolDefinition[]) {
+    const names = [
+      'mcp__allrice__memory_read',
+      'mcp__allrice__memory_remember',
+    ];
+    if (
+      tools.length !== names.length ||
+      names.some((name, index) => {
+        const definition = tools[index];
+        return (
+          definition?.name !== name ||
+          ctx.tools.get(name) !== definition ||
+          admitted.has(name)
+        );
+      })
+    )
+      throw Error(unavailable);
+    for (const tool of tools) admitted.set(tool.name, tool);
+  }
+  return {
+    admitted,
+    subagentDefinitions,
+    mountTools,
+    admitMemoryTools,
+    hasManagedWebSearch() {
+      const definition = admitted.get('web_search');
+      return (
+        definition !== undefined && ctx.tools.get('web_search') === definition
+      );
+    },
+  };
+}
+
+export function createAccountVocationalTools(
+  ctx: Context,
+  cliPath: string,
+  lifetime: AbortSignal,
+  readAllowed: (agent: Agent, signal: AbortSignal) => Promise<unknown>,
+) {
+  type Tool = NonNullable<NativeWebModelAdapter['vocationalTools']>[number];
+  const catalog = new Map<string, Tool>();
+  const scopeDisposals = new Set<Promise<void>>();
+  let mountVocational:
+    | ((
+        agent: Agent,
+        tool: Tool,
+      ) => {
+        definition: ToolDefinition;
+        dispose(): void;
+      })
+    | undefined;
+  const vocational = new Map<
+    Agent,
+    Map<string, ReturnType<NonNullable<typeof mountVocational>>>
+  >();
+  function releaseVocational(agent: Agent) {
+    const tools = vocational.get(agent);
+    vocational.delete(agent);
+    for (const tool of tools?.values() ?? []) tool.dispose();
+  }
+  ctx.on('agent/disposed', ({ agent }) => releaseVocational(agent));
+  const vocationalRegistration = {
+    definition(agent: Agent, name: string) {
+      return vocational.get(agent)?.get(name)?.definition;
+    },
+    definitions(agent: Agent) {
+      return [...(vocational.get(agent)?.values() ?? [])].map(
+        ({ definition }) => definition,
+      );
+    },
+    async refresh(agent: Agent, signal: AbortSignal) {
+      if (!mountVocational) return false;
+      let allowed: string[];
+      try {
+        const accessible = await readAllowed(agent, signal);
+        signal.throwIfAborted();
+        if (
+          !Array.isArray(accessible) ||
+          !accessible.every(
+            (ref: unknown): ref is string =>
+              typeof ref === 'string' && catalog.has(ref),
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        allowed = accessible;
+      } catch (error) {
+        releaseVocational(agent);
+        throw error;
+      }
+      const tools = vocational.get(agent) ?? new Map();
+      vocational.set(agent, tools);
+      const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
+      let changed = false;
+      for (const [name, tool] of tools) {
+        if (desired.has(name)) continue;
+        tools.delete(name);
+        tool.dispose();
+        changed = true;
+      }
+      for (const ref of allowed) {
+        const tool = catalog.get(ref)!;
+        if (tools.has(tool.name)) continue;
+        tools.set(tool.name, mountVocational(agent, tool));
+        changed = true;
+      }
+      return changed;
+    },
+  };
+  return {
+    registration: vocationalRegistration,
+    tools: {
+      setVocationalTools(
+        definitions: readonly Tool[],
+        wrap: (definition: ToolDefinition, version: string) => ToolDefinition,
+      ) {
+        if (mountVocational) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        for (const definition of definitions)
+          catalog.set(definition.ref, definition);
+        const cli = createRequire(cliPath);
+        const initialize = async () => {
+          const sdk = createRequire(
+            cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
+          );
+          const toolPackage = createRequire(
+            sdk.resolve('@deepseek-ai/dsh-tools'),
+          );
+          const scopes: typeof NativeScope = await import(
+            pathToFileURL(toolPackage.resolve('@deepseek-ai/dsh-scope')).href
+          );
+          lifetime.throwIfAborted();
+          mountVocational = (agent, tool) => {
+            const scope = scopes.createScope(ctx, agent);
+            const definition = wrap(
+              {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+                output: {
+                  schema: { type: 'string' },
+                  render: (_ctx, output) => [
+                    { type: 'text', text: String(output) },
+                  ],
+                },
+                async execute() {
+                  throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+                },
+              },
+              tool.version,
+            );
+            const remove = scope.ctx.tools.register(definition);
+            return {
+              definition,
+              dispose() {
+                remove();
+                const done = scope.dispose();
+                scopeDisposals.add(done);
+                void done
+                  .finally(() => scopeDisposals.delete(done))
+                  .catch(() => {});
+              },
+            };
+          };
+        };
+        return initialize().then(() => async () => {
+          for (const agent of vocational.keys()) releaseVocational(agent);
+          catalog.clear();
+          mountVocational = undefined;
+          await Promise.all(scopeDisposals);
+        });
+      },
+      async prepareVocationalModelRequest(
+        request: GenerateOptions,
+        eligible: boolean,
+      ) {
+        const names = new Set([...catalog.values()].map(({ name }) => name));
+        if (!names.size) return request;
+        const scopes = request.sessionId && ctx.agents.get(request.sessionId);
+        const announced = accountEmployeeDispatchTools(request).filter(
+          ({ name }) => names.has(name),
+        );
+        if (announced.length && !request.purpose && eligible) {
+          if (!scopes || !request.signal)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          await vocationalRegistration.refresh(scopes, request.signal);
+          if (
+            announced.some(({ name, description, parameters }) => {
+              const definition = vocationalRegistration.definition(
+                scopes,
+                name,
+              );
+              return (
+                !definition ||
+                definition.description !== description ||
+                !isDeepStrictEqual(definition.parameters, parameters)
+              );
+            })
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+        const allowed = request.purpose || !eligible ? [] : announced;
+        const keep = ({ name }: { name: string }) => !names.has(name);
+        const messages = request.messages.flatMap(
+          (message): GenerateOptions['messages'] => {
+            if (
+              message.role !== 'developer' ||
+              message.source.kind !== 'tool-registry'
+            )
+              return [message];
+            const content = message.content.filter(
+              (block) =>
+                (block.type !== 'tool-addition' &&
+                  block.type !== 'tool-removal') ||
+                !names.has(block.toolName),
+            );
+            return content.length ? [{ ...message, content }] : [];
+          },
+        );
+        const history = request.toolHistory;
+        return {
+          ...request,
+          messages,
+          ...(request.tools && {
+            tools: [...request.tools.filter(keep), ...allowed],
+          }),
+          ...(history && {
+            toolHistory: {
+              tools: [...history.tools.filter(keep), ...allowed],
+              updates: history.updates
+                .filter(({ messageId }) =>
+                  messages.some(({ id }) => id === messageId),
+                )
+                .map((update) => ({
+                  ...update,
+                  additions: update.additions.filter(keep),
+                })),
+            },
+          }),
+        };
+      },
+    },
+  };
+}

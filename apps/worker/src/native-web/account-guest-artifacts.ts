@@ -54,6 +54,9 @@ export async function readStageAAccountGuestFiles(
   const workerModules = [
     'account-ant-collab.js',
     'account-brand-media.js',
+    'account-capabilities/guest-control.js',
+    'account-capabilities/native-proof.js',
+    'account-capabilities/registry.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',

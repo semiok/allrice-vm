@@ -6,10 +6,8 @@ import {
 import type { createAccountBrandMedia } from './account-brand-media.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
@@ -17,7 +15,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type {
-  ShellExecutor,
   ShellExecution,
   ShellExecRequest,
   ShellExecSpec,
@@ -32,6 +29,27 @@ import type {
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
+import {
+  accountEmployeeDispatchTools,
+  accountEmployeeToolUnavailable as unavailable,
+  installAccountEmployeeDispatchProof,
+} from './account-capabilities/native-proof.js';
+import {
+  createAccountEmployeeToolRegistry,
+  isSubagentTool,
+  requiresRootAgent,
+  type AccountEmployeeToolModules,
+  type CordisPlugin,
+  type ShellExecutorClass,
+  type VocationalRegistration,
+} from './account-capabilities/registry.js';
+
+export { accountEmployeeDispatchTools };
+export {
+  accountEmployeePresetTools,
+  loadAccountEmployeeToolModules,
+  type AccountEmployeeToolModules,
+} from './account-capabilities/registry.js';
 
 // The rc.2 loop publishes this source in the journal. Its entrypoint does
 // not include the declaration for the runtime-context contribution.
@@ -42,134 +60,9 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
-type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
-type CordisPlugin = Parameters<Context['plugin']>[0];
-
-type VocationalRegistration = {
-  definition(agent: Agent, name: string): ToolDefinition | undefined;
-  definitions(agent: Agent): readonly ToolDefinition[];
-  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
-};
-
 export const accountEmployeeToolPromptProof =
   'account-employee-tool-prompt-v11';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
-
-const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
-const modelDispatchTools = new WeakMap<
-  AbortSignal,
-  { sessionId: string; tools: readonly ToolSchema[] }
->();
-
-export function accountEmployeeDispatchTools(request: GenerateOptions) {
-  const snapshot =
-    !request.purpose &&
-    request.signal &&
-    modelDispatchTools.get(request.signal);
-  return snapshot && snapshot.sessionId === request.sessionId
-    ? snapshot.tools
-    : (request.tools ?? []);
-}
-
-const scheduleTools = [
-  'schedule_create',
-  'schedule_list',
-  'schedule_update',
-  'schedule_delete',
-] as const;
-const nativeTools = [
-  ['@deepseek-ai/dsh-tool-bash', ['bash']],
-  ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
-  ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
-  ['@deepseek-ai/dsh-tool-skill', ['skill']],
-  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
-  ['@deepseek-ai/dsh-tool-web', ['web_search']],
-] as const;
-const subagentTools = [
-  ['@deepseek-ai/dsh-tool-subagent', ['subagent']],
-  [
-    '@deepseek-ai/dsh-tool-subagent-control',
-    ['send_message', 'interrupt_agent'],
-  ],
-  ['@deepseek-ai/dsh-tool-subagent-control/list-agents', ['list_agents']],
-] as const;
-const managedToolPackages = [...nativeTools, ...subagentTools];
-type NativeToolPackage = (typeof managedToolPackages)[number][0];
-const isSubagentTool = (name: string) =>
-  subagentTools.some(([, names]) => names.some((known) => known === name));
-const requiresRootAgent = (name: string) =>
-  name === 'web_search' ||
-  name === DEntryDelegationToolName ||
-  scheduleTools.some((tool) => tool === name);
-
-export function accountEmployeePresetTools(
-  plugins: PresetDefinition['plugins'],
-) {
-  // The account composition mounts this audited subset once. A preset may
-  // still provide context and other capabilities, but cannot shadow this set.
-
-  type Group = PresetDefinition['plugins'][number];
-  function hostControls(rows: readonly Group[]): Group[] {
-    return rows
-      .filter(
-        ({ name }) =>
-          !managedToolPackages.some(([pkg]) => name === pkg) &&
-          // The stock file tools use the preset filesystem, and read
-          // registration also directs the model away from managed Bash.
-          name !== '@deepseek-ai/dsh-tool-fs' &&
-          name !== '@deepseek-ai/dsh-tool-fs-search',
-      )
-      .map((row) =>
-        row.name === 'cordis:group' && Array.isArray(row.config)
-          ? { ...row, config: hostControls(row.config) }
-          : row,
-      );
-  }
-  return hostControls(plugins);
-}
-
-export type AccountEmployeeToolModules = {
-  shell: ShellExecutorClass;
-  delegationDepthOf(agent: Agent): number;
-  tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
-};
-
-export async function loadAccountEmployeeToolModules(
-  cliPath: string,
-  webSearchEnabled = false,
-): Promise<AccountEmployeeToolModules> {
-  const cliRequire = createRequire(cliPath);
-  const webRequire = createRequire(
-    cliRequire.resolve('@deepseek-ai/dsh-web-app/package.json'),
-  );
-  const baseRequire = createRequire(
-    cliRequire.resolve('@deepseek-ai/dsh-base/package.json'),
-  );
-  const shellRequire = createRequire(
-    baseRequire.resolve('@deepseek-ai/dsh-bash-sandbox'),
-  );
-  const shell = (
-    await import(
-      pathToFileURL(shellRequire.resolve('@deepseek-ai/dsh-shell')).href
-    )
-  ).default as ShellExecutorClass;
-  const tools = new Map<NativeToolPackage, CordisPlugin>();
-  for (const [name] of managedToolPackages) {
-    if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
-    const pkg = pathToFileURL(webRequire.resolve(name)).href;
-    tools.set(name, (await import(pkg)) as CordisPlugin);
-  }
-  // The copied Guest control module has no DSH packages in its ancestors.
-  // Resolve the exact helper used by the sealed native schedule plugin.
-  const scheduleRequire = createRequire(
-    webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
-  );
-  const { delegationDepthOf } = (await import(
-    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
-  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
-  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
-  return { shell, tools, delegationDepthOf };
-}
 
 /** An ordinary activation carries its original grant only for the lifetime
  * of the exact live native child. Team mounts have their own authority. */
@@ -901,26 +794,7 @@ export function installAccountEmployeeToolGuard(
     },
     { global: true, prepend: true },
   );
-  ctx.on(
-    'llm/stream',
-    async function* (request, next) {
-      const { signal, sessionId, tools, purpose } = request;
-      if (!signal || !sessionId || purpose) {
-        yield* next();
-        return;
-      }
-      if (modelDispatchTools.has(signal)) throw Error(unavailable);
-      // The adapter can receive historical declarations with deferLoading.
-      // Keep the exact tools from this admitted native request for the projection.
-      modelDispatchTools.set(signal, { sessionId, tools: tools ?? [] });
-      try {
-        yield* next();
-      } finally {
-        modelDispatchTools.delete(signal);
-      }
-    },
-    { prepend: true },
-  );
+  installAccountEmployeeDispatchProof(ctx);
   if (options.antCollab) {
     const team = options.antCollab;
     // A request can be delayed or retried after assembly. DSH's logged
@@ -1318,10 +1192,9 @@ export async function installAccountEmployeeTools(
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
-  const admitted = new Map<string, ToolDefinition>();
-  const subagentDefinitions = new Map<string, ToolDefinition>();
+  const registry = createAccountEmployeeToolRegistry(ctx);
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
-    admitted: () => admitted,
+    admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
@@ -1329,7 +1202,7 @@ export async function installAccountEmployeeTools(
     ...(input.subagents && {
       subagents: {
         authority: input.subagents,
-        definitions: subagentDefinitions,
+        definitions: registry.subagentDefinitions,
       },
     }),
     delegationDepthOf: input.modules.delegationDepthOf,
@@ -1346,83 +1219,15 @@ export async function installAccountEmployeeTools(
       input.writes,
     ),
   );
-  async function mount(
-    scope: Context,
-    pkg: NativeToolPackage,
-    names: readonly string[],
-    definitions = admitted,
-  ) {
-    const plugin = input.modules.tools.get(pkg);
-    const source = input.plugins.find(({ name }) => name === pkg);
-    const subagent = subagentTools.some(([name]) => name === pkg);
-    if (
-      !plugin ||
-      (!source && !subagent) ||
-      names.some((name) => ctx.tools.get(name))
-    )
-      throw Error(unavailable);
-    await scope.plugin(
-      plugin,
-      pkg === '@deepseek-ai/dsh-tool-bash'
-        ? {
-            ...source?.config,
-            enableRunInBackground: false,
-            promoteOnTimeout: false,
-          }
-        : pkg === '@deepseek-ai/dsh-tool-web'
-          ? { ...source?.config, search: true, fetch: false }
-          : pkg === '@deepseek-ai/dsh-tool-subagent'
-            ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
-            : source?.config,
-    );
-    for (const name of names) {
-      const actual = ctx.tools.get(name);
-      if (!actual) throw Error(unavailable);
-      definitions.set(name, actual);
-    }
-    scope.effect(() => () => {
-      for (const name of names) definitions.delete(name);
-    });
-  }
-  for (const [pkg, names] of nativeTools) {
-    if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
-      continue;
-    if (pkg === '@deepseek-ai/dsh-tool-schedule') {
-      // Its native service follows account-ready publication. Keep rc.2's
-      // dynamic service subscription so the dependency cannot deadlock startup.
-      ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
-    } else await mount(ctx, pkg, names);
-  }
-  if (input.subagents)
-    for (const [pkg, names] of subagentTools)
-      await mount(ctx, pkg, names, subagentDefinitions);
-  function admitMemoryTools(tools: readonly ToolDefinition[]) {
-    const names = [
-      'mcp__allrice__memory_read',
-      'mcp__allrice__memory_remember',
-    ];
-    if (
-      tools.length !== names.length ||
-      names.some((name, index) => {
-        const definition = tools[index];
-        return (
-          definition?.name !== name ||
-          ctx.tools.get(name) !== definition ||
-          admitted.has(name)
-        );
-      })
-    )
-      throw Error(unavailable);
-    for (const tool of tools) admitted.set(tool.name, tool);
-  }
+  await registry.mountTools({
+    modules: input.modules,
+    plugins: input.plugins,
+    webSearchEnabled: input.webSearchEnabled,
+    subagents: input.subagents !== undefined,
+  });
   return {
-    admitMemoryTools,
+    admitMemoryTools: registry.admitMemoryTools,
     prepareTeamModelRequest,
-    hasManagedWebSearch() {
-      const definition = admitted.get('web_search');
-      return (
-        definition !== undefined && ctx.tools.get('web_search') === definition
-      );
-    },
+    hasManagedWebSearch: registry.hasManagedWebSearch,
   };
 }
