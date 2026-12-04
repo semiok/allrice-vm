@@ -197,6 +197,7 @@ export function createAccountTaskRuntime(input: {
   const observationWake = createTaskWake();
   const receiptWake = createTaskWake();
   const observationTickets = new Set<string>();
+  const nativeReads = new Map<string, Promise<void>>();
   let fullObservationAt = 0;
   let writes = Promise.resolve();
   function write<T>(operation: () => Promise<T>) {
@@ -224,7 +225,7 @@ export function createAccountTaskRuntime(input: {
   }
   function observeTicket(ticket: string) {
     observationTickets.add(ticket);
-    observationWake.pulse();
+    if (!nativeReads.has(ticket)) observationWake.pulse();
   }
 
   const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
@@ -330,7 +331,6 @@ export function createAccountTaskRuntime(input: {
 
   // Native reads do not hold the serialized writer. Their checked settlements
   // rejoin the same dispatch order, including a native checkpoint resume.
-  const nativeReads = new Map<string, Promise<void>>();
   let nativeFailure: { cause: unknown } | undefined;
   function observeTask(taskId: string, observe: () => Promise<void>) {
     if (lifetime.aborted || nativeFailure || nativeReads.has(taskId)) return;
@@ -348,6 +348,7 @@ export function createAccountTaskRuntime(input: {
       })
       .finally(() => {
         nativeReads.delete(taskId);
+        if (observationTickets.has(taskId)) observationWake.pulse();
       });
     nativeReads.set(taskId, pending);
   }
@@ -356,8 +357,10 @@ export function createAccountTaskRuntime(input: {
       while (!lifetime.aborted && !nativeFailure) {
         const revision = observationWake.snapshot();
         const full = fullObservationAt <= performance.now();
-        const tickets = [...observationTickets];
-        observationTickets.clear();
+        const tickets = [...observationTickets].filter(
+          (ticket) => !nativeReads.has(ticket),
+        );
+        for (const ticket of tickets) observationTickets.delete(ticket);
         if (full || tickets.length) {
           if (full) fullObservationAt = Infinity;
           try {
