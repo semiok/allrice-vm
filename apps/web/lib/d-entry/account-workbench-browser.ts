@@ -398,6 +398,35 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  async function readNativeSettings(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+  ) {
+    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    for (let backoff = 250; ; backoff = Math.min(backoff * 2, 5_000)) {
+      const reply = await request('rpc', fields, active).catch(
+        (error: unknown) => {
+          active.throwIfAborted();
+          if (!(error instanceof TypeError)) throw error;
+          return null;
+        },
+      );
+      if (reply && ![502, 503, 504].includes(reply.status)) return reply;
+      void reply?.body?.cancel().catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await waitForAcknowledgement(
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, backoff);
+          }),
+          active,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async function waitForCatalogFocus(
     focus: NonNullable<typeof catalogFocus>,
     caller?: AbortSignal | null,
@@ -791,6 +820,8 @@ export function createAccountWorkbenchBrowser(
         };
         if (endpoint.data === 'session/modelCatalog')
           return readModelCatalog(fields, init.signal);
+        if (endpoint.data === 'settings/describe')
+          return readNativeSettings(fields, init.signal);
         const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
         return request(
           'rpc',

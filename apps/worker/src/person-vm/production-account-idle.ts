@@ -272,6 +272,15 @@ export function createProductionAccountIdle(input: {
               )
                 return operation(null);
               const active = AbortSignal.any([signal, lease.signal]);
+              const sampleStillCurrent = () =>
+                input.enabled(host) &&
+                native.idleSampleCurrent?.(host, window.revision) &&
+                !hasBrowserPresence(host) &&
+                clock.get(personId) === window;
+              const keepWindow = () => {
+                clock.set(personId, { ...window, sampled: monotonic() });
+                retainIdleWindow = true;
+              };
               const verify = async (probe: AbortSignal, stopId?: string) => {
                 const checking = AbortSignal.any([probe, active]);
                 if (
@@ -298,21 +307,14 @@ export function createProductionAccountIdle(input: {
                 // checks do not acquire this lease. Only a confirmed proof can
                 // interrupt the idle window.
                 const browser = await joinBrowserPresenceChecks(host, checking);
-                if (
-                  !input.enabled(host) ||
-                  !native.idleSampleCurrent?.(host, window.revision) ||
-                  hasBrowserPresence(host) ||
-                  clock.get(personId) !== window
-                )
-                  throw unavailable();
+                if (!sampleStillCurrent()) throw unavailable();
                 if (
                   !active.aborted &&
                   (browser.pending || (browser.waited && probe.aborted))
                 ) {
                   // Retry the stop after the overlapping proof settles. This
                   // native sample remained current under the physical lease.
-                  clock.set(personId, { ...window, sampled: monotonic() });
-                  retainIdleWindow = true;
+                  keepWindow();
                   throw unavailable();
                 }
                 checking.throwIfAborted();
@@ -333,6 +335,7 @@ export function createProductionAccountIdle(input: {
                 },
                 freezeOwner: owner,
                 async stop(stopId, lifetime) {
+                  let finalSampleStarted = false;
                   const result = await input
                     .service()
                     .stopIdleAccount(
@@ -340,17 +343,26 @@ export function createProductionAccountIdle(input: {
                       lease,
                       stopId,
                       lifetime,
-                      (checking) => verify(checking, stopId),
+                      (checking) => {
+                        finalSampleStarted = true;
+                        return verify(checking, stopId);
+                      },
                     );
-                  return result === 'undispatched'
-                    ? {
-                        kind: 'undispatched',
-                        pendingBrowserProof: retainIdleWindow,
-                      }
-                    : {
-                        kind: 'stopped',
-                        proof: { kind: 'vm-stopped', host, receiptId: stopId },
-                      };
+                  if (result === 'undispatched') {
+                    // An early provider failure supplies no new activity.
+                    // Keep the verified window for the next full recheck.
+                    if (
+                      !finalSampleStarted &&
+                      !active.aborted &&
+                      sampleStillCurrent()
+                    )
+                      keepWindow();
+                    return { kind: 'undispatched' };
+                  }
+                  return {
+                    kind: 'stopped',
+                    proof: { kind: 'vm-stopped', host, receiptId: stopId },
+                  };
                 },
               });
             },

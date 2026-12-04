@@ -67,7 +67,7 @@ export type DEntryAccountIdleFence = Readonly<{
     stopId: string,
     signal: AbortSignal,
   ): Promise<
-    | { kind: 'undispatched'; pendingBrowserProof?: boolean }
+    | { kind: 'undispatched' }
     | { kind: 'stopped'; proof: DEntryAccountHostStop & { kind: 'vm-stopped' } }
   >;
 }>;

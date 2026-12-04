@@ -43,37 +43,13 @@ function accountThemeContext(
     mutate: (ops, revision) => appearance.mutate(ops, revision),
   };
   ctx.effect(() => {
-    let delay = 250;
-    let retry: ReturnType<typeof setTimeout> | undefined;
     const remember = () => {
       if (signal.aborted) return;
       const value = appearance.getSnapshot().value?.preference;
       if (value) accountWorkbenchAppearance(viewerId, value);
     };
-    const observe = () => {
-      const { status, error } = settings.getSnapshot();
-      if (signal.aborted || status !== 'idle' || error === null || retry)
-        return;
-      retry = setTimeout(() => {
-        retry = undefined;
-        if (!signal.aborted) void settings.ensure().catch(() => {});
-      }, delay);
-      delay = Math.min(delay * 2, 5_000);
-    };
-    const stop = () => {
-      clearTimeout(retry);
-      stopAppearance();
-      stopObserved();
-    };
-    const stopAppearance = appearance.subscribe(remember);
-    const stopObserved = settings.subscribe(observe);
-    signal.addEventListener('abort', stop, { once: true });
     remember();
-    observe();
-    return () => {
-      signal.removeEventListener('abort', stop);
-      stop();
-    };
+    return appearance.subscribe(remember);
   }, 'account workbench appearance');
   return ctx.extend({
     configForms: {

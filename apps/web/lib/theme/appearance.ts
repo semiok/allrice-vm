@@ -19,7 +19,13 @@ export function currentAppearance() {
 }
 
 export function applyCurrentTheme(pathname = location.pathname) {
-  applyTheme(themeFor(pathname, currentAppearance(), themeConfig).theme);
+  const viewer = document.documentElement.getAttribute(viewerAttribute);
+  const choice =
+    pathname === '/chatflow/4.0'
+      ? ((viewer ? accountWorkbenchAppearance(viewer) : null) ??
+        themeConfig.defaults.tenant)
+      : currentAppearance();
+  applyTheme(themeFor(pathname, choice, themeConfig).theme);
 }
 
 export function setAppearance(choice: Appearance) {
@@ -45,10 +51,7 @@ export function subscribeAppearance(listener: () => void) {
 export async function reloadAppearance() {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
   if (location.pathname === '/chatflow/4.0') {
-    setAppearance(
-      (viewer ? accountWorkbenchAppearance(viewer) : null) ??
-        themeConfig.defaults.tenant,
-    );
+    applyCurrentTheme();
     return;
   }
   if (viewer === null) return;

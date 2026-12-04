@@ -377,7 +377,7 @@ export async function assertDEntryAccountBrowserRelease(
     throw new DataAccessError('authorization_denied');
   const actor = context.actor.id;
   await readDedicatedEntryFacts(
-    'read only',
+    'isolation level repeatable read read only',
     signal,
     async (sql) => {
       await assertDEntryCutoverAdmission(sql, 'account');

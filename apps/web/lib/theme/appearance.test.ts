@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyCurrentTheme,
   currentAppearance,
   reloadAppearance,
   setAppearance,
@@ -102,5 +103,19 @@ describe('appearance reads', () => {
     await reloadAppearance();
     expect(readPreferences).not.toHaveBeenCalled();
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+  });
+
+  it('applies the native preview during client navigation and restores the workspace choice on exit', () => {
+    setAppearance('dark');
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key === 'allrice:account-workbench-appearance:viewer-a'
+          ? 'light'
+          : null,
+    });
+    applyCurrentTheme('/chatflow/4.0');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    applyCurrentTheme('/chatflow');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
   });
 });

@@ -1159,13 +1159,16 @@ export function createDEntryAccountWorkbenchHandlers(
           presence,
           AbortSignal.timeout(accountBrowserPresenceCheckMs),
         ]);
-        const proof = (async () => {
+        const assertPresenceDocument = async () => {
           if (dependencies.owner() !== owner) throw unavailable();
           if ((await owner.lookup(scope.accountId)) !== admitted)
             throw denied();
           checking.throwIfAborted();
+        };
+        const proof = (async () => {
+          await assertPresenceDocument();
           await browserPresence.assertEligible(initial, checking);
-          checking.throwIfAborted();
+          await assertPresenceDocument();
         })();
         // At most one expired physical read may coexist with a new proof.
         unfinishedPresenceReads.add(proof);

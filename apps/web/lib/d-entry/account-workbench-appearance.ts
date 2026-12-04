@@ -63,7 +63,15 @@ export function accountWorkbenchAppearanceMarkup(
   appearance: Appearance | undefined,
   viewerId: string,
 ) {
-  const fallback = `<script>(${projectAccountAppearance.toString()})(${JSON.stringify(viewerId).replaceAll('<', '\\u003c')},${accountWorkbenchAppearance.toString()})</script>`;
+  const viewer = JSON.stringify(viewerId).replaceAll('<', '\\u003c');
+  const remembered = accountWorkbenchAppearance.toString();
+  const project = appearance
+    ? `(${remembered})(${viewer},${JSON.stringify(appearance)});`
+    : `(${projectAccountAppearance.toString()})(${viewer},${remembered});`;
+  const system =
+    appearance === 'system'
+      ? `document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches);`
+      : '';
   // Match rc.2's boot canvas until its original presenter installs tokens.
   const canvas =
     '<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#151517}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#151517}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>';
@@ -73,12 +81,7 @@ export function accountWorkbenchAppearanceMarkup(
       ? `<meta name="color-scheme" content="${appearance === 'system' ? 'light dark' : appearance}">`
       : '',
     body: appearance === 'dark' ? ' data-ds-dark-theme' : '',
-    beforeApp:
-      appearance === 'system'
-        ? `<script>document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches)</script>`
-        : appearance
-          ? ''
-          : fallback,
+    beforeApp: `<script>${system}${project}</script>`,
     canvas,
   };
 }

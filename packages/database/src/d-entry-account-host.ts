@@ -823,7 +823,7 @@ export function createDEntryAccountHostStore(
       stopId: string,
       freezeOwner: string,
       evidence:
-        | { kind: 'undispatched'; pendingBrowserProof?: boolean }
+        | { kind: 'undispatched' }
         | {
             kind: 'observed';
             orphaned: boolean;
@@ -860,16 +860,12 @@ export function createDEntryAccountHostStore(
             existing.jobId !== joined.jobId)
         )
           denied();
-        // The exact physical owner found no activity and deferred only for
-        // an unfinished proof. Keep the database side of its idle window.
-        const activity =
-          evidence.kind === 'undispatched' && evidence.pendingBrowserProof
-            ? null
-            : await now(tx);
+        // Withdrawing an undispatched live stop is not an activity write.
+        const observedAt = evidence.kind === 'observed' ? await now(tx) : null;
         const [row] = await tx`update allrice_d_entry_account_hosts
           set phase=${joined ? 'stopped' : 'running'},stop_reason=${joined ? 'crash' : null},
             stop_receipt=${joined?.receiptId ?? null},stop_id=null,stop_freeze_owner=null,
-            stop_dispatched=false,last_activity_at=coalesce(${activity}::timestamptz,last_activity_at)
+            stop_dispatched=false,last_activity_at=coalesce(${observedAt}::timestamptz,last_activity_at)
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
             and stop_freeze_owner=${freezeOwner}

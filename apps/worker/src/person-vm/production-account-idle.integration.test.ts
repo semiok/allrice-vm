@@ -163,6 +163,7 @@ suite('production account idle ownership', () => {
           observed === revision,
       };
       let allowDispatch = false;
+      let failBeforeFinalSample = false;
       let revision = 0;
       const stopped = vi.fn(async () => {});
       const detach = vi.fn(async () => {});
@@ -204,6 +205,10 @@ suite('production account idle ownership', () => {
               stopDispatched: true,
               stopFreezeOwner: physical?.leaseOwner,
             });
+            if (failBeforeFinalSample) {
+              failBeforeFinalSample = false;
+              throw Error('fixture could not read the native instance');
+            }
             await assertCurrent();
             await dispatch!(active, stopped);
           },
@@ -568,7 +573,17 @@ suite('production account idle ownership', () => {
         expect(abandoned.signal.aborted).toBe(false);
         eligibleAt = expired + idleMs;
       }
-      await expect(at(eligibleAt)).resolves.toEqual({
+      const lastActivityAt = (await account.read(host.personId))
+        ?.lastActivityAt;
+      failBeforeFinalSample = true;
+      await expect(at(eligibleAt)).resolves.toEqual({ kind: 'ready', host });
+      expect(failBeforeFinalSample).toBe(false);
+      expect(stopped).not.toHaveBeenCalled();
+      expect(await account.read(host.personId)).toMatchObject({
+        phase: 'running',
+        lastActivityAt,
+      });
+      await expect(at(eligibleAt + 1)).resolves.toEqual({
         kind: 'wake-required',
       });
       expect(stopped).toHaveBeenCalledOnce();
