@@ -36,6 +36,7 @@ type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
 type UpgradeLeaseConnection = {
   client: Sql;
   opened: boolean;
+  predecessorFailure?: unknown;
   detachedPredecessor?: {
     readonly binding: PersonVmBinding;
     readonly owner: string;
@@ -240,7 +241,28 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     private readonly upgradeFence?: PersonVmLeaseFencePort,
     maxResidentVms?: number,
   ) {
-    super(openAccountSql, upgradeFence, maxResidentVms);
+    super(
+      openAccountSql,
+      upgradeFence && {
+        async confirmSettled(owner, signal) {
+          const connection = claimingLease.getStore();
+          if (!connection) return upgradeFence.confirmSettled(owner, signal);
+          signal.throwIfAborted();
+          const detached = connection.detachedPredecessor;
+          if (
+            !detached ||
+            detached.owner !== owner.ownerToken ||
+            detached.binding.personId !== owner.personId ||
+            detached.binding.vmId !== owner.vmId ||
+            detached.binding.leaseEpoch !== owner.leaseEpoch
+          )
+            throw new PersonVmError('LEASE_CONFLICT', {
+              cause: connection.predecessorFailure,
+            });
+        },
+      },
+      maxResidentVms,
+    );
   }
 
   private async withBoundedClaim<T>(
@@ -385,32 +407,51 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
       const connection = claimingLease.getStore();
       if (!connection) throw new PersonVmError('LEASE_LOST');
       const { client } = connection;
-      // The store claims the replacement owner on this same session. Hold
-      // its update until the exact detach checkpoint is transferred as well.
-      await client.unsafe('begin isolation level repeatable read');
+      options.signal.throwIfAborted();
+      // The base store reenters this session lock and closes the one client
+      // after settlement. Neither the proof nor the prior owner can change
+      // via another VM lifecycle operation while we prepare the claim.
+      const [gate] = await client<{ locked: boolean }[]>`select
+        pg_try_advisory_lock(hashtextextended(${'person-vm:' + personId.toLowerCase()},0)) as locked`;
+      if (!gate?.locked) throw new PersonVmError('LEASE_CONFLICT');
       const [prior] = await client<PersonVmLeaseOwner[]>`select
           vm.person_id as "personId",vm.vm_id as "vmId",
           vm.lease_owner as "ownerToken",vm.lease_epoch as "leaseEpoch"
         from person_virtual_machines vm
-        where vm.person_id=${personId} and vm.lease_owner is not null
+        where vm.person_id=${personId}
+          and vm.lease_owner is not null and vm.lease_expires_at<=${options.now()}
           and exists (select 1 from person_vm_audit a
             where a.vm_id=vm.vm_id and a.person_id=vm.person_id
               and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
               and a.request_id=vm.lease_owner and a.action=${detachAction}
               and a.result='succeeded')`;
-      return super.recover<T>(personId, options, async (lease) => {
-        // A locally joined SQL session can satisfy the store without calling
-        // its external fence. Recheck the exact disk for that predecessor too.
-        if (prior && !connection.detachedPredecessor) {
-          if (!this.upgradeFence) throw new PersonVmError('LEASE_CONFLICT');
+      if (prior && this.upgradeFence) {
+        try {
           await this.upgradeFence.confirmSettled(
             { ...prior, leaseEpoch: Number(prior.leaseEpoch) },
             options.signal,
           );
+        } catch (cause) {
+          options.signal.throwIfAborted();
+          connection.predecessorFailure = cause;
         }
-        const predecessor = connection.detachedPredecessor;
-        if (prior && !predecessor) throw new PersonVmError('LEASE_CONFLICT');
-        if (predecessor) {
+      }
+      const predecessor = connection.detachedPredecessor;
+      // An earlier replay may already have mounted the disk. The store can
+      // still use its own settlement proof, using its ordinary autocommit
+      // claim. A different Worker must pass the verified detach fence.
+      if (!predecessor) return super.recover<T>(personId, options, joined);
+
+      // Claim the new token and transfer the verified detached state in one
+      // transaction. Lock the rows and tables up front, so a claim conflict
+      // returns its original PG error before entering the store's cleanup.
+      await client.unsafe('begin');
+      await client`lock table person_virtual_machines, person_vm_audit in row exclusive mode`;
+      const [locked] = await client`select 1 from person_virtual_machines
+        where person_id=${personId} and lease_owner=${predecessor.owner} for update`;
+      if (!locked) throw new PersonVmError('LEASE_CONFLICT');
+      return super.recover<T>(personId, options, async (lease) => {
+        try {
           const row = lease.row;
           const owner = lease.ownerToken;
           if (
@@ -429,8 +470,11 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
             action: detachAction,
             result: 'succeeded',
           });
+          await client.unsafe('commit');
+        } catch (cause) {
+          if (!lease.signal.aborted) await client.unsafe('rollback');
+          throw cause;
         }
-        await client.unsafe('commit');
         return joined(lease);
       });
     }, replay);

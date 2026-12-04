@@ -1400,9 +1400,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const verifyDetached =
       vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
     const f = await setup({ verifyDetached });
-    verifyDetached.mockImplementation(async () =>
-      expect(f.h.mounts.has(f.host.vmId)).toBe(false),
-    );
+    verifyDetached.mockImplementation(async () => {
+      if (f.h.mounts.has(f.host.vmId))
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    });
     const held = deferred();
     const release = deferred();
     let lock: Promise<unknown> | undefined;
@@ -1435,6 +1436,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       release.resolve();
       await lock;
       detach.mockRestore();
+    }
+    f.h.advance(f.h.options.leaseTtlMs + 1);
+    const attach = f.h.disk.attach.bind(f.h.disk);
+    const failReadback = vi
+      .spyOn(f.h.disk, 'attach')
+      .mockImplementationOnce(async (...args) => {
+        await attach(...args);
+        throw new PersonVmError('PROVIDER_FAILED');
+      });
+    try {
+      await expect(f.drain()).rejects.toMatchObject({
+        code: 'PROVIDER_FAILED',
+      });
+      expect(f.h.mounts.has(f.host.vmId)).toBe(true);
+    } finally {
+      failReadback.mockRestore();
     }
     f.h.advance(f.h.options.leaseTtlMs + 1);
     await expect(f.drain()).resolves.toBeUndefined();
@@ -1778,15 +1795,34 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
             }
             expect(f.h.log).toHaveLength(events);
           } else if (lane === 'handoff-sql-loss') {
+            const replay = () =>
+              trackAccountUpgradeStop(f.binding, undefined, () =>
+                retry.recoverJoinedIdleStop(f.binding, vmSignal()),
+              );
+            const held = deferred();
+            const release = deferred();
+            const lock = f.db.begin(async (tx) => {
+              await tx`select vm_id from person_virtual_machines
+                where person_id=${f.host.personId} for share`;
+              held.resolve();
+              await release.promise;
+            });
+            void lock.catch(held.reject);
+            try {
+              await held.promise;
+              await expect(replay()).rejects.toMatchObject({
+                code: 'LEASE_CONFLICT',
+              });
+              expect(await assertInterrupted()).toBe(first);
+            } finally {
+              release.resolve();
+              await lock;
+            }
             await f.db`create trigger v1_drop_detach_handoff before insert on person_vm_audit
               for each row when (new.action='stop.account-upgrade-detach')
               execute function v1_drop_terminal_connection()`;
             try {
-              await expect(
-                trackAccountUpgradeStop(f.binding, undefined, () =>
-                  retry.recoverJoinedIdleStop(f.binding, vmSignal()),
-                ),
-              ).rejects.toBeDefined();
+              await expect(replay()).rejects.toBeDefined();
               expect(await assertInterrupted()).toBe(first);
               expect(f.h.log).toHaveLength(events);
             } finally {
@@ -1808,9 +1844,15 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await expect(
         newWorker().recoverJoinedIdleStop(f.binding, vmSignal()),
       ).resolves.toBe(true);
-      expect(verifyDetached).toHaveBeenCalledTimes(
-        lane === 'local' || lane === 'released' ? 1 : 2,
-      );
+      const expectedFences = {
+        local: 1,
+        successor: 2,
+        released: 1,
+        cancelled: 2,
+        'cancelled-local': 2,
+        'handoff-sql-loss': 3,
+      };
+      expect(verifyDetached).toHaveBeenCalledTimes(expectedFences[lane]);
       expect(verifyDetached).toHaveBeenLastCalledWith(
         { vmId: f.host.vmId, tier: 'warm' },
         expect.any(AbortSignal),
