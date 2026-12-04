@@ -71,7 +71,10 @@ export function bindEmployeeAntCollab(
   };
   const employeeViews = new Map<string, Verified>();
   const composerIntents = new Map<string, ComposerIntent>();
-  const composerFailures = new Map<string, { enabled: boolean }>();
+  const composerFailures = new Map<
+    string,
+    Pick<ComposerIntent, 'root' | 'enabled'>
+  >();
   let workspace: string | undefined;
   let preferenceEvents: BroadcastChannel | undefined;
   let preferenceInvalidated = false;
@@ -136,8 +139,17 @@ export function bindEmployeeAntCollab(
     intent.stop.abort();
   }
 
+  function composerIntentFinished(intent: ComposerIntent) {
+    return (
+      !intent.writing &&
+      intent.unconfirmed === undefined &&
+      intent.preference.enabled === intent.enabled
+    );
+  }
+
   function failComposerIntent(intent: ComposerIntent) {
     composerFailures.set(intent.root.target.employeeInstanceId, {
+      root: intent.root,
       enabled: intent.enabled,
     });
     clearComposerIntent(intent);
@@ -217,11 +229,7 @@ export function bindEmployeeAntCollab(
           } else {
             if (intent.preference.revision > response.revision)
               state = intent.preference;
-            if (
-              !intent.writing &&
-              intent.unconfirmed === undefined &&
-              intent.preference.enabled === intent.enabled
-            ) {
+            if (composerIntentFinished(intent)) {
               // Retire a finished intent once this view has its own grant.
               clearComposerIntent(intent);
             }
@@ -250,10 +258,12 @@ export function bindEmployeeAntCollab(
       const denied = teamTaskDenied(error);
       if (denied) deniedView = owns;
       retryable = checkedGrant && !denied;
-      const intent = selectedIntent();
+      const origin =
+        selectedIntent()?.root ??
+        composerFailures.get(target.employeeInstanceId)?.root;
       // A session can retire while a different root of this employee is
       // finishing a valid write. Only a denial of its own authority cancels it.
-      if (denied && (!checkedGrant || !intent || intent.root === owns.root))
+      if (denied && (!checkedGrant || !origin || origin === owns.root))
         forgetEmployee(target.employeeInstanceId);
       // Keep a previously verified preference for presentation while retrying
       // a failed read. It cannot authorize either entry until revalidated.
@@ -381,6 +391,8 @@ export function bindEmployeeAntCollab(
   function refresh() {
     const next = selection.getSnapshot();
     if (current === next && !current?.signal.aborted) return;
+    const intent = selectedIntent();
+    if (intent && composerIntentFinished(intent)) clearComposerIntent(intent);
     current?.signal.removeEventListener('abort', refresh);
     preferenceInvalidated = false;
     nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
@@ -423,9 +435,14 @@ export function bindEmployeeAntCollab(
         if (typeof data !== 'string') return;
         employeeViews.delete(data);
         const intent = composerIntents.get(data);
-        if (intent) intent.previewInvalidated = true;
+        if (intent) {
+          if (composerIntentFinished(intent)) clearComposerIntent(intent);
+          else intent.previewInvalidated = true;
+        }
         if (data !== current?.root.target.employeeInstanceId) return;
+        composerPreview = undefined;
         preferenceInvalidated = true;
+        publish();
         void renewGrant();
       };
     }
