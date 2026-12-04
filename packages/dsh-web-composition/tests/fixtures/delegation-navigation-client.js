@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     inject: [
       'sessions',
       'workspaces',
+      'sidebarRight',
       'theme',
       'slots',
       'allriceEmployeeAccountSelection',
@@ -113,6 +114,16 @@ window.__ModuleLoader__.load({
         },
         retained(id) {
           return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
+        },
+        duplicateColleagueTab() {
+          const tab = ctx.sidebarRight.active();
+          if (tab?.kind !== 'allrice-team-conversation')
+            throw Error('No colleague tab to duplicate');
+          ctx.sidebarRight.openResource(tab.contentId, {
+            kind: tab.kind,
+            revealIfOpened: false,
+            preferNewPane: false,
+          });
         },
         captureSidebarSession() {
           sidebarSession = ctx.sessions.binding(

@@ -29,10 +29,7 @@ import {
   type EmployeeAccentColor,
 } from '@allrice/contracts';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import type {
-  EmployeeAccountActiveRoot,
-  EmployeeAccountWorkbenchPort,
-} from './employee-account-workbench';
+import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import css from './employee-delegation-team.module.css';
 
@@ -219,7 +216,6 @@ function TaskCard({
 export function bindEmployeeDelegationTeam(
   ctx: Context,
   dock: EmployeeTeamTaskDock,
-  read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
   sidebar: ReturnType<typeof bindEmployeeDelegationSidebar>,
   isTeamSession: (threadId: string) => boolean,
   employeeAccent: (
@@ -309,9 +305,8 @@ export function bindEmployeeDelegationTeam(
       let timer: number | undefined;
       async function refresh() {
         try {
-          const current = await read(owner.root.target, signal);
+          const current = await sidebar.readTeam(owner);
           if (signal.aborted) return;
-          sidebar.update(owner, current);
           setView(current);
           setFailed(false);
         } catch {

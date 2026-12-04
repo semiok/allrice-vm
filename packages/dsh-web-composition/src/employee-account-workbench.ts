@@ -824,11 +824,11 @@ export function bindEmployeeAccountWorkbench(
           teamDock,
           isTeamSession,
           active,
+          port.readDelegationTeam,
         );
         bindEmployeeDelegationTeam(
           native,
           teamDock,
-          port.readDelegationTeam,
           teamSidebar,
           isTeamSession,
           (id) =>

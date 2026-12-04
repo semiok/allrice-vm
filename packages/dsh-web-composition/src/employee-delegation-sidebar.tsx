@@ -63,6 +63,16 @@ type ConversationTab = {
   label: string;
   stop: AbortController;
 };
+type SourceTeam = {
+  tabs: Map<string, ConversationTab | null>;
+  roster?: readonly Member[];
+  reading?: Promise<DEntryDelegationTeam>;
+};
+type TeamHistory = {
+  reference: SessionReference;
+  stop: AbortController;
+  readers: number;
+};
 type HeldConversation = {
   target: ConversationTab;
   signal: AbortSignal;
@@ -133,25 +143,16 @@ export function bindEmployeeDelegationSidebar(
   ctx: Context,
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    | 'getDirectory'
-    | 'subscribeDirectory'
-    | 'principal'
-    | 'readDelegationTeam'
-    | 'retainTeamHistory'
+    'getDirectory' | 'subscribeDirectory' | 'principal' | 'retainTeamHistory'
   >,
   selection: EmployeeAccountSelection,
   dock: EmployeeTeamTaskDock,
   isTeamSession: (threadId: string) => boolean,
   lifetime: AbortSignal,
+  read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
-  const opened = new WeakMap<
-    EmployeeAccountActiveRoot,
-    Map<string, ConversationTab | null>
-  >();
-  const restoring = new WeakMap<
-    EmployeeAccountActiveRoot,
-    Promise<DEntryDelegationTeam>
-  >();
+  const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
+  const histories = new WeakMap<ConversationTab, TeamHistory>();
   const attachments = 'conversation.input.attachments';
   const attachmentEntry = () =>
     ctx.slots
@@ -188,7 +189,7 @@ export function bindEmployeeDelegationSidebar(
   const publish = () => observers.forEach((listener) => listener());
 
   function forget(target: ConversationTab) {
-    const tabs = opened.get(target.source);
+    const tabs = teams.get(target.source)?.tabs;
     if (tabs?.get(target.member.threadId) === target) {
       tabs.set(target.member.threadId, null);
       target.stop.abort();
@@ -254,21 +255,21 @@ export function bindEmployeeDelegationSidebar(
       const state = dock.getSnapshot();
       return state.root !== current || state.busy ? undefined : null;
     }
-    const target = opened.get(current)?.get(threadId);
+    const target = teams.get(current)?.tabs.get(threadId);
     if (target?.root && target.root !== findRoot(target.member)) return null;
     return target;
   }
 
-  function tabsFor(source: EmployeeAccountActiveRoot) {
-    const existing = opened.get(source);
+  function teamFor(source: EmployeeAccountActiveRoot) {
+    const existing = teams.get(source);
     if (existing) return existing;
-    const tabs = new Map<string, ConversationTab | null>();
-    opened.set(source, tabs);
-    return tabs;
+    const team: SourceTeam = { tabs: new Map() };
+    teams.set(source, team);
+    return team;
   }
 
   function remember(source: EmployeeAccountActiveRoot, member: Member) {
-    const tabs = tabsFor(source);
+    const { tabs } = teamFor(source);
     const root = findRoot(member);
     const existing = tabs.get(member.threadId);
     if (existing && existing.root === root) return;
@@ -291,16 +292,39 @@ export function bindEmployeeDelegationSidebar(
     publish();
   }
 
-  function readForRestore(source: EmployeeAccountActiveRoot) {
-    const existing = restoring.get(source);
-    if (existing) return existing;
-    const pending = port
-      .readDelegationTeam?.(
-        source.root.target,
-        AbortSignal.any([source.signal, lifetime]),
-      )
-      ?.finally(() => restoring.delete(source));
-    if (pending) restoring.set(source, pending);
+  function sameMember(row: Member, member: Omit<Member, 'employeeName'>) {
+    return (
+      row.threadId === member.threadId &&
+      row.nativeSessionId === member.nativeSessionId &&
+      row.workspaceId === member.workspaceId &&
+      row.employeeInstanceId === member.employeeInstanceId
+    );
+  }
+
+  function readTeam(source: EmployeeAccountActiveRoot) {
+    const state = teamFor(source);
+    if (state.reading) return state.reading;
+    const signal = AbortSignal.any([source.signal, lifetime]);
+    // The menu and restored tabs use one in-flight roster per selection.
+    // A slower restoration cannot replace a newer menu roster.
+    const pending = read(source.root.target, signal)
+      .then((team) => {
+        signal.throwIfAborted();
+        if (selected() !== source) throw Error('Team unavailable');
+        state.roster = [team.lead, ...team.tasks];
+        for (const target of state.tabs.values()) {
+          if (
+            target &&
+            !state.roster.some((row) => sameMember(row, target.member))
+          )
+            forget(target);
+        }
+        return team;
+      })
+      .finally(() => {
+        state.reading = undefined;
+      });
+    state.reading = pending;
     return pending;
   }
 
@@ -309,23 +333,17 @@ export function bindEmployeeDelegationSidebar(
     threadId: string,
     tabSignal: AbortSignal,
   ) {
-    const tabs = tabsFor(source);
+    const { tabs } = teamFor(source);
     if (tabs.has(threadId) || tabSignal.aborted) return;
     // rc.2 keeps the address in the source session's layout. The address is
     // a lookup hint. Read the team again to establish the new Host selection's
     // history scope before retaining any member or displaying their name.
-    const team = await readForRestore(source)?.catch(() => undefined);
+    const team = await readTeam(source).catch(() => undefined);
     if (tabSignal.aborted || selected() !== source || tabs.has(threadId))
       return;
     const members = team ? [team.lead, ...team.tasks] : [];
     const parent = source.root.target;
-    const ownsTeam = members.some(
-      (member) =>
-        member.threadId === parent.threadId &&
-        member.nativeSessionId === parent.nativeSessionId &&
-        member.workspaceId === parent.workspaceId &&
-        member.employeeInstanceId === parent.employeeInstanceId,
-    );
+    const ownsTeam = members.some((member) => sameMember(member, parent));
     const member =
       ownsTeam &&
       members.find(
@@ -354,8 +372,14 @@ export function bindEmployeeDelegationSidebar(
   };
 
   function useTarget(tab: SidebarRightTabInfo['tab'], sessionId: string) {
-    const source = useSyncExternalStore(subscribe, () => selected(sessionId));
     const { contentId, signal, visible, actions } = tab;
+    const source = useSyncExternalStore(subscribe, () => {
+      const current = currentRoot(sessionId);
+      // A tab from a different source is invalid even without a team grant.
+      return current && (!memberThread(contentId, current) || hasTeam(current))
+        ? current
+        : null;
+    });
     const target = useSyncExternalStore(subscribe, () =>
       resolve(contentId, sessionId),
     );
@@ -366,6 +390,84 @@ export function bindEmployeeDelegationSidebar(
       else if (target === undefined) void restore(source, threadId, signal);
     }, [source, contentId, signal, visible, actions, target]);
     return target;
+  }
+
+  ctx.effect(() =>
+    ctx.sidebarRight.openTabs.subscribe(() => {
+      const current = currentRoot();
+      const state = current && teams.get(current);
+      if (!current || !state?.tabs.size) return;
+      const { nativeSessionId, threadId } = current.root.target;
+      const remaining = new Set(
+        ctx.sidebarRight.openTabs
+          .getSnapshot()
+          .filter(
+            (tab) => tab.sessionId === nativeSessionId && tab.kind === tabKind,
+          )
+          .map((tab) => tab.contentId),
+      );
+      for (const [id, target] of state.tabs) {
+        if (remaining.has(resourcePrefix + threadId + '/' + id)) continue;
+        state.tabs.delete(id);
+        target?.stop.abort();
+        publish();
+      }
+    }),
+  );
+
+  function beginHistory(
+    target: ConversationTab,
+    id: SessionReference['sessionId'],
+  ) {
+    const stop = new AbortController();
+    try {
+      const blocks = ctx.get('conversation')?.blocks;
+      if (!blocks) throw Error('Native conversation unavailable');
+      const block = { reason: '只读会话' };
+      const store = blocks.storeFor(id);
+      if (!store.getSnapshot()) blocks.set(id, block);
+      // The rc.2 composer fallback must stay blocked for all copies of the tab.
+      stop.signal.addEventListener(
+        'abort',
+        () => {
+          if (store.getSnapshot() === block) blocks.set(id, undefined);
+        },
+        { once: true },
+      );
+      port.retainTeamHistory?.(target.source.root.target, id, stop.signal);
+      const reference = ctx.sessions.retain(id, {
+        source: 'allriceTeamConversation',
+        signal: stop.signal,
+      });
+      stop.signal.addEventListener('abort', () => reference.release(), {
+        once: true,
+      });
+      const history: TeamHistory = { reference, stop, readers: 0 };
+      histories.set(target, history);
+      return history;
+    } catch (error) {
+      stop.abort();
+      throw error;
+    }
+  }
+
+  function holdHistory(
+    target: ConversationTab,
+    id: SessionReference['sessionId'],
+    signal: AbortSignal,
+  ) {
+    const history = histories.get(target) ?? beginHistory(target, id);
+    history.readers++;
+    signal.addEventListener(
+      'abort',
+      () => {
+        if (--history.readers !== 0) return;
+        histories.delete(target);
+        history.stop.abort();
+      },
+      { once: true },
+    );
+    return history.reference;
   }
 
   ctx.effect(() =>
@@ -431,33 +533,9 @@ export function bindEmployeeDelegationSidebar(
             lifetime,
           ]);
           if (signal.aborted) return;
-          const closed = () => forget(target);
-          tab.signal.addEventListener('abort', closed, { once: true });
           if (known) {
             try {
-              const blocks = ctx.get('conversation')?.blocks;
-              if (!blocks) throw Error('Native conversation unavailable');
-              const block = { reason: '只读会话' };
-              const blockStore = blocks.storeFor(id);
-              if (!blockStore.getSnapshot()) blocks.set(id, block);
-              // The rc.2 composer takeover keeps its fallback mounted.
-              // Block that fallback before it attaches a file drop handler.
-              signal.addEventListener(
-                'abort',
-                () => {
-                  if (blockStore.getSnapshot() === block)
-                    blocks.set(id, undefined);
-                },
-                { once: true },
-              );
-              port.retainTeamHistory?.(target.source.root.target, id, signal);
-              const reference = ctx.sessions.retain(id, {
-                source: 'allriceTeamConversation',
-                signal,
-              });
-              signal.addEventListener('abort', () => reference.release(), {
-                once: true,
-              });
+              const reference = holdHistory(target, id, signal);
               setHeld({
                 target,
                 signal,
@@ -494,10 +572,7 @@ export function bindEmployeeDelegationSidebar(
                 if (!signal.aborted) forget(target);
               });
           }
-          return () => {
-            tab.signal.removeEventListener('abort', closed);
-            stop.abort();
-          };
+          return () => stop.abort();
         }, [target, id, known, tab.signal, tab.navigation.revision]);
 
         return (
@@ -546,33 +621,17 @@ export function bindEmployeeDelegationSidebar(
   );
 
   return {
+    readTeam,
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
-      for (const target of opened.get(source)?.values() ?? []) {
+      for (const target of teams.get(source)?.tabs.values() ?? []) {
         if (target?.member.nativeSessionId === nativeSessionId) forget(target);
-      }
-    },
-    update(source: EmployeeAccountActiveRoot, team: DEntryDelegationTeam) {
-      const current = opened.get(source);
-      if (!current) return;
-      const members = new Map(
-        [team.lead, ...team.tasks].map((member) => [member.threadId, member]),
-      );
-      for (const target of current.values()) {
-        if (!target) continue;
-        const member = members.get(target.member.threadId);
-        if (
-          !member ||
-          member.nativeSessionId !== target.member.nativeSessionId ||
-          member.workspaceId !== target.member.workspaceId ||
-          member.employeeInstanceId !== target.member.employeeInstanceId
-        )
-          forget(target);
       }
     },
     canOpen(member: Member) {
       const current = selected();
       return (
         !!current &&
+        !!teams.get(current)?.roster?.some((row) => sameMember(row, member)) &&
         (member.workspaceId !== current.root.target.workspaceId ||
           !!findRoot(member))
       );
@@ -585,8 +644,12 @@ export function bindEmployeeDelegationSidebar(
           current.root.target.nativeSessionId
       )
         return;
-      const root = findRoot(member);
-      if (member.workspaceId === current.root.target.workspaceId && !root)
+      const verified = teams
+        .get(current)
+        ?.roster?.find((row) => sameMember(row, member));
+      if (!verified) return;
+      const root = findRoot(verified);
+      if (verified.workspaceId === current.root.target.workspaceId && !root)
         return;
       if (root === current.root) {
         const binding = ctx.sessions.binding(
@@ -595,7 +658,7 @@ export function bindEmployeeDelegationSidebar(
         if (binding) ctx.get('conversation')?.input.for(binding.ctx)?.focus();
         return;
       }
-      remember(current, member);
+      remember(current, verified);
       ctx.sidebarRight.openResource(
         resourcePrefix + current.root.target.threadId + '/' + member.threadId,
         { kind: tabKind, preferNewPane: false },

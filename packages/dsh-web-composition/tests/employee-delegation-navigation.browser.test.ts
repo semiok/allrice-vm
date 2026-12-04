@@ -32,6 +32,7 @@ type Trace = {
   setTheme(value: 'light' | 'dark'): void;
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   retained(nativeId: string): number;
+  duplicateColleagueTab(): void;
   captureSidebarSession(): void;
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
@@ -625,6 +626,7 @@ async function assertTeamRestored(
   const draft = '切回以后，继续编辑这条尚未发送的草稿。';
   const pane = page.locator('[data-team-conversation]:visible');
   const tab = page.getByRole('tab', { name: '数据分析' });
+  const emptyTab = page.getByRole('tab', { name: '实验助理' });
   const fallback = page.getByRole('tab', { name: '协作会话' });
   const reply = pane.getByText('A6-b-start A6-b-complete', { exact: true });
   const message = pane.getByText('请核对报告里的数字。', { exact: true });
@@ -693,13 +695,20 @@ async function assertTeamRestored(
 
   const row = (threadId: string) =>
     page.locator(`[data-row-key="session:${threadId}"]`);
+  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const menu = page.getByRole('dialog', { name: '智能体团队' });
   const show = async (name: string) => {
-    await page.getByRole('button', { name: '智能体团队', exact: true }).click();
-    await page
-      .getByRole('dialog', { name: '智能体团队' })
-      .getByRole('button', { name: new RegExp('^' + name) })
-      .click();
+    await trigger.click();
+    await menu.getByRole('button', { name: new RegExp('^' + name) }).click();
   };
+  const teamTabCount = (id: string) =>
+    page.evaluate((session) => {
+      const stored = localStorage.getItem('dsh.sidebar-right.v1.' + session);
+      if (!stored) return null;
+      return Object.values(
+        JSON.parse(stored).layout.tabs as Record<string, { kind: string }>,
+      ).filter((record) => record.kind === 'allrice-team-conversation').length;
+    }, id);
   const retainCount = () =>
     page.evaluate(
       (id) => window.__delegationNavigation.retained(id),
@@ -713,7 +722,12 @@ async function assertTeamRestored(
     );
     expect(await tab.count()).toBe(0);
     expect(await fallback.count()).toBe(0);
-    expect(await pane.getByText(unavailable, { exact: true }).count()).toBe(0);
+    expect(
+      await page
+        .getByText(unavailable, { exact: true })
+        .filter({ visible: true })
+        .count(),
+    ).toBe(0);
     await expect.poll(retainCount).toBe(0);
   };
   const back = async () => {
@@ -729,9 +743,34 @@ async function assertTeamRestored(
   await tab.waitFor();
   await reply.waitFor();
   await message.waitFor();
-  await show('实验助理');
-  await page.getByRole('tab', { name: '实验助理' }).waitFor();
+  await page.evaluate(() =>
+    window.__delegationNavigation.duplicateColleagueTab(),
+  );
+  await expect.poll(() => tab.count()).toBe(2);
+  const activeTab = tab.and(page.getByRole('tab', { selected: true }));
+  await activeTab.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect.poll(() => tab.count()).toBe(1);
   await tab.click();
+  await reply.waitFor();
+  expect(await retainCount()).toBe(1);
+  await show('实验助理');
+  await emptyTab.waitFor();
+  await tab.click();
+  await reply.waitFor();
+  await expect.poll(() => teamTabCount(first.nativeSessionId)).toBe(2);
+  await page.evaluate(
+    ({ source, other }) => {
+      const layout = localStorage.getItem('dsh.sidebar-right.v1.' + source);
+      if (layout === null) throw Error('Missing original sidebar layout');
+      localStorage.setItem('dsh.sidebar-right.v1.' + other, layout);
+    },
+    { source: first.nativeSessionId, other: unrelated.nativeSessionId },
+  );
+  const beforeForeignScope = reads.sources.length;
+  await away();
+  await expect.poll(() => teamTabCount(unrelated.nativeSessionId)).toBe(0);
+  expect(reads.sources.length).toBe(beforeForeignScope);
+  await back();
   await reply.waitFor();
 
   for (const mode of ['light', 'dark'] as const) {
@@ -758,6 +797,9 @@ async function assertTeamRestored(
       expect(await reply.count()).toBe(0);
       expect(await retainCount()).toBe(0);
       await captureState('loading', mode, pending);
+      // A simultaneous menu open must join the same authorized roster read.
+      await trigger.click();
+      await menu.getByText('正在加载团队…', { exact: true }).waitFor();
     } catch (cause) {
       await capture('first-restore-failure-1440-' + mode);
       throw Error(
@@ -773,6 +815,10 @@ async function assertTeamRestored(
       read.resolve();
     }
 
+    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+    expect(reads.sources.slice(before)).toEqual([first.threadId]);
+    await trigger.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
     await tab.waitFor();
     await reply.waitFor();
     await message.waitFor();
@@ -780,6 +826,10 @@ async function assertTeamRestored(
     expect(await pane.getByText(unavailable, { exact: true }).count()).toBe(0);
     expect(await editor.textContent()).toBe(draft);
     await captureState('restored', mode, reply);
+    await emptyTab.click();
+    await status('这段会话还没有消息。');
+    await tab.click();
+    await reply.waitFor();
 
     // The original native tab may be present even though the team's current
     // authorized roster has changed while the source conversation was hidden.
@@ -793,11 +843,9 @@ async function assertTeamRestored(
     await captureState('unavailable', mode, failed);
 
     reads.removeColleague = false;
-    await show('实验助理');
+    await emptyTab.click();
     const empty = await status('这段会话还没有消息。');
     await captureState('empty', mode, empty);
-    const emptyTab = page.getByRole('tab', { name: '实验助理' });
-    await emptyTab.getByRole('button', { name: '关闭', exact: true }).click();
     await show('数据分析');
     await reply.waitFor();
   }
@@ -806,6 +854,7 @@ async function assertTeamRestored(
   await tab.waitFor();
   await reply.waitFor();
   await message.waitFor();
+  await emptyTab.waitFor();
   expect(reads.sources.slice(beforeReload)).toEqual([first.threadId]);
   expect(reads.sources.every((source) => source === first.threadId)).toBe(true);
 }
@@ -1001,17 +1050,20 @@ suite(
                   content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
                 });
                 if (roster) {
-                  await page.route('**/team-task-plugin?*', (route) =>
-                    route.fulfill({
+                  await page.route('**/team-task-plugin?*', (route) => {
+                    const enabled =
+                      teamEnabled &&
+                      (!restoring || serverThread === first.threadId);
+                    return route.fulfill({
                       json: {
-                        installed: teamEnabled,
+                        installed: enabled,
                         revision: 1,
-                        enabledEmployeeIds: teamEnabled
+                        enabledEmployeeIds: enabled
                           ? [first.employeeInstanceId]
                           : [],
                       },
-                    }),
-                  );
+                    });
+                  });
                   await page.route(
                     '**/api/v1/d-entry/account/status',
                     (route) =>
