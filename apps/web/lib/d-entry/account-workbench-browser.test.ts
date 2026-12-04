@@ -171,7 +171,16 @@ function fixture(hasInitialRoot = true) {
       ),
     async publishDirectory(roots: AccountBootstrap['directory']['roots']) {
       latestDirectory = { ...bootstrap.directory, revision: 2, roots };
-      workbench.sidebar.management!.onSessionChanged();
+      workbench.sidebar.management!.onSessionChanged({
+        id: next.threadId,
+        ownerId: viewerId,
+        title: 'New session',
+        employeeAssignmentId: employeeInstanceId,
+        employeeVersionId: crypto.randomUUID(),
+        visibility: 'private',
+        updatedAt: new Date().toISOString(),
+        archivedAt: null,
+      });
       await vi.waitFor(() =>
         expect(
           workbench.getDirectory()?.roots.map(({ target }) => target),
