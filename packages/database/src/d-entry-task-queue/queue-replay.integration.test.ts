@@ -22,6 +22,7 @@ import { ensureGeneralEmployeeInstance } from '../employees/employee-instances.t
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import type { Row, Source } from './types.ts';
+import { openDEntryTaskWakeFeed, stageDEntryTaskWake } from './wakeups.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -547,5 +548,56 @@ suite('A4 replay of rows persisted before the queue split', () => {
       native_attempt_id: ticket.attempt!.attemptId,
     });
     expect(row.id).not.toBe(row.claim_id);
+  });
+
+  it('wakes for the initial prompt arm and leaves delegation resume pacing alone', async () => {
+    const prompt = await persist('reserved');
+    const delegation = await persist('recovering', { source: 'delegation' });
+    const personId = host.personId;
+    const boundary = { personId, kind: 'ready' } as const;
+    const receive = vi.fn();
+    const listener = openDEntryTaskWakeFeed(
+      process.env.ALLRICE_TEST_DATABASE_URL!,
+      (wake) => {
+        if (wake.personId === personId) receive(wake);
+      },
+      () => {},
+    );
+    try {
+      await listener.ready;
+      const { ticket } = prompt;
+      const attempt = delegation.ticket.attempt!;
+      expect(
+        await queue.arm(
+          host,
+          { ...ticket, state: 'reserved', attempt: null },
+          'dispatch',
+        ),
+      ).toMatchObject({ id: ticket.id, state: 'dispatching' });
+      expect(
+        await queue.arm(
+          host,
+          { ...delegation.ticket, state: 'recovering' },
+          'resume',
+          {
+            checkpointId: 'a'.repeat(64),
+            evidenceId: delegation.receipt.receiptId,
+            source: { ...attempt, ...delegation.receipt },
+          },
+        ),
+      ).toMatchObject({ id: delegation.ticket.id, state: 'dispatching' });
+      await isolated.db.begin((tx) => stageDEntryTaskWake(tx, boundary));
+      await vi.waitFor(() =>
+        expect(receive).toHaveBeenLastCalledWith(boundary),
+      );
+      expect(receive.mock.calls).toEqual([
+        [{ personId, taskId: ticket.id, kind: 'observe' }],
+        [boundary],
+      ]);
+    } finally {
+      await listener.close();
+      await isolated.db`delete from allrice_d_entry_task_queue
+        where id in (${prompt.ticket.id},${delegation.ticket.id})`;
+    }
   });
 });

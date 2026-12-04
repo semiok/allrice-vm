@@ -131,9 +131,9 @@ export function createExecutionMethods(
         options.acceptance && previous.native_message_id === null;
       const becameUncertain =
         to === 'uncertain' && previous.state !== 'uncertain';
-      // Start watching this attempt even if later ACK and uncertainty
-      // writes both fail. The arm remains the committed intake fence.
-      if (options.arm)
+      // Watch the first prompt intake even if both ACK and uncertainty
+      // writes fail. Resume keeps its existing observation backoff.
+      if (options.arm === 'dispatch' && row.source === 'prompt')
         await stageDEntryTaskWake(tx, {
           personId: host.personId,
           kind: 'observe',
