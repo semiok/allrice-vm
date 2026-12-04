@@ -37,7 +37,11 @@ async function waitForWire(
   signal: AbortSignal,
   sending?: Promise<Response>,
 ) {
-  signal.throwIfAborted();
+  if (signal.aborted) {
+    // The observation can reject synchronously with the signal.
+    void observed.catch(() => {});
+    signal.throwIfAborted();
+  }
   let rejectStopped!: (reason: unknown) => void;
   const stopped = new Promise<never>((_, reject) => {
     rejectStopped = reject;
@@ -299,7 +303,7 @@ export function createMeteredTransport(options: {
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
   waitForModelDelivery?: boolean;
-  retryModelDelivery?(error: unknown): boolean;
+  retryModelDelivery?(error: unknown): boolean | AbortSignal;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -610,6 +614,7 @@ export function createMeteredTransport(options: {
               releaseSource();
             }
           }
+          let retryDeadline: AbortSignal | undefined;
           for (let retriedWire = false; ; retriedWire = true) {
             const wire = nativeClose;
             const stopWire = new AbortController();
@@ -648,6 +653,17 @@ export function createMeteredTransport(options: {
               { highWaterMark: 0 },
             );
             let authorized = false;
+            let beforeWrite = wireSignal;
+            let retryDeadlineListener: Disposable | undefined;
+            const observeRetryDeadline = (deadline: AbortSignal) => {
+              deadline.throwIfAborted();
+              retryDeadlineListener?.[Symbol.dispose]();
+              const stopRetry = new AbortController();
+              retryDeadlineListener = addAbortListener(deadline, () =>
+                stopRetry.abort(deadline.reason),
+              );
+              beforeWrite = AbortSignal.any([wireSignal, stopRetry.signal]);
+            };
             const sending = send({ ...dispatchInit, signal: wireSignal, body });
             void sending.then(
               () => {
@@ -659,17 +675,21 @@ export function createMeteredTransport(options: {
               },
             );
             try {
-              await waitForWire(wire.headersReady, wireSignal, sending);
+              if (retryDeadline) observeRetryDeadline(retryDeadline);
+              await waitForWire(wire.headersReady, beforeWrite, sending);
               const writeFirst = async (
                 active: AbortSignal,
                 assertLoginCurrent?: () => void,
               ) => {
                 active.throwIfAborted();
+                beforeWrite.throwIfAborted();
                 if (options.canDispatchModel?.() === false) throw proofPending;
                 authority?.assertCurrent();
                 if (authorized)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 assertLoginCurrent?.();
+                // The bounded recovery is over before we hand off the body.
+                retryDeadlineListener?.[Symbol.dispose]();
                 assertFirstPayload = () => {
                   active.throwIfAborted();
                   assertLoginCurrent?.();
@@ -699,10 +719,11 @@ export function createMeteredTransport(options: {
                 }
               };
               for (let retried = false; ; retried = true) {
-                const observed = options.observeModelDelivery?.(wireSignal);
+                beforeWrite.throwIfAborted();
+                const observed = options.observeModelDelivery?.(beforeWrite);
                 // The single sending observer above already aborts wireSignal
                 // before dispatch. Each retry attaches only to its own proof.
-                if (observed) await waitForWire(observed, wireSignal);
+                if (observed) await waitForWire(observed, beforeWrite);
                 try {
                   const withContext = options.withContextCurrent;
                   if (goalWrite) {
@@ -710,7 +731,7 @@ export function createMeteredTransport(options: {
                       throw new ModelGatewayError('AUTHORIZATION_DENIED');
                     // Acquire A3/A4 before route and reference policy locks.
                     await options.withGoalFirstWrite(
-                      wireSignal,
+                      beforeWrite,
                       (active, tx, assertLoginCurrent) =>
                         withContext(
                           active,
@@ -725,7 +746,7 @@ export function createMeteredTransport(options: {
                     );
                   } else {
                     await withContext(
-                      wireSignal,
+                      beforeWrite,
                       authority,
                       (transaction, assertLoginCurrent) => {
                         if (!scheduledWrite)
@@ -745,15 +766,26 @@ export function createMeteredTransport(options: {
                   // Join a fresh proof after the locked grant rolls back. Once
                   // a block is enqueued, this socket is never reused for retry.
                   if (
-                    (error !== proofPending &&
-                      !options.retryModelDelivery?.(error)) ||
                     authorized ||
                     wire.wroteBody ||
                     (retried && !options.waitForModelDelivery)
                   )
                     throw error;
+                  const retry =
+                    error === proofPending ||
+                    options.retryModelDelivery?.(error);
+                  if (!retry) throw error;
+                  if (retry instanceof AbortSignal && !retryDeadlineListener) {
+                    retryDeadline ??= retry;
+                    observeRetryDeadline(retryDeadline);
+                  }
                   if (options.waitForModelDelivery)
-                    await delay(100, undefined, { signal: wireSignal });
+                    await delay(100, undefined, { signal: beforeWrite }).catch(
+                      (reason: unknown) => {
+                        beforeWrite.throwIfAborted();
+                        throw reason;
+                      },
+                    );
                 }
               }
               if (!wire.wroteBody)
@@ -784,6 +816,8 @@ export function createMeteredTransport(options: {
               }
               await cancelSource(error);
               throw error;
+            } finally {
+              retryDeadlineListener?.[Symbol.dispose]();
             }
             response = await sending;
             break;

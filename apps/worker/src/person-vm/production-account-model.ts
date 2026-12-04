@@ -621,11 +621,12 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
-    let subagentGrantRetryUntil: number | undefined;
+    let subagentGrantRetry:
+      { expiresAt: number; signal: AbortSignal } | undefined;
     const assertSubagentReadBudget = () => {
       if (
-        subagentGrantRetryUntil !== undefined &&
-        performance.now() >= subagentGrantRetryUntil
+        subagentGrantRetry &&
+        performance.now() >= subagentGrantRetry.expiresAt
       )
         throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
     };
@@ -655,13 +656,22 @@ export function createProductionAccountModel(
         ).catch((error: unknown) => {
           signal.throwIfAborted();
           if (error instanceof SubagentPluginReadBusy) {
-            const now = performance.now();
-            subagentGrantRetryUntil ??= now + 1_500;
-            if (now < subagentGrantRetryUntil)
-              throw new AccountAuthorityLeaseBusy();
-            throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE', {
-              cause: error,
-            });
+            if (!subagentGrantRetry) {
+              const stop = new AbortController();
+              const unavailable = Error(
+                'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+                {
+                  cause: error,
+                },
+              );
+              subagentGrantRetry = {
+                expiresAt: performance.now() + 1_500,
+                signal: stop.signal,
+              };
+              setTimeout(() => stop.abort(unavailable), 1_500).unref();
+            }
+            assertSubagentReadBudget();
+            throw new AccountAuthorityLeaseBusy(subagentGrantRetry.signal);
           }
           throw error;
         });

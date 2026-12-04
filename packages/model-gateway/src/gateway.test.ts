@@ -347,6 +347,91 @@ it.each([
     ]);
   },
 );
+it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
+  'bounds predispatch recovery without canceling an authorized write (%s)',
+  async (expires) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const store = new FixtureStore();
+    const busy = Error('fixture grant busy');
+    const budget = new AbortController();
+    const expired = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    let grants = 0;
+    let observedRetry = false;
+    const f = await gatewayFixture({
+      provider,
+      store,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          retryBeforeDispatch: (error) =>
+            error === busy ? budget.signal : false,
+          async deliver(_signal, write) {
+            await write(() => {});
+          },
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          if (grants === 1 && expires === 'proof' && !observedRetry) {
+            observedRetry = true;
+            const stopped = once(signal, 'abort');
+            budget.abort(expired);
+            await stopped;
+          }
+          signal.throwIfAborted();
+        },
+        async withAccountModelDispatch(
+          _binding,
+          signal,
+          _route,
+          _effort,
+          write,
+        ) {
+          if (++grants === 1) {
+            if (expires === 'backoff')
+              setTimeout(() => budget.abort(expired), 5);
+            throw busy;
+          }
+          if (expires === 'grant') {
+            const stopped = once(signal, 'abort');
+            budget.abort(expired);
+            await stopped;
+            signal.throwIfAborted();
+          }
+          await write();
+          budget.abort(expired);
+          signal.throwIfAborted();
+        },
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const response = await f.collect();
+    const completed = expires === 'acquired';
+    expect(response.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: completed ? 'stop' : 'error' },
+    });
+    expect(grants).toBe(completed || expires === 'grant' ? 2 : 1);
+    expect(upstream.requests).toHaveLength(completed ? 1 : 0);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: completed },
+    ]);
+  },
+);
+
 it('hashes the same trusted context that reaches the provider, and refuses stale context before claiming', async () => {
   const sent = vi.fn();
   const store = new FixtureStore();

@@ -10,7 +10,7 @@ import { openFollowAuthority } from './follow-authority.js';
 const deliveryLeaseMs = 950;
 
 export class AccountAuthorityLeaseBusy extends PersonVmError {
-  constructor() {
+  constructor(readonly retrySignal?: AbortSignal) {
     super('LEASE_CONFLICT');
   }
 }
@@ -61,8 +61,9 @@ export async function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
 ) {
+  let waiting = signal;
   for (;;) {
-    signal.throwIfAborted();
+    waiting.throwIfAborted();
     try {
       const result = await read();
       signal.throwIfAborted();
@@ -70,14 +71,18 @@ export async function awaitAccountAuthorityRead<T>(
     } catch (error) {
       signal.throwIfAborted();
       if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
+      if (error instanceof AccountAuthorityLeaseBusy && error.retrySignal)
+        waiting = AbortSignal.any([signal, error.retrySignal]);
       // These reads have no side effects. Recheck the exact grant after the
       // temporary deadline or physical lease, without forwarding any bytes.
-      await delay(100, undefined, { signal }).catch((reason: unknown) => {
-        // timers/promises wraps the abort reason. Downstream document
-        // retirement needs the exact reason to authorize renewal.
-        signal.throwIfAborted();
-        throw reason;
-      });
+      await delay(100, undefined, { signal: waiting }).catch(
+        (reason: unknown) => {
+          // timers/promises wraps the abort reason. Downstream document
+          // retirement needs the exact reason to authorize renewal.
+          waiting.throwIfAborted();
+          throw reason;
+        },
+      );
     }
   }
 }
