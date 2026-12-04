@@ -403,7 +403,7 @@ export function createEmployeeTaskDispatcher(input: {
       // A temporary read error cannot revoke the recovery decision already
       // fenced by A3. A later observation must still be able to use it.
       if (
-        task.source === 'delegation' &&
+        task.source !== 'schedule' &&
         task.state === 'recovering' &&
         task.attempt?.generation !== host.generation
       )
@@ -811,7 +811,6 @@ export function createEmployeeTaskDispatcher(input: {
       return;
     }
     if (
-      task.source === 'delegation' &&
       task.state === 'recovering' &&
       (observed.kind === 'checkpoint' || observed.kind === 'unknown')
     ) {
@@ -868,13 +867,18 @@ export function createEmployeeTaskDispatcher(input: {
         )
           throw Error('D_ENTRY_DELEGATION_EVIDENCE_UNCONFIRMED');
     },
-    async recoverOne(signal: AbortSignal) {
+    async recoverOne(
+      signal: AbortSignal,
+      observeLater?: (executionId: string) => void,
+    ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
       const recovered = await queue.recoverNext(host);
       if (!recovered) return false;
-      if (recovered.kind === 'reconcile')
-        await reconcile(recovered.task, active);
+      if (recovered.kind === 'reconcile') {
+        if (observeLater) observeLater(recovered.task.id);
+        else await reconcile(recovered.task, active);
+      }
       return true;
     },
     /** The native log owns terminal status, including an already delivered
@@ -918,8 +922,7 @@ export function createEmployeeTaskDispatcher(input: {
         if (
           !retryResume &&
           (!observed ||
-            (observed.kind === 'unknown' &&
-              !(task.source === 'delegation' && task.state === 'recovering')))
+            (observed.kind === 'unknown' && task.state !== 'recovering'))
         )
           return;
         const apply = async () => {

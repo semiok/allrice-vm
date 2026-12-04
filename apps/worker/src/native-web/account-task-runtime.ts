@@ -205,6 +205,11 @@ export function createAccountTaskRuntime(input: {
         for (const wake of waiters) wake.pulse();
     }
   }
+  function observeTicket(ticket: string) {
+    observationTickets.add(ticket);
+    observationWake.pulse();
+  }
+
   const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
     receive({ kind, taskId }) {
       if (kind === 'goal') {
@@ -221,8 +226,7 @@ export function createAccountTaskRuntime(input: {
         );
         observationWake.pulse();
       } else if (taskId && (kind === 'observe' || kind === 'receipt')) {
-        observationTickets.add(taskId);
-        observationWake.pulse();
+        observeTicket(taskId);
       }
       dispatchWake.pulse();
       if (kind === 'settled') teamWake.pulse();
@@ -252,7 +256,7 @@ export function createAccountTaskRuntime(input: {
           let deadline = Infinity;
           const progressed = await write(
             async () =>
-              (await dispatcher.recoverOne(lifetime)) ||
+              (await dispatcher.recoverOne(lifetime, observeTicket)) ||
               (await dispatcher.dispatchOne(lifetime, (next) => {
                 deadline = next;
               })),
@@ -334,7 +338,8 @@ export function createAccountTaskRuntime(input: {
             if (
               !(error instanceof DEntryAccountHostFenceError) &&
               !retryableAccountQueueConnection(error) &&
-              !accountTaskDatabaseUnavailable(error)
+              !accountTaskDatabaseUnavailable(error) &&
+              !['55P03', '57014'].includes(databaseErrorCode(error) ?? '')
             )
               throw error;
             fullObservationAt = Math.min(
@@ -353,8 +358,17 @@ export function createAccountTaskRuntime(input: {
       if (!lifetime.aborted) throw error;
     }
   })();
-  const done = Promise.all([dispatchDone, nativeObservation]).then(() => {});
-  const joined = done.catch((error: unknown) => closing.abort(error));
+  const loops = [dispatchDone, nativeObservation].map((loop) =>
+    loop.catch((error: unknown) => {
+      closing.abort(error);
+      throw error;
+    }),
+  );
+  const done = Promise.allSettled(loops).then((outcomes) => {
+    const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+    if (failed) throw failed.reason;
+  });
+  const joined = done.catch(() => {});
 
   const receiptObservation = (async () => {
     try {
@@ -505,17 +519,17 @@ export function createAccountTaskRuntime(input: {
       // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal, team, , receipt, feed] = await waitForPromptFact(
+        const [, goal, team, receipt, feed] = await waitForPromptFact(
           Promise.allSettled([
             joined,
             goalObservation,
             teamObservation,
-            nativeObservation,
             receiptObservation,
             detachFeed(),
           ]),
           signal,
         );
+        await waitForPromptFact(writes, signal);
         signal.throwIfAborted();
         await waitForPromptFact(
           dispatcher.flushDelegationEvidence(signal),
