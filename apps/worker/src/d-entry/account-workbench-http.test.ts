@@ -343,43 +343,67 @@ it.for([
   },
 );
 
-it('cancels a disconnected Team status read without revoking the document', async (t) => {
-  const f = await fixture(t);
-  const admitted = deferred();
-  const cancelled = deferred<unknown>();
-  f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
-    admitted.resolve();
-    await once(signal, 'abort');
-    cancelled.resolve(signal.reason);
-    signal.throwIfAborted();
-    return Response.json({ native: true });
-  });
-  const client = new AbortController();
-  const endpoint = 'allrice-ant-collab/read';
-  const read = f.post(
-    'rpc',
-    {
-      endpoint,
-      envelope: JSON.stringify({
-        type: 'client-request',
-        method: endpoint,
-        rpcId: 'fixture-team-status',
-        payload: { args: { sessionId: 'fixture-session' } },
-      }),
-    },
-    undefined,
-    client.signal,
-  );
-  const stopped = expect(read).rejects.toMatchObject({ name: 'AbortError' });
-  await admitted.promise;
-  client.abort();
-  await stopped;
-  await expect(cancelled.promise).resolves.toMatchObject({
-    name: 'AbortError',
-    message: 'Account workbench client disconnected',
-  });
-  expect(f.revoke.signal.aborted).toBe(false);
-});
+it.for(['document', 'guest-control', 'delivery'] as const)(
+  'cancels a disconnected Team status read in %s without revoking the document',
+  async (phase, t) => {
+    const f = await fixture(t);
+    const admitted = deferred();
+    const cancelled = deferred<unknown>();
+    const log = vi.spyOn(console, 'info');
+    t.onTestFinished(() => {
+      log.mockRestore();
+    });
+    const waitForDisconnect = async (signal: AbortSignal) => {
+      admitted.resolve();
+      await once(signal, 'abort');
+      cancelled.resolve(signal.reason);
+      signal.throwIfAborted();
+    };
+    if (phase === 'document')
+      f.assertCurrent.mockImplementationOnce(async (_context, signal) =>
+        waitForDisconnect(signal),
+      );
+    else
+      f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+        if (phase === 'guest-control') await waitForDisconnect(signal);
+        else
+          f.assertCurrent.mockImplementationOnce(async (_context, checking) =>
+            waitForDisconnect(checking),
+          );
+        return Response.json({ native: true });
+      });
+    const client = new AbortController();
+    const endpoint = 'allrice-ant-collab/read';
+    const read = f.post(
+      'rpc',
+      {
+        endpoint,
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: endpoint,
+          rpcId: 'fixture-team-status',
+          payload: { args: { sessionId: 'fixture-session' } },
+        }),
+      },
+      undefined,
+      client.signal,
+    );
+    const stopped = expect(read).rejects.toMatchObject({ name: 'AbortError' });
+    await admitted.promise;
+    client.abort();
+    await stopped;
+    await expect(cancelled.promise).resolves.toMatchObject({
+      name: 'AbortError',
+      message: 'Account workbench client disconnected',
+    });
+    if (phase !== 'guest-control')
+      expect(log).toHaveBeenCalledExactlyOnceWith(
+        '[person-vm] account Team read cancelled',
+        { phase, reason: 'CLIENT_DISCONNECTED', elapsedMs: expect.any(Number) },
+      );
+    expect(f.revoke.signal.aborted).toBe(false);
+  },
+);
 
 it('renews an exact retired document during a transient RPC receipt read', async (t) => {
   const f = await fixture(t);

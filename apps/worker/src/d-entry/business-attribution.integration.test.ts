@@ -1188,14 +1188,23 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             await releaseLease();
           }
         }
-        const readGrant = (id: string) =>
+        const readGrant = (
+          id: string,
+          command:
+            'read-session' | 'read-ant-collab-grant' = 'read-ant-collab-grant',
+        ) =>
           fetch(`http://127.0.0.1:${address.port}/v1/account-control`, {
             method: 'POST',
             headers: { 'x-allrice-account-control': '1'.repeat(64) },
             body: JSON.stringify({
               generation: host.generation,
-              command: 'read-ant-collab-grant',
-              args: { id, forExecution: true },
+              command,
+              args: {
+                id,
+                ...(command === 'read-ant-collab-grant' && {
+                  forExecution: true,
+                }),
+              },
             }),
             signal: stop.signal,
           });
@@ -1232,6 +1241,16 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         const missingOrigin = await readGrant(randomUUID());
         expect(missingOrigin.status).toBe(403);
         await missingOrigin.text();
+        const missingBinding = await readGrant(randomUUID(), 'read-session');
+        expect(missingBinding.status).toBe(403);
+        await missingBinding.text();
+        expect(readWarnings).toHaveBeenCalledWith(
+          '[person-vm] account Guest session read failed',
+          expect.objectContaining({
+            stage: 'root-origin',
+            errorCode: 'AUTHORIZATION_DENIED',
+          }),
+        );
         const { organizationId, workspaceId, employeeInstanceId } = f.a.address;
         await db`insert into allrice_d_entry_a2_revocation_freezes
           (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)

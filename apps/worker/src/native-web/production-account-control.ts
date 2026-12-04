@@ -3026,9 +3026,17 @@ export function createProductionStageAAccountControl(input: {
           },
         );
       }
+      function rejectGuestRead(stage: 'exact-host' | 'root-origin') {
+        logGuestReadFailure(
+          stage,
+          new PersonVmError('AUTHORIZATION_DENIED'),
+          signal,
+        );
+        return new EgressError('DENIED');
+      }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
-        if (pluginGrantRead) throw new EgressError('DENIED');
+        if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
         throw denied();
       }
       const finishing =
@@ -3085,7 +3093,7 @@ export function createProductionStageAAccountControl(input: {
           });
       if (!finishing && !origin) {
         if (brandRead) logBrandMediaReadFailure('root-origin');
-        if (pluginGrantRead) throw new EgressError('DENIED');
+        if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
         throw denied();
       }
       const context: RequestContext = {

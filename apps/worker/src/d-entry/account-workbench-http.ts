@@ -452,7 +452,17 @@ export function createDEntryAccountWorkbenchHandlers(
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
-    const close = () => stop.abort(accountWorkbenchClientDisconnected);
+    let teamRead:
+      { began: number; phase: 'document' | 'delivery' | undefined } | undefined;
+    const close = () => {
+      stop.abort(accountWorkbenchClientDisconnected);
+      if (teamRead?.phase && !response.writableFinished)
+        console.info('[person-vm] account Team read cancelled', {
+          phase: teamRead.phase,
+          elapsedMs: Math.round(performance.now() - teamRead.began),
+          reason: 'CLIENT_DISCONNECTED',
+        });
+    };
     response.once('close', close);
     const signal = AbortSignal.any([service, stop.signal]);
     const cancelBody = () => {
@@ -644,6 +654,8 @@ export function createDEntryAccountWorkbenchHandlers(
           rpc.endpoint
       )
         throw denied();
+      if (rpc?.endpoint === 'allrice-ant-collab/read')
+        teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
         operation === 'session-change' ||
@@ -756,7 +768,10 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (rpc) {
         const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
+        // The Team control records its own phases while it owns the request.
+        if (teamRead) teamRead.phase = undefined;
         const reply = await document.rpc(login, input, active);
+        if (teamRead) teamRead.phase = 'delivery';
         const guard = previewRelease.get(reply);
         let writing = false;
         const release = () => {
