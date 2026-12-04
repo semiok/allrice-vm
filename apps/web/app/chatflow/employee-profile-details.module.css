@@ -428,8 +428,8 @@
 }
 
 .personaArchive {
-  border-block-start: 1px solid var(--ar-border-subtle);
-  padding-block-start: var(--ar-space-3);
+  display: flex;
+  justify-content: flex-end;
 }
 
 .retryDetails {

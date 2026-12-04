@@ -28,6 +28,11 @@
   min-inline-size: 0;
 }
 
+.nameRow .formAvatar {
+  inline-size: 40px;
+  block-size: 40px;
+}
+
 .nameField {
   flex: 1;
   min-inline-size: 0;
@@ -94,19 +99,19 @@
 }
 
 .palette .swatch {
-  inline-size: 25px;
-  block-size: 25px;
-  font: var(--ar-font-label);
+  inline-size: var(--ar-space-4);
+  block-size: var(--ar-space-4);
+  font: var(--ar-font-caption);
 }
 
 .colorChoice:has(input:checked) .swatch {
   outline: 2px solid var(--ar-text);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .fields:disabled .colorChoice,

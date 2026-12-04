@@ -559,6 +559,7 @@ function EmployeeDetailsReader(
               <EmployeeProfileDetails
                 key={attempt}
                 details={data}
+                flatPersona={props.personaOnly}
                 onPreview={setReference}
                 onEdit={
                   props.organizationView ? undefined : () => void openEditor()

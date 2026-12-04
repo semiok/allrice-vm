@@ -317,6 +317,13 @@ export function registerEmployeeManagementBrowserCases() {
           await open('员工详情');
           const details = dialog('Rice员工详情');
           await preset(details, 'default', width);
+          const persona = details.getByRole('region', { name: '基础与人设' });
+          await persona.waitFor();
+          expect(
+            await persona.evaluate(
+              (node) => getComputedStyle(node).borderTopWidth,
+            ),
+          ).toBe('0px');
           const brand = details.getByRole('button', {
             name: '品牌自媒体',
             exact: true,

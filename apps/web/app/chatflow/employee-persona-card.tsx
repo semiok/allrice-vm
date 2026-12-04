@@ -39,15 +39,17 @@ export function EmployeeAvatar({
 export function EmployeePersonaCard({
   profile,
   view = 'personal',
+  flat = false,
   editAction,
 }: {
   profile: EmployeeDetailsProfile;
   view?: 'personal' | 'shared';
+  flat?: boolean;
   editAction?: ReactNode;
 }) {
   return (
     <section
-      className={css.card}
+      className={flat ? `${css.card} ${css.flat}` : css.card}
       aria-label="基础与人设"
       data-employee-accent={employeeAccent(
         profile.name,

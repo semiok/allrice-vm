@@ -152,6 +152,7 @@ export function EmployeeProfileDetails({
   onPreview,
   view = 'personal',
   workflowContent,
+  flatPersona = false,
   workflowReadContent,
   memoryEntry,
   sceneContent,
@@ -162,6 +163,7 @@ export function EmployeeProfileDetails({
   onPreview: (reference: ReferenceSelection) => void;
   view?: 'personal' | 'shared';
   workflowContent?: ReactNode;
+  flatPersona?: boolean;
   workflowReadContent?: ReactNode;
   memoryEntry?: ReactNode;
   sceneContent?: ReactNode;
@@ -233,6 +235,7 @@ export function EmployeeProfileDetails({
       <div className={css.details}>
         <EmployeePersonaCard
           profile={profile}
+          flat={flatPersona}
           view={view}
           editAction={editAction}
         />

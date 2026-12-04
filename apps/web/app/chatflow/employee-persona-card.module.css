@@ -23,6 +23,7 @@
   width: 44px;
   height: 44px;
   border-radius: var(--ar-radius-pill);
+  corner-shape: round;
   background: var(--employee-start);
   color: var(--employee-avatar-foreground);
   font: var(--ar-font-heading);
@@ -82,4 +83,20 @@
     grid-template-columns: minmax(0, 1fr);
     gap: var(--ar-space-1);
   }
+}
+
+.flat {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.flat .avatar {
+  inline-size: 40px;
+  block-size: 40px;
+}
+
+.flat .persona {
+  border: 0;
+  padding-block-start: 0;
 }
