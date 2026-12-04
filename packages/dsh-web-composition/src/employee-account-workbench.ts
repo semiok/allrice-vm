@@ -798,7 +798,8 @@ export function bindEmployeeAccountWorkbench(
         ? bindEmployeeAntCollab(
             native,
             async (root, wanted, signal, beforeDispatch) => {
-              const source = getSelected();
+              // Team grants belong to the root even while its native child is visible.
+              const source = selected;
               const result = await antCollab(
                 root,
                 wanted,
@@ -808,7 +809,8 @@ export function bindEmployeeAccountWorkbench(
               if (
                 source?.root.target === root &&
                 !signal.aborted &&
-                getSelected() === source
+                selected === source &&
+                activeRoot() === source.root
               )
                 teamSidebar?.observeGrant(source, result.grantEpoch);
               return result;
