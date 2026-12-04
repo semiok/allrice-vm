@@ -98,8 +98,21 @@ export async function openBrandMediaModelFixture(input: {
               caller,
               (assertLoginCurrent) => send(transaction, assertLoginCurrent),
               tx,
-              (locked) =>
-                execution.authority.lockAccountExecution!(call, caller, locked),
+              async (locked) => {
+                try {
+                  return await execution.authority.lockAccountExecution!(
+                    call,
+                    caller,
+                    locked,
+                  );
+                } catch (error) {
+                  console.error(
+                    'BrandMedia fixture first-write authorization',
+                    error,
+                  );
+                  throw error;
+                }
+              },
             ),
           transaction,
         );
