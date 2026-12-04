@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -274,9 +274,17 @@ export async function startInstalledProfile(
       DO_NOT_TRACK: '1',
       COREPACK_ENABLE_NETWORK: '0',
       // Only the runner's package-manager cache crosses the test HOME boundary.
-      ...(process.env.COREPACK_HOME && {
-        COREPACK_HOME: process.env.COREPACK_HOME,
-      }),
+      COREPACK_HOME:
+        process.env.COREPACK_HOME ??
+        join(
+          process.env.XDG_CACHE_HOME ??
+            process.env.LOCALAPPDATA ??
+            join(
+              homedir(),
+              process.platform === 'win32' ? 'AppData/Local' : '.cache',
+            ),
+          'node/corepack',
+        ),
     };
     const pnpmVersion = (
       await runInstalledProfilePnpm(['--version'], repoRoot, env)

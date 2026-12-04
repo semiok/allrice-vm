@@ -6223,6 +6223,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       ]);
       const successor = await f.takeover(true);
+      const recoveryCandidates =
+        await f.hostStore.readRecoveryCandidates(successor);
+      expect(
+        recoveryCandidates.some(
+          ({ executionId }) => executionId === interrupted.task.id,
+        ),
+      ).toBe(true);
+      for (const candidate of recoveryCandidates)
+        await f.hostStore.recordRecovery(successor, candidate, {
+          state: 'needs-reconciliation',
+        });
       let adopted = await queue.recoverNext(successor);
       while (
         adopted &&
