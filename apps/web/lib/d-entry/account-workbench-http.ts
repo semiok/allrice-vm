@@ -483,7 +483,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         return readDEntryWorkerJson(upstream, (reply) => reply);
       }).catch((error: unknown) => {
         input.signal.throwIfAborted();
-        if (appearanceProbe.aborted || accountDocumentCanWait(error)) return;
+        if (appearanceProbe.aborted || accountDocumentCanWait(error))
+          return undefined;
         throw error;
       }),
     ]);
