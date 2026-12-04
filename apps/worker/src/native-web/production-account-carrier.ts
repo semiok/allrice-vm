@@ -1894,7 +1894,7 @@ export function createProductionAccountCarrier(
                           selectedFocus,
                         ]);
                         const publish = (
-                          ordinary: DEntryAccountDirectory,
+                          ordinary: Pick<DEntryAccountDirectory, 'roots'>,
                           peers?: ReadonlySet<string>,
                         ) => {
                           active.throwIfAborted();
@@ -1943,7 +1943,6 @@ export function createProductionAccountCarrier(
                                   published = true;
                                   publish(
                                     {
-                                      ...ordinary,
                                       roots: ordinary.roots.filter(
                                         ({ threadId }) => locked.has(threadId),
                                       ),
