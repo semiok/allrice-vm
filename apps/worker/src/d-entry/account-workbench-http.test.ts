@@ -882,8 +882,8 @@ it.each([
   'session/attachment',
 ])(
   'drops buffered %s bytes when authority is lost before publication',
-  async (endpoint, t) => {
-    const f = await fixture(t);
+  async (endpoint) => {
+    const f = await fixture({ onTestFinished });
     const started = deferred<void>();
     const permit = deferred<void>();
     let authorized = true;
