@@ -479,6 +479,26 @@ it('accepts only the direct native tool call in the current human turn', () => {
   expect(
     nativeDelegationIssuer(log([start, snapshot, nextCall]), callId),
   ).toBeNull();
+  const timeContext: SessionEvent = {
+    ...snapshot,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Current time' }],
+      source: {
+        kind: 'time-context',
+        form: 'snapshot',
+        sections: [{ name: 'time-context', text: 'Current time' }],
+      } as unknown as typeof snapshot.data.source,
+    }),
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([insertion, start, used, timeContext, nextCall]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(log([start, timeContext, nextCall]), callId),
+  ).toBeNull();
   const catalog: SessionEvent = {
     ...snapshot,
     data: createUserMessage({
