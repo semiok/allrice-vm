@@ -1084,23 +1084,24 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             ],
           })})`;
         const readVm = vmStore.read.bind(vmStore);
-        for (const revoke of [false, true]) {
+        for (const scenario of ['grant', 'revoked', 'session'] as const) {
           let checks = 0;
           const observe = vi
             .spyOn(vmStore, 'read')
             .mockImplementation(async (personId) => {
-              // The fourth check follows the grant query. A reread must pick up
-              // revocation during this transient lease, before returning any bytes.
-              if (++checks !== 4) return readVm(personId);
+              if (++checks !== 3) return readVm(personId);
+              if (scenario === 'revoked') {
+                const current = await readVm(personId);
+                await db`delete from allrice_settings where scope_type='user'
+                    and scope_id=${personId} and key=${setting}`;
+                return current;
+              }
               await db`update person_virtual_machines set lease_owner=${randomUUID()},
               lease_expires_at=clock_timestamp() + interval '10 seconds'
               where person_id=${personId}`;
               try {
                 return await readVm(personId);
               } finally {
-                if (revoke)
-                  await db`delete from allrice_settings where scope_type='user'
-                and scope_id=${personId} and key=${setting}`;
                 await db`update person_virtual_machines set lease_owner=null,
                 lease_expires_at=null where person_id=${personId}`;
               }
@@ -1117,17 +1118,36 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
                 headers: { 'x-allrice-account-control': '1'.repeat(64) },
                 body: JSON.stringify({
                   generation: host.generation,
-                  command: 'read-ant-collab-grant',
-                  args: { id: f.a.address.nativeSessionId, forExecution: true },
+                  ...(scenario === 'session'
+                    ? {
+                        command: 'read-session',
+                        args: { id: f.a.address.nativeSessionId },
+                      }
+                    : {
+                        command: 'read-ant-collab-grant',
+                        args: {
+                          id: f.a.address.nativeSessionId,
+                          forExecution: true,
+                        },
+                      }),
                 }),
                 signal: active,
               },
             );
             expect(response.status).toBe(200);
-            await expect(response.json()).resolves.toEqual({
-              epoch: revoke ? null : epoch,
-            });
-            expect(checks).toBeGreaterThanOrEqual(6);
+            if (scenario === 'session') {
+              await expect(response.json()).resolves.toMatchObject({
+                binding: { nativeSessionId: f.a.address.nativeSessionId },
+              });
+              expect(checks).toBeGreaterThanOrEqual(5);
+            } else {
+              await expect(response.json()).resolves.toEqual({
+                epoch: scenario === 'revoked' ? null : epoch,
+              });
+              expect(checks).toBeGreaterThanOrEqual(
+                scenario === 'revoked' ? 3 : 4,
+              );
+            }
           } finally {
             observe.mockRestore();
           }

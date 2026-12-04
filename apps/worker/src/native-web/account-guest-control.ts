@@ -28,6 +28,7 @@ import type { NativeWebModelAdapter } from './launch.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   accountEmployeePresetTools,
+  accountEmployeeDispatchTools,
   accountEmployeeToolPromptProof,
   accountWebSearchProof,
   createAccountSubagentAuthority,
@@ -740,8 +741,9 @@ export function createAccountVocationalTools(
         const names = new Set([...catalog.values()].map(({ name }) => name));
         if (!names.size) return request;
         const scopes = request.sessionId && ctx.agents.get(request.sessionId);
-        const announced =
-          request.tools?.filter(({ name }) => names.has(name)) ?? [];
+        const announced = accountEmployeeDispatchTools(request).filter(
+          ({ name }) => names.has(name),
+        );
         if (announced.length && !request.purpose && eligible) {
           if (!scopes || !request.signal)
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');

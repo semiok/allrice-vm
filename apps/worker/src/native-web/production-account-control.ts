@@ -3016,7 +3016,7 @@ export function createProductionStageAAccountControl(input: {
         return awaitAccountAuthorityRead(checking, () => read(checking));
       };
       const verify = async (active: AbortSignal) => {
-        if (pluginGrantRead)
+        if (pluginGrantRead || sessionRead)
           return readWithCurrentHost(active, (checking) =>
             assertExact(entry, checking, true),
           );
@@ -3083,8 +3083,10 @@ export function createProductionStageAAccountControl(input: {
                         body.args.forExecution,
                       )
                     : await readAccountGuestSubagentGrant(origin.binding);
-                // A busy Host during the final check requires a new grant read.
-                await assertExact(entry, checking, true);
+                // Read the epoch after the asynchronous Host fence.
+                checking.throwIfAborted();
+                if (entries.get(personId) !== entry || entry.job !== job)
+                  throw denied();
                 return grant;
               },
             );
@@ -3093,6 +3095,45 @@ export function createProductionStageAAccountControl(input: {
               'cache-control': 'no-store',
             });
             response.end(JSON.stringify(result));
+            return;
+          }
+          if (body.command === 'read-session') {
+            if (!origin) throw denied();
+            const projection = await readWithCurrentHost(
+              active,
+              async (checking) => {
+                await assertExact(entry, checking, true);
+                const result = await readAccountGuestSession({
+                  session: origin.binding,
+                  request: body.args,
+                  adapter: entry.adapter,
+                  requestId: context.requestId,
+                  signal: checking,
+                }).catch((error: unknown) => {
+                  logSessionReadFailure('projection', error, checking);
+                  if (error instanceof DEntryA2WriteFrozenError) return null;
+                  throw error;
+                });
+                await assertExact(entry, checking, true).catch(
+                  (error: unknown) => {
+                    logSessionReadFailure('delivery', error, checking);
+                    throw error;
+                  },
+                );
+                return result;
+              },
+            );
+            if (!projection) {
+              response
+                .writeHead(503, {
+                  'x-allrice-account-retry': 'a2-write-frozen',
+                  'cache-control': 'no-store',
+                })
+                .end();
+              return;
+            }
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(projection));
             return;
           }
           await verify(active);
@@ -3456,36 +3497,6 @@ export function createProductionStageAAccountControl(input: {
             );
             await verify(active);
             response.writeHead(204).end();
-            return;
-          }
-          if (body.command === 'read-session') {
-            const projection = await readAccountGuestSession({
-              session: value,
-              request: body.args,
-              adapter: entry.adapter,
-              requestId: context.requestId,
-              signal: active,
-            }).catch((error: unknown) => {
-              logSessionReadFailure('projection', error, active);
-              if (error instanceof DEntryA2WriteFrozenError) return null;
-              throw error;
-            });
-            if (!projection) {
-              await verify(active);
-              response
-                .writeHead(503, {
-                  'x-allrice-account-retry': 'a2-write-frozen',
-                  'cache-control': 'no-store',
-                })
-                .end();
-              return;
-            }
-            await verify(active).catch((error: unknown) => {
-              logSessionReadFailure('delivery', error, active);
-              throw error;
-            });
-            response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(JSON.stringify(projection));
             return;
           }
           if (body.command === 'register-child') {

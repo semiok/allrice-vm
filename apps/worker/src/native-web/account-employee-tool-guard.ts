@@ -56,6 +56,21 @@ export const accountEmployeeToolPromptProof =
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const modelDispatchTools = new WeakMap<
+  AbortSignal,
+  { sessionId: string; tools: readonly ToolSchema[] }
+>();
+
+export function accountEmployeeDispatchTools(request: GenerateOptions) {
+  const snapshot =
+    !request.purpose &&
+    request.signal &&
+    modelDispatchTools.get(request.signal);
+  return snapshot && snapshot.sessionId === request.sessionId
+    ? snapshot.tools
+    : (request.tools ?? []);
+}
+
 const scheduleTools = [
   'schedule_create',
   'schedule_list',
@@ -870,6 +885,26 @@ export function installAccountEmployeeToolGuard(
     },
     { global: true, prepend: true },
   );
+  ctx.on(
+    'llm/stream',
+    async function* (request, next) {
+      const { signal, sessionId, tools, purpose } = request;
+      if (!signal || !sessionId || purpose) {
+        yield* next();
+        return;
+      }
+      if (modelDispatchTools.has(signal)) throw Error(unavailable);
+      // The adapter can receive historical declarations with deferLoading.
+      // Keep the exact tools from this admitted native request for the projection.
+      modelDispatchTools.set(signal, { sessionId, tools: tools ?? [] });
+      try {
+        yield* next();
+      } finally {
+        modelDispatchTools.delete(signal);
+      }
+    },
+    { prepend: true },
+  );
   if (options.antCollab) {
     const team = options.antCollab;
     // A request can be delayed or retried after assembly. DSH's logged
@@ -1165,7 +1200,7 @@ export function installAccountEmployeeToolGuard(
       subagentAssembly &&
       subagentAssembly.agent.id === request.sessionId &&
       subagentEpoch === subagentAssembly.epoch
-        ? (request.tools ?? []).filter((schema) => {
+        ? accountEmployeeDispatchTools(request).filter((schema) => {
             const definition = ordinarySubagentDefinition(
               subagentAssembly.agent,
               schema.name,

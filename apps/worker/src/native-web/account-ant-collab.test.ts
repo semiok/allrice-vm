@@ -45,7 +45,10 @@ import {
   type AntCollabPreference,
   type AntCollabStore,
 } from './account-ant-collab.js';
-import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
+import {
+  createAccountSubagentAuthority,
+  installAccountEmployeeToolGuard,
+} from './account-employee-tool-guard.js';
 import {
   createAccountVocationalTools,
   nativeDelegationIssuer,
@@ -1118,12 +1121,31 @@ it('publishes native delegation and Skill authoring together and withdraws each 
         agentPreset: 'fixture',
       },
     };
+    const subagentEpoch = randomUUID();
+    let subagentGrant: string | null = null;
+    const nativeList = defineTool({
+      name: 'list_agents',
+      description: 'List ordinary native subagents.',
+      parameters: { type: 'object' },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      execute: async () => 'No active subagents.',
+    });
+    const removeNativeList = ctx.tools.register(nativeList);
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
       antCollab: ant,
       joinContextSections,
       vocational: vocational.registration,
+      subagents: {
+        authority: createAccountSubagentAuthority(ctx, async (sessionId) =>
+          sessionId === id ? subagentGrant : null,
+        ),
+        definitions: new Map([[nativeList.name, nativeList]]),
+      },
       readCurrent: async () => ({
         binding: draftBinding,
         revoked: lifetime.signal,
@@ -1188,7 +1210,9 @@ it('publishes native delegation and Skill authoring together and withdraws each 
           const projected =
             await vocational.tools.prepareVocationalModelRequest(request, true);
           return (
-            (await prepareTeamModelRequest?.(projected)) ?? {
+            (await prepareTeamModelRequest?.(projected, undefined, {
+              tools: true,
+            })) ?? {
               request: projected,
             }
           );
@@ -1218,7 +1242,12 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       expect(calls.length).toBeGreaterThan(prior);
       expect(
         (calls.at(-1)?.tools ?? []).map(({ name }) => name).sort(),
-      ).toEqual([...expected].sort());
+      ).toEqual(
+        [
+          ...expected,
+          ...(ownerAgent.id === id && subagentGrant ? [nativeList.name] : []),
+        ].sort(),
+      );
       expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
         'spawn_teammate',
       );
@@ -1230,6 +1259,7 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       await send(owner.agent, [employeeSkillAuthorTool]);
       grant = epoch;
       await send(owner.agent, [employeeSkillAuthorTool]);
+      subagentGrant = subagentEpoch;
       await ant.set(id, { enabled: true, revision: 0 }, epoch);
       await send(owner.agent, [
         DEntryDelegationToolName,
@@ -1276,6 +1306,19 @@ it('publishes native delegation and Skill authoring together and withdraws each 
         DEntryDelegationToolName,
         employeeSkillAuthorTool,
       ]);
+      if (!lastNativeRequest) throw Error('Missing native tool snapshot');
+      expect(lastNativeRequest.tools?.map(({ name }) => name)).toEqual(
+        expect.arrayContaining([DEntryDelegationToolName, nativeList.name]),
+      );
+      const priorCalls = calls.length;
+      const stale = Object.freeze({
+        ...lastNativeRequest,
+        signal: new AbortController().signal,
+      });
+      await expect(
+        ctx.llm.stream(stale)[Symbol.asyncIterator]().next(),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+      expect(calls).toHaveLength(priorCalls);
       authorAllowed = false;
       if (!lastNativeRequest) throw Error('Missing native tool snapshot');
       expect(lastNativeRequest.tools?.map(({ name }) => name)).toContain(
@@ -1340,6 +1383,7 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       ).toBeUndefined();
       expect(called).toHaveBeenCalledOnce();
     } finally {
+      removeNativeList();
       await ant.close();
       await releaseVocational();
       await colleague.dispose();
