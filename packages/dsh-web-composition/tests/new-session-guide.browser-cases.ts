@@ -471,10 +471,24 @@ async function checkGuideScrollFade(page: Page, screenshot?: string) {
   }
 }
 
+function guideFrame(page: Page) {
+  return page.locator('div:has(> [data-shell-bottom])');
+}
+
+async function waitForGuideSidebar(page: Page, collapsed: boolean) {
+  const mode = collapsed
+    ? '[data-sidebar-collapsed="true"]'
+    : ':not([data-sidebar-collapsed])';
+  await guideFrame(page)
+    .and(page.locator(`${mode}:not([data-animating])`))
+    .waitFor();
+}
+
 async function checkShortHomeBack(page: Page) {
   const viewport = page.viewportSize()!;
   await page.setViewportSize({ width: 390, height: 360 });
   try {
+    await waitForGuideSidebar(page, true);
     const guide = blankSessionGuide(page);
     const area = guide.locator('[data-allrice-guide-scroll]');
     const card = guide.getByRole('button', { name: /^使用指南/ });
@@ -500,6 +514,7 @@ async function checkShortHomeBack(page: Page) {
     );
   } finally {
     await page.setViewportSize(viewport);
+    await waitForGuideSidebar(page, false);
   }
 }
 
@@ -546,22 +561,73 @@ export async function installGuideBrandMedia(
   );
 }
 
-async function expectGuideHomeLayout(grid: Locator, composerTop: number) {
-  const { contentMiddle, scrollMiddle, fits, bottom } = await grid.evaluate(
-    (row) => {
-      const scroll = row.closest('[data-allrice-guide-scroll]')!;
-      const content = row.parentElement!.getBoundingClientRect();
-      const viewport = scroll.getBoundingClientRect();
-      return {
-        contentMiddle: content.top + content.height / 2,
-        scrollMiddle: viewport.top + viewport.height / 2,
-        fits: scroll.scrollHeight === scroll.clientHeight,
-        bottom: row.getBoundingClientRect().bottom,
-      };
-    },
-  );
+async function readGuideHomeLayout(grid: Locator) {
+  return grid.evaluate((row) => {
+    const scroll = row.closest('[data-allrice-guide-scroll]')!;
+    const composer = row
+      .closest('[data-composer-seat]')!
+      .querySelector('[data-composer-card]')!;
+    const box = (node: Element) => {
+      const { x, y, width, height, bottom, right } =
+        node.getBoundingClientRect();
+      return { x, y, width, height, bottom, right };
+    };
+    const content = box(row.parentElement!);
+    const viewport = box(scroll);
+    const apps = row.querySelector('[data-guide-page="apps"]');
+    return {
+      composer: box(composer),
+      card: box(row.querySelector('[data-guide-page="guide"]')!),
+      apps: apps ? box(apps) : undefined,
+      gridBottom: box(row).bottom,
+      contentMiddle: content.y + content.height / 2,
+      scrollMiddle: viewport.y + viewport.height / 2,
+      fits: scroll.scrollHeight === scroll.clientHeight,
+      viewport,
+      scrollTop: scroll.scrollTop,
+    };
+  });
+}
+
+function expectGuideHomeLayout(
+  layout: Awaited<ReturnType<typeof readGuideHomeLayout>>,
+) {
+  const { contentMiddle, scrollMiddle, fits, gridBottom, composer } = layout;
   if (fits) expect(contentMiddle).toBeCloseTo(scrollMiddle, 0);
-  expect(composerTop - bottom).toBeGreaterThanOrEqual(24);
+  expect(composer.y - gridBottom).toBeGreaterThanOrEqual(24);
+}
+
+async function checkGuideSidebarResize(page: Page, grid: Locator) {
+  const frame = guideFrame(page);
+  const originalWidth = await frame.evaluate((node) => node.style.width);
+  try {
+    const before = await frame.evaluate((node) => {
+      // Read in the same task as the resize, before AppFrame's deferred layout solve.
+      node.style.width = '390px';
+      return {
+        apps: node
+          .querySelector('[data-guide-page="apps"]')!
+          .getBoundingClientRect().x,
+        composer: node
+          .querySelector('[data-composer-card]')!
+          .getBoundingClientRect().x,
+      };
+    });
+    await waitForGuideSidebar(page, true);
+    const after = await readGuideHomeLayout(grid);
+    expect(before.apps).toBeCloseTo(before.composer, 0);
+    expect(after.apps!.x).toBeCloseTo(after.composer.x, 0);
+    expect(before.composer - after.apps!.x).toBeCloseTo(224, 0);
+    console.info('A8 guide sidebar resize', {
+      before,
+      after: { apps: after.apps!.x, composer: after.composer.x },
+    });
+  } finally {
+    await frame.evaluate((node, width) => {
+      node.style.width = width;
+    }, originalWidth);
+    await waitForGuideSidebar(page, false);
+  }
 }
 
 async function checkThreeCardLayout(
@@ -582,25 +648,15 @@ async function checkThreeCardLayout(
     row.prepend(third);
   });
   try {
-    const geometry = await grid.evaluate((row) => {
+    await grid.evaluate((row) => {
       const scroll = row.closest('[data-allrice-guide-scroll]')!;
       scroll.scrollTop = scroll.scrollHeight;
-      const viewport = scroll.getBoundingClientRect();
-      const cardBox = row
-        .querySelector('[data-guide-page="guide"]')!
-        .getBoundingClientRect();
-      return {
-        scrollTop: scroll.scrollTop,
-        lastCardVisible:
-          cardBox.top >= viewport.top && cardBox.bottom <= viewport.bottom,
-      };
     });
-    const composer = (await page
-      .locator('[data-composer-card]')
-      .boundingBox())!;
-    await expectGuideHomeLayout(grid, composer.y);
-    expect(geometry.lastCardVisible).toBe(true);
-    expect(composer.y + composer.height).toBe(before);
+    const geometry = await readGuideHomeLayout(grid);
+    expectGuideHomeLayout(geometry);
+    expect(geometry.card.y).toBeGreaterThanOrEqual(geometry.viewport.y);
+    expect(geometry.card.bottom).toBeLessThanOrEqual(geometry.viewport.bottom);
+    expect(geometry.composer.bottom).toBe(before);
     if (page.viewportSize()!.height === 360)
       expect(geometry.scrollTop).toBeGreaterThan(0);
     if (screenshot)
@@ -639,7 +695,10 @@ export async function captureNewSessionGuide(
   }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
-  if (variant === 'double') await checkShortHomeBack(page);
+  if (variant === 'double') {
+    await checkShortHomeBack(page);
+    await checkGuideSidebarResize(page, guide.locator('[data-guide-pages]'));
+  }
   if (!enabled && !parent && variant !== 'guide' && variant !== 'double')
     return;
   const artifacts =
@@ -677,6 +736,7 @@ export async function captureNewSessionGuide(
         height: width === 1440 ? 900 : width === 1280 ? 720 : 844,
       };
       await page.setViewportSize(size);
+      await waitForGuideSidebar(page, width === 390);
       for (const mode of artifacts
         ? (['light', 'dark'] as const)
         : (['light'] as const)) {
@@ -712,50 +772,35 @@ export async function captureNewSessionGuide(
           expect(new Set(opacity)).toEqual(new Set([255]));
         }
         if (!detail) {
-          const card = await guide
-            .locator('[data-guide-page="guide"]')
-            .boundingBox();
-          const composer = await page
-            .locator('[data-composer-card]')
-            .boundingBox();
-          expect(card && composer).toBeTruthy();
-          const grid = guide.locator('[data-guide-pages]');
-          const gridBox = (await grid.boundingBox())!;
-          const gap = composer!.y - gridBox.y - gridBox.height;
-          await expectGuideHomeLayout(grid, composer!.y);
+          const layout = await readGuideHomeLayout(
+            guide.locator('[data-guide-pages]'),
+          );
+          const { card, composer, apps, gridBottom } = layout;
+          expectGuideHomeLayout(layout);
           if (artifacts)
             await writeFile(
               join(artifacts, `${variant}-${width}-${mode}.json`),
               JSON.stringify({
                 ...size,
-                gap,
-                composerBottom: composer!.y + composer!.height,
+                gap: composer.y - gridBottom,
+                composerBottom: composer.bottom,
               }),
             );
           if (width === 390 && variant === 'single') {
-            expect(card!.x).toBeCloseTo(composer!.x, 0);
-            expect(card!.width).toBeCloseTo(composer!.width, 0);
+            expect(card.x).toBeCloseTo(composer.x, 0);
+            expect(card.width).toBeCloseTo(composer.width, 0);
           } else if (variant === 'single') {
-            expect(card!.width).toBeCloseTo((composer!.width - 13) / 2, 0);
-            expect(card!.x + card!.width / 2).toBeCloseTo(
-              composer!.x + composer!.width / 2,
+            expect(card.width).toBeCloseTo((composer.width - 13) / 2, 0);
+            expect(card.x + card.width / 2).toBeCloseTo(
+              composer.x + composer.width / 2,
               0,
             );
           }
           if (variant === 'double') {
-            const apps = await guide
-              .locator('[data-guide-page="apps"]')
-              .boundingBox();
-            const instructions = await guide
-              .locator('[data-guide-page="guide"]')
-              .boundingBox();
-            expect(apps && instructions).toBeTruthy();
-            expect(apps!.y).toBeCloseTo(instructions!.y, 0);
-            expect(apps!.x).toBeCloseTo(composer!.x, 0);
-            expect(instructions!.x + instructions!.width).toBeCloseTo(
-              composer!.x + composer!.width,
-              0,
-            );
+            expect(apps).toBeDefined();
+            expect(apps!.y).toBeCloseTo(card.y, 0);
+            expect(apps!.x).toBeCloseTo(composer.x, 0);
+            expect(card.right).toBeCloseTo(composer.right, 0);
           }
         }
         if (artifacts)
@@ -869,6 +914,7 @@ export async function captureNewSessionGuide(
     await page.mouse.move(0, 0);
     await page.emulateMedia(media);
     await page.setViewportSize(viewport);
+    await waitForGuideSidebar(page, viewport.width === 390);
     await page.waitForFunction(
       () =>
         document.body.hasAttribute('data-ds-dark-theme') ===
