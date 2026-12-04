@@ -1,15 +1,7 @@
 'use client';
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ComponentProps,
-  type ReactNode,
-} from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   EmployeeDetailsSchema,
   EmployeeInstanceSchema,
@@ -20,13 +12,11 @@ import {
   type ReferenceSelection,
 } from '@allrice/contracts';
 import {
-  Button,
-  IconChevronLeftOutlineRegular,
-  IconCloseOutlineRegular,
-  Modal,
-} from '@deepseek-ai/dsh-client-ui-primitives';
-import createCss from './employee-create.module.css';
-import { DshDialog } from './dsh-upstream/Dialog';
+  EmployeeDetailsArchiveAction,
+  EmployeeDetailsModal,
+  EmployeeDetailsRetry,
+  EmployeeReferencePreview,
+} from './employee-details-modal';
 import { EmployeeMemoryEntry } from './employee-memory-entry';
 import { EmployeeSceneList } from './employee-scene-dialog';
 import {
@@ -51,21 +41,14 @@ import {
   type EmployeeProfileEditedFields,
 } from './employee-profile-form';
 import { readJson } from './chatflow-utils';
-import formCss from './employee-profile-form.module.css';
-import { NativeDocumentPreview } from './native-document-preview';
-import { DocumentToolbar } from './document-reader';
+import { workbenchJson } from '../../lib/chatflow/workbench-model';
 import {
   PersonalSceneFilePanel,
   type PersonalSceneFileWriteStore,
 } from './personal-scene-files';
 import { PersonalSceneReadPanel } from './personal-scene-reads';
-import {
-  workbenchJson,
-  parseArtifactPreview,
-  type ArtifactPreview,
-} from '../../lib/chatflow/workbench-model';
-import css from './employee-profile-details.module.css';
-import { EmployeeCapabilityDanger } from './employee-capability-presentation';
+
+export { EmployeeReferencePreview } from './employee-details-modal';
 
 interface EmployeeDetailsDialogProps {
   open: boolean;
@@ -105,68 +88,6 @@ export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
       {...props}
       fileWrites={fileWrites.current}
     />
-  );
-}
-
-function EmployeePersonaDetailsDialog({
-  ariaLabel,
-  title,
-  onClose,
-  onBack,
-  backLabel,
-  closeDisabled,
-  initialFocusSelector,
-  children,
-}: ComponentProps<typeof DshDialog>) {
-  const body = useRef<HTMLDivElement>(null);
-  const dismiss = useRef<HTMLButtonElement>(null);
-  const editing = !!onBack;
-  useLayoutEffect(() => {
-    const field =
-      initialFocusSelector &&
-      body.current?.querySelector<HTMLElement>(initialFocusSelector);
-    (field || dismiss.current)?.focus({ preventScroll: true });
-  }, [editing, initialFocusSelector]);
-  return (
-    <Modal
-      open
-      headless
-      title={ariaLabel}
-      className={
-        editing ? `${createCss.dialog} ${formCss.editDialog}` : createCss.dialog
-      }
-      onClose={onClose}
-    >
-      <header>
-        {editing && (
-          <Button
-            ref={dismiss}
-            variant="ghost"
-            size="sm"
-            aria-label={backLabel}
-            disabled={closeDisabled}
-            onClick={onBack}
-          >
-            <IconChevronLeftOutlineRegular size={18} />
-          </Button>
-        )}
-        <h2>{title}</h2>
-        {!editing && (
-          <Button
-            ref={dismiss}
-            variant="ghost"
-            size="sm"
-            aria-label="关闭"
-            onClick={onClose}
-          >
-            <IconCloseOutlineRegular size={18} />
-          </Button>
-        )}
-      </header>
-      <div ref={body} className={editing ? formCss.editBody : css.personaBody}>
-        {children}
-      </div>
-    </Modal>
   );
 }
 
@@ -558,17 +479,14 @@ function EmployeeDetailsReader(
     !props.organizationView &&
     data?.profile.canArchive === true &&
     props.onArchive ? (
-      <EmployeeCapabilityDanger
-        onRemove={() => props.onArchive?.(data.profile)}
-      >
-        归档这个员工
-      </EmployeeCapabilityDanger>
+      <EmployeeDetailsArchiveAction
+        onArchive={() => props.onArchive?.(data.profile)}
+      />
     ) : null;
-  const Dialog = props.personaOnly ? EmployeePersonaDetailsDialog : DshDialog;
   return capabilitiesLayer ? (
     <EmployeeSkillLayerDialog layer={capabilitiesLayer} />
   ) : (
-    <Dialog
+    <EmployeeDetailsModal
       ariaLabel={
         editor
           ? '编辑人设'
@@ -578,143 +496,129 @@ function EmployeeDetailsReader(
               ? `${historicalCustom.name}员工详情`
               : 'AI 员工详情'
       }
-      bodyClassName={
-        editor
-          ? formCss.editBody
-          : `${css.body} ${sceneCatalog ? css.unifiedBody : ''}`
-      }
-      className={
-        editor
-          ? formCss.editDialog
-          : `${css.dialog} ${!reference ? css.profileDialog : ''} ${sceneCatalog ? css.unifiedDialog : ''}`
-      }
+      size={editor || props.personaOnly ? 'default' : 'wide'}
       onClose={editor ? cancelEdit : props.onClose}
       onBack={editor ? cancelEdit : undefined}
-      backLabel="返回员工详情"
       closeDisabled={!!editor && saving}
-      showCloseButton={!editor}
       title={editor ? '编辑人设' : 'AI 员工详情'}
-      initialFocusSelector={editor?.instance ? 'input' : undefined}
+      focusEditor={!!editor?.instance}
+      form={!!(editor?.instance && data)}
     >
-      {editor ? (
-        editor.loading ? (
-          <p role="status">正在读取员工设置…</p>
-        ) : editor.instance && data ? (
-          <>
-            <EmployeeProfileForm
-              key={`${editor.instance.id}/${editor.instance.revision}`}
-              mode="edit"
-              initialValue={employeeProfileFormFromRaw(
-                editor.instance.profile,
-                data.profile,
-              )}
-              busy={saving}
-              error={editor.error}
-              onSubmit={saveProfile}
-              onCancel={cancelEdit}
-            />
-            {editor.error && (
-              <Button variant="outline" type="button" onClick={refresh}>
-                重新读取详情
-              </Button>
-            )}
-          </>
-        ) : (
-          <>
-            <p role="alert">{editor.error ?? '无法读取员工设置。'}</p>
-            <Button variant="outline" type="button" onClick={refresh}>
-              重新读取详情
-            </Button>
-          </>
-        )
-      ) : error ? (
+      {editor?.instance && data ? (
         <>
-          <p role="alert">{error}</p>
-          <Button variant="outline" type="button" onClick={refresh}>
-            重新读取
-          </Button>
-          {historicalCustom && workflowReadContent}
+          <EmployeeProfileForm
+            key={`${editor.instance.id}/${editor.instance.revision}`}
+            mode="edit"
+            initialValue={employeeProfileFormFromRaw(
+              editor.instance.profile,
+              data.profile,
+            )}
+            busy={saving}
+            error={editor.error}
+            onSubmit={saveProfile}
+            onCancel={cancelEdit}
+          />
+          {editor.error && <EmployeeDetailsRetry editor onRetry={refresh} />}
         </>
-      ) : !data ? (
-        <EmployeeProfileSkeleton />
-      ) : reference ? (
-        <EmployeeReferencePreview
-          key={reference.revisionId}
-          reference={reference}
-          workspaceId={props.workspaceId}
-          headers={props.headers}
-          onBack={refresh}
-          endpointBase={
-            props.organizationView && props.instanceId
-              ? `${organizationInstanceBase(props.organizationView, props.instanceId)}/references`
-              : undefined
-          }
-        />
       ) : (
         <>
-          {prepareError && <p role="alert">{prepareError}</p>}
-          <EmployeeProfileDetails
-            key={attempt}
-            details={data}
-            onPreview={setReference}
-            onEdit={
-              props.organizationView ? undefined : () => void openEditor()
-            }
-            onPrepare={
-              props.organizationView || !props.onPrepare ? undefined : prepare
-            }
-            view={props.organizationView ? 'shared' : 'personal'}
-            sceneContent={
-              props.personaOnly
-                ? null
-                : (props.capabilitiesContent ??
-                  (sceneCatalog && props.onOpenScene && props.onCreateScene ? (
-                    <EmployeeSceneList
-                      controller={sceneCatalog}
-                      employeeName={data.profile.name}
-                      embedded
-                      onChoose={props.onOpenScene}
-                      onCreate={props.onCreateScene}
-                    />
-                  ) : undefined))
-            }
-            memoryEntry={
-              !props.organizationView &&
-              props.onOpenMemory && (
-                <EmployeeMemoryEntry
-                  scopeId={props.scopeId}
-                  workspaceId={props.workspaceId}
-                  instanceId={data.profile.instanceId}
-                  headers={props.headers}
-                  onOpen={props.onOpenMemory}
-                />
-              )
-            }
-            workflowReadContent={workflowReadContent}
-            workflowContent={
-              !props.personaOnly &&
-              !props.organizationView &&
-              props.instanceId && (
-                <PersonalSceneFilePanel
-                  scopeId={props.scopeId}
-                  instanceId={props.instanceId}
-                  workspaceId={props.workspaceId}
-                  headers={props.headers}
-                  writes={props.fileWrites}
-                />
-              )
-            }
-          />
-          {props.personaOnly && props.renderPlugins?.(data.profile.instanceId)}
-          {archiveAction &&
-            (props.personaOnly ? (
-              <div className={css.personaArchive}>{archiveAction}</div>
+          {editor ? (
+            editor.loading ? (
+              <p role="status">正在读取员工设置…</p>
             ) : (
-              archiveAction
-            ))}
+              <EmployeeDetailsRetry
+                editor
+                description={editor.error ?? '无法读取员工设置。'}
+                onRetry={refresh}
+              />
+            )
+          ) : error ? (
+            <>
+              <EmployeeDetailsRetry description={error} onRetry={refresh} />
+              {historicalCustom && workflowReadContent}
+            </>
+          ) : !data ? (
+            <EmployeeProfileSkeleton />
+          ) : reference ? (
+            <EmployeeReferencePreview
+              key={reference.revisionId}
+              reference={reference}
+              workspaceId={props.workspaceId}
+              headers={props.headers}
+              onBack={refresh}
+              endpointBase={
+                props.organizationView && props.instanceId
+                  ? `${organizationInstanceBase(props.organizationView, props.instanceId)}/references`
+                  : undefined
+              }
+            />
+          ) : (
+            <>
+              {prepareError && <p role="alert">{prepareError}</p>}
+              <EmployeeProfileDetails
+                key={attempt}
+                details={data}
+                onPreview={setReference}
+                onEdit={
+                  props.organizationView ? undefined : () => void openEditor()
+                }
+                onPrepare={
+                  props.organizationView || !props.onPrepare
+                    ? undefined
+                    : prepare
+                }
+                view={props.organizationView ? 'shared' : 'personal'}
+                sceneContent={
+                  props.personaOnly
+                    ? null
+                    : (props.capabilitiesContent ??
+                      (sceneCatalog &&
+                      props.onOpenScene &&
+                      props.onCreateScene ? (
+                        <EmployeeSceneList
+                          controller={sceneCatalog}
+                          employeeName={data.profile.name}
+                          embedded
+                          onChoose={props.onOpenScene}
+                          onCreate={props.onCreateScene}
+                        />
+                      ) : undefined))
+                }
+                memoryEntry={
+                  !props.organizationView &&
+                  props.onOpenMemory && (
+                    <EmployeeMemoryEntry
+                      scopeId={props.scopeId}
+                      workspaceId={props.workspaceId}
+                      instanceId={data.profile.instanceId}
+                      headers={props.headers}
+                      onOpen={props.onOpenMemory}
+                    />
+                  )
+                }
+                workflowReadContent={workflowReadContent}
+                workflowContent={
+                  !props.personaOnly &&
+                  !props.organizationView &&
+                  props.instanceId && (
+                    <PersonalSceneFilePanel
+                      scopeId={props.scopeId}
+                      instanceId={props.instanceId}
+                      workspaceId={props.workspaceId}
+                      headers={props.headers}
+                      writes={props.fileWrites}
+                    />
+                  )
+                }
+              />
+              {props.personaOnly &&
+                props.renderPlugins?.(data.profile.instanceId)}
+              {archiveAction}
+            </>
+          )}
         </>
       )}
-    </Dialog>
+    </EmployeeDetailsModal>
   );
 }
 
@@ -723,94 +627,4 @@ function organizationInstanceBase(
   instanceId: string,
 ) {
   return `/api/v1/admin/organizations/${encodeURIComponent(view.organizationId)}/people/${encodeURIComponent(view.userId)}/ai-instances/${encodeURIComponent(instanceId)}`;
-}
-
-/** Preview the pinned revision through the existing ACL-aware file endpoints.
- * This deliberately reuses the document renderer, not the editable library. */
-export function EmployeeReferencePreview({
-  reference,
-  workspaceId,
-  headers,
-  onBack,
-  endpointBase,
-}: {
-  reference: ReferenceSelection;
-  workspaceId: string;
-  headers: Record<string, string>;
-  onBack: () => void;
-  endpointBase?: string;
-}) {
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{
-    key: string;
-    preview?: ArtifactPreview;
-    failed?: boolean;
-  }>();
-  const base = `${endpointBase ?? '/api/v1/references/revisions'}/${encodeURIComponent(reference.revisionId)}`;
-  const query = `?workspaceId=${encodeURIComponent(workspaceId)}`;
-  const key = `${workspaceId}/${reference.revisionId}/${attempt}`;
-  const current = result?.key === key ? result : undefined;
-  const readFailed = useCallback(() => setResult({ key, failed: true }), [key]);
-  useEffect(() => {
-    const controller = new AbortController();
-    void workbenchJson(base + '/preview' + query, headers, {
-      signal: controller.signal,
-      cache: 'no-store',
-    })
-      .then(parseArtifactPreview)
-      .then((preview) => {
-        if (!controller.signal.aborted) setResult({ key, preview });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setResult({ key, failed: true });
-      });
-    return () => controller.abort();
-  }, [base, query, headers, key]);
-  return (
-    <section className={css.preview} aria-label="参考资料预览">
-      <Button size="sm" type="button" className={css.back} onClick={onBack}>
-        ← 返回员工详情
-      </Button>
-      {current?.failed ? (
-        <>
-          <p role="alert">
-            无法读取该版本的参考资料。资料可能已停用或当前无权访问。
-          </p>
-          <Button
-            size="sm"
-            type="button"
-            className={css.retry}
-            onClick={() => setAttempt((value) => value + 1)}
-          >
-            重新读取
-          </Button>
-        </>
-      ) : !current?.preview ? (
-        <p role="status">正在读取参考资料…</p>
-      ) : (
-        <>
-          <DocumentToolbar
-            title={reference.fileName}
-            downloadUrl={base + '/download' + query}
-            actions={[{ id: 'refresh', label: '刷新预览' }]}
-            onAction={() => setAttempt((value) => value + 1)}
-          >
-            <span>v{reference.revision}</span>
-          </DocumentToolbar>
-          <div className={css.previewContent}>
-            <NativeDocumentPreview
-              preview={current.preview}
-              fileName={reference.fileName}
-              pageUrl={base + '/preview' + query}
-              headers={headers}
-              onReadFailure={readFailed}
-            />
-          </div>
-          <p className={css.hint}>
-            查看此员工引用的固定版本 v{reference.revision}。
-          </p>
-        </>
-      )}
-    </section>
-  );
 }

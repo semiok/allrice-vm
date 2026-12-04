@@ -1,121 +1,30 @@
-.dialog,
-.details,
-.preview {
-  --ed-bg: var(--dsw-specific-input-major, #fff);
-  --ed-fg: var(--dsw-alias-label-primary, #242528);
-  --ed-sub: var(--dsw-alias-label-secondary, #626b79);
-  --ed-caption: var(--dsw-alias-label-caption, #727680);
-  --ed-line: var(--dsw-alias-border-l2, #e3e6ec);
-  --ed-profile: var(--allrice-employee-bg, #f5f6f8);
-  --ed-button: var(--allrice-employee-bg, #f3f4f6);
-  --ed-hover: var(--allrice-sidebar-hover, #eceef1);
-}
-.dialog[role='dialog'] {
-  width: min(1120px, 100%);
-  max-height: min(900px, calc(100dvh - 48px));
-  color: var(--ed-fg);
-  background: var(--ed-bg);
-}
-.dialog > header h2 {
-  margin: 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 17px;
-  line-height: 24px;
-  font-weight: 600;
-}
-.profileDialog {
-  height: min(820px, calc(100dvh - 48px));
-}
-.profileDialog > header {
+.dialogHeader {
+  display: flex;
   align-items: center;
-  padding: 10px 16px;
+  gap: var(--ar-space-3);
 }
-.profileDialog > header button {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  min-height: 32px;
-  padding: 0;
-  border-radius: 6px;
+
+.dialogTitle {
+  flex: 1;
+  min-inline-size: 0;
+  font: var(--ar-font-title);
 }
-.profileDialog > header button:hover {
-  background: var(--ed-hover);
-}
-.body {
-  padding: 16px;
-}
-.personaBody {
+
+.dialogBody {
   display: grid;
   gap: var(--ar-space-4);
-  min-block-size: 0;
-  overflow-y: auto;
-  padding: var(--ar-space-2) var(--ar-space-6) var(--ar-space-6);
+  padding-block-end: var(--ar-space-6);
 }
-.personaArchive > div {
-  margin-block-start: 0;
-  padding-block-start: var(--ar-space-3);
+
+.archiveAction {
+  color: var(--ar-danger);
 }
-.personaBody dl :is(dt, dd) {
-  font: var(--ar-font-body);
-}
-@media (max-width: 700px) {
-  .personaBody {
-    padding-inline: var(--ar-space-5);
-  }
-}
-.unifiedDialog.unifiedDialog[role='dialog'] {
-  width: min(848px, 100%);
-  height: auto;
-  max-height: calc(100dvh - 48px);
-  color: var(--ar-text);
-  background: var(--ar-surface);
-  border-color: var(--ar-border-subtle);
-  border-radius: var(--ar-radius-panel);
-}
-.unifiedDialog > header {
-  min-height: 76px;
-  padding: 22px 24px 18px;
-  border-color: var(--ar-border-subtle);
-}
-.unifiedDialog > header h2 {
-  margin: 0;
-  font-size: 20px;
-  line-height: 28px;
-  color: var(--ar-text);
-}
-.unifiedBody.unifiedBody {
-  padding: 20px 24px;
-  scrollbar-gutter: stable;
-}
-@media (max-width: 700px) {
-  .unifiedDialog.unifiedDialog[role='dialog'] {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100dvh;
-    max-height: 100dvh;
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .unifiedDialog.unifiedDialog > header {
-    min-height: 64px;
-    padding: 16px 20px;
-  }
-  .unifiedBody.unifiedBody {
-    padding: 20px;
-    scrollbar-gutter: auto;
-  }
-  .unifiedBody .details {
-    gap: 20px;
-  }
-}
+
 .details {
   display: grid;
   gap: 16px;
   min-width: 0;
-  font-size: 14px;
-  line-height: 1.65;
+  font: var(--ar-font-body);
 }
 .details p,
 .details h3,
@@ -129,9 +38,9 @@
 .intro {
   min-width: 0;
   padding: 14px 16px;
-  border: 1px solid var(--ed-line);
+  border: 1px solid var(--ar-border);
   border-radius: 10px;
-  background: var(--ed-profile);
+  background: var(--ar-surface-subtle);
 }
 .identity {
   display: grid;
@@ -143,64 +52,26 @@
   min-width: 0;
 }
 .identity h3 {
-  font-size: 16px;
-  line-height: 24px;
+  font: var(--ar-font-heading);
 }
 .identity .mission {
   margin-top: 3px;
-  color: var(--ed-sub);
-  font-size: 12px;
-  line-height: 1.65;
-}
-.avatar {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--employee-start);
-  color: var(--employee-avatar-foreground);
-  font-size: 19px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
 }
 .profileActions {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-.action {
-  display: inline-flex;
-  justify-content: center;
-  align-items: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 5px 9px;
-  border: 1px solid var(--ed-line);
-  border-radius: 6px;
-  background: var(--ed-button);
-  color: var(--ed-fg);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.action svg {
-  width: 16px;
-  height: 16px;
-  flex: 0 0 auto;
-}
-.action:hover {
-  background: var(--ed-hover);
-}
 .persona {
   display: grid;
   gap: 6px;
   padding: 10px 0 0;
   margin: 11px 0 0;
-  border-top: 1px solid var(--ed-line);
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--ed-sub);
+  border-top: 1px solid var(--ar-border);
+  font: var(--ar-font-caption);
+  color: var(--ar-text-secondary);
 }
 .persona > div {
   display: grid;
@@ -220,118 +91,46 @@
   min-width: 0;
   min-height: 360px;
   overflow: clip;
-  border: 1px solid var(--ed-line);
+  border: 1px solid var(--ar-border);
   border-radius: 10px;
-  background: var(--ed-bg);
+  background: var(--ar-surface);
 }
 .sceneRail {
   min-width: 0;
   padding: 18px 12px;
-  border-right: 1px solid var(--ed-line);
-  background: color-mix(in srgb, var(--ed-profile) 45%, var(--ed-bg));
+  border-right: 1px solid var(--ar-border);
+  background: var(--ar-surface-subtle);
 }
 .sceneRail h4 {
   margin: 0 0 13px;
-  color: var(--ed-fg);
-  font-size: 13px;
-  line-height: 20px;
+  color: var(--ar-text);
+  font: var(--ar-font-label);
 }
 .sceneList {
   display: grid;
   gap: 5px;
 }
-.sceneButton {
-  position: relative;
-  min-width: 0;
-  width: 100%;
-  min-height: 36px;
-  padding: 7px 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: none;
-  color: var(--ed-sub);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  text-align: left;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-}
-.sceneButton:hover {
-  color: var(--ed-fg);
-  background: var(--ed-hover);
-}
-.sceneButton[aria-pressed='true'] {
-  z-index: 1;
-  width: calc(100% + 13px);
-  margin-right: -13px;
-  border-color: var(--ed-line);
-  border-right: 0;
-  border-radius: 6px 0 0 6px;
-  background: var(--ed-bg);
-  color: var(--ed-fg);
-  font-weight: 500;
-}
-.sceneButton[aria-pressed='true']::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  right: -1px;
-  bottom: 0;
-  width: 2px;
-  background: var(--ed-bg);
-  pointer-events: none;
-}
-.sceneButton:first-child {
-  margin-bottom: 8px;
-}
 .sceneFooter {
   padding-top: 12px;
   margin-top: 13px;
-  border-top: 1px solid var(--ed-line);
+  border-top: 1px solid var(--ar-border);
 }
 .workMain {
   min-width: 0;
   padding: 9px 20px 20px;
 }
+.sceneButton {
+  inline-size: 100%;
+  justify-content: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  min-width: 0;
-  border-bottom: 1px solid var(--ed-line);
 }
-.tabs button {
-  position: relative;
-  min-width: 0;
-  min-height: 40px;
-  padding: 9px 2px 10px;
-  border: 0;
-  border-radius: 0;
-  background: none;
-  color: var(--ed-sub);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.tabs button:hover {
-  color: var(--ed-fg);
-}
-.tabs button[aria-selected='true'] {
-  color: var(--ed-fg);
-  font-weight: 500;
-}
-.tabs button[aria-selected='true']::after {
-  content: '';
-  position: absolute;
-  bottom: -1px;
-  left: calc(50% - 26px);
-  width: 52px;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--ed-fg);
-}
+
 .content {
   min-width: 0;
   padding-top: 0;
@@ -340,12 +139,22 @@
 .hint,
 .empty,
 .origin {
-  color: var(--ed-sub);
-  font-size: 12px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
 }
 .content > .hint,
 .content > .empty,
-.content > .notice {
+.content > .file {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.back,
+.retry {
+  justify-self: start;
+}
+
+.notice {
   margin-top: 16px;
 }
 .item {
@@ -353,7 +162,7 @@
   min-width: 0;
   gap: 8px;
   padding: 18px 0 19px;
-  border-bottom: 1px solid var(--ed-line);
+  border-bottom: 1px solid var(--ar-border);
 }
 .item:last-child {
   border-bottom: 0;
@@ -374,22 +183,7 @@
 }
 .item h4 {
   min-width: 0;
-  font-size: 13px;
-  line-height: 20px;
-}
-.badge {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
-  gap: 4px;
-  color: var(--ed-sub);
-  font-size: 11px;
-  line-height: 18px;
-  font-weight: 400;
-}
-.badge svg {
-  width: 13px;
-  height: 13px;
+  font: var(--ar-font-label);
 }
 .item ul {
   padding-left: 20px;
@@ -422,7 +216,7 @@
 }
 .fullText {
   white-space: pre-wrap;
-  color: var(--ed-fg);
+  color: var(--ar-text);
 }
 .procedureGroups {
   display: grid;
@@ -438,12 +232,12 @@
   gap: 4px;
 }
 .procedureIntroduction h3 {
-  font-size: 13px;
+  font: var(--ar-font-label);
   font-weight: 500;
 }
 .procedureIntroduction p {
-  color: var(--ed-sub);
-  font-size: 12px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
 }
 .procedureGroup > .empty {
   margin-top: 10px;
@@ -455,36 +249,29 @@
   gap: 4px 8px;
 }
 .procedureStatus {
-  color: var(--ed-sub);
-  font-size: 11px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
   white-space: nowrap;
 }
 .procedureBody {
   white-space: pre-wrap;
 }
-.file,
+.file {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .back,
 .retry {
-  border: 0;
-  background: none;
-  color: var(--ar-link);
-  font: inherit;
-  padding: 0;
-  cursor: pointer;
-  text-align: left;
+  justify-self: start;
 }
-.file {
-  font-weight: 500;
-  overflow-wrap: anywhere;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
+
 .notice {
   padding: 12px;
   border-radius: 8px;
-  background: var(--ed-profile);
-  color: var(--ed-sub);
-  font-size: 12px;
+  background: var(--ar-surface-subtle);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
 }
 .preview {
   min-width: 0;
@@ -495,7 +282,7 @@
   min-width: 0;
   min-height: 200px;
   overflow: auto;
-  border: 1px solid var(--ed-line);
+  border: 1px solid var(--ar-border);
   border-radius: 8px;
 }
 .details,
@@ -505,7 +292,7 @@
 .skeleton span {
   display: block;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--ed-sub) 10%, var(--ed-bg));
+  background: var(--ar-surface-hover);
 }
 .skeletonAvatar {
   width: 34px;
@@ -527,7 +314,7 @@
   gap: 12px;
   margin-top: 16px;
   padding-top: 12px;
-  border-top: 1px solid var(--ed-line);
+  border-top: 1px solid var(--ar-border);
 }
 .skeletonPersona span {
   width: 87%;
@@ -545,7 +332,7 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 24px;
   padding: 14px 0 17px;
-  border-bottom: 1px solid var(--ed-line);
+  border-bottom: 1px solid var(--ar-border);
 }
 .skeletonTabs span {
   width: 70%;
@@ -580,18 +367,6 @@
   }
 }
 @media (max-width: 640px) {
-  .dialog[role='dialog'] {
-    max-height: calc(100dvh - 24px);
-  }
-  .profileDialog {
-    height: min(820px, calc(100dvh - 24px));
-  }
-  .profileDialog > header {
-    padding: 8px 10px;
-  }
-  .body {
-    padding: 10px;
-  }
   .details {
     gap: 12px;
   }
@@ -603,14 +378,9 @@
     gap: 8px;
   }
   .identity h3 {
-    font-size: 15px;
+    font: var(--ar-font-reading);
   }
-  .avatar {
-    width: 32px;
-    height: 32px;
-    font-size: 18px;
-    border-radius: 9px;
-  }
+
   .identity .mission {
     margin-top: 5px;
   }
@@ -631,7 +401,7 @@
   .sceneRail {
     padding: 15px 13px;
     border-right: 0;
-    border-bottom: 1px solid var(--ed-line);
+    border-bottom: 1px solid var(--ar-border);
   }
   .sceneRail h4 {
     margin-bottom: 10px;
@@ -641,24 +411,8 @@
     flex-wrap: wrap;
     gap: 6px;
   }
-  .sceneButton,
-  .sceneButton[aria-pressed='true'] {
-    width: auto;
-    margin-right: 0;
-    border: 1px solid var(--ed-line);
-    border-radius: 6px;
-    padding: 5px 8px;
-    font-size: 12px;
-    text-align: center;
-  }
-  .sceneButton:first-child {
-    margin-bottom: 0;
-  }
-  .sceneButton[aria-pressed='true'] {
-    border-color: var(--ed-caption);
-  }
-  .sceneButton[aria-pressed='true']::after {
-    display: none;
+  .sceneButton {
+    inline-size: auto;
   }
   .sceneFooter {
     margin-top: 10px;
@@ -667,27 +421,23 @@
   .workMain {
     padding: 2px 13px 18px;
   }
-  .tabs button {
-    font-size: 12px;
-    padding: 9px 0 10px;
-  }
-  .tabs button[aria-selected='true']::after {
-    left: calc(50% - 24px);
-    width: 48px;
-  }
   .item {
     padding: 16px 0;
-    font-size: 13px;
+    font: var(--ar-font-label);
   }
 }
-@media (pointer: coarse) {
-  .action,
-  .profileDialog > header button,
-  .tabs button,
-  .sceneButton {
-    min-height: 44px;
-  }
-  .profileDialog > header button {
-    width: 44px;
-  }
+
+.personaArchive {
+  border-block-start: 1px solid var(--ar-border-subtle);
+  padding-block-start: var(--ar-space-3);
+}
+
+.retryDetails {
+  display: grid;
+  justify-items: start;
+  gap: var(--ar-space-2);
+}
+
+.retryDetails p {
+  margin: 0;
 }

@@ -50,22 +50,25 @@ async function expectMobileRoot(dialog: Locator) {
       height: rect.height,
       viewportWidth: document.documentElement.clientWidth,
       viewportHeight: document.documentElement.clientHeight,
+      preset: (node as HTMLElement).dataset.size,
       radius: getComputedStyle(node).borderRadius,
       font: getComputedStyle(heading).fontSize,
       line: getComputedStyle(heading).lineHeight,
     };
   });
-  expect(geometry).toEqual({
-    x: 0,
-    y: 0,
-    width: geometry.viewportWidth,
-    height: geometry.viewportHeight,
-    viewportWidth: geometry.viewportWidth,
-    viewportHeight: geometry.viewportHeight,
-    radius: '0px',
-    font: '16px',
-    line: '24px',
-  });
+  expect(geometry.preset).toBe('default');
+  expect(geometry.width).toBe(Math.min(560, geometry.viewportWidth - 32));
+  expect(geometry.x + geometry.width / 2).toBeCloseTo(
+    geometry.viewportWidth / 2,
+    0,
+  );
+  expect(geometry.y).toBeGreaterThanOrEqual(16);
+  expect(geometry.y + geometry.height).toBeLessThanOrEqual(
+    geometry.viewportHeight - 16,
+  );
+  expect(geometry.radius).toBe('28px');
+  expect(geometry.font).toBe('20px');
+  expect(geometry.line).toBe('28px');
   console.info('U1 archive mobile root geometry', JSON.stringify(geometry));
 }
 async function expectMobileConfirmation(dialog: Locator) {
@@ -80,6 +83,7 @@ async function expectMobileConfirmation(dialog: Locator) {
       layoutWidth,
       layoutHeight: document.documentElement.clientHeight,
       windowWidth: innerWidth,
+      preset: (node as HTMLElement).dataset.size,
       radius: getComputedStyle(node).borderRadius,
       font: getComputedStyle(node.querySelector('h2')!).fontSize,
       line: getComputedStyle(node.querySelector('h2')!).lineHeight,
@@ -88,15 +92,15 @@ async function expectMobileConfirmation(dialog: Locator) {
       ),
     };
   });
-  expect(card.left).toBe(20);
-  expect(card.right).toBe(20);
-  expect(card.width).toBe(card.layoutWidth - 40);
-  expect(card.height).toBeLessThan(card.layoutHeight - 40);
-  expect(card.radius).toBe('20px');
-  expect(card.font).toBe('16px');
-  expect(card.line).toBe('24px');
-  expect(card.buttons).toHaveLength(2);
-  for (const height of card.buttons) expect(height).toBeGreaterThanOrEqual(44);
+  expect(card.preset).toBe('confirm');
+  expect(card.left).toBe(16);
+  expect(card.right).toBe(16);
+  expect(card.width).toBe(card.layoutWidth - 32);
+  expect(card.height).toBeLessThan(card.layoutHeight - 32);
+  expect(card.radius).toBe('28px');
+  expect(card.font).toBe('20px');
+  expect(card.line).toBe('28px');
+  expect(card.buttons).toEqual([32, 36]);
   console.info('U1 archive mobile confirmation geometry', JSON.stringify(card));
 }
 function instance(n: number, archived = false) {

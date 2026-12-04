@@ -939,7 +939,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
             style = getComputedStyle(node);
           return {
             dialog: bounds(node),
-            root: bounds(node.parentElement!),
+            viewport: document.documentElement.clientWidth,
+            preset: (node as HTMLElement).dataset.size,
             radius: style.borderTopLeftRadius,
             title: typography(title),
             titleBounds: bounds(title),
@@ -947,7 +948,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
             label: typography(label),
             value: typography(name),
             textarea: typography(textarea),
-            textareaMinHeight: getComputedStyle(textarea).minHeight,
+            textareaHeight: bounds(textarea).height,
+            textareaRows: textarea.rows,
             colorLabel: typography(colorLabel),
             colorColumns:
               getComputedStyle(palette).gridTemplateColumns.split(' ').length,
@@ -962,8 +964,9 @@ suite('U1 Rice full persona from the real employee entry', () => {
             footerPadding: getComputedStyle(footer).padding,
             button: {
               ...typography(save),
-              height: bounds(save).height,
+              height: getComputedStyle(save, '::before').height,
               radius: getComputedStyle(save).borderTopLeftRadius,
+              frameRadius: style.getPropertyValue('--dsw-radius-md').trim(),
             },
           };
         });
@@ -972,11 +975,9 @@ suite('U1 Rice full persona from the real employee entry', () => {
           lineHeight: '28px',
           weight: '600',
         });
-        expect(layout.backBounds.width).toBe(width < 700 ? 40 : 36);
-        expect(layout.backBounds.height).toBe(width < 700 ? 40 : 36);
-        expect(layout.titleBounds.x - layout.dialog.x).toBe(
-          width < 700 ? 54 : 58,
-        );
+        expect(layout.backBounds.width).toBe(32);
+        expect(layout.backBounds.height).toBe(32);
+        expect(layout.titleBounds.x - layout.backBounds.right).toBe(12);
         expect(layout.titleBounds.y + layout.titleBounds.height / 2).toBe(
           layout.backBounds.y + layout.backBounds.height / 2,
         );
@@ -986,53 +987,48 @@ suite('U1 Rice full persona from the real employee entry', () => {
           weight: '500',
         });
         expect(layout.value).toEqual({
-          size: width < 700 ? '16px' : '14px',
-          lineHeight: width < 700 ? '24px' : '22px',
+          size: width < 600 ? '16px' : '14px',
+          lineHeight: width < 600 ? '24px' : '22px',
           weight: '400',
         });
-        // The tokenized textarea and native Input have separate desktop line heights.
-        expect(layout.textarea).toEqual({
-          size: width < 700 ? '16px' : '14px',
-          lineHeight: width < 700 ? '24px' : '22.4px',
-          weight: '400',
-        });
-        expect(layout.textareaMinHeight).toBe('88px');
+        expect(layout.textarea).toEqual(layout.value);
+        expect(layout.textareaRows).toBe(3);
+        expect(layout.textareaHeight).toBeGreaterThanOrEqual(
+          3 * parseFloat(layout.textarea.lineHeight),
+        );
         expect(layout.colorLabel).toEqual({
           size: '12px',
           lineHeight: '18px',
           weight: '400',
         });
-        expect(layout.colorColumns).toBe(width < 680 ? 5 : 10);
+        expect(layout.colorColumns).toBe(width < 600 ? 5 : 10);
         expect(layout.identity).toEqual({
           border: '0px',
           padding: '0px',
           background: 'rgba(0, 0, 0, 0)',
         });
         expect(layout.headerPadding).toBe(
-          width < 700 ? '16px 20px' : '22px 24px 18px',
+          width < 600 ? '20px 16px' : '20px 24px',
         );
-        expect(layout.fieldsPadding).toBe(width < 700 ? '20px' : '20px 24px');
-        expect(layout.footerPadding).toBe(
-          width < 700 ? '16px 20px' : '16px 24px 20px',
-        );
-        expect(layout.button).toEqual({
+        expect(layout.fieldsPadding).toBe('0px');
+        expect(layout.footerPadding).toBe(layout.headerPadding);
+        expect(layout.button).toMatchObject({
           size: '14px',
           lineHeight: '22px',
           weight: '400',
-          height: width < 700 ? 44 : 36,
-          radius: '12px',
+          height: '36px',
+          radius: layout.button.frameRadius,
         });
-        expect(layout.footer.bottom).toBe(layout.dialog.bottom);
-        if (width < 700) {
-          expect(layout.dialog).toEqual(layout.root);
-          expect(layout.radius).toBe('0px');
-        } else {
-          expect(layout.dialog.width).toBe(552);
-          expect(layout.dialog.x - layout.root.x).toBe(
-            (layout.root.width - 552) / 2,
-          );
-          expect(layout.radius).toBe('28px');
-        }
+        expect(layout.dialog.bottom - layout.footer.bottom).toBe(1);
+        expect(layout.preset).toBe('default');
+        expect(layout.dialog.width).toBe(
+          width < 600 ? layout.viewport - 32 : 560,
+        );
+        expect(layout.dialog.x).toBeCloseTo(
+          (layout.viewport - layout.dialog.width) / 2,
+          0,
+        );
+        expect(layout.radius).toBe('28px');
         const editorPaint = await editor.evaluate((node, darkMode) => {
           const css = getComputedStyle(node),
             input = node.querySelector('input')!;

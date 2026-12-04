@@ -1,546 +1,147 @@
-.dialog.dialog {
-  width: min(640px, 100%);
-  max-height: calc(100dvh - 48px);
-  border-radius: 12px;
-  color: var(--dsw-alias-label-primary);
-}
-.dialog > header {
-  align-items: center;
-  gap: 12px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-.dialog > header h2 {
-  margin: 0;
-  font-size: 15px;
-  line-height: 23px;
-  font-weight: 500;
-}
-.dialog > header button {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  background: transparent;
-}
-.dialog > header button:hover {
-  background: var(--allrice-sidebar-hover);
-}
-.body {
-  padding: 16px 18px 18px;
-}
 .form {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  min-width: 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  line-height: 1.55;
+  min-block-size: 0;
+  min-inline-size: 0;
+  margin: 0;
+  color: var(--ar-text);
+  font: var(--ar-font-body);
 }
+
+.body {
+  padding-block: var(--ar-space-1);
+}
+
 .fields,
 .colors {
-  min-width: 0;
+  min-inline-size: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
-.identity {
-  min-width: 0;
-  padding: 14px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 9px;
-  background: var(--allrice-employee-bg);
-}
+
 .nameRow {
   display: flex;
-  align-items: flex-end;
-  gap: 11px;
-  min-width: 0;
+  align-items: end;
+  gap: var(--ar-space-3);
+  min-inline-size: 0;
 }
-.avatar {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--employee-start);
-  color: var(--employee-avatar-foreground);
-  font-size: 20px;
-  font-weight: 500;
-}
+
 .nameField {
   flex: 1;
-  min-width: 0;
+  min-inline-size: 0;
 }
+
 .nameField label,
 .field label,
 .colors legend {
   display: block;
-  margin: 0 0 6px;
+  margin: 0 0 var(--ar-space-2);
   padding: 0;
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
+  font: var(--ar-font-label);
 }
+
 .nameInput {
   box-sizing: border-box;
-  width: 100%;
+  inline-size: 100%;
+  min-block-size: 44px;
 }
-.field textarea {
-  box-sizing: border-box;
-  display: block;
-  width: 100%;
-  min-width: 0;
-  min-height: 36px;
-  padding: 6px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14, var(--ar-font-body));
+
+.nameInput input::placeholder {
+  color: var(--ar-text-placeholder);
 }
-.field textarea {
-  min-height: 60px;
-  line-height: 1.6;
-  resize: vertical;
-}
+
 .colors {
-  margin-top: 16px;
+  margin-block: var(--ar-space-4);
 }
+
 .palette {
   display: grid;
   grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 6px;
+  gap: var(--ar-space-1);
 }
+
 .colorChoice {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 6px 0;
-  border-radius: 6px;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
-  line-height: 17px;
+  gap: var(--ar-space-1);
+  min-inline-size: 0;
+  padding-block: var(--ar-space-2);
+  border-radius: var(--ar-radius-sm);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
   white-space: nowrap;
   cursor: pointer;
 }
+
 .colorChoice:hover {
-  background: var(--allrice-sidebar-hover);
+  background: var(--ar-surface-hover);
 }
+
 .colorChoice .colorInput {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
+  inline-size: 100%;
+  block-size: 100%;
   margin: 0;
+  padding: 0;
+  border: 0;
   opacity: 0;
   cursor: pointer;
 }
-.swatch {
-  display: grid;
-  place-items: center;
-  width: 25px;
-  height: 25px;
-  border-radius: 7px;
-  color: #090d16;
-  font-size: 16px;
+
+.palette .swatch {
+  inline-size: 25px;
+  block-size: 25px;
+  font: var(--ar-font-label);
 }
+
 .colorChoice:has(input:checked) .swatch {
-  outline: 2px solid var(--dsw-alias-label-primary);
+  outline: 2px solid var(--ar-text);
   outline-offset: 3px;
 }
+
 .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }
-.settings {
-  display: grid;
-  gap: 13px;
-  margin-top: 18px;
-}
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 18px;
-  padding-top: 15px;
-  border-top: 1px solid var(--dsw-alias-border-l2);
-}
-.actions .reset {
-  margin-right: auto;
-}
-.editForm .actions .reset {
-  padding-left: 0;
-  padding-right: 0;
-  border-color: transparent;
-  color: var(--ar-link);
-}
+
 .fields:disabled .colorChoice,
 .fields:disabled .colorChoice input {
   cursor: default;
 }
-.dialog > header button:focus-visible,
-.actions button:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color);
-  outline-offset: 2px;
+
+.settings {
+  display: grid;
+  gap: var(--ar-space-4);
 }
-@media (max-width: 680px) {
+
+.field {
+  min-inline-size: 0;
+}
+
+.body > [role='alert'] {
+  margin-block: var(--ar-space-3) 0;
+}
+
+.reset {
+  margin-inline-end: auto;
+}
+
+@media (max-width: 600px) {
   .palette {
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px;
+    gap: var(--ar-space-2);
   }
 }
-@media (max-width: 500px) {
-  .dialog > header {
-    padding: 12px 14px;
-  }
-  .body {
-    padding: 14px;
-  }
-  .identity {
-    padding: 12px;
-  }
-  .nameRow {
-    gap: 9px;
-  }
-}
-@media (max-width: 560px), (pointer: coarse) {
+
+@media (max-width: 600px), (pointer: coarse) {
   .nameField input,
   .field textarea {
-    min-height: 44px;
-    font-size: 16px;
-  }
-  .avatar {
-    width: 40px;
-    height: 40px;
-    font-size: 22px;
-  }
-  .dialog > header button,
-  .actions button {
-    min-height: 44px;
-  }
-  .dialog > header button {
-    width: 44px;
-  }
-  .colorChoice {
-    min-height: 65px;
-  }
-}
-
-/* Approved a46c editing layout. Creation keeps the existing form/dialog rules. */
-.editDialog.editDialog {
-  width: min(552px, 100%);
-  max-height: calc(100dvh - 48px);
-  border: 0;
-  border-radius: var(--ar-radius-panel);
-  color: var(--ar-text);
-  box-shadow: var(--dsw-elevation-prominent);
-}
-.editDialog > header {
-  align-items: center;
-  gap: 12px;
-  min-height: 76px;
-  padding: 22px 24px 18px;
-  border-bottom: 1px solid var(--ar-border);
-}
-.editDialog > header h2 {
-  margin: 0;
-  font: var(--ar-font-title);
-}
-.editDialog.editDialog > header button {
-  flex: none;
-  width: 36px;
-  height: 36px;
-  min-height: 36px;
-  margin-left: -10px;
-  margin-right: -4px;
-  padding: 0;
-  border-radius: var(--ar-radius-sm);
-  color: var(--ar-text);
-}
-.editDialog > header button:hover {
-  background: var(--ar-surface-hover);
-}
-.editBody.editBody {
-  display: flex;
-  flex-direction: column;
-  padding: 0;
-  overflow: hidden;
-}
-.editBody:not(:has(.editForm)) {
-  padding: 20px 24px;
-}
-.editBody > button {
-  flex: none;
-  align-self: flex-start;
-  margin: 0 24px 16px;
-}
-.editForm {
-  flex: 1 1 auto;
-  min-height: 0;
-  font: var(--ar-font-body);
-}
-.editForm > .fields {
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: 20px 24px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-}
-.editForm .identity {
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.editForm .nameRow {
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.editForm .avatar {
-  width: 44px;
-  height: 44px;
-  margin-top: 24px;
-  border-radius: var(--ar-radius-md);
-  font-size: 20px;
-  font-weight: 600;
-}
-.editForm .nameField label,
-.editForm .field label,
-.editForm .colors legend {
-  margin: 0 0 8px;
-  font: var(--ar-font-label);
-}
-.editForm .colors {
-  margin: 0 0 20px;
-}
-.editForm .palette {
-  grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 6px;
-}
-.editForm .colorChoice {
-  min-height: 56px;
-  border-radius: var(--ar-radius-sm);
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-}
-.editForm .colorChoice:hover {
-  background: var(--ar-surface-hover);
-}
-.editForm .settings {
-  gap: 16px;
-  margin: 0 0 16px;
-}
-.editForm .field {
-  min-width: 0;
-}
-.editForm .nameInput {
-  min-height: 44px;
-}
-.editForm .field textarea {
-  min-height: 88px;
-}
-.editForm .field textarea:focus {
-  border-color: var(--dsw-alias-state-business-primary);
-  outline: none;
-}
-.editForm > [role='alert'] {
-  flex: none;
-  margin: 0;
-  padding: 0 24px 16px;
-}
-.editForm .actions {
-  flex: none;
-  align-items: center;
-  margin: 0;
-  padding: 16px 24px 20px;
-  border-color: var(--ar-border);
-}
-.editForm .actions button:focus-visible {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 2px;
-}
-.editForm .colorChoice:has(input:focus-visible) .swatch {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 3px;
-}
-@media (max-width: 680px) {
-  .editForm .palette {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-  .editForm .colorChoice {
-    min-height: 65px;
-  }
-}
-@media (max-width: 700px), (pointer: coarse) {
-  .editDialog.editDialog > header button {
-    width: 40px;
-    height: 40px;
-    min-height: 40px;
-  }
-}
-@media (max-width: 700px) {
-  .editDialog.editDialog {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    max-height: 100%;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .editDialog > header {
-    gap: 8px;
-    min-height: 64px;
-    padding: 16px 20px;
-  }
-  .editBody:not(:has(.editForm)) {
-    padding: 20px;
-  }
-  .editForm > .fields {
-    padding: 20px;
-    scrollbar-gutter: auto;
-  }
-  .editForm .avatar {
-    width: 40px;
-    height: 40px;
-    font-size: 18px;
-  }
-  .editForm .nameField input,
-  .editForm .field textarea {
-    font-size: 16px;
-    line-height: 24px;
-  }
-  .editForm .actions {
-    padding: 16px 20px max(16px, env(safe-area-inset-bottom));
-  }
-  .editForm .actions button {
-    min-height: 44px;
-  }
-}
-
-/* Approved MET-249 creation form. Edit-mode validation and presentation stay scoped. */
-.createForm {
-  margin: 0;
-  font: var(--ar-font-body);
-  -webkit-font-smoothing: antialiased;
-}
-.createForm > div {
-  scrollbar-width: thin;
-  scrollbar-color: var(--ar-border-strong) transparent;
-}
-.createForm .identity {
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.createForm .nameRow {
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.createForm .avatar {
-  width: 44px;
-  height: 44px;
-  margin-top: 24px;
-  border-radius: var(--ar-radius-md);
-  color: var(--employee-foreground);
-  font-size: 20px;
-  font-weight: 600;
-}
-.createForm .nameField label,
-.createForm .field label,
-.createForm .colors legend {
-  margin: 0 0 8px;
-  font: var(--ar-font-label);
-}
-.createForm .colors {
-  margin: 0 0 16px;
-}
-.createForm .colorChoice {
-  min-height: 56px;
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-}
-.createForm .settings {
-  gap: 16px;
-  margin: 0;
-}
-.createForm .nameInput {
-  min-height: 44px;
-}
-.createForm .nameInput input::placeholder {
-  color: var(--ar-text-placeholder);
-}
-.createForm .field textarea {
-  min-height: 64px;
-}
-.createForm .field textarea:focus {
-  border-color: var(--dsw-alias-state-business-primary);
-  outline: none;
-}
-.createForm > [role='alert'] {
-  flex: none;
-  margin: 0;
-  padding: 0 24px 16px;
-}
-.createForm .actions {
-  flex: none;
-  align-items: center;
-  margin: 0;
-  padding: 16px 24px 20px;
-  border-color: var(--ar-border);
-}
-.createForm .actions button:focus-visible,
-.createForm .colorChoice:has(input:focus-visible) .swatch {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 3px;
-}
-@media (max-width: 700px) {
-  .createForm .avatar {
-    width: 40px;
-    height: 40px;
-    font-size: 18px;
-  }
-  .createForm .palette {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-  .createForm .colorChoice {
-    min-height: 65px;
-  }
-  .createForm .nameField input,
-  .createForm .field textarea {
-    font-size: 16px;
-    line-height: 24px;
-  }
-  .createForm .actions {
-    flex-wrap: wrap;
-    padding: 16px 20px max(16px, env(safe-area-inset-bottom));
-  }
-  .createForm .actions button {
-    min-height: 44px;
-  }
-  .createForm .actions button[type='button'] {
-    margin-left: auto;
-  }
-}
-@media (max-width: 480px) {
-  .createForm .nameRow {
-    gap: 10px;
-  }
-  .createForm .colorChoice {
-    font-size: 11px;
+    font: var(--ar-font-heading);
+    font-weight: var(--ar-font-weight-regular);
   }
 }

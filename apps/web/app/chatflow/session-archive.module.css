@@ -70,11 +70,7 @@
   margin: 4px 2px 12px;
   padding: 12px 8px 12px 12px;
   border-radius: 12px;
-  background: color-mix(
-    in srgb,
-    var(--dsw-alias-state-warning-primary, #ad780b) 9%,
-    var(--dsw-specific-sidebar-fill)
-  );
+  background: var(--ar-surface-subtle);
   color: var(--dsw-alias-label-primary);
 }
 .loadNoticeContent {
@@ -158,12 +154,12 @@
   flex-wrap: wrap;
   gap: 12px;
   padding: 18px;
-  border: 1px solid #8884;
+  border: 1px solid var(--ar-border);
   border-radius: 12px;
   font-size: 14px;
 }
 .readOnly button {
-  border: 1px solid #8885;
+  border: 1px solid var(--ar-border);
   border-radius: 8px;
   padding: 8px 12px;
   color: inherit;

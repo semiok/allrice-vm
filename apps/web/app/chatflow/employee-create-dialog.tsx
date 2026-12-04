@@ -7,10 +7,14 @@ import {
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
 import {
-  Button,
-  IconCloseOutlineRegular,
-  Modal,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import createCss from './employee-create.module.css';
 import {
   EmployeeProfileForm,
@@ -75,6 +79,7 @@ export function EmployeeCreateDialog({
         workspace.employees[0]
       )?.id;
   const canCreate = personal === true || Boolean(assignmentId);
+  const popup = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<{ payload: string; id: string } | null>(null);
@@ -168,42 +173,48 @@ export function EmployeeCreateDialog({
     if (!active.current) onClose();
   };
   return (
-    <Modal
-      open
-      headless
-      title="创建 AI 员工"
-      className={createCss.dialog}
-      onClose={close}
-    >
-      <header>
-        <div>
-          <h2>创建 AI 员工</h2>
-          <p className={createCss.titleDescription}>
-            员工由人设、技能、工作场景、插件、记忆五部分组成
-          </p>
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label="关闭"
-          disabled={busy}
-          onClick={close}
+    <>
+      <Dialog
+        open
+        disablePointerDismissal={busy}
+        onOpenChange={(open, event) => {
+          if (open) return;
+          if (active.current) event.cancel();
+          else close();
+        }}
+      >
+        <DialogContent
+          ref={popup}
+          initialFocus={() =>
+            popup.current?.querySelector<HTMLElement>('[data-employee-name]') ??
+            true
+          }
         >
-          <IconCloseOutlineRegular size={14} />
-        </Button>
-      </header>
-      <div className={createCss.body}>
-        <EmployeeProfileForm
-          mode="create"
-          initialValue={defaultEmployeeProfileFormValues}
-          busy={busy}
-          disabled={!canCreate}
-          namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
-          error={error}
-          onSubmit={createEmployee}
-          onCancel={close}
-        />
-      </div>
-    </Modal>
+          <DialogHeader className={createCss.header}>
+            <div>
+              <DialogTitle className={createCss.title}>
+                创建 AI 员工
+              </DialogTitle>
+              <DialogDescription>
+                员工由人设、技能、工作场景、插件、记忆五部分组成
+              </DialogDescription>
+            </div>
+            <IconButton aria-label="关闭" disabled={busy} onClick={close}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          </DialogHeader>
+          <EmployeeProfileForm
+            mode="create"
+            initialValue={defaultEmployeeProfileFormValues}
+            busy={busy}
+            disabled={!canCreate}
+            namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
+            error={error}
+            onSubmit={createEmployee}
+            onCancel={close}
+          />
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

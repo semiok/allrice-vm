@@ -1,59 +1,29 @@
-.panel {
-  display: flex;
-  flex-direction: column;
-  width: min(552px, calc(100vw - 48px));
-  max-width: none;
-  max-height: calc(100dvh - 48px);
-  padding: 0;
-  overflow: hidden;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-panel);
-  box-shadow: var(--dsw-elevation-prominent);
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
+/* Keep the native session menu and stop confirmation above this layer. */
+.layer {
+  position: relative;
+  z-index: 999;
 }
-.confirmation {
-  width: min(408px, calc(100vw - 48px));
-}
+
 .header {
   display: flex;
-  flex: none;
   align-items: center;
-  gap: 12px;
-  padding: 22px 14px 12px 24px;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
 }
-.header h2 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font: var(--dsw-font-base-16, var(--ar-font-heading));
-  font-weight: 500;
-  overflow-wrap: anywhere;
+
+.title {
+  font: var(--ar-font-title);
 }
-.close.close {
-  width: 28px;
-  height: 28px;
-  margin-inline-start: auto;
-  padding: 0;
-}
+
 .body {
-  min-height: 0;
-  padding: 0 24px 24px;
-  overflow: auto;
+  padding-block-end: var(--ar-space-6);
 }
-.footer {
-  display: flex;
-  flex: none;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 16px 24px 20px;
-  border-top: 1px solid var(--dsw-alias-border-l2);
-}
+
 .description {
   margin: 0;
-  font-size: 14px;
-  line-height: 24px;
+  font: var(--ar-font-body);
 }
+
 .tabs {
   margin-bottom: var(--ar-space-3);
 }
@@ -71,16 +41,10 @@
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-layer-1);
 }
-.avatar {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--dsw-radius-sm);
-  background: var(--employee-start);
-  color: var(--employee-avatar-foreground);
+.employee .avatar {
+  inline-size: 28px;
+  block-size: 28px;
   font: var(--ar-font-label);
-  font-weight: 600;
 }
 .identity {
   margin: 0;
@@ -93,17 +57,10 @@
   justify-content: flex-end;
   gap: var(--ar-space-1);
 }
-.employeeActions > button {
-  white-space: nowrap;
-}
 .conversations > [role='tree'] {
   padding: 0;
   overflow: visible;
   scrollbar-gutter: auto;
-}
-.conversations [role='treeitem'][data-row-key^='workspace:'] {
-  min-height: 36px;
-  padding: var(--ar-space-1) var(--ar-space-2);
 }
 .conversations [role='treeitem'][data-row-key^='workspace:'] > span:first-child,
 .conversations
@@ -123,9 +80,7 @@
 }
 /* Keep archive-list titles readable and retain the native timestamp and actions. */
 .conversations [role='treeitem'][data-row-key^='session:'] {
-  --dsw-alias-label-caption: var(--ar-text-secondary);
   height: auto;
-  min-height: 32px;
   padding-block: 2px;
 }
 /* A long title stays readable without hovering, including before restoration. */
@@ -133,8 +88,15 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.conversations[data-archived-only] [data-row-key^='session:'] {
-  --dsw-alias-label-caption: var(--dsw-alias-label-primary);
+.conversations
+  [data-row-key^='session:'][aria-description]
+  > span:nth-child(2) {
+  color: var(--ar-text-secondary);
+}
+.conversations[data-archived-only]
+  [data-row-key^='session:']
+  > span:nth-child(2) {
+  color: var(--ar-text);
 }
 .conversations
   [role='treeitem'][data-row-key^='session:']
@@ -144,11 +106,8 @@
 .conversations [role='treeitem'][data-row-key^='session:'] > span:nth-child(3) {
   display: inline;
 }
-.conversations [data-row-key^='session:'] > span:last-child button {
-  min-width: 28px;
-  min-height: 28px;
-}
 .retention {
+  margin: var(--ar-space-3) 0 0;
   color: var(--dsw-alias-label-secondary);
   font: var(--ar-font-caption);
 }
@@ -158,9 +117,6 @@
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
-}
-.retention {
-  margin: var(--ar-space-3) 0 0;
 }
 .empty {
   display: grid;
@@ -178,16 +134,15 @@
   padding: 16px;
   margin: 16px 0 0;
   border-radius: var(--dsw-radius-md);
-  font-size: 14px;
-  line-height: 22px;
+  font: var(--ar-font-body);
   overflow-wrap: anywhere;
 }
 .loading {
   background: var(--dsw-alias-button-elevated-fill);
 }
 .error {
-  background: var(--ar-danger-soft);
-  color: var(--ar-danger-text);
+  background: var(--ar-surface-subtle);
+  color: var(--ar-text);
 }
 .readOnly {
   display: flex;
@@ -199,8 +154,7 @@
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
-  font-size: 14px;
-  line-height: 22px;
+  font: var(--ar-font-body);
 }
 .readOnly > span {
   flex: 1;
@@ -210,89 +164,6 @@
 .readOnly > .loading {
   flex-basis: 100%;
   margin: 0;
-}
-.mobileEntry {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-label-secondary);
-  background: transparent;
-  cursor: pointer;
-}
-@media (max-width: 700px) {
-  /* A mobile overlay owns the viewport, not the page's reserved scrollbar. */
-  :global(html):has(.panel) {
-    overflow: hidden;
-    scrollbar-gutter: auto;
-  }
-  .rootPanel {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100dvh;
-    max-height: 100dvh;
-    gap: 0;
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .confirmation {
-    position: fixed;
-    inset-inline: 20px;
-    top: 50%;
-    width: auto;
-    max-height: calc(100% - 40px);
-    translate: 0 -50%;
-    gap: 0;
-    border-radius: var(--dsw-radius-xl);
-  }
-  .header {
-    min-height: 64px;
-    gap: 8px;
-    padding: 16px 20px;
-  }
-  .rootPanel > .body {
-    flex: 1;
-  }
-  .body {
-    padding: 0 20px 20px;
-  }
-  .confirmation .header {
-    padding: 24px 20px 0;
-  }
-  .confirmation .body {
-    padding: 16px 20px 24px;
-  }
-  .confirmation .footer {
-    padding: 0 20px 20px;
-  }
-  .confirmation .footer > button {
-    flex: 1;
-    min-height: 44px;
-  }
-  .footer {
-    padding: 16px 20px 20px;
-  }
-  .employeeActions > button {
-    min-height: 36px;
-  }
-  .actions > button {
-    flex: 1;
-  }
-  .readOnly {
-    padding: 16px;
-  }
-  .readOnly > span {
-    flex-basis: 100%;
-    min-width: 0;
-  }
-  .readOnly > button {
-    margin-left: auto;
-  }
 }
 @media (max-width: 360px) {
   .employee {

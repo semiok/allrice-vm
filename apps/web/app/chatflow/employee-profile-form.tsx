@@ -1,9 +1,10 @@
 'use client';
 
-import { useId, useRef, useState, type ReactNode } from 'react';
-import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
-import { DshTextarea } from '../../components/dsh-textarea';
+import { useId, useRef, useState } from 'react';
+import { Button, DialogBody, DialogFooter } from '@allrice/ui/workbench';
+import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { SelectField } from '../../components/select-field';
+import { DshTextarea } from '../../components/dsh-textarea';
 import {
   EmployeeInstanceProfileSchema,
   employeeColorPalette,
@@ -12,7 +13,7 @@ import {
   type EmployeeInstanceProfile,
   type EmployeePaletteColor,
 } from '@allrice/contracts';
-import { employeeAccentStyle } from './employee-navigation';
+import { EmployeeAvatar } from './employee-persona-card';
 import css from './employee-profile-form.module.css';
 import createCss from './employee-create.module.css';
 
@@ -202,27 +203,11 @@ interface EmployeeProfileFormProps {
   onCancel: () => void;
 }
 
-/** Keep disabled-fieldset semantics inside an ordinary creation scroll box. */
-function ProfileFields({
-  mode,
-  disabled,
-  children,
-}: {
-  mode: 'create' | 'edit';
-  disabled: boolean;
-  children: ReactNode;
-}) {
-  const fields = (
-    <fieldset className={css.fields} disabled={disabled}>
-      {children}
-    </fieldset>
-  );
-  return mode === 'create' ? (
-    <div className={createCss.scroll}>{fields}</div>
-  ) : (
-    fields
-  );
-}
+const expressionOptions = {
+  concise: '简洁，结论优先',
+  structured: '结构清晰，分步说明',
+  exploratory: '比较方案与取舍',
+} satisfies Record<EmployeeProfileFormValues['expressionStyle'], string>;
 
 /** Shared presentation for create/edit. Mount with a new key when the target or
  * saved revision changes; local drafts must not leak to a different employee. */
@@ -253,25 +238,9 @@ export function EmployeeProfileForm({
     setSubmitError('');
     setValues((before) => ({ ...before, [key]: value }));
   };
-  const expressionSelect = (
-    <SelectField
-      id={`${id}-expression-style`}
-      value={values.expressionStyle}
-      onChange={(event) =>
-        update(
-          'expressionStyle',
-          event.target.value as EmployeeProfileFormValues['expressionStyle'],
-        )
-      }
-    >
-      <option value="concise">简洁，结论优先</option>
-      <option value="structured">结构清晰，分步说明</option>
-      <option value="exploratory">比较方案与取舍</option>
-    </SelectField>
-  );
   return (
     <form
-      className={`${css.form} ${mode === 'edit' ? css.editForm : `${css.createForm} ${createCss.createForm}`}`}
+      className={css.form}
       aria-label={mode === 'create' ? '创建员工信息' : '编辑员工信息'}
       aria-busy={locked}
       onSubmit={async (event) => {
@@ -308,29 +277,81 @@ export function EmployeeProfileForm({
         }
       }}
     >
-      <ProfileFields mode={mode} disabled={locked}>
-        <div className={mode === 'create' ? createCss.persona : undefined}>
-          {mode === 'create' && (
-            <div className={createCss.heading}>
-              <span className={createCss.number}>1</span>
-              <h3>人设</h3>
-              <span className={createCss.caption}>
-                它是谁、怎么干活、怎么说话
-              </span>
-            </div>
-          )}
-          <section className={css.identity} aria-label="员工基本信息">
-            <div className={css.nameRow}>
-              <span
-                className={css.avatar}
-                style={employeeAccentStyle(name, values.accentColor)}
-                aria-hidden="true"
-              >
-                {Array.from(name)[0] || '员'}
-              </span>
-              <div className={css.nameField}>
-                <label htmlFor={`${id}-name`}>
-                  {mode === 'edit' ? '名字' : '员工名字'}
+      <DialogBody className={css.body}>
+        <fieldset className={css.fields} disabled={locked}>
+          <div className={mode === 'create' ? createCss.persona : undefined}>
+            {mode === 'create' && (
+              <div className={createCss.heading}>
+                <span className={createCss.number}>1</span>
+                <h3>人设</h3>
+                <span className={createCss.caption}>
+                  它是谁、怎么干活、怎么说话
+                </span>
+              </div>
+            )}
+            <section aria-label="员工基本信息">
+              <div className={css.nameRow}>
+                <EmployeeAvatar name={name} accentColor={values.accentColor} />
+                <div className={css.nameField}>
+                  <label htmlFor={`${id}-name`}>
+                    {mode === 'edit' ? '名字' : '员工名字'}
+                    {mode === 'create' && (
+                      <span className={createCss.required} aria-hidden="true">
+                        {' '}
+                        *
+                      </span>
+                    )}
+                  </label>
+                  <Input
+                    className={css.nameInput}
+                    data-modal-autofocus
+                    id={`${id}-name`}
+                    data-employee-name
+                    value={values.name}
+                    maxLength={120}
+                    required
+                    autoComplete="off"
+                    placeholder={
+                      mode === 'create'
+                        ? (namePlaceholder ??
+                          '例如： 文案专家、财务专员、商务分析师')
+                        : undefined
+                    }
+                    onChange={(event) => update('name', event.target.value)}
+                  />
+                </div>
+              </div>
+              <fieldset className={css.colors}>
+                <legend>头像颜色</legend>
+                <div className={css.palette}>
+                  {(
+                    Object.keys(employeeColorPalette) as EmployeePaletteColor[]
+                  ).map((color) => (
+                    <label key={color} className={css.colorChoice}>
+                      <Input
+                        className={css.colorInput}
+                        type="radio"
+                        name={`${id}-color`}
+                        value={color}
+                        checked={values.accentColor === color}
+                        onChange={() => update('accentColor', color)}
+                      />
+                      <EmployeeAvatar
+                        name=""
+                        accentColor={color}
+                        className={css.swatch}
+                        mark={values.accentColor === color ? '✓' : ''}
+                      />
+                      <span>{employeeColorPalette[color].label}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            </section>
+            <div className={css.settings}>
+              <div className={css.field}>
+                <label htmlFor={`${id}-mission`}>
+                  使命
                   {mode === 'create' && (
                     <span className={createCss.required} aria-hidden="true">
                       {' '}
@@ -338,116 +359,75 @@ export function EmployeeProfileForm({
                     </span>
                   )}
                 </label>
-                <Input
-                  className={css.nameInput}
-                  data-modal-autofocus
-                  id={`${id}-name`}
-                  data-employee-name
-                  value={values.name}
-                  maxLength={120}
+                <DshTextarea
+                  id={`${id}-mission`}
+                  value={values.mission}
+                  rows={mode === 'edit' ? 3 : 2}
+                  maxLength={500}
                   required
-                  autoComplete="off"
-                  placeholder={
-                    mode === 'create'
-                      ? (namePlaceholder ??
-                        '例如： 文案专家、财务专员、商务分析师')
-                      : undefined
-                  }
-                  onChange={(event) => update('name', event.target.value)}
+                  onChange={(event) => update('mission', event.target.value)}
                 />
               </div>
-            </div>
-            <fieldset className={css.colors}>
-              <legend>头像颜色</legend>
-              <div className={css.palette}>
-                {(
-                  Object.keys(employeeColorPalette) as EmployeePaletteColor[]
-                ).map((color) => (
-                  <label key={color} className={css.colorChoice}>
-                    <Input
-                      className={css.colorInput}
-                      type="radio"
-                      name={`${id}-color`}
-                      value={color}
-                      checked={values.accentColor === color}
-                      onChange={() => update('accentColor', color)}
-                    />
-                    <span
-                      className={css.swatch}
-                      style={{
-                        backgroundColor: employeeColorPalette[color].value,
-                      }}
-                      aria-hidden="true"
-                    >
-                      {values.accentColor === color ? '✓' : ''}
-                    </span>
-                    <span>{employeeColorPalette[color].label}</span>
-                  </label>
-                ))}
+              <div className={css.field}>
+                <label htmlFor={`${id}-work-style`}>工作方式</label>
+                <DshTextarea
+                  id={`${id}-work-style`}
+                  value={values.workStyle}
+                  rows={mode === 'edit' ? 3 : 2}
+                  maxLength={1_000}
+                  required={mode === 'edit'}
+                  onChange={(event) => update('workStyle', event.target.value)}
+                />
               </div>
-            </fieldset>
-          </section>
-          <div className={css.settings}>
-            <div className={css.field}>
-              <label htmlFor={`${id}-mission`}>
-                使命
-                {mode === 'create' && (
-                  <span className={createCss.required} aria-hidden="true">
-                    {' '}
-                    *
-                  </span>
-                )}
-              </label>
-              <DshTextarea
-                id={`${id}-mission`}
-                value={values.mission}
-                rows={2}
-                maxLength={500}
-                required
-                onChange={(event) => update('mission', event.target.value)}
-              />
-            </div>
-            <div className={css.field}>
-              <label htmlFor={`${id}-work-style`}>工作方式</label>
-              <DshTextarea
-                id={`${id}-work-style`}
-                value={values.workStyle}
-                rows={2}
-                maxLength={1_000}
-                required={mode === 'edit'}
-                onChange={(event) => update('workStyle', event.target.value)}
-              />
-            </div>
-            <div className={css.field}>
-              <label htmlFor={`${id}-expression-style`}>表达偏好</label>
-              {expressionSelect}
+              <div className={css.field}>
+                <label htmlFor={`${id}-expression-style`}>表达偏好</label>
+                <SelectField
+                  id={`${id}-expression-style`}
+                  value={values.expressionStyle}
+                  onChange={(event) =>
+                    update(
+                      'expressionStyle',
+                      event.target
+                        .value as EmployeeProfileFormValues['expressionStyle'],
+                    )
+                  }
+                >
+                  {Object.entries(expressionOptions).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </SelectField>
+              </div>
             </div>
           </div>
-        </div>
-        {mode === 'create' && (
-          <>
-            <div className={createCss.later}>创建后在“详情”里添加</div>
-            <div className={createCss.parts}>
-              {creationParts.map(([number, title, description, status]) => (
-                <section className={createCss.part} key={number}>
-                  <div className={createCss.heading}>
-                    <span className={createCss.number}>{number}</span>
-                    <h3>{title}</h3>
-                  </div>
-                  <p>{description}</p>
-                  <div className={createCss.status}>{status}</div>
-                </section>
-              ))}
-            </div>
-          </>
-        )}
-      </ProfileFields>
-      {error || submitError ? <p role="alert">{error || submitError}</p> : null}
-      <footer className={css.actions}>
+          {mode === 'create' && (
+            <>
+              <div className={createCss.later}>创建后在“详情”里添加</div>
+              <div className={createCss.parts}>
+                {creationParts.map(([number, title, description, status]) => (
+                  <section className={createCss.part} key={number}>
+                    <div className={createCss.heading}>
+                      <span className={createCss.number}>{number}</span>
+                      <h3>{title}</h3>
+                    </div>
+                    <p>{description}</p>
+                    <div className={createCss.status}>{status}</div>
+                  </section>
+                ))}
+              </div>
+            </>
+          )}
+        </fieldset>
+        {error || submitError ? (
+          <p role="alert">{error || submitError}</p>
+        ) : null}
+      </DialogBody>
+      <DialogFooter>
         {mode === 'edit' && reset && canResetEmployeePersona(reset.profile) && (
           <Button
             type="button"
-            variant="ghost"
+            variant="installed"
             className={css.reset}
             disabled={locked || disabled}
             onClick={reset.onRequest}
@@ -465,7 +445,7 @@ export function EmployeeProfileForm({
         </Button>
         <Button
           type="submit"
-          variant="primary"
+          loading={locked}
           disabled={
             locked ||
             disabled ||
@@ -482,7 +462,7 @@ export function EmployeeProfileForm({
               ? '确认创建'
               : '保存'}
         </Button>
-      </footer>
+      </DialogFooter>
     </form>
   );
 }

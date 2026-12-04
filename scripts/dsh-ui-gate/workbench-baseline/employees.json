@@ -1,0 +1,31 @@
+{
+  "apps/web/app/chatflow/4.0/employee-first-start.tsx": [
+    "ui-control-owner:743125996c7e77b6a9e0cf09fec190676c85e4f28e36f6a8b4283a7f53e98ac3"
+  ],
+  "apps/web/app/chatflow/employee-details-dialog.tsx": [
+    "ui-control-owner:e1bc85ba990f457fb18fef09e1af0f962618dc6bbb848818a7d6b115bf308476"
+  ],
+  "apps/web/app/chatflow/employee-persona-card.module.css": [
+    "ui-card-and-surface:25cfeaafb4ec45487ec04e8f89a939e8d098af6e9d9a8cbcbc1977a73fb6f76b"
+  ],
+  "apps/web/app/chatflow/session-archive.module.css": [
+    "ui-card-and-surface:a8b6da987a7c9885cc0a078e4fa76687a085161da81fd775aa844b85a000ebb8",
+    "ui-card-and-surface:cfacecf662e65c0327eda0d62a80fb934db6bc1f9fa360f1ffeb15563270d3d0",
+    "ui-control-size:1d2977ee99278375b092ebd2b293aa368cb217294349ac36d38d65937bd1052f",
+    "ui-control-size:5c6b64e60c3af280e60b244c659f75bb4e92d835225e140bef844afb6df79c64",
+    "ui-control-size:9461143e3e8d4d2795431dfa836a2563cf7c9f72311a5ed1f3488f2cb534cf9f",
+    "ui-control-size:b31aa33d90284e21d4fd228bdf107ea77699b075d4bcb9e32883c9cc80c2840a",
+    "ui-control-size:d23bc5e9ef22b8d64cd180801918abad85d370184457594301b40802cba83809",
+    "ui-control-size:d57d9295e56eac323a05b19335e32c06d743235f4689e325f3e8c25566e01394",
+    "ui-control-size:e2f10c53bac5ef8e444749b5ddc837ea389ff7cb2f519f39be6dd38dfc7952b1",
+    "ui-type-role:0ea371bf46557b7a6d8ddaef7aab76a551e851efc70413b7e0a54a2686a9892d",
+    "ui-type-role:1416eb99f7b5bb67df223608ad8c961e78de31af2970fb6e32fb7131fb9de9e7",
+    "ui-type-role:452fe3ee65d87f3ba1df31318a2baf87c7c356e507ade9e64a8911d6e9595098",
+    "ui-type-role:7802539ebefe7975926dc6ed200c3ad1802233f3020c03e21fad2d189a7700cf",
+    "ui-type-role:93b08245d68d723f76d0fecd4eb37127dd8668b08003fe934d447a7d54fb1cec",
+    "ui-type-role:a17c8be4755a8738995d14dfa487d1e35202daf3171465d7266e6d3dd6175791",
+    "ui-type-role:a89c6b810c47fef2537135d83904053eac04fc2132274a8b747576c12ce93cd2",
+    "ui-type-role:f631254ae476c529c2532351162453cadc538141f0c3b16aaab6b21234a028fd",
+    "ui-type-role:fe4718db541965b860b4b138aa5349341756b21c8139ece40acd65d8c8d9d3f6"
+  ]
+}

@@ -1,72 +1,18 @@
-.dialog.dialog {
-  width: min(688px, 100%);
-  max-height: calc(100dvh - 48px);
-  border: 0;
+.header {
   display: flex;
-  flex-direction: column;
-  border-radius: var(--dsw-radius-panel);
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--ar-text);
-  box-shadow: var(--dsw-elevation-prominent);
-}
-.dialog > header {
-  display: flex;
-  flex: none;
+  justify-content: space-between;
   align-items: flex-start;
-  gap: 12px;
-  padding: 22px 14px 12px 24px;
+  gap: var(--ar-space-3);
 }
-.dialog > header h2 {
-  margin: 0;
-  font: var(--dsw-font-base-16, var(--ar-font-heading));
-  font-weight: var(--ar-font-weight-medium);
+
+.title {
+  font: var(--ar-font-title);
 }
-.dialog > header button {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  margin-inline-start: auto;
-  padding: 0;
-  border-radius: var(--ar-radius-sm);
-  color: var(--ar-text-secondary);
-}
-.dialog > header button:hover:not(:disabled) {
-  background: var(--ar-surface-hover);
-}
-.dialog > header button:focus-visible {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 2px;
-}
-.body.body {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-}
-.createForm {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: hidden;
-}
-.createForm > .scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  padding: 20px 24px;
-}
-.titleDescription {
-  margin: 4px 0 0;
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-}
+
 .persona {
   padding: 16px;
   border: 1px solid var(--ar-border);
-  border-radius: 16px;
+  border-radius: var(--ar-radius-lg);
 }
 .heading {
   display: flex;
@@ -77,9 +23,7 @@
 }
 .heading h3 {
   margin: 0;
-  font-size: 14px;
-  line-height: 22px;
-  font-weight: 600;
+  font: var(--ar-font-label);
 }
 .number {
   display: inline-flex;
@@ -89,11 +33,9 @@
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: var(--ar-text);
-  color: var(--dsw-specific-input-major);
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
+  background: var(--ar-surface-hover);
+  color: var(--ar-text);
+  font: var(--ar-font-caption);
 }
 .caption,
 .status {
@@ -101,7 +43,7 @@
   font: var(--ar-font-caption);
 }
 .required {
-  color: var(--ar-danger-text);
+  color: var(--ar-text-secondary);
 }
 .later {
   display: flex;
@@ -126,54 +68,23 @@
   min-width: 0;
   padding: 14px 16px;
   border: 1px solid var(--ar-border);
-  border-radius: 12px;
+  border-radius: var(--ar-radius-md);
 }
 .part .heading {
   margin: 0 0 7px;
   gap: 7px;
 }
 .part h3 {
-  font-size: 13px;
-  line-height: 20px;
+  font: var(--ar-font-label);
 }
 .part p {
   margin: 0;
   color: var(--ar-text-secondary);
-  font-size: 12px;
-  line-height: 20px;
+  font: var(--ar-font-caption);
   overflow-wrap: anywhere;
 }
 .status {
   margin-top: 8px;
-}
-@media (max-width: 700px) {
-  .dialog.dialog {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    max-height: 100%;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .dialog > header {
-    padding: 16px 20px;
-    gap: 8px;
-    min-height: 64px;
-  }
-  .dialog > header button {
-    width: 40px;
-    height: 40px;
-    margin-right: -8px;
-  }
-  .createForm > .scroll {
-    padding: 20px;
-    scrollbar-gutter: auto;
-  }
-  .heading {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
 }
 @media (max-width: 480px) {
   .parts {
@@ -181,6 +92,10 @@
   }
   .persona {
     padding: 14px;
+  }
+  .heading {
+    flex-wrap: wrap;
+    row-gap: var(--ar-space-1);
   }
   .heading .caption {
     flex-basis: calc(100% - 28px);
@@ -191,7 +106,10 @@
   }
 }
 
-:global(html[data-theme='dark']) .number {
-  background: #fff;
-  color: rgb(15 17 21);
+.setupActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ar-space-2);
+  margin-block-start: var(--ar-space-4);
 }

@@ -168,7 +168,7 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(
           await trigger.evaluate((node) => {
             const probe = document.createElement('span');
-            probe.style.color = 'var(--ar-link)';
+            probe.style.color = 'var(--ar-text)';
             document.body.append(probe);
             const expected = getComputedStyle(probe).color;
             probe.remove();
@@ -208,22 +208,23 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(geometry.text).toEqual(['15px', '26px']);
         expect(geometry.color).toBe(geometry.token);
         expect(geometry.background).not.toMatch(/rgba\([^)]*, 0\)/);
+        expect(await dialog.getAttribute('data-size')).toBe('confirm');
         expect(geometry.width).toBe(
-          width === 390 ? geometry.viewport - 40 : 408,
+          width === 390 ? geometry.viewport - 32 : 528,
         );
-        if (width === 390) {
-          expect(geometry.left).toBe(20);
-          expect(geometry.right).toBe(20);
-          expect(geometry.radius).toBe('20px');
-          const actions = await dialog.locator('footer button').all();
-          const first = await actions[0]!.boundingBox();
-          const second = await actions[1]!.boundingBox();
-          expect(first).not.toBeNull();
-          expect(second).not.toBeNull();
-          expect(first!.width).toBe(second!.width);
-          expect(first!.height).toBeGreaterThanOrEqual(44);
-          expect(second!.height).toBeGreaterThanOrEqual(44);
-        }
+        expect(geometry.left).toBeCloseTo(geometry.right, 0);
+        expect(geometry.radius).toBe('28px');
+        const actions = await dialog.locator('footer button').all();
+        expect(
+          await actions[0]?.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('32px');
+        expect(
+          await actions[1]?.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('36px');
         await focusedWithin(dialog);
         await dialog.screenshot({
           path: resolve(
@@ -249,16 +250,14 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(await success.locator('header button').count()).toBe(1);
         const back = await success.locator('header button').boundingBox();
         expect(back).not.toBeNull();
-        expect(back!.width).toBe(width === 390 ? 40 : 36);
-        expect(back!.height).toBe(width === 390 ? 40 : 36);
+        expect(back!.width).toBe(32);
+        expect(back!.height).toBe(32);
         const box = await success.boundingBox();
         expect(box).not.toBeNull();
-        expect(box!.width).toBe(width === 390 ? geometry.viewport : 552);
-        if (width === 390) {
-          expect(box!.x).toBe(0);
-          expect(box!.y).toBe(0);
-          expect(box!.height).toBe(844);
-        }
+        expect(await success.getAttribute('data-size')).toBe('default');
+        expect(box!.width).toBe(width === 390 ? geometry.viewport - 32 : 560);
+        expect(box!.x).toBeCloseTo((geometry.viewport - box!.width) / 2, 0);
+        expect(box!.y).toBeGreaterThanOrEqual(16);
         await focusedWithin(success);
         await success.screenshot({
           path: resolve(
