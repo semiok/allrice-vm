@@ -660,7 +660,7 @@ export async function commandBrandMediaUser(
       async () => {
         await assertStartingTopic();
         const result = resultSchema.parse(
-          await applyBrandMediaUserCommand(tx, scope, input),
+          await applyBrandMediaUserCommand(tx, scope, input, Boolean(access)),
         );
         await assertResult(tx, context, scope, result);
         return result;

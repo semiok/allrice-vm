@@ -36,6 +36,8 @@ import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
+  readAccountBrandMediaGrant,
+  readAccountBrandMediaTool,
   readBrandMedia,
   readBrandMediaAiRuns,
   readArtifact,
@@ -5641,12 +5643,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           values (${randomUUID()},${root.organizationId},${root.workspaceId},${root.personId},${root.employeeInstanceId},
             '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphan})`;
         });
-        await expect(readNative()).resolves.toMatchObject({
-          body: { result: { items: [{ id: result.topic.id }] } },
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'source_unavailable',
         });
+        await db`delete from allrice_brand_media_topics where source_run_id=${orphan}`;
         await enterprise.revoke();
-        await expect(readNative()).resolves.toMatchObject({
-          body: { result: { view: 'topics', items: [] } },
+        await expect(readNative()).rejects.toMatchObject({
+          code: 'REFERENCE_UNAVAILABLE',
         });
         await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
@@ -5731,6 +5734,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       text: '从未选中的企业资料：鹦鹉螺展品移交清单。',
     });
     const legacy = await saveLegacyBrandMediaReference(isolated, context);
+    const readModelBrandMedia = (input: unknown) =>
+      withDEntryBusinessAuthority(
+        { address: root, host, source: { kind: 'human', context } },
+        signal,
+        async (business, tx) => {
+          const grant = await readAccountBrandMediaGrant(
+            tx,
+            business.origin.session,
+            true,
+          );
+          if (!grant) throw Error('Missing model BrandMedia grant');
+          return readAccountBrandMediaTool(
+            tx,
+            business,
+            context.requestId,
+            grant,
+            input,
+          );
+        },
+      );
     async function enqueue(input: BrandMediaAiInput) {
       const ticket = BrandMediaAiTicketSchema.parse({
         identity,
@@ -5911,6 +5934,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         readBrandMedia(context, { ...scope, view: 'topics' }, db),
       ).resolves.toMatchObject({ items: [], nextCursor: null });
+      const historical = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.add',
+          sourceRunId: f.historicalRunId,
+          candidate: { title: '历史选题', summary: '普通模型可读的原记录。' },
+          direction: '历史读取',
+          references: [],
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      if (historical.result.kind !== 'topic')
+        throw Error('Missing historical topic fixture');
+      await expect(
+        readModelBrandMedia({ view: 'topics' }),
+      ).resolves.toMatchObject({
+        items: [{ id: historical.result.topic.id }],
+        nextCursor: null,
+      });
+      await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.delete',
+          topicId: historical.result.topic.id,
+          expectedRevision: historical.result.topic.revision,
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
       const draft = await submit(
         {
           operation: 'draft',
@@ -5942,6 +5999,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(original.references).toEqual([enterprise.pin]);
       await expect(
         readBrandMedia(context, { ...scope, view: 'article', articleId }, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        readModelBrandMedia({ view: 'article', articleId }),
       ).rejects.toMatchObject({ code: 'not_found' });
       const omitted = await submit(
         {

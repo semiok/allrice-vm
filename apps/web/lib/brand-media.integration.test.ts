@@ -1928,6 +1928,21 @@ suite(
         values(${pinned.objectId},${a.context.organizationId},${a.scope.workspaceId},${b.context.actor.id},'已撤权文件.txt','personal')`;
       await command(a, input, 403);
       await read(a, { view: 'topics' }, 403);
+      await f.db`insert into allrice_brand_media_topics
+        (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id,created_at)
+        select gen_random_uuid(),${a.context.organizationId},${a.scope.workspaceId},${a.context.actor.id},${a.scope.instanceId},
+          jsonb_build_object('title','新选题'||n,'summary','固定分页夹具'),'分页来源',
+          ${a.base.task.runId},now()+interval '1 day'+n*interval '1 microsecond'
+        from generate_series(1,100) n`;
+      const first = await read(a, { view: 'topics' });
+      if (first.view !== 'topics' || !first.nextCursor)
+        throw Error('Expected first topics page with a cursor');
+      expect(first.items).toHaveLength(100);
+      await read(
+        a,
+        { view: 'topics', cursor: JSON.stringify(first.nextCursor) },
+        403,
+      );
       const [count] =
         await f.db`select count(*)::int n from allrice_brand_content_requests
       where instance_id=${a.scope.instanceId} and request_id=${'brand-media:' + input.requestId}`;
@@ -2306,6 +2321,7 @@ suite(
       );
       expect(imports).toEqual([
         'node:crypto',
+        'node:util',
         'postgres',
         '@allrice/contracts',
         './errors.ts',

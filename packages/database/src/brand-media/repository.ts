@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type postgres from 'postgres';
 import {
   BrandMediaArticleSchema,
@@ -162,24 +163,22 @@ async function visiblePage<Item extends Cursor>(
 ) {
   const items: Item[] = [];
   let before = initial;
-  while (items.length <= pageSize) {
+  for (;;) {
     const rows = await load(before);
     for (const item of rows) {
+      if (items.length === pageSize) {
+        const last = items[pageSize - 1]!;
+        return {
+          items,
+          nextCursor: { createdAt: last.createdAt, id: last.id },
+        };
+      }
       if (!canRead || (await canRead(item))) items.push(item);
-      if (items.length > pageSize) break;
     }
     const last = rows.at(-1);
-    if (!last || rows.length <= pageSize) break;
+    if (!last || rows.length <= pageSize) return { items, nextCursor: null };
     before = { createdAt: last.createdAt, id: last.id };
   }
-  const hasMore = items.length > pageSize;
-  if (hasMore) items.pop();
-  const last = items.at(-1);
-  return {
-    items,
-    nextCursor:
-      hasMore && last ? { createdAt: last.createdAt, id: last.id } : null,
-  };
 }
 
 export async function readBrandMediaRecords(
@@ -275,6 +274,7 @@ export async function applyBrandMediaUserCommand(
   tx: Tx,
   scope: BrandMediaScope,
   action: BrandMediaWorkspaceCommand,
+  keepUnchangedReferenceVersion = false,
 ): Promise<BrandMediaWorkspaceMutationResult> {
   if (action.operation === 'topic.add') {
     const id = randomUUID();
@@ -345,9 +345,14 @@ export async function applyBrandMediaUserCommand(
         fail('invalid_state');
       throw error;
     }
-  } else if (action.operation === 'article.references')
+  } else if (action.operation === 'article.references') {
+    if (
+      keepUnchangedReferenceVersion &&
+      isDeepStrictEqual(article.references, action.references)
+    )
+      return { kind: 'article', article };
     references = action.references;
-  else if (action.operation === 'article.image.add')
+  } else if (action.operation === 'article.image.add')
     images = BrandMediaImagesSchema.parse([...images, action.image]);
   else {
     const matches = (image: BrandMediaArticle['images'][number]) =>

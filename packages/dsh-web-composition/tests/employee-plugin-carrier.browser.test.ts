@@ -595,7 +595,7 @@ return module.exports.createCarrierProbe(require);
       await panel.getByRole('button', { name: '使用说明' }).click();
       await workbench
         .getByRole('dialog', { name: '使用说明' })
-        .getByText('已关联品牌 纸间小岛', { exact: true })
+        .getByText('品牌 纸间小岛', { exact: true })
         .waitFor();
       await page.keyboard.press('Escape');
       await workbench.getByRole('dialog').waitFor({ state: 'hidden' });
@@ -856,7 +856,7 @@ return module.exports.createCarrierProbe(require);
         await page.keyboard.press('Enter');
         await workbench
           .getByRole('dialog', { name: '使用说明' })
-          .getByText('发布平台 微信公众号 · 小红书', { exact: true })
+          .getByText('栏目 微信公众号 · 小红书', { exact: true })
           .waitFor();
         await page.keyboard.press('Escape');
         await expect.poll(() => help.evaluate(focused)).toBe(true);

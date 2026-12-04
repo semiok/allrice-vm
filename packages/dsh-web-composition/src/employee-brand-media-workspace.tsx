@@ -1538,22 +1538,23 @@ export function EmployeeBrandMediaWorkspace({
                 在选题库整理想法，从选题创建稿件，再到排期表安排发布。AI
                 生成的结果会保存到当前工作区。
               </p>
-              {context?.data?.brands.length ? (
-                <p>
-                  已关联品牌{' '}
-                  {context.data.brands.map(({ name }) => name).join(' · ')}
-                  {context.data.truncated &&
-                    `（仅显示最近 ${context.data.brands.length} 个）`}
-                </p>
-              ) : null}
-              {context?.data?.publicationPlatforms.length ? (
-                <p>
-                  发布平台{' '}
-                  {context.data.publicationPlatforms
-                    .map((key) => platforms[key])
-                    .join(' · ')}
-                </p>
-              ) : null}
+              {context?.data && (
+                <>
+                  <p>
+                    品牌{' '}
+                    {context.data.brands.map(({ name }) => name).join(' · ') ||
+                      '暂无品牌'}
+                    {context.data.truncated &&
+                      `（仅显示最近 ${context.data.brands.length} 个）`}
+                  </p>
+                  <p>
+                    栏目{' '}
+                    {context.data.publicationPlatforms
+                      .map((key) => platforms[key])
+                      .join(' · ')}
+                  </p>
+                </>
+              )}
             </>
           )}
           {operation.kind === 'ai' && (
