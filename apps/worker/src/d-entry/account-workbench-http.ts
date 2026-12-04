@@ -85,12 +85,22 @@ async function writeObservedSessionList(
   const frame = serverResponseSchema.parse(JSON.parse(bytes.toString('utf8')));
   if (!frame.result.ok) return false;
   const list = sessionListResult.parse(frame.result.value);
-  const parents = new Set<string>();
-  for (const row of list.items)
-    if (row.origin === 'subagent' && row.parentSessionId)
-      parents.add(row.parentSessionId);
+  const rows = list.items.map((row) => ({
+    row,
+    root:
+      row.origin === 'subagent'
+        ? (row.parentSessionId ?? '')
+        : row.projections?.values.subagentCatalog?.length
+          ? row.sessionId
+          : undefined,
+  }));
+  const parents = new Set<string>(
+    rows.flatMap(({ root }) => (root === undefined ? [] : [root])),
+  );
   if (!parents.size) return false;
-  const { roots } = await readDirectory(signal);
+  const { roots } = await awaitAccountAuthorityRead(signal, () =>
+    readDirectory(signal),
+  );
   const candidates = roots.filter((root) => parents.has(root.nativeSessionId));
   let visible = new Set<string>();
   function writeList(assertObserved?: () => void) {
@@ -100,10 +110,8 @@ async function writeObservedSessionList(
         result: {
           ...frame.result,
           value: {
-            items: list.items.filter(
-              (row) =>
-                row.origin !== 'subagent' ||
-                visible.has(row.parentSessionId ?? ''),
+            items: rows.flatMap(({ row, root }) =>
+              root === undefined || visible.has(root) ? [row] : [],
             ),
           },
         },

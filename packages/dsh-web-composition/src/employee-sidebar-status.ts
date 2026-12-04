@@ -216,15 +216,18 @@ export function createEmployeeSidebarStatus(
       let pending = Promise.resolve();
       return () => {
         const current = getSnapshot().nativeSessionIds;
-        if (
-          current.size === previous.size &&
-          [...current].every(([thread, id]) => previous.get(thread) === id)
-        )
-          return;
+        const gained = [...current].some(
+          ([thread, id]) => previous.get(thread) !== id,
+        );
+        if (!gained && current.size === previous.size) return;
         previous = current;
         pending = pending
           .then(async () => {
-            if (!signal.aborted && current === previous) await refresh();
+            if (signal.aborted || current !== previous) return;
+            await refresh();
+            // The first call may join a catalog read made before the grant.
+            if (gained && !signal.aborted && current === previous)
+              await refresh();
           })
           .catch(() => {
             if (!signal.aborted)

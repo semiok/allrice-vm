@@ -926,81 +926,116 @@ it('drops buffered preview bytes when the source authority is lost before public
   expect(release).toHaveBeenCalledOnce();
 });
 
-it('writes a reconnect catalog without the child of a root withdrawn during delivery', async (t) => {
-  const f = await fixture(t);
-  const makeRoot = (nativeSessionId: string) => ({
-    organizationId: f.scope.organizationId,
-    workspaceId: f.scope.workspaceId,
-    personId: f.original.actor.id,
-    vmId: f.vmId,
-    threadId: randomUUID(),
-    employeeInstanceId: randomUUID(),
-    nativeSessionId,
-    nativeWorkspaceId: 'native-workspace-' + nativeSessionId,
-  });
-  const a = makeRoot('employee-a');
-  const b = makeRoot('employee-b');
-  let visible = [a, b];
-  f.readDirectory.mockImplementation(async () => ({
-    ...f.directory,
-    roots: visible,
-  }));
-  const observations = new Map<string, () => void>();
-  const throughCommit = vi.fn(async () => {
-    if (visible.includes(b)) {
-      visible = [a];
-      observations.get(b.threadId)?.();
-    }
-  });
-  const subscription = vi.spyOn(database, 'subscribeDEntryScopedChanges');
-  t.onTestFinished(() => subscription.mockRestore());
-  subscription.mockImplementation(
-    async (_identity, _login, _signal, changed, _lost, thread) => {
-      if (!thread) throw Error('A scoped root is required');
-      observations.set(thread, changed);
-      return { throughCommit, close: () => observations.delete(thread) };
-    },
-  );
-  const row = {
-    sessionId: a.nativeSessionId,
-    running: false,
-    agentAvailable: true,
-    blank: false,
-    updatedAt: 1,
-  };
-  const child = (parentSessionId: string) => ({
-    ...row,
-    origin: 'subagent',
-    sessionId: parentSessionId + '-child',
-    parentSessionId,
-    running: true,
-  });
-  const rpcId = randomUUID();
-  const reply = {
-    type: 'server-response',
-    rpcId,
-    result: {
-      ok: true,
-      value: {
-        items: [row, child(a.nativeSessionId), child(b.nativeSessionId)],
+it.each([
+  ['with child rows', true],
+  ['with parent projections only', false],
+] as const)(
+  'withholds a withdrawn root and child metadata %s',
+  async (_shape, includeChildren) => {
+    const f = await fixture({ onTestFinished });
+    const makeRoot = (nativeSessionId: string) => ({
+      organizationId: f.scope.organizationId,
+      workspaceId: f.scope.workspaceId,
+      personId: f.original.actor.id,
+      vmId: f.vmId,
+      threadId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      nativeSessionId,
+      nativeWorkspaceId: 'native-workspace-' + nativeSessionId,
+    });
+    const a = makeRoot('employee-a');
+    const b = makeRoot('employee-b');
+    let visible = [a, b];
+    f.readDirectory
+      .mockRejectedValueOnce(
+        new DOMException('Temporary read timeout', 'TimeoutError'),
+      )
+      .mockImplementation(async () => ({
+        ...f.directory,
+        roots: visible,
+      }));
+    const observations = new Map<string, () => void>();
+    const throughCommit = vi.fn(async () => {
+      if (visible.includes(b)) {
+        visible = [a];
+        observations.get(b.threadId)?.();
+      }
+    });
+    const subscription = vi.spyOn(database, 'subscribeDEntryScopedChanges');
+    onTestFinished(() => subscription.mockRestore());
+    subscription.mockImplementation(
+      async (_identity, _login, _signal, changed, _lost, thread) => {
+        if (!thread) throw Error('A scoped root is required');
+        observations.set(thread, changed);
+        return { throughCommit, close: () => observations.delete(thread) };
       },
-    },
-  };
-  f.rpc.mockResolvedValueOnce(Response.json(reply));
-  const response = await f.post('rpc', {
-    endpoint: 'session/list',
-    envelope: JSON.stringify({
-      type: 'client-request',
+    );
+    const row = {
+      sessionId: a.nativeSessionId,
+      running: false,
+      agentAvailable: true,
+      blank: false,
+      updatedAt: 1,
+    };
+    const child = (parentSessionId: string) => ({
+      ...row,
+      origin: 'subagent',
+      sessionId: parentSessionId + '-child',
+      parentSessionId,
+      running: true,
+    });
+    const parent = (nativeSessionId: string) => ({
+      ...row,
+      sessionId: nativeSessionId,
+      projections: {
+        kind: 'cached',
+        asOfSeq: 1,
+        values: {
+          subagentCatalog: [
+            {
+              id: child(nativeSessionId).sessionId,
+              createdAt: 1,
+              mode: 'one-shot',
+            },
+          ],
+        },
+      },
+    });
+    const aItems = [
+      parent(a.nativeSessionId),
+      ...(includeChildren ? [child(a.nativeSessionId)] : []),
+    ];
+    const bItems = [
+      parent(b.nativeSessionId),
+      ...(includeChildren ? [child(b.nativeSessionId)] : []),
+    ];
+    const rpcId = randomUUID();
+    const reply = {
+      type: 'server-response',
       rpcId,
-      method: 'session/list',
-      payload: { args: {} },
-    }),
-  });
-  expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({
-    ...reply,
-    result: { ok: true, value: { items: [row, child(a.nativeSessionId)] } },
-  });
-  expect(throughCommit).toHaveBeenCalledTimes(2);
-  expect(observations.size).toBe(0);
-});
+      result: {
+        ok: true,
+        value: {
+          items: [...aItems, ...bItems],
+        },
+      },
+    };
+    f.rpc.mockResolvedValueOnce(Response.json(reply));
+    const response = await f.post('rpc', {
+      endpoint: 'session/list',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId,
+        method: 'session/list',
+        payload: { args: {} },
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ...reply,
+      result: { ok: true, value: { items: aItems } },
+    });
+    expect(throughCommit).toHaveBeenCalledTimes(2);
+    expect(observations.size).toBe(0);
+  },
+);

@@ -2514,6 +2514,7 @@ export function createProductionAccountCarrier(
                             );
                             value = projected?.value;
                             if (projected?.childRoot) {
+                              let seeded = false;
                               await deliverSidebarChild(
                                 projected.childRoot,
                                 current.sessionId,
@@ -2521,7 +2522,7 @@ export function createProductionAccountCarrier(
                                 (signal) =>
                                   socket.current(signal, { observe: true }),
                                 async (guard) => {
-                                  if (projected.before)
+                                  if (projected.before && !seeded) {
                                     await send(
                                       {
                                         type: 'item',
@@ -2530,6 +2531,8 @@ export function createProductionAccountCarrier(
                                       },
                                       guard,
                                     );
+                                    seeded = true;
+                                  }
                                   await send(
                                     { type: 'item', streamId, value },
                                     guard,

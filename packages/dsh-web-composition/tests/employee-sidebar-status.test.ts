@@ -375,8 +375,9 @@ it('refreshes the native catalog when another employee root returns', async () =
     f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
       ?.runningSubagentCount;
   expect(count()).toBe(1);
+  let reopenedReads = 0;
   const refresh = vi.fn(async () => {
-    if (f.getDirectory() === directory)
+    if (f.getDirectory() === directory && ++reopenedReads === 2)
       f.list.publish({ ...stale, ids: [], byId: {} });
   });
   const changed = f.sidebar.refreshOnDirectoryChange(
@@ -392,6 +393,6 @@ it('refreshes the native catalog when another employee root returns', async () =
   await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   f.setDirectory(directory);
   changed();
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(3));
   expect(count()).toBe(0);
 });

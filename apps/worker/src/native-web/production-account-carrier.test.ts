@@ -257,12 +257,21 @@ describe('account browser directory', () => {
         roots,
       } as Parameters<NonNullable<typeof carrier.didPublishDirectory>>[0]);
     publishDirectory(1, [root]);
+    let pausedStart = false;
     const mux = carrier
       .mux({
         signal: lifetime.signal,
         current: async () => input.context,
         publish: vi.fn(),
         send: async (value, guard) => {
+          const frame = JSON.parse(value);
+          if (
+            !pausedStart &&
+            JSON.stringify(frame.value) === JSON.stringify(ownedStatus)
+          ) {
+            pausedStart = true;
+            observations.get(root.threadId)!();
+          }
           if (value.includes(lateWithdrawalId)) {
             // The login and A stay valid while B loses its grant at delivery.
             roots = [root];
@@ -271,7 +280,7 @@ describe('account browser directory', () => {
             change!();
           }
           guard?.();
-          received.push(JSON.parse(value));
+          received.push(frame);
         },
         incoming: (async function* () {
           for (const endpoint of ['$events', 'workspace/follow']) {
@@ -293,6 +302,7 @@ describe('account browser directory', () => {
       // The two scopes are admitted once. Child activity on an open stream
       // must not acquire the same PG row locks again on each update.
       expect(pin).toHaveBeenCalledTimes(2);
+      expect(pausedStart).toBe(true);
       const eventItem = (value: object) => ({
         type: 'item',
         streamId: '$events',
