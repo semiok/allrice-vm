@@ -614,11 +614,14 @@ return module.exports.createCarrierProbe(require);
       };
       await panel.getByRole('button', { name: '添加参考资料' }).click();
       const uploadDialog = workbench.getByRole('dialog');
+      await uploadDialog.getByRole('tab', { name: '上传文件' }).click();
       await uploadDialog
         .locator('input[type="file"]')
         .setInputFiles(privateFile);
       api.interruptNextUpload();
-      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await uploadDialog
+        .getByRole('button', { name: '添加', exact: true })
+        .click();
       await panel.waitFor({ state: 'detached' });
       await editor.waitFor();
       await openPanel();
@@ -627,10 +630,13 @@ return module.exports.createCarrierProbe(require);
         .getByRole('button', { name: topicTitle, exact: true })
         .click();
       await panel.getByRole('button', { name: '添加参考资料' }).click();
+      await uploadDialog.getByRole('tab', { name: '上传文件' }).click();
       await uploadDialog
         .locator('input[type="file"]')
         .setInputFiles(privateFile);
-      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await uploadDialog
+        .getByRole('button', { name: '添加', exact: true })
+        .click();
       await panel.getByText(privateFile.name, { exact: true }).waitFor();
       expect(api.uploadRequests).toHaveLength(2);
       expect(api.uploadRequests[1]).toBe(api.uploadRequests[0]);
@@ -660,11 +666,16 @@ return module.exports.createCarrierProbe(require);
         buffer: privatePdf(),
       };
       await panel.getByRole('button', { name: '添加参考资料' }).click();
+      await uploadDialog.getByRole('tab', { name: '上传文件' }).click();
       await uploadDialog.locator('input[type="file"]').setInputFiles(pdf);
       api.expireNextUpload();
-      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await uploadDialog
+        .getByRole('button', { name: '添加', exact: true })
+        .click();
       await uploadDialog.getByText('该上传已不可继续，请重新发起。').waitFor();
-      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await uploadDialog
+        .getByRole('button', { name: '添加', exact: true })
+        .click();
       await panel.getByRole('button', { name: '预览 ' + pdf.name }).click();
       expect(api.uploadRequests).toHaveLength(4);
       expect(api.uploadRequests[3]).not.toBe(api.uploadRequests[2]);
@@ -857,11 +868,8 @@ return module.exports.createCarrierProbe(require);
           (mode) => document.documentElement.style.colorScheme === mode,
           theme,
         );
-        await panel
-          .getByRole('button', {
-            name: '从一页笔记开始，把年末的生活重新理一遍',
-          })
-          .waitFor();
+        const scheduledTitle = '从一页笔记开始，把年末的生活重新理一遍';
+        await panel.getByRole('button', { name: scheduledTitle }).waitFor();
         if (width === 390) {
           await panel.getByRole('tab', { name: '文章库' }).click();
           await panel.getByRole('button', { name: longTitle }).click();
@@ -889,54 +897,64 @@ return module.exports.createCarrierProbe(require);
             .locator('[role="tabpanel"]')
             .evaluate((node) => node.scrollWidth <= node.clientWidth),
         ).toBe(true);
+        const measureContrast = (tags: Element[]) =>
+          tags
+            .filter((tag) => tag.checkVisibility())
+            .map((tag) => {
+              const canvas = document.createElement('canvas');
+              canvas.width = canvas.height = 1;
+              const paint = canvas.getContext('2d', {
+                colorSpace: 'srgb',
+                willReadFrequently: true,
+              })!;
+              const fill = (color: string) => {
+                paint.fillStyle = color;
+                paint.fillRect(0, 0, 1, 1);
+              };
+              const luminance = () => {
+                const [r, g, b] = [...paint.getImageData(0, 0, 1, 1).data]
+                  .slice(0, 3)
+                  .map((value) => value / 255)
+                  .map((value) =>
+                    value <= 0.04045
+                      ? value / 12.92
+                      : ((value + 0.055) / 1.055) ** 2.4,
+                  );
+                return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+              };
+              const background: string[] = [];
+              for (
+                let node: Element | null = tag;
+                node;
+                node = node.parentElement
+              )
+                background.unshift(getComputedStyle(node).backgroundColor);
+              fill('white');
+              background.forEach(fill);
+              const back = luminance();
+              fill(getComputedStyle(tag).color);
+              const text = luminance();
+              return {
+                label: tag.textContent,
+                ratio:
+                  (Math.max(text, back) + 0.05) / (Math.min(text, back) + 0.05),
+              };
+            });
         const contrast = await panel
           .locator('[data-tone]')
-          .evaluateAll((tags) =>
-            tags
-              .filter((tag) => tag.checkVisibility())
-              .map((tag) => {
-                const canvas = document.createElement('canvas');
-                canvas.width = canvas.height = 1;
-                const paint = canvas.getContext('2d', {
-                  colorSpace: 'srgb',
-                  willReadFrequently: true,
-                })!;
-                const fill = (color: string) => {
-                  paint.fillStyle = color;
-                  paint.fillRect(0, 0, 1, 1);
-                };
-                const luminance = () => {
-                  const [r, g, b] = [...paint.getImageData(0, 0, 1, 1).data]
-                    .slice(0, 3)
-                    .map((value) => value / 255)
-                    .map((value) =>
-                      value <= 0.04045
-                        ? value / 12.92
-                        : ((value + 0.055) / 1.055) ** 2.4,
-                    );
-                  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-                };
-                const background: string[] = [];
-                for (
-                  let node: Element | null = tag;
-                  node;
-                  node = node.parentElement
-                )
-                  background.unshift(getComputedStyle(node).backgroundColor);
-                fill('white');
-                background.forEach(fill);
-                const back = luminance();
-                fill(getComputedStyle(tag).color);
-                const text = luminance();
-                return {
-                  label: tag.textContent,
-                  ratio:
-                    (Math.max(text, back) + 0.05) /
-                    (Math.min(text, back) + 0.05),
-                };
-              }),
-          );
+          .evaluateAll(measureContrast);
         expect(contrast.length).toBeGreaterThanOrEqual(width === 390 ? 1 : 2);
+        if (width === 1440) {
+          await panel.getByRole('tab', { name: '文章库' }).click();
+          await panel.getByRole('button', { name: scheduledTitle }).click();
+          const tag = panel.locator(
+            '[data-selected="true"] [data-tone="warning"]',
+          );
+          await tag.waitFor();
+          const selected = await tag.evaluateAll(measureContrast);
+          expect(selected).toHaveLength(1);
+          contrast.push(...selected);
+        }
         for (const { label, ratio } of contrast)
           expect(ratio, `contrast for ${label}`).toBeGreaterThanOrEqual(4.5);
         await writeFile(

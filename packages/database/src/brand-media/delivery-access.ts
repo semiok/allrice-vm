@@ -35,21 +35,21 @@ export function canReadBrandMediaDelivery(
   input: unknown,
   lock: boolean,
 ): Promise<boolean> {
-  const key = String(lock) + ':' + objectId;
-  async function check(walk: FileWalk) {
+  async function check(walk: FileWalk, lock: boolean) {
+    const key = String(lock) + ':' + objectId;
     const cached = walk.checked.get(key);
     if (cached !== undefined) return cached;
     if (walk.visiting.has(key)) return false;
     walk.visiting.add(key);
     try {
-      const allowed = await authorize();
+      const allowed = await authorize(lock);
       walk.checked.set(key, allowed);
       return allowed;
     } finally {
       walk.visiting.delete(key);
     }
   }
-  async function authorize() {
+  async function authorize(lock: boolean) {
     const ticket = BrandMediaAiTicketSchema.safeParse(input).data;
     if (!ticket?.sources || ticket.input.operation === 'topics') return false;
     const identity = ticket.identity;
@@ -136,13 +136,17 @@ export function canReadBrandMediaDelivery(
     return true;
   }
   const active = fileWalk.getStore();
-  if (active?.tx === tx) return check(active);
-  const root = {
-    tx,
-    checked: new Map<string, boolean>(),
-    visiting: new Set<string>(),
-  };
-  return fileWalk.run(root, () => check(root));
+  const walk =
+    active?.tx === tx
+      ? active
+      : {
+          tx,
+          checked: new Map<string, boolean>(),
+          visiting: new Set<string>(),
+        };
+  return lock
+    ? fileWalk.run(walk, () => check(walk, true))
+    : fileWalk.run(walk, () => check(walk, false));
 }
 
 /** Keep retention expiry inside the existing physical first-write barrier. */

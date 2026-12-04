@@ -118,7 +118,6 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
-import { readBrandMediaRecords } from '../../../../packages/database/src/brand-media/repository.ts';
 import {
   assertToolBrokerSourceFile,
   getToolBrokerFile,
@@ -5909,21 +5908,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           access,
         ),
       ).rejects.toMatchObject({ code: 'source_reference_invalid' });
-      const modelScope = {
-        ...scope,
-        organizationId: root.organizationId,
-        ownerId: root.personId,
-      };
       await expect(
-        db.begin((tx) =>
-          readBrandMediaRecords(
-            tx,
-            modelScope,
-            { ...scope, view: 'topics' },
-            false,
-            { ordinaryTool: true },
-          ),
-        ),
+        readBrandMedia(context, { ...scope, view: 'topics' }, db),
       ).resolves.toMatchObject({ items: [], nextCursor: null });
       const draft = await submit(
         {
@@ -5955,15 +5941,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const original = await article();
       expect(original.references).toEqual([enterprise.pin]);
       await expect(
-        db.begin((tx) =>
-          readBrandMediaRecords(
-            tx,
-            modelScope,
-            { ...scope, view: 'article', articleId },
-            false,
-            { ordinaryTool: true },
-          ),
-        ),
+        readBrandMedia(context, { ...scope, view: 'article', articleId }, db),
       ).rejects.toMatchObject({ code: 'not_found' });
       const omitted = await submit(
         {

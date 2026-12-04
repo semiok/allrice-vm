@@ -179,7 +179,7 @@
   --ar-brand-media-tag-accent: var(--dsw-alias-state-business-primary);
   color: color-mix(
     in srgb,
-    var(--ar-brand-media-tag-accent) 55%,
+    var(--ar-brand-media-tag-accent) 42%,
     var(--dsw-alias-label-primary)
   );
   border-color: var(--ar-brand-media-tag-accent);

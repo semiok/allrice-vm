@@ -81,6 +81,7 @@ import {
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
 } from './repository.ts';
+import { brandMediaAiDeliveryPattern } from './account-root.ts';
 import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
 import type postgres from 'postgres';
 import type { BrandContentIdentity } from '../brand-content/types.ts';
@@ -675,57 +676,109 @@ export async function commandBrandMediaUser(
     return result;
   });
 }
-async function canReadBrandMediaListItem(validate: () => Promise<void>) {
+async function canReadBrandMediaListItem(
+  validate: () => Promise<void>,
+  hasPageAiSource?: () => Promise<boolean>,
+) {
   try {
     await validate();
     return true;
   } catch (error) {
     if (
-      error instanceof ReferenceRuntimeError ||
-      ((error instanceof BrandMediaError ||
-        error instanceof BrandContentError ||
-        error instanceof DataAccessError) &&
-        [
-          'not_found',
-          'authorization_denied',
-          'authority_denied',
-          'source_unavailable',
-          'source_changed',
-          'source_reference_invalid',
-        ].includes(error.code))
+      (error instanceof ReferenceRuntimeError ||
+        ((error instanceof BrandMediaError ||
+          error instanceof BrandContentError ||
+          error instanceof DataAccessError) &&
+          [
+            'not_found',
+            'authorization_denied',
+            'authority_denied',
+            'source_unavailable',
+            'source_changed',
+            'source_reference_invalid',
+          ].includes(error.code))) &&
+      (await hasPageAiSource?.())
     )
       return false;
     throw error;
   }
 }
 
+const pageAiTopic = (tx: Tx, scope: BrandMediaScope) => tx`
+  exists (
+    select 1 from allrice_d_entry_task_queue q
+    where q.id=allrice_brand_media_topics.source_run_id and q.input ? 'brandMediaAi'
+      and q.organization_id=${scope.organizationId} and q.workspace_id=${scope.workspaceId}
+      and q.person_id=${scope.ownerId} and q.employee_instance_id=${scope.instanceId}
+  ) or exists (
+    select 1 from allrice_workbench_artifacts a
+    where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+      and a.owner_id=${scope.ownerId} and a.request_id like ${brandMediaAiDeliveryPattern}
+      and a.version_id in (
+        select (pin->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_topics.reference_pins) as pin
+      )
+  )`;
+const pageAiArticle = (tx: Tx, scope: BrandMediaScope) => tx`
+  exists (
+    select 1 from allrice_brand_media_topics where id=allrice_brand_media_articles.topic_id
+      and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId} and (${pageAiTopic(tx, scope)})
+  ) or exists (
+    select 1 from allrice_workbench_artifacts a
+    where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+      and a.owner_id=${scope.ownerId} and a.request_id like ${brandMediaAiDeliveryPattern}
+      and a.version_id in (
+        select (allrice_brand_media_articles.body_file->>'versionId')::uuid
+        union all
+        select (image->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_articles.images) as image
+        union all
+        select (pin->'file'->>'versionId')::uuid
+        from jsonb_array_elements(allrice_brand_media_articles.reference_pins) as pin
+      )
+  )`;
+
 async function readAuthorizedBrandMedia(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
-  surface: 'workspace' | 'legacy' | 'model',
+  workspace: boolean,
 ) {
-  const lock = surface === 'model';
-  const result = await readBrandMediaRecords(
-    tx,
-    scope,
-    input,
-    surface === 'workspace',
-    {
-      ordinaryTool: lock,
-      canReadTopic: (topic) =>
-        canReadBrandMediaListItem(() =>
-          assertResult(tx, context, scope, { kind: 'topic', topic }, lock),
-        ),
-      canReadArticle: (article) =>
-        canReadBrandMediaListItem(() =>
-          assertArticle(tx, context, scope, article, lock),
-        ),
-    },
-  );
+  const topics = pageAiTopic(tx, scope);
+  const articles = pageAiArticle(tx, scope);
+  // Only this workspace can open page-generated records. Omit a derived
+  // record whose fixed source was withdrawn. Report errors for existing
+  // records through their original API contract.
+  async function hasPageAiSource(
+    table: 'allrice_brand_media_topics' | 'allrice_brand_media_articles',
+    predicate: typeof topics,
+    id: string,
+  ) {
+    if (!workspace) return false;
+    const [row] = await tx<{ found: boolean }[]>`select (${predicate}) as found
+      from ${tx(table)} where id=${id} and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}`;
+    return row?.found === true;
+  }
+  const result = await readBrandMediaRecords(tx, scope, input, workspace, {
+    topicPredicate: workspace ? undefined : tx`not (${topics})`,
+    articlePredicate: workspace ? undefined : tx`not (${articles})`,
+    canReadTopic: (topic) =>
+      canReadBrandMediaListItem(
+        () => assertResult(tx, context, scope, { kind: 'topic', topic }, false),
+        () => hasPageAiSource('allrice_brand_media_topics', topics, topic.id),
+      ),
+    canReadArticle: (article) =>
+      canReadBrandMediaListItem(
+        () => assertArticle(tx, context, scope, article, false),
+        () =>
+          hasPageAiSource('allrice_brand_media_articles', articles, article.id),
+      ),
+  });
   if (result.view === 'article')
-    await assertArticle(tx, context, scope, result.article, lock);
+    await assertArticle(tx, context, scope, result.article, false);
   return result;
 }
 
@@ -777,7 +830,7 @@ export async function readBrandMedia(
           context,
           scope,
           input,
-          access ? 'workspace' : 'legacy',
+          Boolean(access),
         ),
       );
       if (
@@ -1510,9 +1563,22 @@ async function readBrandMediaToolRecords(
     workspaceId: scope.workspaceId,
     instanceId: scope.instanceId,
   });
-  return BrandMediaReadResultSchema.parse(
-    await readAuthorizedBrandMedia(tx, context, scope, input, 'model'),
+  const result = BrandMediaReadResultSchema.parse(
+    await readBrandMediaRecords(tx, scope, input, false, {
+      topicPredicate: tx`not (${pageAiTopic(tx, scope)})`,
+      articlePredicate: tx`not (${pageAiArticle(tx, scope)})`,
+    }),
   );
+  if (result.view === 'article')
+    await assertArticle(tx, context, scope, result.article);
+  else if (result.view === 'topics') {
+    for (const topic of result.items)
+      await assertResult(tx, context, scope, { kind: 'topic', topic });
+  } else {
+    for (const article of result.items)
+      await assertArticle(tx, context, scope, article);
+  }
+  return result;
 }
 
 /** Read only after A5 has proved the native execution's current principal. */
