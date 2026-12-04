@@ -1623,11 +1623,25 @@ export function observeNativePrompts(scope, lifetime, capture) {
   };
   return Object.assign(read, {
     attest,
-    hasVocationalClaim(session) {
+    hasVocationalClaim(session, origin) {
+      const occurrence = origin?.request?.human?.occurrence;
+      if (
+        !occurrence ||
+        occurrence.sessionId !== session.id ||
+        occurrence.parentSessionId ||
+        origin.delegated ||
+        origin.inherited.length ||
+        origin.scheduled?.length
+      )
+        return false;
       const native = original(session);
       const claim = native && inboxClaims.get(native);
       const attempt = native && attempts.get(native);
-      return !!claim?.messageId && claim.turn === attempt?.turn;
+      return (
+        claim?.messageId === occurrence.messageId &&
+        claim.turn === occurrence.turn &&
+        attempt?.turn === occurrence.turn
+      );
     },
     memoryToolVersions(session, attemptId, toolSchemas) {
       const attempt = attempts.get(original(session));
@@ -2851,12 +2865,14 @@ export function applyNativeWebOwner(
                             value.nativeAttemptId,
                             origin.request.toolSchemas,
                           ),
-                      // Scheduled input removes the vocational tools from the
-                      // outbound request. Its native header can still list
-                      // them, so that header cannot attest their use.
+                      // A native header can still list tools that projection
+                      // removed. Only the exact human inbox claim can attest
+                      // vocational tools for this request.
                       ...(modelAdapter.vocationalTools?.length &&
-                        !origin.scheduled?.length &&
-                        promptFacts.hasVocationalClaim(found.session) && {
+                        promptFacts.hasVocationalClaim(
+                          found.session,
+                          origin,
+                        ) && {
                           vocationalToolVersions: readVocationalToolVersions(
                             scope,
                             found.session,
@@ -3095,11 +3111,10 @@ export function applyNativeWebOwner(
                     ? async (request) => {
                         const session = currentSession(request.sessionId);
                         const turn = session && delegations.turn(session);
-                        const eligible =
+                        const readVocational =
                           !request.purpose &&
                           !!session &&
                           turn != null &&
-                          promptFacts.hasVocationalClaim(session) &&
                           request.tools?.some(({ name }) =>
                             isVocationalTool(name),
                           );
@@ -3109,7 +3124,7 @@ export function applyNativeWebOwner(
                           turn != null &&
                           request.purpose !== 'session-title';
                         const adopted =
-                          (eligible || readSubagent) &&
+                          (readVocational || readSubagent) &&
                           (await observePromptOrigins(
                             scope,
                             session,
@@ -3122,11 +3137,8 @@ export function applyNativeWebOwner(
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
-                            !!eligible &&
-                              !!adopted?.request?.human &&
-                              !adopted.delegated &&
-                              !adopted.scheduled?.length &&
-                              !adopted.teamRelay,
+                            !!readVocational &&
+                              promptFacts.hasVocationalClaim(session, adopted),
                           )) ?? request;
                         return (
                           (await account.prepareTeamModelRequest(
