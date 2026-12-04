@@ -17,6 +17,7 @@ export const inject = [
   'workspaceRegistry',
   'skills',
   'tools',
+  'schedule',
 ];
 
 async function publish(file, value) {
@@ -25,7 +26,10 @@ async function publish(file, value) {
   await rename(path + '.tmp', path);
 }
 
-export function apply(ctx, { thirdEmployee = false } = {}) {
+export function apply(
+  ctx,
+  { thirdEmployee = false, sidebarSchedules = false } = {},
+) {
   ctx.skills.register({
     name: 'alphaear-stock',
     description:
@@ -179,6 +183,7 @@ export function apply(ctx, { thirdEmployee = false } = {}) {
   ctx.effect(() => {
     void (async () => {
       const roots = [];
+      const schedules = {};
       for (const employee of thirdEmployee ? ['a', 'b', 'c'] : ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
@@ -205,6 +210,16 @@ export function apply(ctx, { thirdEmployee = false } = {}) {
           sessionId: reference.sessionId,
           title: referenceTitle,
         });
+        if (sidebarSchedules && employee === 'a') {
+          for (const sessionId of [receipt.sessionId, reference.sessionId]) {
+            const task = await ctx.schedule.create(sessionId, {
+              title: '侧栏定时任务',
+              prompt: '生成验收摘要',
+              after_seconds: 86400,
+            });
+            schedules[sessionId] = task.id;
+          }
+        }
         roots.push({
           employee,
           nativeWorkspaceId: workspace.id,
@@ -213,7 +228,7 @@ export function apply(ctx, { thirdEmployee = false } = {}) {
           referenceTitle,
         });
       }
-      await publish('account-workbench.json', { roots });
+      await publish('account-workbench.json', { roots, schedules });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
     );

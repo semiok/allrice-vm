@@ -163,6 +163,8 @@ const sessionEvents = new Set([
   'api-session/activity',
   'api-session/error',
 ]);
+const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
+const nativeRemovalArgs = z.tuple([z.string().min(1)]);
 
 export function projectAccountJobRows(
   value: unknown,
@@ -388,6 +390,10 @@ export function projectAccountCatalog(
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame
         : undefined;
+    if (frame.event === 'schedule/changed')
+      return frame.args.length === 0
+        ? { type: 'emit', event: frame.event, args: [] }
+        : undefined;
     if (sessionEvents.has(frame.event))
       return hasSession(frame.args[0]) ? frame : undefined;
     return undefined;
@@ -517,8 +523,9 @@ export function createProductionAccountCarrier(
       context: RequestContext,
       resourceId: string,
       signal: AbortSignal,
+      current?: Awaited<ReturnType<typeof directory>>,
     ) {
-      const permitted = await directory(context, signal);
+      const permitted = current ?? (await directory(context, signal));
       const found = (
         await readDEntryEmployeeSessionOrigin({
           organizationId: native.host.organizationId,
@@ -571,6 +578,89 @@ export function createProductionAccountCarrier(
         parentNativeSessionId: found.parentNativeSessionId,
         bindingRef: proof.rootOriginDigest,
       };
+    }
+
+    async function directSubagentParent(
+      context: RequestContext,
+      id: string,
+      current: Awaited<ReturnType<typeof directory>>,
+      signal: AbortSignal,
+    ) {
+      try {
+        const target = await authorize(context, id, signal, current);
+        return target.parentNativeSessionId === target.rootNativeSessionId
+          ? target.parentNativeSessionId
+          : undefined;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          !(error instanceof DataAccessError) ||
+          (error.code !== 'authorization_denied' && error.code !== 'not_found')
+        )
+          throw error;
+      }
+    }
+
+    async function sidebarSessionList(
+      context: RequestContext,
+      value: unknown,
+      signal: AbortSignal,
+    ) {
+      const current = await directory(context, signal);
+      const projected = TYPERT_REMOTE.methods['session/list'].result
+        .create()
+        .parse(projectAccountCatalog('session/list', value, current));
+      const { items } = TYPERT_REMOTE.methods['session/list'].result
+        .create()
+        .parse(value);
+      const visible = [...projected.items];
+      for (const item of items) {
+        if (item.origin !== 'subagent' || !item.running) continue;
+        const parent = await directSubagentParent(
+          context,
+          item.sessionId,
+          current,
+          signal,
+        );
+        if (parent && parent === item.parentSessionId)
+          // Seed activity on reconnect without publishing child paths or logs.
+          visible.push({
+            origin: 'subagent',
+            sessionId: item.sessionId,
+            parentSessionId: item.parentSessionId,
+            running: item.running,
+            agentAvailable: item.agentAvailable,
+            blank: item.blank,
+            updatedAt: item.updatedAt,
+          });
+      }
+      return { items: visible };
+    }
+
+    async function projectNativeStreamItem(
+      context: RequestContext,
+      endpoint: string,
+      item: Parameters<typeof projectAccountCatalog>[1],
+      signal: AbortSignal,
+    ) {
+      const current = await directory(context, signal);
+      const value = projectAccountCatalog(endpoint, item, current, (id) =>
+        accountModelSelectionEnabled(native.adapter, id),
+      );
+      if (value !== undefined || endpoint !== '$events') return value;
+      const frame = jsonObject.parse(item);
+      const event = frame.event;
+      if (event !== 'api-session/status' && event !== 'api-session/removed')
+        return;
+      const status =
+        event === 'api-session/status'
+          ? nativeStatusArgs.safeParse(frame.args).data
+          : nativeRemovalArgs.safeParse(frame.args).data;
+      if (
+        status &&
+        (await directSubagentParent(context, status[0], current, signal))
+      )
+        return { type: 'emit', event, args: status };
     }
 
     async function modelCatalog(
@@ -1623,11 +1713,7 @@ export function createProductionAccountCarrier(
                     await authorize(context, catalogTarget, active);
                   const value =
                     method === 'session/list'
-                      ? projectAccountCatalog(
-                          method,
-                          result.value,
-                          await directory(context, active),
-                        )
+                      ? await sidebarSessionList(context, result.value, active)
                       : method === 'session/modelCatalog'
                         ? await modelCatalog(result.value, selectedRoot)
                         : result.value;
@@ -2249,15 +2335,11 @@ export function createProductionAccountCarrier(
                               );
                             }, delivery);
                           } else
-                            value = projectAccountCatalog(
+                            value = await projectNativeStreamItem(
+                              current,
                               endpoint,
                               item.value,
-                              await directory(current, active),
-                              (id) =>
-                                accountModelSelectionEnabled(
-                                  native.adapter,
-                                  id,
-                                ),
+                              active,
                             );
                           active.throwIfAborted();
                           if (value !== undefined) {

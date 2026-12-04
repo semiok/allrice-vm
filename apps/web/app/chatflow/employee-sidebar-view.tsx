@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   nativeSubagentActivityUnknown,
   type NativeSubagentRead,
@@ -49,11 +49,13 @@ export function EmployeeSidebarView({
   onDetails,
   archive,
   scheduledSessions,
+  renderSessionLeading,
   excludedEmployeeInstanceIds,
   onlyEmployeeInstanceId,
 }: {
   archive?: ReturnType<typeof useSessionArchive>;
   scheduledSessions?: ReadonlySet<string>;
+  renderSessionLeading?: (id: string) => ReactNode;
   workspace: Workspace;
   sessions: Session[];
   activeId: string | null;
@@ -405,14 +407,15 @@ export function EmployeeSidebarView({
                     key={node.id}
                     node={node}
                     leading={
-                      scheduledSessions?.has(node.id) ? (
+                      renderSessionLeading?.(node.id) ??
+                      (scheduledSessions?.has(node.id) ? (
                         <span
                           title="有启用中的自动化任务"
                           aria-label="有启用中的自动化任务"
                         >
                           <IconClockOutlineRegular size={14} />
                         </span>
-                      ) : undefined
+                      ) : undefined)
                     }
                     currentId={
                       showSelection ? (activeId ?? undefined) : undefined

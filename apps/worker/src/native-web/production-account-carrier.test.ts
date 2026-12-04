@@ -47,12 +47,34 @@ describe('account browser directory', () => {
       sessionIds: [colleague.nativeSessionId],
     };
     const session = { sessionId: colleague.nativeSessionId };
+    const childId = 'owned-direct-child';
+    const ownedStatus = {
+      type: 'emit',
+      event: 'api-session/status',
+      args: [childId, true],
+    };
+    const foreignStatus = { ...ownedStatus, args: [foreignId, true] };
+    const reminderChanged = {
+      type: 'emit',
+      event: 'schedule/changed',
+      args: [],
+    };
     const lifetime = new AbortController();
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => {
       finish = resolve;
     });
     const attached = new Set<string>();
+    async function* events(scopeId: string) {
+      yield {
+        scopeId,
+        value: { type: 'ready', clientId: 'client', host: { home: '/work' } },
+      };
+      for (const value of [foreignStatus, ownedStatus, reminderChanged])
+        yield { scopeId, value };
+      attached.add('$events');
+      await finished;
+    }
     async function* frame(scopeId: string, endpoint: string, value: object) {
       yield { scopeId, value };
       // The carrier registers the observer before pulling the next frame.
@@ -70,12 +92,7 @@ describe('account browser directory', () => {
           async run() {
             return {
               revoked: lifetime.signal,
-              stream: () =>
-                frame(scopeId, '$events', {
-                  type: 'ready',
-                  clientId: 'client',
-                  host: { home: '/work' },
-                }),
+              stream: () => events(scopeId),
               streamPage: () =>
                 frame(scopeId, 'workspace/follow', {
                   type: 'baseline',
@@ -103,6 +120,26 @@ describe('account browser directory', () => {
     vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
       roots: [root, colleague],
     } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
+      async ({ nativeSessionId }) => {
+        if (
+          nativeSessionId !== childId &&
+          nativeSessionId !== root.nativeSessionId
+        )
+          return null;
+        return {
+          binding: {
+            ...root,
+            nativeSessionId,
+            parentNativeSessionId:
+              nativeSessionId === childId ? root.nativeSessionId : null,
+            preset: { agentPreset: 'employee-v1' },
+          },
+        } as Awaited<
+          ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+        >;
+      },
+    );
     vi.spyOn(
       database,
       'requireDEntryAccountSessionChangeRoot',
@@ -151,6 +188,14 @@ describe('account browser directory', () => {
       });
     try {
       await expect.poll(() => attached.size).toBe(2);
+      const eventItem = (value: object) => ({
+        type: 'item',
+        streamId: '$events',
+        value,
+      });
+      expect(received).toContainEqual(eventItem(ownedStatus));
+      expect(received).toContainEqual(eventItem(reminderChanged));
+      expect(received).not.toContainEqual(eventItem(foreignStatus));
       carrier.setSelection?.(colleague);
       await expect
         .poll(() => received)
@@ -345,6 +390,18 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+
+  it('forwards only the empty native schedule-change invalidation', () => {
+    const event = { type: 'emit', event: 'schedule/changed', args: [] };
+    expect(projectAccountCatalog('$events', event, allowed)).toEqual(event);
+    expect(
+      projectAccountCatalog(
+        '$events',
+        { ...event, args: [foreignId] },
+        allowed,
+      ),
+    ).toBeUndefined();
   });
 });
 

@@ -1,0 +1,256 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
+import { expect, it, vi } from 'vitest';
+import type { Session } from '../../../apps/web/app/chatflow/chatflow-types';
+import { employeeGroups } from '../../../apps/web/app/chatflow/employee-navigation';
+import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
+import {
+  createEmployeeSidebarStatus,
+  type SidebarNativeSessionId,
+} from '../src/employee-sidebar-status';
+
+const org = 'org';
+const person = 'person';
+const workspaceId = 'workspace';
+const principal = { organizationId: org, personId: person, vmId: 'vm' };
+const employees = ['a', 'b'].map((id) => ({
+  id,
+  employeeId: id,
+  isDefault: id === 'a',
+  currentVersion: { id: 'v-' + id, manifest: { name: id } },
+  versions: [],
+}));
+const makeRow = (id: string, employee: string): Session => ({
+  id,
+  title: id,
+  ownerId: person,
+  visibility: 'private',
+  employeeAssignmentId: employee,
+  employeeVersionId: 'v-' + employee,
+  archivedAt: null,
+  updatedAt: '2026-12-01T00:00:00.000Z',
+});
+const nativeId = (id: string) => `native-${id}` as SidebarNativeSessionId;
+type Activity = ReturnType<
+  Context['uiSession']['sessionStatus']['getSnapshot']
+>;
+
+function source<T>(snapshot: T) {
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish(value: T) {
+      snapshot = value;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+function fixture() {
+  const a1 = { ...makeRow('a1', 'a'), pinnedAt: '2026-12-02T00:00:00.000Z' };
+  const a2 = makeRow('a2', 'a');
+  const b1 = makeRow('b1', 'b');
+  const sessions = [a1, a2, b1];
+  const revoke = new AbortController();
+  let directory: AccountWorkbenchDirectory = {
+    workspace: {
+      organizationId: org,
+      workspaceId,
+      viewerId: person,
+      employees,
+      employeeProfiles: [],
+      sessionModels: [],
+      sessions,
+      canAdminister: false,
+    },
+    roots: sessions.map((thread) => ({
+      target: {
+        ...principal,
+        workspaceId,
+        employeeInstanceId: thread.employeeAssignmentId,
+        threadId: thread.id,
+        nativeSessionId: nativeId(thread.id),
+        nativeWorkspaceId: 'native-workspace-' + thread.employeeAssignmentId,
+      },
+      signal: thread === b1 ? revoke.signal : new AbortController().signal,
+    })),
+  };
+  const list = source<SessionListState>({
+    ids: [],
+    byId: {},
+    projectionsBySession: {},
+    phase: 'ready',
+  });
+  const activity = source<Activity>(new Map());
+  const sidebar = createEmployeeSidebarStatus(
+    { list, activity },
+    principal,
+    () => directory,
+  );
+  return {
+    sidebar,
+    list,
+    activity,
+    revoke,
+    getDirectory: () => directory,
+    setDirectory: (next: AccountWorkbenchDirectory) => {
+      directory = next;
+    },
+  };
+}
+
+it('projects live native status by account root and retains it through the native sidebar tree', () => {
+  const f = fixture();
+  const off = f.sidebar.subscribe(vi.fn());
+  const childId = nativeId('child');
+  const a1 = nativeId('a1');
+  const b1 = nativeId('b1');
+  f.list.publish({
+    ...f.list.getSnapshot(),
+    projectionsBySession: {
+      [b1]: {
+        asOfSeq: 2,
+        values: {
+          subagentCatalog: [{ id: childId, createdAt: 1, mode: 'one-shot' }],
+        },
+      },
+    },
+  });
+  f.activity.publish(
+    new Map([
+      [
+        a1,
+        {
+          running: true,
+          pendingInteraction: undefined,
+          completionUnread: false,
+        },
+      ],
+      [
+        b1,
+        {
+          running: false,
+          pendingInteraction: undefined,
+          completionUnread: true,
+        },
+      ],
+      [
+        childId,
+        {
+          running: true,
+          pendingInteraction: undefined,
+          completionUnread: false,
+        },
+      ],
+    ]),
+  );
+  const derived = () =>
+    employeeGroups(
+      f.getDirectory().workspace,
+      f.sidebar.getSnapshot().sessions,
+      'a2',
+      { a: true, b: true },
+    ).flatMap(({ sessions }) => sessions);
+  expect(derived()).toMatchObject([
+    {
+      id: 'a1',
+      running: true,
+      pinned: true,
+      completed: false,
+      runningSubagentCount: 0,
+    },
+    {
+      id: 'a2',
+      running: false,
+      pinned: false,
+      completed: false,
+      runningSubagentCount: 0,
+    },
+    {
+      id: 'b1',
+      running: false,
+      pinned: false,
+      completed: true,
+      runningSubagentCount: 1,
+    },
+  ]);
+  f.activity.publish(
+    new Map([
+      [
+        a1,
+        {
+          running: false,
+          pendingInteraction: undefined,
+          completionUnread: true,
+        },
+      ],
+      [
+        b1,
+        {
+          running: false,
+          pendingInteraction: undefined,
+          completionUnread: false,
+        },
+      ],
+      [
+        childId,
+        {
+          running: false,
+          pendingInteraction: undefined,
+          completionUnread: true,
+        },
+      ],
+    ]),
+  );
+  expect(derived()).toMatchObject([
+    { id: 'a1', completed: true, running: false, pinned: true },
+    { id: 'a2', completed: false },
+    { id: 'b1', completed: false, runningSubagentCount: 0 },
+  ]);
+  off();
+});
+
+it('does not republish unchanged list projections or use a stale native root', () => {
+  const f = fixture();
+  const previous = f.sidebar.getSnapshot();
+  const notify = vi.fn();
+  const off = f.sidebar.subscribe(notify);
+  f.list.publish({ ...f.list.getSnapshot() });
+  expect(notify).not.toHaveBeenCalled();
+  expect(f.sidebar.getSnapshot()).toBe(previous);
+
+  f.revoke.abort();
+  f.activity.publish(
+    new Map([
+      [
+        nativeId('b1'),
+        {
+          running: true,
+          pendingInteraction: undefined,
+          completionUnread: false,
+        },
+      ],
+    ]),
+  );
+  expect(notify).toHaveBeenCalledOnce();
+  expect(f.sidebar.getSnapshot().nativeSessionIds.has('b1')).toBe(false);
+  expect(
+    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')?.running,
+  ).toBeUndefined();
+
+  f.setDirectory({
+    ...f.getDirectory(),
+    workspace: { ...f.getDirectory().workspace, viewerId: 'another-person' },
+  });
+  expect(f.sidebar.getSnapshot().sessions).toEqual([]);
+  expect(f.sidebar.getSnapshot().nativeSessionIds.size).toBe(0);
+  off();
+  f.list.publish({ ...f.list.getSnapshot() });
+  expect(notify).toHaveBeenCalledOnce();
+});

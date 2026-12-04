@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
       'theme',
       'allriceEmployeeSidebar',
       'sessions',
+      'uiSession',
       'workspaces',
       'sidebarRight',
       'connection',
@@ -34,6 +35,10 @@ window.__ModuleLoader__.load({
       );
       ctx.effect(() => {
         const selections = [];
+        const publishPending = ctx.uiSession.registerPendingInteraction(
+          () => 1,
+        );
+        let clearPending;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -59,6 +64,16 @@ window.__ModuleLoader__.load({
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          setSidebarPending(sessionId, kind) {
+            clearPending?.();
+            clearPending = kind
+              ? publishPending({ sessionId, kind, key: kind }, async () => {})
+              : undefined;
+          },
+          async deleteSidebarSchedule(sessionId, id) {
+            const result = await ctx.remote.schedule.delete({ sessionId, id });
+            return result.ok && result.value.deleted;
+          },
           clearDraft: () => visibleInput().setDraft(''),
           seedDraftReference(label) {
             const input = visibleInput();
@@ -127,6 +142,7 @@ window.__ModuleLoader__.load({
           },
         };
         return () => {
+          clearPending?.();
           off();
           delete window.__a6Observed;
         };

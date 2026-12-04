@@ -30,6 +30,7 @@ import {
   type EmployeeSidebarPort,
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
+import { createEmployeeSidebarStatus } from './employee-sidebar-status';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
@@ -131,6 +132,7 @@ export function bindEmployeeAccountWorkbench(
       'sessions',
       'workspaces',
       'uiWorkspace',
+      'uiSession',
       'sidebarRight',
       'layout',
       'slots',
@@ -159,6 +161,14 @@ export function bindEmployeeAccountWorkbench(
           selection,
         );
       const nativeSelection = trackEmployeePluginSelection(native);
+      const sidebarStatus = createEmployeeSidebarStatus(
+        {
+          list: native.sessions.list,
+          activity: native.uiSession.sessionStatus,
+        },
+        port.principal,
+        port.getDirectory,
+      );
       function activeRoot() {
         if (!selected || selected.signal.aborted) return null;
         const root = rootFor(selected.root.target);
@@ -188,13 +198,7 @@ export function bindEmployeeAccountWorkbench(
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
-        const sessions = (workspace?.sessions ?? []).filter(
-          (thread) =>
-            thread.ownerId === port.principal.personId &&
-            thread.visibility === 'private' &&
-            thread.archivedAt === null &&
-            !thread.teamSession,
-        );
+        const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -204,6 +208,7 @@ export function bindEmployeeAccountWorkbench(
             : {
                 settingsOpen: false,
                 error,
+                nativeSessionIds,
                 tree: {
                   workspace,
                   sessions,
@@ -692,6 +697,7 @@ export function bindEmployeeAccountWorkbench(
         if (selected && !activeRoot()) withdrawCurrent(true);
         else publish();
       });
+      const offStatus = sidebarStatus.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
       const offPanel = native.layout.panelInfo.subscribe(() => {
         if (
@@ -872,6 +878,7 @@ export function bindEmployeeAccountWorkbench(
       });
       const clear = () => {
         offDirectory();
+        offStatus();
         offMounted();
         offPanel();
         clearSelected?.();

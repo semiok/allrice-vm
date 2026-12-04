@@ -12,6 +12,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
+import type { SidebarNativeSessionId } from './employee-sidebar-status';
 import {
   useEmployeeSidebarManagement,
   type EmployeeSidebarManagement,
@@ -35,6 +36,7 @@ const subscribeCompact = (listener: () => void) => {
 };
 
 type Tree = ComponentProps<typeof EmployeeSidebarView>;
+type SidebarSlots = 'sidebar.settings' | 'sidebar.session.row.leading';
 type Frame = ComponentProps<typeof ChatSidebarFrame>;
 type PersonalCreation = Omit<
   Extract<ComponentProps<typeof EmployeeCreateDialog>, { personal: true }>,
@@ -45,6 +47,7 @@ type PersonalCreation = Omit<
 export interface EmployeeSidebarSnapshot {
   tree: Omit<Tree, 'collapsed' | 'onVisibleSessionsChange' | 'archive'> &
     Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>>;
+  nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
   settingsOpen: boolean;
@@ -80,8 +83,7 @@ export function EmployeeSidebar({
   ctx,
   collapsed,
   renderSlot,
-}: SidebarOwnerProps &
-  PropsRenderSlots<'sidebar.settings'> & { ctx: Context }) {
+}: SidebarOwnerProps & PropsRenderSlots<SidebarSlots> & { ctx: Context }) {
   const port = ctx.allriceEmployeeSidebar;
   const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
   const panel = useSyncExternalStore(
@@ -189,6 +191,13 @@ export function EmployeeSidebar({
               {...snapshot.tree}
               archive={archive}
               collapsed={collapsed}
+              renderSessionLeading={(id) => {
+                const sessionId = snapshot.nativeSessionIds?.get(id);
+                if (sessionId)
+                  return renderSlot('sidebar.session.row.leading', {
+                    sessionId,
+                  });
+              }}
               showSelection={panel.activePanelId === null}
               onDetails={management?.openDetails ?? snapshot.tree.onDetails}
               onNewSession={(id) => {
@@ -239,7 +248,7 @@ export function apply(ctx: Context) {
         return () => lifetime.signal.removeEventListener('abort', changed);
       };
       function RegisteredSidebar(
-        props: SidebarOwnerProps & PropsRenderSlots<'sidebar.settings'>,
+        props: SidebarOwnerProps & PropsRenderSlots<SidebarSlots>,
       ) {
         const mounted = useSyncExternalStore(subscribe, current);
         return mounted ? <EmployeeSidebar {...props} ctx={scope} /> : null;
@@ -248,7 +257,10 @@ export function apply(ctx: Context) {
         {
           name: 'sidebar',
           priority: -100,
-          children: { 'sidebar.settings': { kind: 'single', scope: 'root' } },
+          children: {
+            'sidebar.settings': { kind: 'single', scope: 'root' },
+            'sidebar.session.row.leading': { kind: 'list', scope: 'root' },
+          },
         },
         RegisteredSidebar,
       );
