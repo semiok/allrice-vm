@@ -1,13 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import {
-  lstat,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { MicrosandboxPersonVm } from '../../packages/person-vm/dist/microsandbox.js';
 import {
@@ -15,9 +9,25 @@ import {
   hostEnvironment,
 } from '../../packages/person-vm/dist/process.js';
 import { stageEmployeeProfileNativeInputs } from './verify.mjs';
+import {
+  checkProfileArchiveReceipt,
+  guestProfileArchivePath,
+  parseGuestProfileProof,
+  ProfileArchiveFailure,
+  unpackProfileArchive,
+} from './profile-archive.mjs';
+import {
+  copyProfileArchive,
+  ProfileCopyFailure,
+  pullProfileArchive,
+} from './profile-transport.mjs';
 
 const guestRoot = '/tmp/allrice-profile-build';
 const guestHome = guestRoot + '/dsh';
+const guestArchiveModule = guestRoot + '/profile-archive.mjs';
+const archiveModule = fileURLToPath(
+  new URL('./profile-archive.mjs', import.meta.url),
+);
 const guestPackage =
   guestHome + '/profiles/allrice-web/node_modules/@allrice/dsh-web-composition';
 const collectorPath = fileURLToPath(
@@ -31,7 +41,9 @@ const guestProgram = String.raw`
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { collectProfileArtifacts } from './collect-profile-artifacts.mjs';
+import { readGuestProfileBootId } from './profile-archive.mjs';
 const [root, packageRoot, installAnchor, terminalEnabled, profileRestrictions] = process.argv.slice(2);
+const bootId = await readGuestProfileBootId();
 const addresses = (networkInterfaces().eth0 ?? []).filter(row => row.family === 'IPv4');
 const [entry] = addresses;
 const fields = entry?.address.split('.').map(Number);
@@ -50,39 +62,87 @@ await collectProfileArtifacts({
   terminalEnabled: terminalEnabled !== 'false',
   profileRestrictions: JSON.parse(profileRestrictions),
 });
+console.log(JSON.stringify({ bootId }));
 `;
 
-async function checkedProfile(file) {
-  const stat = await lstat(file);
-  if (!stat.isFile() || stat.size > 2 * 1024 * 1024)
-    throw Error('Invalid Employee Web guest profile inventory');
-  const profile = JSON.parse(await readFile(file, 'utf8'));
-  if (
-    !Array.isArray(profile.files) ||
-    !profile.files.length ||
-    profile.files.length > 512
-  )
-    throw Error('Invalid Employee Web guest profile inventory');
-  const seen = new Set();
-  let size = 0;
-  for (const row of profile.files) {
-    size += row.bytes;
-    if (
-      !/^plugins\/[a-f0-9]{64}\.(?:js|map)$/.test(row.path) ||
-      !Number.isSafeInteger(row.bytes) ||
-      row.bytes <= 0 ||
-      row.bytes > 16 * 1024 * 1024 ||
-      size > 128 * 1024 * 1024 ||
-      seen.has(row.path)
-    )
-      throw Error('Invalid Employee Web guest profile resource');
-    seen.add(row.path);
-  }
-  return profile;
+const captureBudget = 180_000;
+const phaseBudgets = {
+  'offline-prepare': 60_000,
+  create: 60_000,
+  collect: 120_000,
+  pack: 20_000,
+  pull: 45_000,
+  'retry-proof': 10_000,
+  verify: 30_000,
+  'stop-join': 60_000,
+};
+
+function capturePhases(profile, cancelled) {
+  const start = performance.now();
+  const deadline = start + captureBudget;
+  const lifetime = globalThis.AbortSignal.any([
+    cancelled,
+    globalThis.AbortSignal.timeout(captureBudget),
+  ]);
+  return async (phase, operation, details = {}) => {
+    const began = performance.now();
+    const stopping = phase === 'stop-join';
+    const remaining = Math.max(0, Math.floor(deadline - began));
+    const budget = stopping
+      ? phaseBudgets[phase]
+      : Math.min(phaseBudgets[phase], remaining);
+    const local = globalThis.AbortSignal.timeout(budget);
+    const signal = stopping
+      ? local
+      : globalThis.AbortSignal.any([lifetime, local]);
+    let failure;
+    try {
+      signal.throwIfAborted();
+      if (budget === 0) throw Error('Employee Web capture deadline exhausted');
+      const result = await operation(signal);
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      const elapsedMs = Math.ceil(performance.now() - began);
+      console.error(
+        JSON.stringify({
+          event: 'employee-profile-capture',
+          profile,
+          phase,
+          outcome: failure ? 'failed' : 'ok',
+          budgetMs: budget,
+          elapsedMs,
+          ...(signal.aborted && {
+            interruption:
+              signal.reason?.name === 'TimeoutError' ? 'deadline' : 'cancelled',
+          }),
+          remainingCaptureMs: Math.max(
+            0,
+            Math.floor(deadline - performance.now()),
+          ),
+          ...details,
+          ...(!failure &&
+            phase === 'pull' && {
+              bytesPerSecond: Math.round(
+                (details.archiveBytes * 1000) / elapsedMs,
+              ),
+            }),
+          ...(failure instanceof ProfileCopyFailure && {
+            transport: failure.transport,
+          }),
+          ...(failure instanceof ProfileArchiveFailure && {
+            integrity: failure.reason,
+          }),
+        }),
+      );
+    }
+  };
 }
 
-async function stopCapture(provider, binding, remove) {
-  const signal = globalThis.AbortSignal.timeout(60000);
+async function stopCapture(provider, binding, remove, signal) {
   await provider.stop(binding, signal);
   if ((await provider.status(binding, signal)) === 'stopped')
     await remove(signal);
@@ -90,27 +150,24 @@ async function stopCapture(provider, binding, remove) {
     throw Error('Employee Web capture sandbox cleanup incomplete');
 }
 
-export function createEmployeeLinuxCapture(native, identity) {
+export function createEmployeeLinuxCapture(native, identity, profileName) {
   return {
     identity,
     async collect(output, inputs, profileRestrictions) {
       const cancelled = new globalThis.AbortController();
       const abort = () => cancelled.abort();
       for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, abort);
-      const signal = globalThis.AbortSignal.any([
-        cancelled.signal,
-        globalThis.AbortSignal.timeout(180000),
-      ]);
+      const runPhase = capturePhases(profileName, cancelled.signal);
+      let activePhase;
+      const phase = (name, operation, details) => {
+        activePhase = name;
+        return runPhase(name, operation, details);
+      };
       let scratch;
       let keep = false;
       try {
         scratch = await mkdtemp('/tmp/dw');
         const mount = await realpath(scratch);
-        const binaries = await stageEmployeeProfileNativeInputs(
-          native,
-          mount,
-          signal,
-        );
         const binding = Object.freeze({
           vmId: randomUUID(),
           instanceId: randomUUID(),
@@ -119,116 +176,184 @@ export function createEmployeeLinuxCapture(native, identity) {
           leaseEpoch: 1,
         });
         const name = 'allrice-' + binding.vmId;
-        const provider = new MicrosandboxPersonVm({
-          ...native,
-          ...binaries,
-          socketRoot: scratch,
-          memoryMiB: 2048,
-        });
+        const { provider, binary } = await phase(
+          'offline-prepare',
+          async (signal) => {
+            const binaries = await stageEmployeeProfileNativeInputs(
+              native,
+              mount,
+              signal,
+            );
+            const provider = new MicrosandboxPersonVm({
+              ...native,
+              ...binaries,
+              socketRoot: scratch,
+              memoryMiB: 2048,
+            });
+            await provider.prepare(binding, mount, signal);
+            await writeFile(
+              join(mount, 'capture-cleanup.json'),
+              JSON.stringify({ binding, name, profile: profileName }) + '\n',
+              { mode: 0o600, flag: 'wx', signal },
+            );
+            return { provider, binary: binaries.binary };
+          },
+        );
         const env = {
           ...hostEnvironment(join(mount, 'host-home')),
           MSB_HOME: join(scratch, binding.vmId),
           MSB_CONFIG_PATH: join(mount, 'msb-config.json'),
         };
-        const msb = (args, active = signal) =>
-          runCommand({
-            executable: binaries.binary,
-            args,
-            env,
-            signal: active,
-          });
-        const exec = (...args) =>
-          msb([
-            'exec',
-            name,
-            '--no-stdin',
-            '--no-tty',
-            '--workdir',
-            '/',
-            '--',
-            ...args,
-          ]);
-        const push = (from, to) =>
-          msb(['cp', from, name + ':' + to, '--quiet']);
-        const pull = (from, to) =>
-          msb(['cp', name + ':' + from, to, '--quiet']);
+        const msb = (args, signal) =>
+          runCommand({ executable: binary, args, env, signal });
+        const execArgs = (command) => [
+          'exec',
+          name,
+          '--no-stdin',
+          '--no-tty',
+          '--workdir',
+          '/',
+          '--',
+          ...command,
+        ];
+        const exec = (signal, ...args) => msb(execArgs(args), signal);
+        const archiveCommand = (action, ...args) => [
+          '/usr/local/bin/node',
+          guestArchiveModule,
+          action,
+          ...args,
+        ];
+        const guestProof = async (signal, action, bootId, ...args) =>
+          parseGuestProfileProof(
+            await exec(signal, ...archiveCommand(action, bootId, ...args)),
+            bootId,
+          );
+        async function assertRunning(signal) {
+          if ((await provider.status(binding, signal)) !== 'running')
+            throw Error('Employee Web capture sandbox no longer running');
+        }
         let createAttempted = false;
-        let phase = 'native-prepare';
         let failure;
         try {
-          await provider.prepare(binding, mount, signal);
-          phase = 'offline-vm-create';
-          createAttempted = true;
-          await provider.create(binding, { binding, gatewayPorts: [] }, signal);
-          if ((await provider.status(binding, signal)) !== 'running')
-            throw Error('Employee Web capture sandbox did not start');
-          phase = 'stage-profile';
-          const copied = [
-            ...inputs.map((path) => [
-              join(output, 'guest', path),
-              guestPackage + '/' + path,
-            ]),
-            [
-              join(output, 'allrice/client.js'),
-              guestPackage + '/dist/client.js',
-            ],
-            [collectorPath, guestRoot + '/collect-profile-artifacts.mjs'],
-            [join(scratch, 'capture.mjs'), guestRoot + '/capture.mjs'],
-          ];
-          await writeFile(join(scratch, 'capture.mjs'), guestProgram, {
-            mode: 0o600,
-            flag: 'wx',
+          await phase('create', async (signal) => {
+            createAttempted = true;
+            await provider.create(
+              binding,
+              { binding, gatewayPorts: [] },
+              signal,
+            );
+            if ((await provider.status(binding, signal)) !== 'running')
+              throw Error('Employee Web capture sandbox did not start');
           });
-          await exec(
-            '/bin/mkdir',
-            '-p',
-            '--',
-            ...new Set([
-              ...copied.map(([, to]) => posix.dirname(to)),
-              guestRoot + '/home',
-              guestRoot + '/agents',
-              guestRoot + '/output/plugins',
-            ]),
+          const { bootId } = await phase('collect', async (signal) => {
+            const copied = [
+              ...inputs.map((path) => [
+                join(output, 'guest', path),
+                guestPackage + '/' + path,
+              ]),
+              [
+                join(output, 'allrice/client.js'),
+                guestPackage + '/dist/client.js',
+              ],
+              [collectorPath, guestRoot + '/collect-profile-artifacts.mjs'],
+              [archiveModule, guestArchiveModule],
+              [join(scratch, 'capture.mjs'), guestRoot + '/capture.mjs'],
+            ];
+            await writeFile(join(scratch, 'capture.mjs'), guestProgram, {
+              mode: 0o600,
+              flag: 'wx',
+              signal,
+            });
+            await exec(
+              signal,
+              '/bin/mkdir',
+              '-p',
+              '--',
+              ...new Set([
+                ...copied.map(([, to]) => posix.dirname(to)),
+                guestRoot + '/home',
+                guestRoot + '/agents',
+                guestRoot + '/output/plugins',
+              ]),
+            );
+            for (const [from, to] of copied)
+              await msb(['cp', from, name + ':' + to, '--quiet'], signal);
+            return parseGuestProfileProof(
+              await exec(
+                signal,
+                '/usr/bin/env',
+                'HOME=' + guestRoot + '/home',
+                'DSH_HOME=' + guestHome,
+                'DSH_AGENTS_HOME=' + guestRoot + '/agents',
+                'DSH_TELEMETRY_DISABLED=1',
+                'DO_NOT_TRACK=1',
+                '/usr/local/bin/node',
+                guestRoot + '/capture.mjs',
+                guestRoot,
+                guestPackage,
+                native.readonlyDshDirectory.guestDirectory +
+                  '/node_modules/@deepseek-ai/dsh/package.json',
+                String(identity.terminalEnabled ?? true),
+                JSON.stringify(profileRestrictions),
+              ),
+            );
+          });
+          const receipt = await phase('pack', async (signal) =>
+            checkProfileArchiveReceipt(
+              await guestProof(signal, 'pack', bootId, guestRoot + '/output'),
+            ),
           );
-          for (const [from, to] of copied) await push(from, to);
-          phase = 'collect-profile';
-          await exec(
-            '/usr/bin/env',
-            'HOME=' + guestRoot + '/home',
-            'DSH_HOME=' + guestHome,
-            'DSH_AGENTS_HOME=' + guestRoot + '/agents',
-            'DSH_TELEMETRY_DISABLED=1',
-            'DO_NOT_TRACK=1',
-            '/usr/local/bin/node',
-            guestRoot + '/capture.mjs',
-            guestRoot,
-            guestPackage,
-            native.readonlyDshDirectory.guestDirectory +
-              '/node_modules/@deepseek-ai/dsh/package.json',
-            String(identity.terminalEnabled ?? true),
-            JSON.stringify(profileRestrictions),
-          );
-          phase = 'read-profile-bundles';
-          const profileFile = join(output, 'profile-code.json');
-          await pull(guestRoot + '/output/profile-code.json', profileFile);
-          const profile = await checkedProfile(profileFile);
-          for (const { path } of profile.files)
-            await pull(guestRoot + '/output/' + path, join(output, path));
-          await writeFile(
-            join(output, 'profile-startup.log'),
-            'Employee Web profile collected on the sealed Linux guest.\n',
-            { flag: 'wx' },
-          );
+          const archive = await pullProfileArchive({
+            scratch,
+            receipt,
+            phase,
+            async copy(partial, signal) {
+              await assertRunning(signal);
+              await copyProfileArchive({
+                executable: binary,
+                args: [
+                  'cp',
+                  name + ':' + guestProfileArchivePath(receipt.bootId),
+                  partial,
+                  '--quiet',
+                ],
+                env,
+                signal,
+                destination: partial,
+                expectedBytes: receipt.bytes,
+              });
+            },
+            async currentSnapshot(signal) {
+              await assertRunning(signal);
+              return guestProof(signal, 'identify', receipt.bootId);
+            },
+          });
+          await phase('verify', async (signal) => {
+            await unpackProfileArchive(archive, output, receipt, signal);
+            await writeFile(
+              join(output, 'profile-startup.log'),
+              'Employee Web profile collected on the sealed Linux guest.\n',
+              { flag: 'wx', signal },
+            );
+          });
         } catch (error) {
-          failure = Error('Employee Web Linux capture failed at ' + phase, {
-            cause: error,
-          });
+          failure = Error(
+            'Employee Web Linux capture failed at ' + activePhase,
+            {
+              cause: error,
+            },
+          );
         }
         if (createAttempted) {
           keep = true;
           try {
-            await stopCapture(provider, binding, (signal) =>
-              msb(['rm', name, '--quiet'], signal),
+            await phase('stop-join', (signal) =>
+              stopCapture(
+                provider,
+                binding,
+                (active) => msb(['rm', name, '--quiet'], active),
+                signal,
+              ),
             );
             keep = false;
           } catch (error) {
