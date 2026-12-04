@@ -206,11 +206,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           { sessionId, kind },
         );
 
+      await composer(a.nativeSessionId).waitFor();
       await aClock.waitFor();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
       await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
       await bRow.waitFor();
-      await aRow.click();
       await composer(a.nativeSessionId).waitFor();
       // The native scheduled inbox starts B while A owns the open view.
       await bRow.locator('svg' + dot('ongoing')).waitFor({ timeout: 15_000 });

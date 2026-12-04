@@ -341,86 +341,101 @@ it('does not republish unchanged list projections or use a stale native root', (
   expect(notify).toHaveBeenCalledOnce();
 });
 
-it('refreshes the native catalog when another employee root returns', async () => {
-  const f = fixture();
-  const directory = f.getDirectory();
-  const b = nativeId('b1');
-  const child = nativeId('child');
-  const stale: SessionListState = {
-    ids: [child],
-    phase: 'ready',
-    byId: {
-      [child]: {
-        id: child,
-        parentId: b,
-        displayTitle: '子智能体',
-        running: true,
-        blank: false,
-        retainedBy: {},
-        updatedAt: 1,
-      },
-    },
-    projectionsBySession: {
-      [b]: {
-        state: 'ready',
-        error: null,
-        values: {
-          subagentCatalog: [{ id: child, createdAt: 1, mode: 'one-shot' }],
+it.each([true, false])(
+  'refreshes a restored root after explicit New (previously admitted: %s)',
+  async (alreadyVisible) => {
+    const f = fixture();
+    const directory = f.getDirectory();
+    const missing = {
+      ...directory,
+      roots: directory.roots.filter(({ target }) => target.threadId !== 'b1'),
+    };
+    if (!alreadyVisible) f.setDirectory(missing);
+    const b = nativeId('b1');
+    const child = nativeId('child');
+    const stale: SessionListState = {
+      ids: [child],
+      phase: 'ready',
+      byId: {
+        [child]: {
+          id: child,
+          parentId: b,
+          displayTitle: '子智能体',
+          running: true,
+          blank: false,
+          retainedBy: {},
+          updatedAt: 1,
         },
       },
-    },
-  };
-  f.list.publish(stale);
-  const count = () =>
-    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
-      ?.runningSubagentCount;
-  expect(count()).toBe(1);
-  let rejectStaleRead!: (error: Error) => void;
-  const staleRead = new Promise<void>((_resolve, reject) => {
-    rejectStaleRead = reject;
-  });
-  let reopenedReads = 0;
-  const refresh = vi.fn(async () => {
-    if (f.getDirectory() !== directory) return;
-    if (++reopenedReads === 1) return staleRead;
-    f.list.publish({ ...stale, ids: [], byId: {} });
-  });
-  const changed = f.sidebar.refreshOnDirectoryChange(
-    refresh,
-    new AbortController().signal,
-  );
-  const newThread = makeRow('a-new', 'a');
-  const a = directory.roots[0]!;
-  f.setDirectory({
-    workspace: {
-      ...directory.workspace,
-      sessions: [...directory.workspace.sessions, newThread],
-    },
-    roots: [
-      ...directory.roots,
-      {
-        ...a,
-        target: {
-          ...a.target,
-          threadId: newThread.id,
-          nativeSessionId: nativeId(newThread.id),
+      projectionsBySession: {
+        [b]: {
+          state: 'ready',
+          error: null,
+          values: {
+            subagentCatalog: [{ id: child, createdAt: 1, mode: 'one-shot' }],
+          },
         },
       },
-    ],
-  });
-  changed();
-  await Promise.resolve();
-  expect(refresh).not.toHaveBeenCalled();
-  f.setDirectory({
-    ...directory,
-    roots: directory.roots.filter(({ target }) => target.threadId !== 'b1'),
-  });
-  changed();
-  expect(count()).toBe(0);
-  f.setDirectory(directory);
-  changed();
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
-  rejectStaleRead(Error('The prior native catalog read was interrupted'));
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
-  expect(count()).toBe(0);
-});
+    };
+    f.list.publish(stale);
+    const count = () =>
+      f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
+        ?.runningSubagentCount;
+    expect(count()).toBe(alreadyVisible ? 1 : 0);
+    let rejectStaleRead!: (error: Error) => void;
+    const staleRead = new Promise<void>((_resolve, reject) => {
+      rejectStaleRead = reject;
+    });
+    let reopenedReads = 0;
+    const refresh = vi.fn(async () => {
+      if (++reopenedReads === 1) return staleRead;
+      f.list.publish({ ...stale, ids: [], byId: {} });
+    });
+    const changed = f.sidebar.refreshOnDirectoryChange(
+      refresh,
+      new AbortController().signal,
+    );
+    f.setDirectory(missing);
+    changed();
+    expect(count()).toBe(0);
+    const newThread = makeRow('a-new', 'a');
+    const a = directory.roots[0]!;
+    let completeCreation!: (threadId: string) => void;
+    const creationSettled = new Promise<string>((resolve) => {
+      completeCreation = resolve;
+    });
+    const withNew = {
+      workspace: {
+        ...directory.workspace,
+        sessions: [...directory.workspace.sessions, newThread],
+      },
+      roots: [
+        ...missing.roots,
+        {
+          ...a,
+          target: {
+            ...a.target,
+            threadId: newThread.id,
+            nativeSessionId: nativeId(newThread.id),
+          },
+        },
+      ],
+    };
+    f.setDirectory(withNew);
+    changed(creationSettled);
+    await Promise.resolve();
+    expect(refresh).not.toHaveBeenCalled();
+    const restoredRoot = directory.roots.find(
+      ({ target }) => target.threadId === 'b1',
+    )!;
+    f.setDirectory({ ...withNew, roots: [...withNew.roots, restoredRoot] });
+    changed(creationSettled);
+    await Promise.resolve();
+    expect(refresh).not.toHaveBeenCalled();
+    completeCreation(newThread.id);
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    rejectStaleRead(Error('The prior native catalog read was interrupted'));
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+    expect(count()).toBe(0);
+  },
+);

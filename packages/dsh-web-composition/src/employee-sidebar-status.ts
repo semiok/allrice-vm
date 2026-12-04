@@ -213,23 +213,27 @@ export function createEmployeeSidebarStatus(
       signal: AbortSignal,
     ) {
       let previous = getSnapshot().nativeSessionIds;
-      const seen = new Set(previous.values());
       let pending = Promise.resolve();
-      return () => {
+      return (creationSettled?: Promise<string | undefined>) => {
         const current = getSnapshot().nativeSessionIds;
-        const restored = [...current].filter(
-          ([thread, id]) => previous.get(thread) !== id && seen.has(id),
+        const added = [...current].filter(
+          ([thread, id]) => previous.get(thread) !== id,
         );
-        for (const id of current.values()) seen.add(id);
         previous = current;
-        if (!restored.length) return;
-        const stillVisible = () =>
-          !signal.aborted &&
-          restored.some(
-            ([thread, id]) => getSnapshot().nativeSessionIds.get(thread) === id,
-          );
+        if (!added.length) return;
         pending = pending
           .then(async () => {
+            if (signal.aborted) return;
+            // Explicit New has its own native catalog and selection commit.
+            const created = await creationSettled;
+            const stillVisible = () => {
+              if (signal.aborted) return false;
+              const visible = getSnapshot().nativeSessionIds;
+              return added.some(
+                ([thread, id]) =>
+                  thread !== created && visible.get(thread) === id,
+              );
+            };
             if (!stillVisible()) return;
             // The first call may join a catalog read made before the grant.
             await refresh().catch(() => {});

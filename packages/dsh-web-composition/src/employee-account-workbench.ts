@@ -148,6 +148,7 @@ export function bindEmployeeAccountWorkbench(
             controller: AbortController;
             signal: AbortSignal;
             creating?: DEntrySelectionInput;
+            creationSettled?: Promise<string | undefined>;
           }
         | undefined;
       let error: string | undefined;
@@ -417,17 +418,21 @@ export function bindEmployeeAccountWorkbench(
           ...(caller ? [caller] : []),
           ...(initial ? [] : [native.layout.beginNavigation()]),
         ]);
-        request = {
-          controller: current,
-          signal,
-          ...(create && { creating: selection }),
-        };
         let finish!: (view: EmployeeAccountActiveRoot | null) => void;
         const completion = new Promise<EmployeeAccountActiveRoot | null>(
           (resolve) => {
             finish = resolve;
           },
         );
+        let createdThreadId: string | undefined;
+        request = {
+          controller: current,
+          signal,
+          ...(create && {
+            creating: selection,
+            creationSettled: completion.then(() => createdThreadId),
+          }),
+        };
         let committing = false;
         let rechecking = false;
         let refreshed = false;
@@ -590,6 +595,7 @@ export function bindEmployeeAccountWorkbench(
               signal,
             })
             .then((threadId) => {
+              if (create) createdThreadId = threadId;
               if (signal.aborted) return;
               const target = { ...selection, threadId };
               if (
@@ -698,7 +704,9 @@ export function bindEmployeeAccountWorkbench(
         active,
       );
       const offDirectory = port.subscribeDirectory(() => {
-        refreshSidebarCatalog();
+        refreshSidebarCatalog(
+          request?.signal.aborted ? undefined : request?.creationSettled,
+        );
         if (selected && !activeRoot()) withdrawCurrent(true);
         else publish();
       });
