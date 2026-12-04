@@ -3968,15 +3968,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!publish) throw Error('Missing account directory publisher');
             const snapshot = await readMentionDirectory();
             const roster = snapshot.workspace.employees;
-            const publishEmployees = (
+            function publishEmployees(
               employees: AccountDirectory['workspace']['employees'],
               writable = true,
-            ) =>
-              publish({
-                ...snapshot,
-                revision: ++directory.revision,
-                workspace: { ...snapshot.workspace, employees, writable },
-              });
+            ) {
+              // The PG title feed also publishes this directory. Keep both
+              // publishers on the same roster during the mention assertions.
+              directory.workspace = {
+                ...directory.workspace,
+                employees,
+                writable,
+              };
+              directory.revision++;
+              return publish(browserDirectory());
+            }
             const outdated = mentionMenu.getByRole('option', {
               name: '员工名单已更新',
               exact: true,
